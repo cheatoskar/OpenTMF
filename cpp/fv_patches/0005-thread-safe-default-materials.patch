@@ -1,0 +1,52 @@
+diff --git a/src/engine/physics/geometry/plug_surface_material_library.h b/src/engine/physics/geometry/plug_surface_material_library.h
+index e241732..e2c96db 100644
+--- a/src/engine/physics/geometry/plug_surface_material_library.h
++++ b/src/engine/physics/geometry/plug_surface_material_library.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <mutex>
+ 
+ #include "engine/core/cmw_nod.h"
+ #include "engine/rendering/plug_material.h"
+@@ -12,7 +13,7 @@ public:
+ private:
+     void EnsureInitialized();
+ 
+-    bool initialized_ = false;
++    std::once_flag initialized_;
+     std::array<CMwNodRef<CPlugMaterial>, EPlugSurfaceMaterialId_Count>
+             materials_;
+ };
+diff --git a/src/engine/physics/geometry/plug_surface_material_library.cpp b/src/engine/physics/geometry/plug_surface_material_library.cpp
+index e565342..7045009 100644
+--- a/src/engine/physics/geometry/plug_surface_material_library.cpp
++++ b/src/engine/physics/geometry/plug_surface_material_library.cpp
+@@ -1,15 +1,16 @@
+ #include "engine/physics/geometry/plug_surface_material_library.h"
+ void CPlugSurfaceMaterialLibrary::EnsureInitialized() {
+-    if (initialized_) {
+-        return;
+-    }
+-    for (u32 id = 0; id < materials_.size(); ++id) {
+-        CPlugMaterial *material = new CPlugMaterial();
+-        material->SetSurfaceMaterialId(
+-                static_cast<EPlugSurfaceMaterialId>(id));
+-        materials_[id].MwSetNod(material);
+-    }
+-    initialized_ = true;
++    // The library is shared by every thread of the process. Initialise once, and pin the materials: the
++    // reference counts are not atomic, so concurrent AddRef/Release from two threads could free them.
++    std::call_once(initialized_, [this] {
++        for (u32 id = 0; id < materials_.size(); ++id) {
++            CPlugMaterial *material = new CPlugMaterial();
++            material->SetSurfaceMaterialId(
++                    static_cast<EPlugSurfaceMaterialId>(id));
++            materials_[id].MwSetNod(material);
++            material->MwForceRef(0x40000000ul);
++        }
++    });
+ }
+ 
+ CPlugMaterial *CPlugSurfaceMaterialLibrary::Default(

@@ -1,0 +1,124 @@
+//! Own lightmap for tracks without a TM cache: baked in the background after loading
+//! (`tmf_lightmap::bake_for_map`, well under a second of GPU work plus about half a second of device start,
+//! 10–20 s on the CPU), then converted like a game cache so
+//! the session can swap it in. The atlas is stored in our cache dir, so the next load of the track
+//! finds it directly through `tmf_lightmap::default_search_dirs`.
+
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::Instant;
+
+use tmf_scene::{RenderScene, RenderSceneExtras};
+
+use crate::lightmap::TrackLightmap;
+
+pub struct BakeJob {
+    rx: Receiver<Result<(TrackLightmap, String), String>>,
+    started: Instant,
+}
+
+impl BakeJob {
+    /// The finished lightmap and its log line, once; `None` while baking.
+    pub fn poll(&self) -> Option<Result<(TrackLightmap, String), String>> {
+        match self.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("Lightmap bake aborted".into())),
+        }
+    }
+
+    pub fn elapsed_secs(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+}
+
+/// Creates the GPU device and the baker pipelines on a background thread, so the first bake does not
+/// wait for them. Call early in the load; harmless when there is no GPU or the track has a cache.
+pub fn warm_up() {
+    let _ = std::thread::Builder::new().name("lightmap-warmup".into()).spawn(tmf_lightmap::gpu::warm_up);
+}
+
+/// Starts a bake when the track has corpus data but no atlas (neither TM's nor ours) and the mood
+/// is known (sun direction); `None` otherwise. Takes copies of the scene data: the bake reads them
+/// for its whole run while the session keeps rendering.
+pub fn start_if_missing(
+    ident: Option<tmf_lightmap::MapIdent>,
+    scene: &RenderScene,
+    extras: Option<&RenderSceneExtras>,
+    mood: Option<&tmf_mood::MoodParams>,
+) -> Option<BakeJob> {
+    let ident = ident?;
+    let extras = extras.filter(|e| !e.corpora.is_empty() && !tmf_lightmap::original_has_no_lightmap(e))?;
+    let mood = mood?;
+    // One bake per map and mood: a reload of the same track while its bake runs would write the
+    // same temporary file.
+    let key = format!("{}.{}", ident.uid, ident.decoration);
+    if !in_flight().insert(key.clone()) {
+        return None;
+    }
+    let guard = InFlight(key);
+    let mut params = tmf_lightmap::BakeParams::new(&ident.environment, &ident.decoration, mood.light_dir.value);
+    // All cores: the GPU does the rays, the CPU stages are short and the render thread does not wait for them.
+    params.threads = None;
+    if let Some(q) = std::env::var("TMF_LIGHTMAP_QUALITY").ok().and_then(|v| tmf_lightmap::bake::Quality::parse(&v)) {
+        params.size = q.size()?;
+    }
+    let (scene, extras, mood) = (scene.clone(), extras.clone(), mood.clone());
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("lightmap-bake".into())
+        .spawn(move || {
+            let _guard = guard;
+            let r = bake(&scene, &extras, &mood, &ident, &params);
+            let _ = tx.send(r);
+        })
+        .ok()?;
+    Some(BakeJob { rx, started: Instant::now() })
+}
+
+fn in_flight() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    SET.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Marks a map's bake as running until the bake thread ends (or the spawn fails).
+struct InFlight(String);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        in_flight().remove(&self.0);
+    }
+}
+
+fn bake(
+    scene: &RenderScene,
+    extras: &RenderSceneExtras,
+    mood: &tmf_mood::MoodParams,
+    ident: &tmf_lightmap::MapIdent,
+    params: &tmf_lightmap::BakeParams,
+) -> Result<(TrackLightmap, String), String> {
+    let t0 = Instant::now();
+    let (atlas, stats) = tmf_lightmap::bake_for_map(scene, extras, ident, params, None).map_err(|e| e.0)?;
+    let bake_s = t0.elapsed().as_secs_f64();
+    let (lm, line) = crate::lightmap::convert(Ok(atlas), t0, scene, Some(extras), Some(mood));
+    let lm = lm.ok_or(line.clone())?;
+    let how = match stats {
+        Some(s) if s.gpu => "GPU",
+        Some(_) => "CPU",
+        None => "aus dem eigenen Cache",
+    };
+    Ok((lm, format!("{line}; own bake {bake_s:.1} s ({how})")))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_map_bakes_once_until_its_guard_ends() {
+        let key = "test-uid.Day".to_string();
+        assert!(super::in_flight().insert(key.clone()));
+        let guard = super::InFlight(key.clone());
+        assert!(!super::in_flight().insert(key.clone()));
+        drop(guard);
+        assert!(super::in_flight().insert(key.clone()));
+        super::in_flight().remove(&key);
+    }
+}

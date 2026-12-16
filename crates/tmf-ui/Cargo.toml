@@ -1,0 +1,35 @@
+[package]
+name = "tmf-ui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Menus and HUD of the Rust client (egui core + own wgpu 31 painter), embeddable on its own"
+
+[lib]
+name = "tmf_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ui-demo"
+path = "src/bin/ui-demo.rs"
+
+[features]
+default = ["gamepad"]
+# Helpers that map gilrs events to UI input (uses the same gilrs version as tmf-client).
+gamepad = ["dep:gilrs"]
+
+[dependencies]
+# egui without eframe/egui-wgpu/egui-winit: their latest versions (0.38) are tied to wgpu 30, the client uses wgpu 31.
+egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
+winit = "0.30"
+tmf-devwin = { path = "../tmf-devwin" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-rules = { path = "../tmf-rules" }
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+pollster = "1"
+png = "0.18"
+gilrs = { version = "0.11", optional = true }

@@ -1,0 +1,54 @@
+[package]
+name = "tmf-editor-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Interactive track editor (simple mode): 3D view, block cursor, toolbar, undo/redo, save, test drive"
+
+[lib]
+name = "tmf_editor_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tmf-editor-app"
+path = "src/main.rs"
+
+[features]
+default = ["fv"]
+# Map preview and test drive through ForeverValidator; without it the editor shows only grid and cursor.
+fv = ["dep:tmf-physics", "dep:tmf-lightmap", "tmf-render/pak", "tmf-render/lightmap", "tmf-replay/physics"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv"))'] }
+
+[dependencies]
+tmf-editor = { path = "../tmf-editor" }
+tmf-scene = { path = "../tmf-scene" }
+tmf-render = { path = "../tmf-render" }
+tmf-physics = { path = "../tmf-physics", optional = true }
+tmf-lightmap = { path = "../tmf-lightmap", optional = true }
+tmf-pak = { path = "../tmf-pak" }
+tmf-gbx = { path = "../tmf-gbx" }
+tmf-media = { path = "../tmf-media" }
+tmf-skin = { path = "../tmf-skin" }
+tmf-replay = { path = "../tmf-replay", default-features = false }
+tmf-menu = { path = "../tmf-menu", default-features = false }
+tmf-paths = { path = "../tmf-paths" }
+tmf-ui = { path = "../tmf-ui" }
+tmf-devwin = { path = "../tmf-devwin" }
+tmf-mood = { path = "../tmf-mood" }
+egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
+winit = "0.30"
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
+
+[dev-dependencies]
+tmf-menu = { path = "../tmf-menu", default-features = false, features = ["render"] }
+
+[[example]]
+name = "drive_track"
+required-features = ["fv"]

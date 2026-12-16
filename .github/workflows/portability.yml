@@ -1,0 +1,136 @@
+# Portability CI: does the workspace build (and do the non-game-data tests pass) on Linux, macOS (arm64), Windows?
+# Needs no game data: real-data tests are #[ignore] and stay ignored. Nothing here starts TrackMania or touches
+# Documents\TrackMania. ForeverValidator (MIT) is cloned from its public upstream at a pinned commit.
+# Overview and open points: docs/PORTABILITAET.md (German).
+
+name: portability
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, master, weg-c-client]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portability-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # A local target-dir in .cargo/config.toml would be overridden by this environment variable.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  # The ForeverValidator tree the Windows build uses (ForeverTAS-MCP _deps checkout); ForeverTAS's README pin
+  # 688071fa (0.2.2) lacks API the shim needs. Bump deliberately: the physics must stay 1:1
+  # (replay-check C15 = 48690 ms on a machine with game data; verified on Linux/WSL2 with this commit).
+  FV_REF: 6a51fdfb80872424d40abb3f57f55e1a13f635f1
+
+jobs:
+  # 1. Shim: the only part that needs a C++ toolchain. Linux and macOS only (see below for Windows).
+  shim:
+    name: shim (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      TMF_FV_DIST: ${{ github.workspace }}/fv-dist
+      TMF_FV_BUILD_DIR: ${{ github.workspace }}/fv-work/build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config libssl-dev zlib1g-dev g++
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja pkg-config openssl@3
+      - name: Build ForeverValidator shim
+        run: bash scripts/build-fv.sh --fetch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fv-dist-${{ runner.os }}
+          path: fv-dist
+          if-no-files-found: error
+
+  # 2. Compile check of the whole workspace, independent of the shim: `check` does not link, so empty
+  #    placeholder files are enough for tmf-physics-sys/build.rs. Runs on all three systems.
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      TMF_FV_DIST: ${{ github.workspace }}/fake-fv-dist
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: check
+      - name: Install system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - name: Placeholder shim files (check does not link)
+        shell: bash
+        run: |
+          mkdir -p "$TMF_FV_DIST"
+          case "$RUNNER_OS" in
+            Windows) names="fv_shim.lib fv_shim.dll libcrypto-3-x64.dll z.dll" ;;
+            macOS) names="libfv_shim.dylib" ;;
+            *) names="libfv_shim.so" ;;
+          esac
+          for n in $names; do : > "$TMF_FV_DIST/$n"; done
+      - name: cargo check
+        run: cargo check --workspace --all-targets --locked
+
+  # 3. Tests with the real shim (linking needs it). Linux and macOS arm64. The physics ground truth
+  #    (replay-check C15 = 48690 ms) needs game data and is NOT run here.
+  test:
+    name: test (${{ matrix.os }})
+    needs: shim
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      TMF_FV_DIST: ${{ github.workspace }}/fv-dist
+      # build.rs only copies the shim next to the binaries; the loader needs an rpath (see PORTABILITAET.md).
+      RUSTFLAGS: -C link-arg=-Wl,-rpath,${{ github.workspace }}/fv-dist
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-dist-${{ runner.os }}
+          path: fv-dist
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: Install system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev zlib1g-dev libasound2-dev libudev-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - name: Install system libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install openssl@3
+      - name: cargo test
+        run: cargo test --workspace --locked --no-fail-fast
+
+  # Windows shim + tests are deliberately absent: scripts/build-fv.ps1 needs Visual Studio Build Tools,
+  # clang-cl and a vcpkg tree. Windows is the verified platform locally.
+  # To add it: parametrize build-fv.ps1 (or build with cmake + vcpkg openssl/zlib directly), publish a
+  # `fv-dist-Windows` artifact (fv_shim.dll/.lib/.h, libcrypto-3-x64.dll, z.dll) and add windows-latest to `test`.

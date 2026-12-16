@@ -1,0 +1,15 @@
+[package]
+name = "tmf-video"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Video export: deterministic sub-frame timing, float accumulation, MP4 via external ffmpeg, PNG+WAV fallback"
+
+[dependencies]
+tmf-paths = { path = "../tmf-paths" }
+png = "0.18"
+
+[[bin]]
+name = "video-demo"
+path = "src/bin/video-demo.rs"

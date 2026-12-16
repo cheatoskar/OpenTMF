@@ -1,0 +1,64 @@
+[package]
+name = "tmf-android"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Android app: tmf-client as a NativeActivity (cdylib libtmf_android.so), touch controls"
+
+# The crate root is the client's main.rs (its modules use `crate::` paths), compiled as a shared library for the
+# NativeActivity. On every other target build.rs sets `tmf_android_stub` and main.rs is cfg'd out, so workspace
+# builds and tests on Windows/Linux/macOS see an empty crate without dependencies.
+[lib]
+name = "tmf_android"
+path = "../tmf-client/src/main.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+bench = false
+
+[features]
+default = ["fv"]
+# Same as tmf-client's `fv`.
+fv = ["dep:tmf-physics", "dep:tmf-replay", "dep:tmf-gbx", "dep:tmf-media", "tmf-render/pak", "tmf-editor-app/fv", "tmf-skin/body"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv"))', 'cfg(tmf_android_stub)'] }
+
+# Keep in step with crates/tmf-client/Cargo.toml (same crate source); Android-only additions at the end.
+[target.'cfg(target_os = "android")'.dependencies]
+tmf-scene = { path = "../tmf-scene" }
+tmf-devwin = { path = "../tmf-devwin" }
+tmf-physics = { path = "../tmf-physics", optional = true }
+tmf-replay = { path = "../tmf-replay", optional = true }
+tmf-render = { path = "../tmf-render", features = ["lightmap"] }
+tmf-lightmap = { path = "../tmf-lightmap" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-account = { path = "../tmf-account" }
+tmf-ui = { path = "../tmf-ui" }
+tmf-rules = { path = "../tmf-rules" }
+tmf-library = { path = "../tmf-library" }
+tmf-audio = { path = "../tmf-audio" }
+tmf-pak = { path = "../tmf-pak" }
+tmf-shell = { path = "../tmf-shell" }
+tmf-skin = { path = "../tmf-skin" }
+tmf-tmx = { path = "../tmf-tmx" }
+tmf-mood = { path = "../tmf-mood" }
+tmf-fx = { path = "../tmf-fx" }
+tmf-editor-app = { path = "../tmf-editor-app", default-features = false }
+tmf-menu = { path = "../tmf-menu", default-features = false }
+tmf-gbx = { path = "../tmf-gbx", optional = true }
+tmf-media = { path = "../tmf-media", optional = true }
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
+winit = { version = "0.30", features = ["android-native-activity"] }
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+gilrs = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2"
+# Reading the intent of "Open with" (src/intent.rs); same version as cpal (no second jni build).
+jni = "0.21"
+
+[dev-dependencies]
+tmf-paths = { path = "../tmf-paths" }

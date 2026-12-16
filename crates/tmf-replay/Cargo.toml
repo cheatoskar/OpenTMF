@@ -1,0 +1,94 @@
+[package]
+name = "tmf-replay"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Ghosts, split times and own replays (writing .Replay.Gbx, autosave) for the Rust client"
+
+[features]
+default = ["physics"]
+# Re-simulation (ghosts from replays), replay writing and the run recorder need the ForeverValidator shim;
+# without it only the file formats, recorded-sample ghosts and splits are built.
+physics = ["dep:tmf-physics", "dep:tmf-physics-sys", "dep:tmf-paths"]
+
+[[test]]
+name = "real_data"
+required-features = ["physics"]
+
+[[test]]
+name = "clip_write"
+required-features = ["physics"]
+
+[[example]]
+name = "replay_dump"
+required-features = ["physics"]
+
+[[example]]
+name = "sample_probe"
+required-features = ["physics"]
+
+[[example]]
+name = "roundtrip"
+required-features = ["physics"]
+
+[dependencies]
+tmf-scene = { path = "../tmf-scene" }
+tmf-gbx = { path = "../tmf-gbx" }
+tmf-physics = { path = "../tmf-physics", optional = true }
+tmf-physics-sys = { path = "../tmf-physics-sys", optional = true }
+tmf-paths = { path = "../tmf-paths", optional = true }
+lzokay-native = "0.2"
+flate2 = "1"
+
+[dev-dependencies]
+tmf-library = { path = "../tmf-library" }
+tmf-media = { path = "../tmf-media" }
+
+[[example]]
+name = "cp_probe"
+required-features = ["physics"]
+
+[[example]]
+name = "events_dump"
+required-features = ["physics"]
+
+[[example]]
+name = "chunk_survey"
+
+[[example]]
+name = "container_survey"
+
+[[example]]
+name = "conformance"
+
+[[example]]
+name = "state_probe"
+required-features = ["physics"]
+
+[[example]]
+name = "body_dump"
+
+[[example]]
+name = "campaign_survey"
+
+[[example]]
+name = "ghost_list"
+
+[[example]]
+name = "samples_tail"
+
+[[example]]
+name = "ghost_check"
+required-features = ["physics"]
+
+[[example]]
+name = "live_record"
+required-features = ["physics"]
+
+[[example]]
+name = "raw_compare"
+
+[[example]]
+name = "stunt_check"
+required-features = ["physics"]

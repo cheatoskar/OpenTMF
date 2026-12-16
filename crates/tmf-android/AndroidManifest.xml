@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- NativeActivity loads libtmf_android.so
+     (android-activity); the only Java code is MainActivity (java/), which keeps intents for "Open with". Game data is
+     never part of the APK; the player copies it to Android/data/<package>/files/ (no permission needed) or to
+     shared storage with the optional permission below. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="opentmf.app"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Optional, granted by hand in the system settings: read a game copy outside the app's own folder
+         (e.g. /sdcard/TmUnitedForever). Android 11+: "All files access"; Android 9/10: storage permission. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+    <!-- enableOnBackInvokedCallback=false: with targetSdk 36 Android 16 no longer sends the back key to the app (predictive
+         back) and moves the task to the background; the app needs the key (pause in the race, back in the menus). -->
+    <application
+        android:label="OpenTMF"
+        android:hasCode="true"
+        android:enableOnBackInvokedCallback="false"
+        android:extractNativeLibs="true"
+        android:appCategory="game"
+        android:isGame="true">
+        <activity
+            android:name=".MainActivity"
+            android:launchMode="singleTask"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:resizeableActivity="false">
+            <meta-data android:name="android.app.lib_name" android:value="tmf_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- "Open with" for tracks and replays (src/intent.rs). Providers rarely put the file name into a
+                 content:// URI (Drive, MediaStore downloads), so the type decides: TMX serves application/gbx,
+                 most other senders application/octet-stream (compromise: the app is listed for unknown binary
+                 files too, not for images, videos, documents). The content decides what is loaded. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/gbx" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <!-- Any type when the path ends in .gbx (file managers that keep the name in the URI). pathPattern has no
+                 backtracking (".*\\.gbx" fails on a second dot) and no case folding, hence the variants. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.gbx" />
+                <data android:pathPattern=".*\\..*\\.gbx" />
+                <data android:pathPattern=".*\\..*\\..*\\.gbx" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.gbx" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.gbx" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.gbx" />
+                <data android:pathPattern=".*\\.Gbx" />
+                <data android:pathPattern=".*\\..*\\.Gbx" />
+                <data android:pathPattern=".*\\..*\\..*\\.Gbx" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.Gbx" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.Gbx" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.Gbx" />
+                <data android:pathPattern=".*\\.GBX" />
+                <data android:pathPattern=".*\\..*\\.GBX" />
+                <data android:pathPattern=".*\\..*\\..*\\.GBX" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.GBX" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.GBX" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.GBX" />
+            </intent-filter>
+            <!-- "Share" (messengers, Drive "Send a copy"); text/plain is the address a browser shares from a TMX page
+                 (src/intent.rs hands it to tmxlink.rs, which fetches the track or replay). -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/gbx" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- Track and replay pages of the TMX sites. No autoVerify (the sites are not ours): the player enables
+                 "Open supported links" for the app in the system settings once. Other pages (search, profiles)
+                 stay in the browser. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="tmnf.exchange" />
+                <data android:host="tmuf.exchange" />
+                <data android:pathPrefix="/trackshow/" />
+                <data android:pathPrefix="/trackgbx/" />
+                <data android:pathPrefix="/trackplay/" />
+                <data android:pathPrefix="/tracks/" />
+                <data android:pathPrefix="/recordgbx/" />
+                <data android:pathPrefix="/trackreplayshow/" />
+            </intent-filter>
+            <!-- The "Play" button of TMX and ManiaCode links (the Windows client registers the scheme as well). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tmtp" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

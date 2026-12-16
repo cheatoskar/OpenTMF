@@ -1,0 +1,19 @@
+[package]
+name = "tmf-skin"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Car painter basics: skin ZIP read/write (DXT5/DXT1 with mipmaps), layer model and brushes on RGBA images"
+
+[features]
+default = []
+# Car body of skins with their own geometry (MainBody*.Solid.Gbx).
+body = ["dep:tmf-gbx", "dep:tmf-scene", "dep:glam"]
+
+[dependencies]
+tmf-paths = { path = "../tmf-paths" }
+tmf-gbx = { path = "../tmf-gbx", optional = true }
+tmf-scene = { path = "../tmf-scene", optional = true }
+glam = { version = "0.34", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"] }

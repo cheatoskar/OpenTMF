@@ -1,0 +1,30 @@
+[package]
+name = "tmf-launcher"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Standalone launcher and configuration dialog (egui core + tmf-ui painter on wgpu 31)"
+
+[[bin]]
+name = "tmf-launcher"
+path = "src/main.rs"
+
+[features]
+default = []
+
+[dependencies]
+egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
+winit = "0.30"
+pollster = "1"
+png = "0.18"
+gilrs = "0.11"
+tmf-audio = { path = "../tmf-audio" }
+tmf-devwin = { path = "../tmf-devwin" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-library = { path = "../tmf-library" }
+tmf-ui = { path = "../tmf-ui" }
+
+[build-dependencies]
+embed-resource = "3"

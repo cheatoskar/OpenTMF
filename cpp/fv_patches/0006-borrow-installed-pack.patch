@@ -1,0 +1,111 @@
+diff --git a/fv-b/src/validation/api/borrowed_asset.h b/src/validation/api/borrowed_asset.h
+new file mode 100644
+index 0000000..95f61e0
+--- /dev/null
++++ b/src/validation/api/borrowed_asset.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include <memory>
++
++#include <forevervalidator/validation.h>
++
++// Lets an asset provider hand a large installed .pak to FV without a second copy (up to 90 MB, ~0.13 s): while
++// `accept` is set on the calling thread, a provider may store the bytes here and return an empty AssetBytes.
++namespace forevervalidator::detail {
++
++struct BorrowedAsset {
++    bool accept = false;
++    std::shared_ptr<const AssetBytes> bytes;
++};
++
++inline BorrowedAsset &Borrowed() {
++    thread_local BorrowedAsset borrowed;
++    return borrowed;
++}
++
++}  // namespace forevervalidator::detail
+diff --git a/src/validation/api/validation_api.cpp b/src/validation/api/validation_api.cpp
+index d5ae15d..40eb81a 100644
+--- a/src/validation/api/validation_api.cpp
++++ b/src/validation/api/validation_api.cpp
+@@ -18,6 +18,7 @@
+ #include "format/pack/installed_vehicle_asset_graph.h"
+ #include "format/pack/replay_vehicle_source_bundle.h"
+ #include "format/replay/replay_file.h"
++#include "validation/api/borrowed_asset.h"
+ #include "format/static_solid/default_vehicle_solid_archive.h"
+ #include "simulation/runtime/replay_deterministic_execution.h"
+ #include "simulation/runtime/replay_simulation_definition.h"
+@@ -42,6 +43,9 @@ namespace {
+ struct CachedInstalledPack {
+     std::string packName;
+     AssetBytes bytes;
++    std::shared_ptr<const AssetBytes> borrowed;
++    const std::byte *Data() const { return borrowed ? borrowed->data() : bytes.data(); }
++    std::size_t Size() const { return borrowed ? borrowed->size() : bytes.size(); }
+ };
+ 
+ struct CachedPackAssets {
+@@ -760,7 +764,7 @@ Result<AssetBytes> LoadRequiredAsset(
+         return Result<AssetBytes>::Failure(std::move(error));
+     }
+     AssetBytes bytes = std::move(loaded).Value();
+-    if (bytes.empty()) {
++    if (bytes.empty() && !(detail::Borrowed().accept && detail::Borrowed().bytes)) {
+         ValidationError error = MakeError(
+                 ValidationErrorCategory::Asset,
+                 ValidationErrorCode::AssetLoadingFailed,
+@@ -841,11 +845,16 @@ Result<CachedInstalledPack *> PrepareInstalledPack(
+     try {
+         const std::string packNameText(packName);
+         const std::string identifier = packNameText + ".pak";
++        detail::BorrowedAsset &borrow = detail::Borrowed();
++        borrow.accept = true;
++        borrow.bytes.reset();
+         Result<AssetBytes> loaded = LoadRequiredAsset(
+                 context,
+                 identifier.c_str(),
+                 MissingPackReason(packName),
+                 identity);
++        borrow.accept = false;
++        std::shared_ptr<const AssetBytes> borrowed = std::move(borrow.bytes);
+         if (!loaded) {
+             return Result<CachedInstalledPack *>::Failure(
+                     std::move(loaded).Error());
+@@ -853,10 +862,11 @@ Result<CachedInstalledPack *> PrepareInstalledPack(
+         auto cached = std::make_unique<CachedInstalledPack>();
+         cached->packName = packNameText;
+         cached->bytes = std::move(loaded).Value();
++        cached->borrowed = std::move(borrowed);
+         CPlugFilePack probe;
+         if (!probe.OpenFromMemory(
+-                    cached->bytes.data(),
+-                    cached->bytes.size(),
++                    cached->Data(),
++                    cached->Size(),
+                     *keyResult.Value(),
+                     cached->packName.c_str())) {
+             ValidationError error = MakeError(
+@@ -900,8 +910,8 @@ Result<CachedPackAssets *> PreparePackAssets(
+         auto cached = std::make_unique<CachedPackAssets>();
+         cached->packName = pack.packName;
+         cached->repository = OpenReplayAssetRepository(
+-                pack.bytes.data(),
+-                pack.bytes.size(),
++                pack.Data(),
++                pack.Size(),
+                 *context.packKeys,
+                 pack.packName.c_str());
+         if (!cached->repository) {
+@@ -947,8 +957,8 @@ Result<CachedVehicleAssets *> PrepareVehicleAssets(
+         CachedInstalledPack &installed = *packResult.Value();
+         CPlugFilePack pack;
+         if (!pack.OpenFromMemory(
+-                    installed.bytes.data(),
+-                    installed.bytes.size(),
++                    installed.Data(),
++                    installed.Size(),
+                     *context.packKeys,
+                     installed.packName.c_str())) {
+             ValidationError error = MakeError(

@@ -1,0 +1,80 @@
+diff --git a/include/forevervalidator/experimental/physics_sandbox.h b/include/forevervalidator/experimental/physics_sandbox.h
+index 9603155..16ed41b 100644
+--- a/include/forevervalidator/experimental/physics_sandbox.h
++++ b/include/forevervalidator/experimental/physics_sandbox.h
+@@ -140,6 +140,8 @@ struct PhysicsSandboxCarState {
+     float turboBoostFactor = 0.0f;
+     std::array<bool, 4> wheelSliding{{false, false, false, false}};
+     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};
++    std::array<float, 4> wheelDamperAbsorb{{0.0f, 0.0f, 0.0f, 0.0f}};
++    float wheelRestDamperAbsorb = 0.0f;
+ };
+ 
+ struct PhysicsSandboxCollisionTriangle {
+diff --git a/src/engine/scene/scene_vehicle_car.cpp b/src/engine/scene/scene_vehicle_car.cpp
+index b03af6b..11c009f 100644
+--- a/src/engine/scene/scene_vehicle_car.cpp
++++ b/src/engine/scene/scene_vehicle_car.cpp
+@@ -341,7 +341,10 @@ CSceneVehicleCar::SConditionState CSceneVehicleCar::ConditionState(void) const {
+         ? static_cast<std::uint16_t>(wheel.contactMaterial)
+         : static_cast<std::uint16_t>(0xffffu);
+     result.sliding = result.sliding || result.wheelSliding[index];
++    result.wheelDamperAbsorb[index] = wheel.damperAbsorb;
+   }
++  result.wheelRestDamperAbsorb =
++      Tunings()->ActiveTuning()->suspension.wheelRestDamperAbsorb;
+   return result;
+ }
+ 
+diff --git a/src/engine/scene/scene_vehicle_car.h b/src/engine/scene/scene_vehicle_car.h
+index d17fbce..3256878 100644
+--- a/src/engine/scene/scene_vehicle_car.h
++++ b/src/engine/scene/scene_vehicle_car.h
+@@ -65,6 +65,8 @@ public:
+     std::array<bool, 4> wheelGroundContact{{false, false, false, false}};
+     std::array<bool, 4> wheelSliding{{false, false, false, false}};
+     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};
++    std::array<float, 4> wheelDamperAbsorb{{0.0f, 0.0f, 0.0f, 0.0f}};
++    float wheelRestDamperAbsorb = 0.0f;
+   };
+ 
+   struct SFeedback {
+diff --git a/src/simulation/runtime/replay_simulation_session.cpp b/src/simulation/runtime/replay_simulation_session.cpp
+index 8e8c211..3fa7fbe 100644
+--- a/src/simulation/runtime/replay_simulation_session.cpp
++++ b/src/simulation/runtime/replay_simulation_session.cpp
+@@ -1805,6 +1805,8 @@ ReplaySimulationSession::CurrentState() const {
+     result.wheelContact = condition.wheelGroundContact;
+     result.wheelSliding = condition.wheelSliding;
+     result.wheelSurface = condition.wheelSurface;
++    result.wheelDamperAbsorb = condition.wheelDamperAbsorb;
++    result.wheelRestDamperAbsorb = condition.wheelRestDamperAbsorb;
+     return result;
+ }
+ 
+diff --git a/src/simulation/runtime/replay_simulation_session.h b/src/simulation/runtime/replay_simulation_session.h
+index 896359a..8d3b6e0 100644
+--- a/src/simulation/runtime/replay_simulation_session.h
++++ b/src/simulation/runtime/replay_simulation_session.h
+@@ -64,6 +64,8 @@ struct ReplaySimulationStateView {
+     float turboBoostFactor = 0.0f;
+     std::array<bool, 4> wheelSliding{{false, false, false, false}};
+     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};
++    std::array<float, 4> wheelDamperAbsorb{{0.0f, 0.0f, 0.0f, 0.0f}};
++    float wheelRestDamperAbsorb = 0.0f;
+     std::vector<ReplayAcceptedCheckpointEvent> acceptedCheckpointEvents;
+ };
+ 
+diff --git a/src/validation/api/validation_api.cpp b/src/validation/api/validation_api.cpp
+index 9d42a40..d5ae15d 100644
+--- a/src/validation/api/validation_api.cpp
++++ b/src/validation/api/validation_api.cpp
+@@ -1759,6 +1759,8 @@ struct PhysicsSandbox::Impl {
+         view.car.turboBoostFactor = state->turboBoostFactor;
+         view.car.wheelSliding = state->wheelSliding;
+         view.car.wheelSurface = state->wheelSurface;
++        view.car.wheelDamperAbsorb = state->wheelDamperAbsorb;
++        view.car.wheelRestDamperAbsorb = state->wheelRestDamperAbsorb;
+         view.accelerate = state->controls.lowSpeedGateA;
+         view.brake = state->controls.lowSpeedGateB;
+         view.steering = state->controls.steering;

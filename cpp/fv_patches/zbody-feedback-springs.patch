@@ -1,0 +1,78 @@
+diff --git a/include/forevervalidator/experimental/physics_sandbox.h b/include/forevervalidator/experimental/physics_sandbox.h
+index ef1ee18..6a6dae1 100644
+--- a/include/forevervalidator/experimental/physics_sandbox.h
++++ b/include/forevervalidator/experimental/physics_sandbox.h
+@@ -144,6 +144,8 @@ struct PhysicsSandboxCarState {
+     std::array<float, 4> wheelSlipRatio{{0.0f, 0.0f, 0.0f, 0.0f}};
+     std::array<float, 4> wheelSlipSpeed{{0.0f, 0.0f, 0.0f, 0.0f}};
+     float wheelRestDamperAbsorb = 0.0f;
++    float feedbackSideSpring = 0.0f;
++    float feedbackForwardSpring = 0.0f;
+ };
+ 
+ struct PhysicsSandboxCollisionTriangle {
+diff --git a/src/engine/scene/scene_vehicle_car.cpp b/src/engine/scene/scene_vehicle_car.cpp
+index c70a68d..45f24c2 100644
+--- a/src/engine/scene/scene_vehicle_car.cpp
++++ b/src/engine/scene/scene_vehicle_car.cpp
+@@ -349,6 +349,8 @@ CSceneVehicleCar::SConditionState CSceneVehicleCar::ConditionState(void) const {
+   }
+   result.wheelRestDamperAbsorb =
+       Tunings()->ActiveTuning()->suspension.wheelRestDamperAbsorb;
++  result.feedbackSideSpring = frameHistory.physicsCurrent.feedbackSideSpringValue;
++  result.feedbackForwardSpring = frameHistory.physicsCurrent.feedbackForwardSpringValue;
+   return result;
+ }
+ 
+diff --git a/src/engine/scene/scene_vehicle_car.h b/src/engine/scene/scene_vehicle_car.h
+index 6562371..4b0a2af 100644
+--- a/src/engine/scene/scene_vehicle_car.h
++++ b/src/engine/scene/scene_vehicle_car.h
+@@ -69,6 +69,8 @@ public:
+     std::array<float, 4> wheelSlipRatio{{0.0f, 0.0f, 0.0f, 0.0f}};
+     std::array<float, 4> wheelSlipSpeed{{0.0f, 0.0f, 0.0f, 0.0f}};
+     float wheelRestDamperAbsorb = 0.0f;
++    float feedbackSideSpring = 0.0f;
++    float feedbackForwardSpring = 0.0f;
+   };
+ 
+   struct SFeedback {
+diff --git a/src/simulation/runtime/replay_simulation_session.cpp b/src/simulation/runtime/replay_simulation_session.cpp
+index fff2c2b..8098a41 100644
+--- a/src/simulation/runtime/replay_simulation_session.cpp
++++ b/src/simulation/runtime/replay_simulation_session.cpp
+@@ -1809,6 +1809,8 @@ ReplaySimulationSession::CurrentState() const {
+     result.wheelSlipRatio = condition.wheelSlipRatio;
+     result.wheelSlipSpeed = condition.wheelSlipSpeed;
+     result.wheelRestDamperAbsorb = condition.wheelRestDamperAbsorb;
++    result.feedbackSideSpring = condition.feedbackSideSpring;
++    result.feedbackForwardSpring = condition.feedbackForwardSpring;
+     return result;
+ }
+ 
+diff --git a/src/simulation/runtime/replay_simulation_session.h b/src/simulation/runtime/replay_simulation_session.h
+index 7e5142c..ebe8b3a 100644
+--- a/src/simulation/runtime/replay_simulation_session.h
++++ b/src/simulation/runtime/replay_simulation_session.h
+@@ -68,6 +68,8 @@ struct ReplaySimulationStateView {
+     std::array<float, 4> wheelSlipRatio{{0.0f, 0.0f, 0.0f, 0.0f}};
+     std::array<float, 4> wheelSlipSpeed{{0.0f, 0.0f, 0.0f, 0.0f}};
+     float wheelRestDamperAbsorb = 0.0f;
++    float feedbackSideSpring = 0.0f;
++    float feedbackForwardSpring = 0.0f;
+     std::vector<ReplayAcceptedCheckpointEvent> acceptedCheckpointEvents;
+ };
+ 
+diff --git a/src/validation/api/validation_api.cpp b/src/validation/api/validation_api.cpp
+index 78cea79..2835020 100644
+--- a/src/validation/api/validation_api.cpp
++++ b/src/validation/api/validation_api.cpp
+@@ -1773,6 +1773,8 @@ struct PhysicsSandbox::Impl {
+         view.car.wheelSlipRatio = state->wheelSlipRatio;
+         view.car.wheelSlipSpeed = state->wheelSlipSpeed;
+         view.car.wheelRestDamperAbsorb = state->wheelRestDamperAbsorb;
++        view.car.feedbackSideSpring = state->feedbackSideSpring;
++        view.car.feedbackForwardSpring = state->feedbackForwardSpring;
+         view.accelerate = state->controls.lowSpeedGateA;
+         view.brake = state->controls.lowSpeedGateB;
+         view.steering = state->controls.steering;

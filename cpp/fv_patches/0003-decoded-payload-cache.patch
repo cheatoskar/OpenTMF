@@ -1,0 +1,145 @@
+diff --git a/src/format/archive/classic_buffer_crypted.cpp b/src/format/archive/classic_buffer_crypted.cpp
+index 609c658..970ba22 100644
+--- a/src/format/archive/classic_buffer_crypted.cpp
++++ b/src/format/archive/classic_buffer_crypted.cpp
+@@ -47,11 +47,12 @@ CClassicBufferCrypted::CreateBlowfishReaderForMemory(
+         return nullptr;
+     }
+ 
+-    auto source = std::make_unique<CClassicBufferMemory>();
+-    if (source->WriteAll(bytes, byteCount) == 0) {
++    if (byteCount == 0ul) {
+         return nullptr;
+     }
+-    source->SetCurOffset(0ul);
++    // The reader only reads; every caller keeps `bytes` alive for the reader's lifetime.
++    auto source = std::make_unique<CClassicBufferMemory>();
++    source->Attach(const_cast<unsigned char *>(bytes), byteCount);
+ 
+     auto reader = std::make_unique<CClassicBufferCrypted>(
+             ECipher_BlowfishCbc, 0);
+diff --git a/src/format/static_solid/static_solid_archive_payload_decoder.cpp b/src/format/static_solid/static_solid_archive_payload_decoder.cpp
+index c6dcde1..bbe88f3 100644
+--- a/src/format/static_solid/static_solid_archive_payload_decoder.cpp
++++ b/src/format/static_solid/static_solid_archive_payload_decoder.cpp
+@@ -5,6 +5,7 @@
+ #include "format/pack/installed/plug_file_pack.h"
+ #include "format/static_solid/static_solid_archive_payload_bytes.h"
+ #include "format/static_solid/static_solid_archive_payload_stream.h"
++#include "format/static_solid/static_solid_decoded_cache.h"
+ 
+ namespace {
+ 
+@@ -109,15 +110,40 @@ int StaticSolidArchiveLoadSession::DecodeAndAppendArchive(
+         const StaticSolidArchiveId payload =
+                 StaticSolidArchiveId::
+                         FromIndex(static_cast<u32>(payloads.size()));
+-        decoded = CGameCtnReplayStaticSolidArchivePayloadReader::DecodeWithStreamFeedback(
+-                *packKey,
+-                payloadAsset,
+-                rawPayload,
+-                this,
+-                archiveModels,
+-                payload,
+-                &decodedPayload,
+-                &stats);
++        const StaticSolidDecodedCacheHooks &cache = StaticSolidDecodedCache();
++        bool fromCache = false;
++        if (cache.load && payloadAsset.UncompressedByteCount() != 0u &&
++            decodedPayload.ResizeForDecode(payloadAsset.UncompressedByteCount()) &&
++            cache.load(rawPayload.Bytes(), rawPayload.ByteCount(), decodedPayload.MutableBytes(),
++                       payloadAsset.UncompressedByteCount())) {
++            fromCache = CGameCtnReplayStaticSolidArchivePayloadReader::ParseDecodedIntoStore(
++                    payloadAsset,
++                    decodedPayload.Bytes(),
++                    decodedPayload.ByteCount(),
++                    this,
++                    archiveModels,
++                    payload,
++                    &stats);
++            if (!fromCache) {
++                if (!RestoreDecodedArchiveTail(checkpoint, archiveModels)) {
++                    return 0;
++                }
++                decodedPayload.Clear();
++            }
++        }
++        decoded = fromCache ? 1
++                            : CGameCtnReplayStaticSolidArchivePayloadReader::DecodeWithStreamFeedback(
++                                      *packKey,
++                                      payloadAsset,
++                                      rawPayload,
++                                      this,
++                                      archiveModels,
++                                      payload,
++                                      &decodedPayload,
++                                      &stats);
++        if (decoded && !fromCache && cache.store) {
++            cache.store(rawPayload.Bytes(), rawPayload.ByteCount(), decodedPayload.Bytes(), decodedPayload.ByteCount());
++        }
+         if (decoded) {
+             if (!CGameCtnReplayStaticSolidArchivePayloadReader::EnqueueExternalRefDependencies(
+                         payloadAsset,
+diff --git a/src/format/pack/installed/plug_file_pack.cpp b/src/format/pack/installed/plug_file_pack.cpp
+index 6fe5f68..405c8ad 100644
+--- a/src/format/pack/installed/plug_file_pack.cpp
++++ b/src/format/pack/installed/plug_file_pack.cpp
+@@ -20,6 +20,7 @@
+ #include "format/pack/installed/scene_descriptor_folder_paths.h"
+ #include "format/pack/installed/plug_file_pack_crypto_constants.h"
+ #include "format/static_solid/static_scene_archive_loader.h"
++#include "format/static_solid/static_solid_decoded_cache.h"
+ #include "format/static_solid/static_solid_archive_payload_decoder.h"
+ #include <new>
+ 
+@@ -683,6 +684,14 @@ int CPlugFilePack::ExtractPathWithStreamFeedback(
+ 
+     CGameCtnReplayStaticSolidDecodedPayload decoded;
+     CGameCtnReplayStaticSolidArchiveDecodeStats stats;
++    const StaticSolidDecodedCacheHooks &cache = StaticSolidDecodedCache();
++    if (cache.load && file->uncompressedSize != 0u && out->Resize(file->uncompressedSize)) {
++        if (cache.load(bytes.Data() + payload.PackPayloadOffset(), payload.RawByteCount(), out->Data(),
++                       file->uncompressedSize)) {
++            return 1;
++        }
++        out->Clear();
++    }
+     if (!CGameCtnReplayStaticSolidArchivePayloadReader::DecodeWithStreamFeedback(
+                 key,
+                 payload,
+@@ -697,6 +706,10 @@ int CPlugFilePack::ExtractPathWithStreamFeedback(
+         !decoded.IsReady() || decoded.ByteCount() != file->uncompressedSize) {
+         return 0;
+     }
++    if (cache.store) {
++        cache.store(bytes.Data() + payload.PackPayloadOffset(), payload.RawByteCount(), decoded.Bytes(),
++                    decoded.ByteCount());
++    }
+     return decoded.CopyToByteBuffer(out);
+ }
+ 
+diff --git a/src/format/static_solid/static_solid_decoded_cache.h b/src/format/static_solid/static_solid_decoded_cache.h
+new file mode 100644
+index 0000000..4b76c9d
+--- /dev/null
++++ b/src/format/static_solid/static_solid_decoded_cache.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include <functional>
++
++// Optional cache of the plaintext of encrypted static-solid payloads. Both hooks are empty unless the embedding
++// application sets them. `raw` is the encrypted payload as stored in the pack (the cache key); `load` fills exactly
++// `byteCount` bytes and returns true on a hit.
++struct StaticSolidDecodedCacheHooks {
++    std::function<bool(const unsigned char *raw, unsigned long rawCount, unsigned char *out, unsigned long byteCount)>
++            load;
++    std::function<void(const unsigned char *raw, unsigned long rawCount, const unsigned char *bytes,
++                       unsigned long byteCount)>
++            store;
++};
++
++inline StaticSolidDecodedCacheHooks &StaticSolidDecodedCache() {
++    static StaticSolidDecodedCacheHooks hooks;
++    return hooks;
++}

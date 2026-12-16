@@ -1,0 +1,15 @@
+[package]
+name = "inventory-check"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Repeatable counts behind docs/INVENTUR.md: game files by type and environment, and how many the client read"
+
+[dependencies]
+tmf-pak = { path = "../tmf-pak" }
+tmf-gbx = { path = "../tmf-gbx" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-audio = { path = "../tmf-audio" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }

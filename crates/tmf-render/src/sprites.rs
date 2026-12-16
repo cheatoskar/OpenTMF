@@ -1,0 +1,328 @@
+//! Sprite visuals (`CPlugVisualSprite`, the leaves of the Rally trees): one instance per sprite, expanded
+//! to a camera-facing quad in the vertex shader (`vs_sprite`). The per-batch data (placement, bounding box,
+//! atlas, LOD range) lives in a storage buffer, so nothing is rebuilt per frame except the camera axes.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use tmf_scene::SpriteBatch;
+use wgpu::util::DeviceExt;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SpriteVertex {
+    pos_size: [f32; 4],
+    ids: [u32; 2],
+}
+
+const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x2];
+/// vec4 per batch in the storage buffer, see `sprite_batches` in shader.wgsl.
+const BATCH_VEC4: usize = 8;
+
+pub(crate) struct Draw {
+    pub material: u32,
+    pub blend: bool,
+    pub range: std::ops::Range<u32>,
+}
+
+pub(crate) struct Target {
+    pub format: wgpu::TextureFormat,
+    pub samples: u32,
+    pub alpha_to_coverage: bool,
+}
+
+pub(crate) struct Sprites {
+    bgl: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    cutout: wgpu::RenderPipeline,
+    blend: wgpu::RenderPipeline,
+    cam: wgpu::Buffer,
+    bind: Option<wgpu::BindGroup>,
+    verts: Option<wgpu::Buffer>,
+    pub draws: Vec<Draw>,
+}
+
+/// Bounding box of the batch's sprites in batch space, as scale and bias to [0, 1]
+/// (`GbxVisualMadBBox01`). The sprite squares count with their size [V].
+fn bbox_mad(b: &SpriteBatch) -> ([f32; 3], [f32; 3]) {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for s in &b.sprites {
+        let p = Vec3::from_array(s.position);
+        lo = lo.min(p - Vec3::splat(s.size * 0.5));
+        hi = hi.max(p + Vec3::splat(s.size * 0.5));
+    }
+    if b.sprites.is_empty() {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let scale = Vec3::ONE / (hi - lo).max(Vec3::splat(1e-3));
+    (scale.to_array(), (-lo * scale).to_array())
+}
+
+impl Sprites {
+    pub fn new(
+        device: &wgpu::Device,
+        bgl0: &wgpu::BindGroupLayout,
+        bgl1: &wgpu::BindGroupLayout,
+        shader: &wgpu::ShaderModule,
+        t: &Target,
+    ) -> Self {
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tmf-render-sprites-g2"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tmf-render-sprites"),
+            bind_group_layouts: &[Some(bgl0), Some(bgl1), Some(&bgl)],
+            immediate_size: 0,
+        });
+        let (cutout, blend) = Self::pipelines(device, &layout, shader, t);
+        let cam = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tmf-render-sprite-cam"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Sprites { bgl, layout, shader: shader.clone(), cutout, blend, cam, bind: None, verts: None, draws: Vec::new() }
+    }
+
+    pub fn retarget(&mut self, device: &wgpu::Device, t: &Target) {
+        (self.cutout, self.blend) = Self::pipelines(device, &self.layout, &self.shader, t);
+    }
+
+    fn pipelines(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        t: &Target,
+    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        let make = |blend: bool| {
+            let a2c = t.alpha_to_coverage && t.samples > 1 && !blend;
+            let fs = if blend {
+                "fs_sprite_blend"
+            } else if a2c {
+                "fs_sprite_a2c"
+            } else {
+                "fs_sprite_cutout"
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs_sprite"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<SpriteVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &ATTRS,
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: t.format,
+                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: crate::DEPTH_FORMAT,
+                    depth_write_enabled: Some(!blend),
+                    depth_compare: Some(if blend {
+                        wgpu::CompareFunction::GreaterEqual
+                    } else {
+                        wgpu::CompareFunction::Greater
+                    }),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: t.samples,
+                    mask: !0,
+                    alpha_to_coverage_enabled: a2c,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        (make(false), make(true))
+    }
+
+    pub fn clear(&mut self) {
+        self.draws.clear();
+        self.verts = None;
+        self.bind = None;
+    }
+
+    /// `near[i]`: camera distance from which batch `i` is drawn (end of the next finer level), 0 = from the camera.
+    /// `blend[mi]`/`drawn[mi]`: class and visibility of scene material `mi`.
+    pub fn load(
+        &mut self,
+        device: &wgpu::Device,
+        batches: &[SpriteBatch],
+        near: &[f32],
+        blend: &[bool],
+        drawn: &[bool],
+    ) {
+        self.clear();
+        let mut order: Vec<usize> = (0..batches.len())
+            .filter(|&bi| {
+                let b = &batches[bi];
+                b.visible && !b.sprites.is_empty() && drawn.get(b.material as usize).copied().unwrap_or(false)
+            })
+            .collect();
+        order.sort_by_key(|&bi| batches[bi].material);
+        if order.is_empty() {
+            return;
+        }
+        let mut table: Vec<[f32; 4]> = Vec::with_capacity(order.len() * BATCH_VEC4);
+        let mut verts: Vec<SpriteVertex> = Vec::new();
+        for (k, &bi) in order.iter().enumerate() {
+            let b = &batches[bi];
+            let m = Mat4::from_cols_array_2d(&b.transform);
+            let rows = m.transpose().to_cols_array_2d();
+            let (scale, bias) = bbox_mad(b);
+            table.extend([
+                rows[0],
+                rows[1],
+                rows[2],
+                [scale[0], scale[1], scale[2], 0.0],
+                [bias[0], bias[1], bias[2], 0.0],
+                [b.atlas_columns as f32, b.atlas_rows as f32, near.get(bi).copied().unwrap_or(0.0), b.lod_far_distance],
+                [b.material as f32, 0.0, 0.0, 0.0],
+                [0.0; 4],
+            ]);
+            let first = verts.len() as u32;
+            verts.extend(b.sprites.iter().map(|s| SpriteVertex {
+                pos_size: [s.position[0], s.position[1], s.position[2], s.size],
+                ids: [k as u32, s.frame],
+            }));
+            let end = verts.len() as u32;
+            match self.draws.last_mut() {
+                Some(d) if d.material == b.material => d.range.end = end,
+                _ => self.draws.push(Draw {
+                    material: b.material,
+                    blend: blend.get(b.material as usize).copied().unwrap_or(false),
+                    range: first..end,
+                }),
+            }
+        }
+        let table_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tmf-render-sprite-batches"),
+            contents: bytemuck::cast_slice(&table),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        self.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tmf-render-sprites-g2"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.cam.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: table_buf.as_entire_binding() },
+            ],
+        }));
+        self.verts = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tmf-render-sprite-vertices"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        }));
+    }
+
+    /// Camera right and up axes in world space (rows of the view matrix).
+    pub fn set_camera(&self, queue: &wgpu::Queue, view: &Mat4) {
+        if self.draws.is_empty() {
+            return;
+        }
+        let right = [view.x_axis.x, view.y_axis.x, view.z_axis.x, 0.0];
+        let up = [view.x_axis.y, view.y_axis.y, view.z_axis.y, 0.0];
+        queue.write_buffer(&self.cam, 0, bytemuck::cast_slice(&[right, up]));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.draws.is_empty()
+    }
+
+    /// Draws the cut-out (`blend == false`) or the blended batches; `bind_for` gives the texture bind group
+    /// (group 1) of a scene material.
+    pub fn encode<'b>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        bind0: &wgpu::BindGroup,
+        blend: bool,
+        mut bind_for: impl FnMut(u32) -> &'b wgpu::BindGroup,
+    ) -> u32 {
+        let (Some(verts), Some(bind)) = (&self.verts, &self.bind) else { return 0 };
+        let mut n = 0;
+        let mut first = true;
+        for d in self.draws.iter().filter(|d| d.blend == blend) {
+            if first {
+                pass.set_pipeline(if blend { &self.blend } else { &self.cutout });
+                pass.set_bind_group(0, bind0, &[]);
+                pass.set_bind_group(2, bind, &[]);
+                pass.set_vertex_buffer(0, verts.slice(..));
+                first = false;
+            }
+            pass.set_bind_group(1, bind_for(d.material), &[]);
+            pass.draw(0..4, d.range.clone());
+            n += 1;
+        }
+        n
+    }
+}
+
+/// Camera distance from which each LOD entry is drawn: the far limit of the next finer level of the same
+/// placement (translation matched to 1 cm), 0 for level 0 or an unmatched level (docs 13.15: level n
+/// runs from the far limit of level n-1 to its own).
+pub(crate) fn lod_near(entries: impl Iterator<Item = ([f32; 3], u32, f32)> + Clone) -> Vec<f32> {
+    use std::collections::HashMap;
+    let key = |p: [f32; 3]| p.map(|v| (v * 100.0).round() as i32);
+    let mut far: HashMap<([i32; 3], u32), f32> = HashMap::new();
+    for (p, level, f) in entries.clone() {
+        far.insert((key(p), level), f);
+    }
+    entries
+        .map(|(p, level, _)| {
+            if level == 0 {
+                return 0.0;
+            }
+            far.get(&(key(p), level - 1)).copied().unwrap_or(0.0)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lod_near;
+
+    #[test]
+    fn near_is_far_of_previous_level() {
+        let e = [([1.0, 2.0, 3.0], 0, 32.0), ([1.0, 2.0, 3.0], 1, 0.0), ([5.0, 0.0, 0.0], 1, 0.0), ([1.0, 2.0, 3.0], 0, 64.0)];
+        assert_eq!(lod_near(e.iter().copied()), vec![0.0, 64.0, 0.0, 0.0]);
+    }
+}

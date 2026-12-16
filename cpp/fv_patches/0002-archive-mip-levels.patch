@@ -1,0 +1,218 @@
+diff --git a/src/engine/rendering/plug_tree.h b/src/engine/rendering/plug_tree.h
+index c2187f6..82a0c76 100644
+--- a/src/engine/rendering/plug_tree.h
++++ b/src/engine/rendering/plug_tree.h
+@@ -99,6 +99,14 @@ struct CPlugTree : CPlug {
+     int GetIsRooted(void) const;
+     void SetIsRooted(int isRooted);
+     void SetIsVisible(int isVisible);
++    // Visual-mip level of this tree in its solid archive (the loader builds plain trees; level 0 = nearest).
++    struct ArchiveMipLevel {
++        unsigned int level = 0xffffffffu;
++        unsigned int levelCount = 0u;
++        float farZ = 0.0f;
++    };
++    const ArchiveMipLevel &ArchiveMip(void) const { return archiveMip_; }
++    void SetArchiveMip(const ArchiveMipLevel &mip) { archiveMip_ = mip; }
+     void SetUseLocation(int useLocation);
+     void SetLocation(const GmIso4 &location);
+     void SetTranslation(const GmVec3 &translation);
+@@ -265,6 +273,7 @@ private:
+     void FoldChildState(const CPlugTree &child);
+ 
+     SFlags state_{};
++    ArchiveMipLevel archiveMip_{};
+     std::vector<std::unique_ptr<CPlugTree>> children;
+ };
+ 
+diff --git a/src/engine/rendering/plug_tree_model.cpp b/src/engine/rendering/plug_tree_model.cpp
+index e3f11b1..8454ef9 100644
+--- a/src/engine/rendering/plug_tree_model.cpp
++++ b/src/engine/rendering/plug_tree_model.cpp
+@@ -184,6 +184,7 @@ void CPlugTree::CopyFromModel(
+             GetParametrizedNodFromModel(source->funcTree, self));
+     self->SetFuncTree(funcTree);
+ 
++    self->archiveMip_ = source->archiveMip_;
+     self->state_.requiresMatchingShaderState =
+             source->state_.requiresMatchingShaderState;
+     self->state_.requiresMatchingMaterialState =
+diff --git a/src/format/static_solid/static_solid_archive_graph.h b/src/format/static_solid/static_solid_archive_graph.h
+index 1544c6c..2118f5e 100644
+--- a/src/format/static_solid/static_solid_archive_graph.h
++++ b/src/format/static_solid/static_solid_archive_graph.h
+@@ -99,6 +99,8 @@ public:
+     CGameCtnReplayStaticSolidArchiveNodeIdentity ParentTree() const;
+     CGameCtnReplayStaticSolidArchiveNodeIdentity ChildTree() const;
+     u32 LinkKind() const;
++    float FarZ() const { return farZ; }
++    void SetFarZ(float value) { farZ = value; }
+ 
+ private:
+     CGameCtnReplayStaticSolidArchiveNodeIdentity parentTree =
+@@ -106,6 +108,7 @@ private:
+     CGameCtnReplayStaticSolidArchiveNodeIdentity childTree =
+             CGameCtnReplayStaticSolidArchiveNodeIdentity::Invalid();
+     u32 linkKind = 0u;
++    float farZ = 0.0f;
+ };
+ 
+ class CGameCtnReplayStaticSolidArchiveSolidTreeLink {
+diff --git a/src/format/static_solid/static_solid_archive_graph_writer.h b/src/format/static_solid/static_solid_archive_graph_writer.h
+index 1ece60f..1921909 100644
+--- a/src/format/static_solid/static_solid_archive_graph_writer.h
++++ b/src/format/static_solid/static_solid_archive_graph_writer.h
+@@ -64,7 +64,8 @@ struct CGameCtnReplayStaticSolidArchiveGraphWriter {
+     int AddTreeChildLink(
+             ArchiveNodeReference parentNode,
+             ArchiveNodeReference childNode,
+-            u32 linkKind);
++            u32 linkKind,
++            float farZ = 0.0f);
+     int AddTreeSurfaceLink(
+             ArchiveNodeReference treeNode,
+             ArchiveNodeReference surfaceNode);
+diff --git a/src/format/static_solid/static_solid_archive_graph_writer.cpp b/src/format/static_solid/static_solid_archive_graph_writer.cpp
+index 8bfbb8b..09cf070 100644
+--- a/src/format/static_solid/static_solid_archive_graph_writer.cpp
++++ b/src/format/static_solid/static_solid_archive_graph_writer.cpp
+@@ -118,7 +118,8 @@ void CGameCtnReplayStaticSolidArchiveGraphWriter::SetTreeId(
+ int CGameCtnReplayStaticSolidArchiveGraphWriter::AddTreeChildLink(
+         ArchiveNodeReference parentNode,
+         ArchiveNodeReference childNode,
+-        u32 linkKind) {
++        u32 linkKind,
++        float farZ) {
+     if (graph == nullptr || !payload.IsValid() ||
+         !parentNode.IsValid() || !childNode.IsValid()) {
+         return 1;
+@@ -127,6 +128,7 @@ int CGameCtnReplayStaticSolidArchiveGraphWriter::AddTreeChildLink(
+     link.Install(ArchiveNodeIdentity(payload, parentNode),
+                  ArchiveNodeIdentity(payload, childNode),
+                  linkKind);
++    link.SetFarZ(farZ);
+     return graph->TreeGraph().AddChildLink(link);
+ }
+ 
+diff --git a/src/format/static_solid/static_solid_archive_tree_reader.h b/src/format/static_solid/static_solid_archive_tree_reader.h
+index 26d49d9..b80f57d 100644
+--- a/src/format/static_solid/static_solid_archive_tree_reader.h
++++ b/src/format/static_solid/static_solid_archive_tree_reader.h
+@@ -84,8 +84,9 @@ private:
+   u32 linkKind = 0u;
+   u32 progressLinkCount = 0u;
+   std::vector<ArchiveNodeReference> childNodes;
++  std::vector<float> childFarZ;
+ 
+-  int AppendChildLink(ArchiveNodeReference childNode);
++  int AppendChildLink(ArchiveNodeReference childNode, float farZ = 0.0f);
+ };
+ 
+ class CPlugTreeIdArchivePayload {
+diff --git a/src/format/static_solid/static_solid_archive_tree_reader.cpp b/src/format/static_solid/static_solid_archive_tree_reader.cpp
+index bbd2031..665a3a9 100644
+--- a/src/format/static_solid/static_solid_archive_tree_reader.cpp
++++ b/src/format/static_solid/static_solid_archive_tree_reader.cpp
+@@ -1,5 +1,6 @@
+ #include "format/static_solid/static_solid_archive_tree_reader.h"
+ #include "format/archive/gm_wire_conversion.h"
++#include <string.h>
+ #include "format/static_solid/static_scene_archive_loader.h"
+ #include "format/static_solid/static_solid_archive_byte_stream.h"
+ #include "format/static_solid/static_solid_archive_chunk_dispatcher.h"
+@@ -198,14 +199,16 @@ void CPlugTreeChildLinksArchivePayload::Reset(StaticSolidArchiveId newPayload,
+   linkKind = newLinkKind;
+   progressLinkCount = 0u;
+   childNodes.clear();
++  childFarZ.clear();
+ }
+ 
+ int CPlugTreeChildLinksArchivePayload::AppendChildLink(
+-    ArchiveNodeReference childNode) {
++    ArchiveNodeReference childNode, float farZ) {
+   if (childNode.IsInvalid()) {
+     return 1;
+   }
+   childNodes.push_back(childNode);
++  childFarZ.push_back(farZ);
+   return 1;
+ }
+ 
+@@ -248,16 +251,20 @@ int CPlugTreeChildLinksArchivePayload::ReadVisualMipChildLinks(
+   }
+   progressLinkCount = 0u;
+   childNodes.clear();
++  childFarZ.clear();
+   childNodes.reserve(count);
+   for (u32 i = 0u; i < count; i++) {
+     ArchiveNodeReference childNode = ArchiveNodeReference::Invalid();
+-    if (!byteStream->Skip(4u) || !nodeRefs->ReadNodeRef(&childNode)) {
++    u32 farZBits = 0u;
++    if (!byteStream->ReadU32(&farZBits) || !nodeRefs->ReadNodeRef(&childNode)) {
+       return 0;
+     }
++    float farZ = 0.0f;
++    memcpy(&farZ, &farZBits, sizeof(farZ));
+     if (!childNode.IsInvalid()) {
+       progressLinkCount++;
+     }
+-    if (!AppendChildLink(childNode)) {
++    if (!AppendChildLink(childNode, farZ)) {
+       return 0;
+     }
+   }
+@@ -272,8 +279,9 @@ int CPlugTreeChildLinksArchivePayload::Install(
+   }
+   CGameCtnReplayStaticSolidArchiveGraphWriter writer(
+       store != nullptr ? &store->MutableArchiveGraph() : nullptr, payload);
+-  for (ArchiveNodeReference childNode : childNodes) {
+-    if (!writer.AddTreeChildLink(parentTreeNode, childNode, linkKind)) {
++  for (std::size_t i = 0u; i < childNodes.size(); ++i) {
++    if (!writer.AddTreeChildLink(parentTreeNode, childNodes[i], linkKind,
++                                 i < childFarZ.size() ? childFarZ[i] : 0.0f)) {
+       return 0;
+     }
+   }
+diff --git a/src/format/static_solid/static_solid_tree_assembler.cpp b/src/format/static_solid/static_solid_tree_assembler.cpp
+index 2bf3f5f..9e9b2b8 100644
+--- a/src/format/static_solid/static_solid_tree_assembler.cpp
++++ b/src/format/static_solid/static_solid_tree_assembler.cpp
+@@ -77,8 +77,12 @@ int StaticSolidTreeAssembler::BuildTrees(
+     }
+ 
+     std::vector<u32> childCounts;
++    std::vector<u32> mipCounts;
++    std::vector<u32> mipSeen;
+     try {
+         childCounts.assign(treeCount, 0u);
++        mipCounts.assign(treeCount, 0u);
++        mipSeen.assign(treeCount, 0u);
+         if (!trees.Allocate(treeCount)) {
+             childCounts.clear();
+             treeCount = 0u;
+@@ -110,6 +114,9 @@ int StaticSolidTreeAssembler::BuildTrees(
+             return 1;
+         }
+         childCounts[parentTree]++;
++        if (link.LinkKind() == 1u) {
++            mipCounts[parentTree]++;
++        }
+         return 1;
+     });
+ 
+@@ -132,6 +139,15 @@ int StaticSolidTreeAssembler::BuildTrees(
+         if (!trees.ConnectChild(parentTree, childTree)) {
+             return 1;
+         }
++        if (link.LinkKind() == 1u) {
++            if (CPlugTree *child = trees.TreeAt(childTree)) {
++                CPlugTree::ArchiveMipLevel mip;
++                mip.level = mipSeen[parentTree]++;
++                mip.levelCount = mipCounts[parentTree];
++                mip.farZ = link.FarZ();
++                child->SetArchiveMip(mip);
++            }
++        }
+         return 1;
+     });
+ 

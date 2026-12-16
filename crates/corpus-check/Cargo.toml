@@ -1,0 +1,18 @@
+[package]
+name = "corpus-check"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Corpus check: recompute replays of all TMUF environments and evaluate render scenes"
+
+[dependencies]
+tmf-scene = { path = "../tmf-scene" }
+tmf-physics = { path = "../tmf-physics" }
+tmf-library = { path = "../tmf-library" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-gbx = { path = "../tmf-gbx" }
+tmf-replay = { path = "../tmf-replay" }
+tmf-skin = { path = "../tmf-skin", features = ["body"] }
+tmf-media = { path = "../tmf-media" }
+tmf-render = { path = "../tmf-render", features = ["pak", "lightmap"] }

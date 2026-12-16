@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["third_party", "crates/tmf-android/vendor"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[profile.release]
+debug = "line-tables-only"
+
+# Android low-latency audio, see third_party/cpal/TMNF-RUST-PATCH.md
+[patch.crates-io]
+cpal = { path = "third_party/cpal" }
+# Gamepad axes on Android, see crates/tmf-android/vendor/android-activity/TMNF-RUST-PATCH.md
+android-activity = { path = "crates/tmf-android/vendor/android-activity" }

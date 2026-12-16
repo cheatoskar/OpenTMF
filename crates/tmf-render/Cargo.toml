@@ -1,0 +1,52 @@
+[package]
+name = "tmf-render"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Material renderer: textures, material classes, transparency, sky, fog"
+
+[features]
+default = []
+# TextureSource backed by the game packs.
+pak = ["dep:tmf-pak", "dep:tmf-gbx", "tmf-mood/read"]
+# render-bench loads the real track through ForeverValidator.
+fv = ["pak", "lightmap", "dep:tmf-physics", "tmf-skin/body"]
+# Original lightmaps from the TM cache.
+lightmap = ["dep:tmf-lightmap"]
+# tmf_video::FrameSource for the video export (tmf-video stays GPU-free).
+video = ["dep:tmf-video", "dep:tmf-audio", "dep:tmf-replay"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv", "pak", "lightmap", "video"))'] }
+
+[[bin]]
+name = "render-bench"
+path = "src/bin/render-bench.rs"
+
+[dependencies]
+tmf-scene = { path = "../tmf-scene" }
+tmf-devwin = { path = "../tmf-devwin" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-skin = { path = "../tmf-skin" }
+tmf-media = { path = "../tmf-media" }
+tmf-mood = { path = "../tmf-mood", default-features = false }
+tmf-pak = { path = "../tmf-pak", optional = true }
+tmf-gbx = { path = "../tmf-gbx", optional = true }
+tmf-physics = { path = "../tmf-physics", optional = true }
+tmf-lightmap = { path = "../tmf-lightmap", optional = true }
+tmf-video = { path = "../tmf-video", optional = true }
+tmf-audio = { path = "../tmf-audio", optional = true }
+tmf-replay = { path = "../tmf-replay", optional = true }
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
+winit = "0.30"
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

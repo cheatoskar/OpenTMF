@@ -1,0 +1,10 @@
+[package]
+name = "tmf-devwin"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Window placement: automated test runs on the secondary monitor, without focus"
+
+[dependencies]
+winit = "0.30"

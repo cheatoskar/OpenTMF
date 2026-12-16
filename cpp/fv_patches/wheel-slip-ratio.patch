@@ -1,0 +1,167 @@
+diff --git a/include/forevervalidator/experimental/physics_sandbox.h b/include/forevervalidator/experimental/physics_sandbox.h
+index 16ed41b..ef1ee18 100644
+--- a/include/forevervalidator/experimental/physics_sandbox.h
++++ b/include/forevervalidator/experimental/physics_sandbox.h
+@@ -141,6 +141,8 @@ struct PhysicsSandboxCarState {
+     std::array<bool, 4> wheelSliding{{false, false, false, false}};
+     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};
+     std::array<float, 4> wheelDamperAbsorb{{0.0f, 0.0f, 0.0f, 0.0f}};
++    std::array<float, 4> wheelSlipRatio{{0.0f, 0.0f, 0.0f, 0.0f}};
++    std::array<float, 4> wheelSlipSpeed{{0.0f, 0.0f, 0.0f, 0.0f}};
+     float wheelRestDamperAbsorb = 0.0f;
+ };
+ 
+diff --git a/src/engine/scene/scene_vehicle_car.cpp b/src/engine/scene/scene_vehicle_car.cpp
+index 11c009f..c70a68d 100644
+--- a/src/engine/scene/scene_vehicle_car.cpp
++++ b/src/engine/scene/scene_vehicle_car.cpp
+@@ -17,6 +17,8 @@ void CSceneVehicleCar::SSimulationWheel::SRealTimeState::ResetSimulationState(
+   contactPresent = false;
+   contactMaterial = EPlugSurfaceMaterialId_Concrete;
+   slipping = false;
++  slipRatio = 0.0f;
++  slipSpeed = 0.0f;
+   peerZAxisInCarLocal = {};
+   peerCorpusId = {};
+   contactNormalSampleCount = 0u;
+@@ -342,6 +344,8 @@ CSceneVehicleCar::SConditionState CSceneVehicleCar::ConditionState(void) const {
+         : static_cast<std::uint16_t>(0xffffu);
+     result.sliding = result.sliding || result.wheelSliding[index];
+     result.wheelDamperAbsorb[index] = wheel.damperAbsorb;
++    result.wheelSlipRatio[index] = wheel.contactPresent ? wheel.slipRatio : 0.0f;
++    result.wheelSlipSpeed[index] = wheel.contactPresent ? wheel.slipSpeed : 0.0f;
+   }
+   result.wheelRestDamperAbsorb =
+       Tunings()->ActiveTuning()->suspension.wheelRestDamperAbsorb;
+diff --git a/src/engine/scene/scene_vehicle_car.h b/src/engine/scene/scene_vehicle_car.h
+index 3256878..6562371 100644
+--- a/src/engine/scene/scene_vehicle_car.h
++++ b/src/engine/scene/scene_vehicle_car.h
+@@ -66,6 +66,8 @@ public:
+     std::array<bool, 4> wheelSliding{{false, false, false, false}};
+     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};
+     std::array<float, 4> wheelDamperAbsorb{{0.0f, 0.0f, 0.0f, 0.0f}};
++    std::array<float, 4> wheelSlipRatio{{0.0f, 0.0f, 0.0f, 0.0f}};
++    std::array<float, 4> wheelSlipSpeed{{0.0f, 0.0f, 0.0f, 0.0f}};
+     float wheelRestDamperAbsorb = 0.0f;
+   };
+ 
+@@ -716,6 +718,8 @@ struct CSceneVehicleCar::SSimulationWheel {
+     bool contactPresent = false;
+     EPlugSurfaceMaterialId contactMaterial = EPlugSurfaceMaterialId_Concrete;
+     bool slipping = false;
++    float slipRatio = 0.0f;
++    float slipSpeed = 0.0f;
+     GmVec3 peerZAxisInCarLocal{};
+     CHmsCorpusId peerCorpusId;
+     u32 contactNormalSampleCount = 0u;
+diff --git a/src/engine/scene/scene_vehicle_car_handling.cpp b/src/engine/scene/scene_vehicle_car_handling.cpp
+index 4e450bc..3d5a7ca 100644
+--- a/src/engine/scene/scene_vehicle_car_handling.cpp
++++ b/src/engine/scene/scene_vehicle_car_handling.cpp
+@@ -381,6 +381,8 @@ void CSceneVehicleCar::ApplyCircularBurnoutForces(
+     CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
+     WheelAddForceToVehicle(*wheel, currentForce);
+     wheel->realTimeState.slipping = false;
++    wheel->realTimeState.slipRatio = 0.0f;
++    wheel->realTimeState.slipSpeed = 0.0f;
+   }
+ 
+   float lateralSpeed = tuning->M6GetLateralSpeedFromBurnoutRadius(radius);
+diff --git a/src/engine/scene/scene_vehicle_car_legacy_models.cpp b/src/engine/scene/scene_vehicle_car_legacy_models.cpp
+index 743effc..69718a4 100644
+--- a/src/engine/scene/scene_vehicle_car_legacy_models.cpp
++++ b/src/engine/scene/scene_vehicle_car_legacy_models.cpp
+@@ -43,6 +43,8 @@ void CSceneVehicleCar::ApplyModel3ContactForces(
+     float sideForce = -tuning.gearedDrive.lateralForceScale * 0.5f *
+                       SceneVehicleMath::Dot(request.linearSpeed, lateral);
+     float sideForceAbs = std::fabs(sideForce);
++    wheel->realTimeState.slipRatio = maxSide > 0.0f ? sideForceAbs / maxSide : 0.0f;
++    wheel->realTimeState.slipSpeed = std::fabs(SceneVehicleMath::Dot(request.linearSpeed, lateral));
+     if (!(maxSide < sideForceAbs)) {
+       wheel->realTimeState.slipping = false;
+     } else {
+@@ -571,6 +573,8 @@ void CSceneVehicleCar::ApplyModel5ContactForces(
+     float sideForce = -tuning.gearedDrive.lateralForceScale * 0.5f *
+                       SceneVehicleMath::Dot(request.linearSpeed, lateral);
+     float sideForceAbs = std::fabs(sideForce);
++    wheel->realTimeState.slipRatio = maxSide > 0.0f ? sideForceAbs / maxSide : 0.0f;
++    wheel->realTimeState.slipSpeed = std::fabs(SceneVehicleMath::Dot(request.linearSpeed, lateral));
+     if (!(maxSide < sideForceAbs)) {
+       wheel->realTimeState.slipping = false;
+     } else {
+@@ -958,6 +962,9 @@ void CSceneVehicleCar::ApplyModel6ContactWheel(
+       -tuning.gearedDrive.lateralForceScale * 0.5f * contactSideSpeed *
+       burnoutSideScale;
+   float requestedSideForceAbs = std::fabs(requestedSideForce);
++  wheel.realTimeState.slipRatio =
++      maxStaticSideForce > 0.0f ? requestedSideForceAbs / maxStaticSideForce : 0.0f;
++  wheel.realTimeState.slipSpeed = std::fabs(contactSideSpeed);
+   if (!(maxStaticSideForce < requestedSideForceAbs)) {
+     wheel.realTimeState.slipping = false;
+   } else {
+diff --git a/src/simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.cpp b/src/simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.cpp
+index 92f4d0c..73d5902 100644
+--- a/src/simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.cpp
++++ b/src/simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.cpp
+@@ -1109,6 +1109,10 @@ struct OptimizedCpuVehicleForceAccess {
+                               SceneVehicleMath::Dot(
+                                       request.linearSpeed, lateral);
+             float sideForceAbs = std::fabs(sideForce);
++            wheel->realTimeState.slipRatio =
++                    maxSide > 0.0f ? sideForceAbs / maxSide : 0.0f;
++            wheel->realTimeState.slipSpeed = std::fabs(
++                    SceneVehicleMath::Dot(request.linearSpeed, lateral));
+             if (!(maxSide < sideForceAbs)) {
+                 wheel->realTimeState.slipping = false;
+             } else {
+@@ -1433,6 +1437,10 @@ struct OptimizedCpuVehicleForceAccess {
+                     contactSideSpeed * burnoutSideScale;
+             const float requestedSideForceAbs =
+                     std::fabs(requestedSideForce);
++            wheel.realTimeState.slipRatio = maxStaticSideForce > 0.0f
++                    ? requestedSideForceAbs / maxStaticSideForce
++                    : 0.0f;
++            wheel.realTimeState.slipSpeed = std::fabs(contactSideSpeed);
+             if (!(maxStaticSideForce < requestedSideForceAbs)) {
+                 wheel.realTimeState.slipping = false;
+             } else {
+diff --git a/src/simulation/runtime/replay_simulation_session.cpp b/src/simulation/runtime/replay_simulation_session.cpp
+index 3fa7fbe..fff2c2b 100644
+--- a/src/simulation/runtime/replay_simulation_session.cpp
++++ b/src/simulation/runtime/replay_simulation_session.cpp
+@@ -1806,6 +1806,8 @@ ReplaySimulationSession::CurrentState() const {
+     result.wheelSliding = condition.wheelSliding;
+     result.wheelSurface = condition.wheelSurface;
+     result.wheelDamperAbsorb = condition.wheelDamperAbsorb;
++    result.wheelSlipRatio = condition.wheelSlipRatio;
++    result.wheelSlipSpeed = condition.wheelSlipSpeed;
+     result.wheelRestDamperAbsorb = condition.wheelRestDamperAbsorb;
+     return result;
+ }
+diff --git a/src/simulation/runtime/replay_simulation_session.h b/src/simulation/runtime/replay_simulation_session.h
+index 8d3b6e0..7e5142c 100644
+--- a/src/simulation/runtime/replay_simulation_session.h
++++ b/src/simulation/runtime/replay_simulation_session.h
+@@ -65,6 +65,8 @@ struct ReplaySimulationStateView {
+     std::array<bool, 4> wheelSliding{{false, false, false, false}};
+     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};
+     std::array<float, 4> wheelDamperAbsorb{{0.0f, 0.0f, 0.0f, 0.0f}};
++    std::array<float, 4> wheelSlipRatio{{0.0f, 0.0f, 0.0f, 0.0f}};
++    std::array<float, 4> wheelSlipSpeed{{0.0f, 0.0f, 0.0f, 0.0f}};
+     float wheelRestDamperAbsorb = 0.0f;
+     std::vector<ReplayAcceptedCheckpointEvent> acceptedCheckpointEvents;
+ };
+diff --git a/src/validation/api/validation_api.cpp b/src/validation/api/validation_api.cpp
+index d5ae15d..3765c7f 100644
+--- a/src/validation/api/validation_api.cpp
++++ b/src/validation/api/validation_api.cpp
+@@ -1760,6 +1760,8 @@ struct PhysicsSandbox::Impl {
+         view.car.wheelSliding = state->wheelSliding;
+         view.car.wheelSurface = state->wheelSurface;
+         view.car.wheelDamperAbsorb = state->wheelDamperAbsorb;
++        view.car.wheelSlipRatio = state->wheelSlipRatio;
++        view.car.wheelSlipSpeed = state->wheelSlipSpeed;
+         view.car.wheelRestDamperAbsorb = state->wheelRestDamperAbsorb;
+         view.accelerate = state->controls.lowSpeedGateA;
+         view.brake = state->controls.lowSpeedGateB;

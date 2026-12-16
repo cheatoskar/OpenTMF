@@ -1,0 +1,279 @@
+diff --git a/src/format/archive/classic_buffer_memory.cpp b/src/format/archive/classic_buffer_memory.cpp
+index cc3c9ef..2832da8 100644
+--- a/src/format/archive/classic_buffer_memory.cpp
++++ b/src/format/archive/classic_buffer_memory.cpp
+@@ -11,7 +11,7 @@ namespace {
+ constexpr unsigned long ReusableCapacityLimit = 0x100000ul;
+ 
+ std::vector<std::unique_ptr<CClassicBufferMemory>> &BufferMemoryPool(void) {
+-    static std::vector<std::unique_ptr<CClassicBufferMemory>> buffers;
++    thread_local std::vector<std::unique_ptr<CClassicBufferMemory>> buffers;
+     return buffers;
+ }
+ 
+diff --git a/src/format/pack/block_info_catalog/installed_pack_asset_repository.cpp b/src/format/pack/block_info_catalog/installed_pack_asset_repository.cpp
+index 98b1d1b..2ad8900 100644
+--- a/src/format/pack/block_info_catalog/installed_pack_asset_repository.cpp
++++ b/src/format/pack/block_info_catalog/installed_pack_asset_repository.cpp
+@@ -83,7 +83,9 @@ struct LoadedDecorationSize {
+ }  // namespace
+ 
+ struct InstalledPackAssetRepository::Impl {
+-    std::vector<std::byte> pakBytes;
++    // Not copied: the caller keeps the .pak bytes alive for the repository's lifetime (up to 90 MB per pack).
++    const std::byte *pakBytes = nullptr;
++    std::size_t pakByteCount = 0u;
+     std::vector<std::byte> packlistBytes;
+     InstalledPackKeyCatalog keyCatalog;
+     bool hasKeyCatalog = false;
+@@ -178,7 +180,8 @@ bool InstalledPackAssetRepository::Configure(
+     }
+     try {
+         auto next = std::make_unique<Impl>();
+-        next->pakBytes.assign(pakBytes, pakBytes + pakByteCount);
++        next->pakBytes = pakBytes;
++        next->pakByteCount = pakByteCount;
+         next->packlistBytes.assign(
+                 packlistBytes, packlistBytes + packlistByteCount);
+         next->packName = packName;
+@@ -203,7 +206,8 @@ bool InstalledPackAssetRepository::Configure(
+     }
+     try {
+         auto next = std::make_unique<Impl>();
+-        next->pakBytes.assign(pakBytes, pakBytes + pakByteCount);
++        next->pakBytes = pakBytes;
++        next->pakByteCount = pakByteCount;
+         next->keyCatalog = keyCatalog;
+         next->hasKeyCatalog = true;
+         next->packName = packName;
+@@ -220,7 +224,7 @@ void InstalledPackAssetRepository::Clear() {
+ }
+ 
+ bool InstalledPackAssetRepository::IsConfigured() const {
+-    return impl_ != nullptr && !impl_->pakBytes.empty() &&
++    return impl_ != nullptr && impl_->pakBytes != nullptr && impl_->pakByteCount != 0u &&
+            (impl_->hasKeyCatalog || !impl_->packlistBytes.empty()) &&
+            !impl_->packName.empty();
+ }
+@@ -234,13 +238,13 @@ bool InstalledPackAssetRepository::EnsurePack() {
+     }
+     const int opened = impl_->hasKeyCatalog
+             ? impl_->pack.OpenFromMemory(
+-                    impl_->pakBytes.data(),
+-                    impl_->pakBytes.size(),
++                    impl_->pakBytes,
++                    impl_->pakByteCount,
+                     impl_->keyCatalog,
+                     impl_->packName.c_str())
+             : impl_->pack.OpenFromMemory(
+-                    impl_->pakBytes.data(),
+-                    impl_->pakBytes.size(),
++                    impl_->pakBytes,
++                    impl_->pakByteCount,
+                     impl_->packlistBytes.data(),
+                     impl_->packlistBytes.size(),
+                     impl_->packName.c_str());
+diff --git a/src/format/pack/installed/byte_buffer.cpp b/src/format/pack/installed/byte_buffer.cpp
+index 129e4c4..c1df3e1 100644
+--- a/src/format/pack/installed/byte_buffer.cpp
++++ b/src/format/pack/installed/byte_buffer.cpp
+@@ -1,10 +1,26 @@
+ #include "format/pack/installed/byte_buffer.h"
+ #include <new>
+ 
++void ByteBuffer::Attach(const void *bytes, std::size_t byteCount) {
++    bytes_.clear();
++    view_ = static_cast<const unsigned char *>(bytes);
++    viewSize_ = bytes != nullptr ? byteCount : 0u;
++}
++
++void ByteBuffer::Detach() {
++    if (view_ == nullptr) {
++        return;
++    }
++    bytes_.assign(view_, view_ + viewSize_);
++    view_ = nullptr;
++    viewSize_ = 0u;
++}
++
+ bool ByteBuffer::Append(const void *bytes, std::size_t byteCount) {
+     if (byteCount == 0u) {
+         return true;
+     }
++    Detach();
+     if (bytes == nullptr || byteCount > bytes_.max_size() - bytes_.size()) {
+         return false;
+     }
+@@ -19,6 +35,7 @@ bool ByteBuffer::Append(const void *bytes, std::size_t byteCount) {
+ 
+ bool ByteBuffer::Resize(std::size_t byteCount) {
+     try {
++        Detach();
+         bytes_.resize(byteCount);
+         return true;
+     } catch (const std::bad_alloc &) {
+@@ -27,21 +44,30 @@ bool ByteBuffer::Resize(std::size_t byteCount) {
+ }
+ 
+ unsigned char *ByteBuffer::Data() {
++    if (view_ != nullptr) {
++        // Read-only by contract (see Attach); no caller writes through the pack's buffer.
++        return viewSize_ == 0u ? nullptr : const_cast<unsigned char *>(view_);
++    }
+     return bytes_.empty() ? nullptr : bytes_.data();
+ }
+ 
+ const unsigned char *ByteBuffer::Data() const {
++    if (view_ != nullptr) {
++        return viewSize_ == 0u ? nullptr : view_;
++    }
+     return bytes_.empty() ? nullptr : bytes_.data();
+ }
+ 
+ std::size_t ByteBuffer::Size() const {
+-    return bytes_.size();
++    return view_ != nullptr ? viewSize_ : bytes_.size();
+ }
+ 
+ bool ByteBuffer::Empty() const {
+-    return bytes_.empty();
++    return Size() == 0u;
+ }
+ 
+ void ByteBuffer::Clear() {
+     bytes_.clear();
++    view_ = nullptr;
++    viewSize_ = 0u;
+ }
+diff --git a/src/format/pack/installed/byte_buffer.h b/src/format/pack/installed/byte_buffer.h
+index a006435..79b86b9 100644
+--- a/src/format/pack/installed/byte_buffer.h
++++ b/src/format/pack/installed/byte_buffer.h
+@@ -14,7 +14,14 @@ public:
+     std::size_t Size() const;
+     bool Empty() const;
+     void Clear();
++    // Reads from caller-owned memory instead of copying it (installed .pak files are up to 90 MB). The memory
++    // must outlive the buffer and stay unchanged; a later Append/Resize copies it into the buffer first.
++    void Attach(const void *bytes, std::size_t byteCount);
+ 
+ private:
++    void Detach();
++
+     std::vector<unsigned char> bytes_;
++    const unsigned char *view_ = nullptr;
++    std::size_t viewSize_ = 0u;
+ };
+diff --git a/src/format/pack/installed/plug_file_pack.cpp b/src/format/pack/installed/plug_file_pack.cpp
+index c37e5e6..6fe5f68 100644
+--- a/src/format/pack/installed/plug_file_pack.cpp
++++ b/src/format/pack/installed/plug_file_pack.cpp
+@@ -284,6 +284,12 @@ int CPlugFilePackLoadHeadersReader::ReadString(std::string *out) {
+ }
+ 
+ void CPlugFilePack::FreeLoadedPack() {
++    {
++        std::lock_guard<std::mutex> lock(pathIndexMutex_);
++        pathIndexReady_.store(false, std::memory_order_release);
++        pathIndex_.clear();
++        pathIndexFileCount_ = 0u;
++    }
+     folders.clear();
+     files.clear();
+     bytes.Clear();
+@@ -418,6 +424,12 @@ int CPlugFilePack::OpenFromMemory(
+     return OpenFromMemory(pakBytes, pakByteCount, keyCatalog, packName);
+ }
+ 
++// The pack reads the caller's buffer in place (every caller keeps it alive for the pack's lifetime).
++static bool AttachPak(ByteBuffer &bytes, const void *pakBytes, size_t pakByteCount) {
++    bytes.Attach(pakBytes, pakByteCount);
++    return true;
++}
++
+ int CPlugFilePack::OpenFromMemory(
+         const void *pakBytes,
+         size_t pakByteCount,
+@@ -433,7 +445,7 @@ int CPlugFilePack::OpenFromMemory(
+     const InstalledPackKeyEntry *entry = keyCatalog.Find(packName);
+     if (entry == nullptr ||
+         !ComputeKey(entry->keyString.c_str(), key) ||
+-        !bytes.Append(pakBytes, pakByteCount) ||
++        !AttachPak(bytes, pakBytes, pakByteCount) ||
+         !LoadHeadersFromMemory()) {
+         FreeLoadedPack();
+         return 0;
+@@ -494,17 +506,36 @@ int CPlugFilePack::FileDescPathMatches(
+            pack_strings_equal(path, selectedPath);
+ }
+ 
++void CPlugFilePack::EnsurePathIndex() const {
++    if (pathIndexReady_.load(std::memory_order_acquire) &&
++        pathIndexFileCount_ == files.size()) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(pathIndexMutex_);
++    if (pathIndexReady_.load(std::memory_order_acquire) &&
++        pathIndexFileCount_ == files.size()) {
++        return;
++    }
++    pathIndex_.clear();
++    pathIndex_.reserve(files.size());
++    char path[512];
++    for (std::size_t i = 0u; i < files.size(); ++i) {
++        if (FileDescPlainPath(&files[i], path, sizeof(path))) {
++            pathIndex_.emplace(path, i);
++        }
++    }
++    pathIndexFileCount_ = files.size();
++    pathIndexReady_.store(true, std::memory_order_release);
++}
++
+ const CPlugFileFidContainer_SFileDesc *CPlugFilePack::FindFileDescByPath(
+         const char *selectedPath) const {
+     if (selectedPath == nullptr || selectedPath[0] == '\0') {
+         return nullptr;
+     }
+-    for (const CPlugFileFidContainer_SFileDesc &file : files) {
+-        if (FileDescPathMatches(&file, selectedPath)) {
+-            return &file;
+-        }
+-    }
+-    return nullptr;
++    EnsurePathIndex();
++    const auto found = pathIndex_.find(selectedPath);
++    return found == pathIndex_.end() ? nullptr : &files[found->second];
+ }
+ 
+ int CPlugFilePack::SelectedPathForPlainRef(
+diff --git a/src/format/pack/installed/plug_file_pack.h b/src/format/pack/installed/plug_file_pack.h
+index 7df6359..da9b50b 100644
+--- a/src/format/pack/installed/plug_file_pack.h
++++ b/src/format/pack/installed/plug_file_pack.h
+@@ -1,9 +1,12 @@
+ #ifndef TMNF_PLUG_FILE_PACK_H
+ #define TMNF_PLUG_FILE_PACK_H
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <mutex>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "format/pack/installed/byte_buffer.h"
+@@ -121,6 +124,13 @@ public:
+ 
+ private:
+     std::string packName_;
++    // First file per plain path, built on the first FindFileDescByPath (it was a linear scan that
++    // rebuilt every file's path; the result is the same file).
++    void EnsurePathIndex() const;
++    mutable std::mutex pathIndexMutex_;
++    mutable std::atomic<bool> pathIndexReady_{false};
++    mutable std::unordered_map<std::string, std::size_t> pathIndex_;
++    mutable std::size_t pathIndexFileCount_ = 0u;
+ };
+ 
+ #endif

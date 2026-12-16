@@ -1,0 +1,112 @@
+//! Opponent ghosts of a solo race: what the quick choice and the list dialog offer for a track.
+
+use crate::ghost;
+use std::path::{Path, PathBuf};
+use tmf_ui::ReplayEntry;
+
+/// Ghosts driven at once (the car models and their tints are limited, the original shows four).
+pub const MAX_GHOSTS: usize = 4;
+
+/// Replays of the opponent list per page (`tmf_menu::screens::GHOST_PAGE`).
+pub use tmf_menu::screens::GHOST_PAGE as LIST_PAGE;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opponent {
+    pub path: PathBuf,
+    /// Player name with colour codes.
+    pub name: String,
+    pub time_ms: u32,
+    pub own: bool,
+}
+
+/// What a track offers: the campaign's author ghost and every other replay, fastest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Opponents {
+    /// The campaign replay with the medal ghosts.
+    pub author: Option<Opponent>,
+    /// Which medal ghosts (author, gold, silver, bronze) that replay holds.
+    pub medals: [bool; 4],
+    pub others: Vec<Opponent>,
+}
+
+impl Opponents {
+    pub fn collect(replays: Vec<ReplayEntry>) -> Opponents {
+        let mut all: Vec<Opponent> =
+            replays.into_iter().map(|r| Opponent { path: r.path, name: r.player, time_ms: r.time_ms, own: r.own }).collect();
+        all.sort_by_key(|o| o.time_ms);
+        let author = all.iter().position(|o| !o.own && is_campaign_replay(&o.path)).map(|i| all.remove(i));
+        let medals = author.as_ref().map_or([false; 4], |a| ghost::medal_ghosts(&a.path));
+        Opponents { author, medals, others: all }
+    }
+
+    /// The medal ghost `medal` (0 author .. 3 bronze) as a ghost to drive against, if the replay holds it.
+    pub fn medal_source(&self, medal: usize) -> Option<ghost::GhostSource> {
+        let a = self.author.as_ref().filter(|_| self.medals[medal])?;
+        Some(ghost::GhostSource { path: a.path.clone(), nth: ghost::medal_index(self.medals, medal), medal: Some(4 - medal as u8), own: false })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.author.is_none() && self.others.is_empty()
+    }
+
+    pub fn pages(&self) -> usize {
+        self.others.len().div_ceil(LIST_PAGE).max(1)
+    }
+}
+
+/// The replays that ship with the campaigns hold the medal ghosts (author first).
+fn is_campaign_replay(p: &Path) -> bool {
+    let mut parts = p.components().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+    parts.any(|c| c == "campaigns")
+}
+
+/// Toggles `i` in the picked list; a full list refuses new entries.
+pub fn toggle(picked: &mut Vec<usize>, i: usize, limit: usize) {
+    match picked.iter().position(|&p| p == i) {
+        Some(at) => {
+            picked.remove(at);
+        }
+        None if picked.len() < limit => picked.push(i),
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, time_ms: u32, own: bool) -> ReplayEntry {
+        ReplayEntry { player: "P".into(), time_ms, date: String::new(), path: PathBuf::from(path), own }
+    }
+
+    #[test]
+    fn author_ghost_comes_from_the_campaign_folder() {
+        let o = Opponents::collect(vec![
+            entry("C:/Docs/Replays/a.Replay.Gbx", 50_000, true),
+            entry("C:/Game/GameData/Tracks/Campaigns/Nations/White/A01.Replay.gbx", 45_000, false),
+            entry("C:/Docs/Replays/b.Replay.Gbx", 47_000, false),
+        ]);
+        assert_eq!(o.author.as_ref().map(|a| a.time_ms), Some(45_000));
+        assert_eq!(o.others.iter().map(|r| r.time_ms).collect::<Vec<_>>(), [47_000, 50_000]);
+        assert_eq!(o.pages(), 1);
+    }
+
+    #[test]
+    fn own_replay_in_a_campaign_named_folder_is_not_the_author() {
+        let o = Opponents::collect(vec![entry("C:/Docs/Campaigns/a.Replay.Gbx", 50_000, true)]);
+        assert!(o.author.is_none());
+        assert_eq!(o.others.len(), 1);
+    }
+
+    #[test]
+    fn toggling_respects_the_limit() {
+        let mut p = Vec::new();
+        for i in 0..6 {
+            toggle(&mut p, i, 3);
+        }
+        assert_eq!(p, [0, 1, 2]);
+        toggle(&mut p, 1, 3);
+        toggle(&mut p, 4, 3);
+        assert_eq!(p, [0, 2, 4]);
+    }
+}

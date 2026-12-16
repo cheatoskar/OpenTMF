@@ -1,0 +1,57 @@
+[package]
+name = "tmf-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Window, renderer and game loop of the Rust client (winit + wgpu)"
+
+[[bin]]
+name = "tmf-client"
+path = "src/main.rs"
+
+[features]
+default = []
+# Real physics (ForeverValidator), ghosts/autosaves and textures from the paks instead of MockSimulation.
+# `cargo build --release -p tmf-client --features fv`
+fv = ["dep:tmf-physics", "dep:tmf-replay", "dep:tmf-gbx", "dep:tmf-media", "tmf-render/pak", "tmf-editor-app/fv", "tmf-skin/body"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv"))', 'cfg(tmf_android_stub)'] }
+
+[dependencies]
+tmf-scene = { path = "../tmf-scene" }
+tmf-devwin = { path = "../tmf-devwin" }
+tmf-physics = { path = "../tmf-physics", optional = true }
+tmf-replay = { path = "../tmf-replay", optional = true }
+tmf-render = { path = "../tmf-render", features = ["lightmap"] }
+tmf-lightmap = { path = "../tmf-lightmap" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-account = { path = "../tmf-account" }
+tmf-ui = { path = "../tmf-ui" }
+tmf-rules = { path = "../tmf-rules" }
+tmf-library = { path = "../tmf-library" }
+tmf-audio = { path = "../tmf-audio" }
+tmf-pak = { path = "../tmf-pak" }
+tmf-shell = { path = "../tmf-shell" }
+tmf-skin = { path = "../tmf-skin" }
+tmf-tmx = { path = "../tmf-tmx" }
+tmf-mood = { path = "../tmf-mood" }
+tmf-fx = { path = "../tmf-fx" }
+tmf-editor-app = { path = "../tmf-editor-app", default-features = false }
+tmf-menu = { path = "../tmf-menu", default-features = false }
+tmf-gbx = { path = "../tmf-gbx", optional = true }
+tmf-media = { path = "../tmf-media", optional = true }
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
+winit = "0.30"
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+gilrs = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+embed-resource = "3"

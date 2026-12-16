@@ -1,0 +1,211 @@
+diff --git a/src/format/static_solid/static_solid_archive_definitions.h b/src/format/static_solid/static_solid_archive_definitions.h
+index 8d64359..c77ed70 100644
+--- a/src/format/static_solid/static_solid_archive_definitions.h
++++ b/src/format/static_solid/static_solid_archive_definitions.h
+@@ -9,6 +9,7 @@
+ #include "engine/rendering/plug_tree.h"
+ #include "format/static_solid/static_solid_archive_identity.h"
+ #include "format/static_solid/static_solid_archive_payload_slice.h"
++#include "format/static_solid/static_solid_sprite_data.h"
+ #include <vector>
+ class CGameCtnReplayStaticSolidArchiveMeshPayload {
+ public:
+@@ -187,8 +188,11 @@ public:
+     CGameCtnReplayStaticSolidArchivePayloadSlice Binormals() const;
+     CGameCtnReplayStaticSolidArchivePayloadSlice Indices() const;
+     const GmBoxAligned &BoundingBox() const;
++    const StaticSolidSpriteData &Sprite() const { return sprite; }
++    StaticSolidSpriteData &MutableSprite() { return sprite; }
+ 
+ private:
++    StaticSolidSpriteData sprite;
+     CGameCtnReplayStaticSolidArchiveNodeIdentity visual =
+             CGameCtnReplayStaticSolidArchiveNodeIdentity::Invalid();
+     u32 serializedFlags = 0u;
+diff --git a/src/format/static_solid/static_solid_archive_visual_provider_state.h b/src/format/static_solid/static_solid_archive_visual_provider_state.h
+index 716ca35..a571003 100644
+--- a/src/format/static_solid/static_solid_archive_visual_provider_state.h
++++ b/src/format/static_solid/static_solid_archive_visual_provider_state.h
+@@ -52,6 +52,9 @@ public:
+                          CGameCtnReplayStaticSolidArchivePayloadSlice indices);
+     const CGameCtnReplayStaticSolidArchiveVisualGeometryDefinition &ArchiveDefinition()
+             const;
++    CGameCtnReplayStaticSolidArchiveVisualGeometryDefinition &MutableArchiveDefinition() {
++        return definition;
++    }
+ 
+ private:
+     int ready = 0;
+diff --git a/src/format/static_solid/static_solid_archive_visual_provider_reader.cpp b/src/format/static_solid/static_solid_archive_visual_provider_reader.cpp
+index f00cb39..4569a6f 100644
+--- a/src/format/static_solid/static_solid_archive_visual_provider_reader.cpp
++++ b/src/format/static_solid/static_solid_archive_visual_provider_reader.cpp
+@@ -258,6 +258,12 @@ int StaticSolidArchiveVisualReader::
+                     vertexRecordByteOffset,
+                     vertexCount,
+                     stride));
++    if (classId == TMNF_CLASS_CPlugVisualSprite) {
++        StaticSolidSpriteData &sprite = geometry.MutableArchiveDefinition().MutableSprite();
++        sprite.isSprite = true;
++        sprite.vertexCount = vertexCount;
++        sprite.recordStride = stride;
++    }
+     if (!state->CommitActiveGeometry(store)) {
+         return 0;
+     }
+diff --git a/src/format/static_solid/static_solid_archive_visual_surface_reader.cpp b/src/format/static_solid/static_solid_archive_visual_surface_reader.cpp
+index f4af165..a1a485c 100644
+--- a/src/format/static_solid/static_solid_archive_visual_surface_reader.cpp
++++ b/src/format/static_solid/static_solid_archive_visual_surface_reader.cpp
+@@ -5,6 +5,7 @@
+ #include "format/static_solid/static_solid_archive_surface_geom_reader.h"
+ #include "format/static_solid/static_solid_archive_surface_reader.h"
+ #include "format/static_solid/static_solid_archive_visual_provider_reader.h"
++#include "format/static_solid/static_solid_archive_visual_provider_state.h"
+ #include "format/static_solid/static_solid_archive_visual_surface_chunk_ids.h"
+ namespace {
+ 
+@@ -127,6 +128,31 @@ CGameCtnReplayStaticSolidVisualSurfaceParser::
+         const CGameCtnReplayStaticSolidArchiveChunkDispatchContext &context)
+     : context_(context) {}
+ 
++static int RecordSpriteChunk(
++    const CGameCtnReplayStaticSolidArchiveChunkDispatchContext &context,
++    const std::uint32_t *params, const std::uint32_t *atlas) {
++  StaticSolidArchiveVisualState *state = context.visualProviderState;
++  if (state == nullptr || !state->HasActiveGeometry() ||
++      !state->ActiveGeometry().ArchiveDefinition().MatchesVisualProvider(
++          CGameCtnReplayStaticSolidArchiveNodeIdentity::FromPayloadAndLocalNode(
++              context.payload, context.currentArchiveNode))) {
++    return 1;
++  }
++  StaticSolidSpriteData &sprite =
++      state->ActiveGeometry().MutableArchiveDefinition().MutableSprite();
++  if (params != nullptr) {
++    sprite.hasParams = true;
++    for (int i = 0; i < 6; ++i) {
++      sprite.params[i] = params[i];
++    }
++  }
++  if (atlas != nullptr) {
++    sprite.hasAtlas = true;
++    sprite.atlas = *atlas;
++  }
++  return state->CommitActiveGeometry(context.materialStore);
++}
++
+ int CGameCtnReplayStaticSolidVisualSurfaceParser::ReadCountedByteRecords(
+     CGameCtnReplayStaticSolidArchiveByteStream *byteStream, u32 recordSize) {
+   if (byteStream == nullptr) {
+@@ -198,10 +224,22 @@ int CGameCtnReplayStaticSolidVisualSurfaceParser::Read(
+     return StaticSolidArchiveVisualReader::ParseVisualIndexBuffer(
+         byteStream, context_.feedback, context_.decodeProgress,
+         context_.materialStore, context_.visualProviderState);
+-  case ArchiveChunkIdValue(CPlugVisualSpriteArchiveChunkId::SpriteParameters):
+-    return byteStream->Skip(24u);
+-  case ArchiveChunkIdValue(CPlugVisualSpriteArchiveChunkId::AtlasGrid):
+-    return byteStream->Skip(4u);
++  case ArchiveChunkIdValue(CPlugVisualSpriteArchiveChunkId::SpriteParameters): {
++    std::uint32_t params[6] = {};
++    for (std::uint32_t &value : params) {
++      if (!byteStream->ReadU32(&value)) {
++        return 0;
++      }
++    }
++    return RecordSpriteChunk(context_, params, nullptr);
++  }
++  case ArchiveChunkIdValue(CPlugVisualSpriteArchiveChunkId::AtlasGrid): {
++    std::uint32_t atlas = 0u;
++    if (!byteStream->ReadU32(&atlas)) {
++      return 0;
++    }
++    return RecordSpriteChunk(context_, nullptr, &atlas);
++  }
+   default:
+     return 0;
+   }
+diff --git a/src/format/static_solid/static_solid_geometry_decoder.h b/src/format/static_solid/static_solid_geometry_decoder.h
+index 2b436d7..e535f85 100644
+--- a/src/format/static_solid/static_solid_geometry_decoder.h
++++ b/src/format/static_solid/static_solid_geometry_decoder.h
+@@ -6,6 +6,7 @@
+ #include "engine/core/engine_types.h"
+ #include "format/static_solid/static_solid_archive_payload_slice.h"
+ #include "format/static_solid/static_solid_archive_id.h"
++#include "format/static_solid/static_solid_sprite_data.h"
+ #include <stdint.h>
+ #include <deque>
+ #include <memory>
+@@ -133,8 +134,10 @@ public:
+     const std::vector<GxTexCoordSet> &TexCoordSets() const;
+     const std::vector<GmVec3> &Tangents() const;
+     const std::vector<GmVec3> &Binormals() const;
++    const StaticSolidSpriteData &Sprite() const { return sprite; }
+ 
+ private:
++    StaticSolidSpriteData sprite;
+     void BindBox(const GmBoxAligned &boundingBox);
+     void BindVertexStream(u32 serializedFlags,
+                           u32 vertexCount,
+@@ -172,8 +175,10 @@ public:
+     void ComputeBoundingBox(unsigned long flags,
+                             unsigned long subVisual) override;
+     CPlugVisual *Visual();
++    const StaticSolidSpriteData &Sprite() const { return sprite_; }
+ 
+ private:
++    StaticSolidSpriteData sprite_;
+     void InstallGeometry(
+             StaticSolidDecodedVisualGeometry geometry);
+ 
+diff --git a/src/format/static_solid/static_solid_geometry_decoder.cpp b/src/format/static_solid/static_solid_geometry_decoder.cpp
+index 50c1086..d706d32 100644
+--- a/src/format/static_solid/static_solid_geometry_decoder.cpp
++++ b/src/format/static_solid/static_solid_geometry_decoder.cpp
+@@ -106,6 +106,14 @@ StaticSolidDecodedVisualGeometry::FromArchiveDefinition(
+                                       ? vertexBytes.Bytes()
+                                       : nullptr,
+                               vertexRecords);
++    if (definition.Sprite().isSprite) {
++        geometry.sprite = definition.Sprite();
++        if (vertexBytes.IsAvailable() && vertexRecords.RecordStride() != 0u) {
++            const std::size_t byteCount =
++                    static_cast<std::size_t>(definition.VertexCount()) * vertexRecords.RecordStride();
++            geometry.sprite.records.assign(vertexBytes.Bytes(), vertexBytes.Bytes() + byteCount);
++        }
++    }
+     geometry.BindIndexBuffer(definition.IndexCount(),
+                              indexBytes.IsAvailable()
+                                      ? indexBytes.Bytes()
+@@ -262,6 +270,7 @@ void StaticSolidArchiveVisual::InstallGeometry(
+     tangents = newGeometry.Tangents();
+     binormals = newGeometry.Binormals();
+     archiveTexCoordVertexCount = newGeometry.TexCoordVertexCount();
++    sprite_ = newGeometry.Sprite();
+     SetBoundingBox(newGeometry.BoundingBox());
+ }
+ 
+diff --git a/src/format/static_solid/static_solid_sprite_data.h b/src/format/static_solid/static_solid_sprite_data.h
+new file mode 100644
+index 0000000..025ce88
+--- /dev/null
++++ b/src/format/static_solid/static_solid_sprite_data.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++// CPlugVisualSprite data of a solid archive. FV drops the vertices of sprite visuals (their records are
++// eight bytes longer than a plain vertex), so the loader keeps the raw records for the embedding application.
++struct StaticSolidSpriteData {
++    bool isSprite = false;
++    bool hasParams = false;
++    std::uint32_t params[6] = {};  // chunk 0x09010005, raw
++    bool hasAtlas = false;
++    std::uint32_t atlas = 0u;      // chunk 0x09010006, raw
++    std::uint32_t serializedFlags = 0u;
++    std::uint32_t vertexCount = 0u;
++    std::uint32_t recordStride = 0u;  // bytes per vertex record including the eight sprite bytes
++    std::vector<std::uint8_t> records;
++};

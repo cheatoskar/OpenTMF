@@ -1,0 +1,24 @@
+[package]
+name = "tmf-editor"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Track editor core: block catalog from the packs, map model with placement rules, .Challenge.Gbx reader/writer"
+
+[features]
+default = []
+# Drive written tracks in ForeverValidator (needs the shim, see AGENTS.md).
+physics = ["dep:tmf-physics", "dep:tmf-scene"]
+
+[[bin]]
+name = "editor-probe"
+required-features = ["physics"]
+
+[dependencies]
+tmf-gbx = { path = "../tmf-gbx" }
+tmf-pak = { path = "../tmf-pak" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-replay = { path = "../tmf-replay", default-features = false }
+tmf-physics = { path = "../tmf-physics", optional = true }
+tmf-scene = { path = "../tmf-scene", optional = true }

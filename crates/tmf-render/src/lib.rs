@@ -1,0 +1,59 @@
+//! Material renderer: BC textures streamed in the background, material classes, lightmap or
+//! sun + hemisphere lighting, sky, distance fog, dynamic objects, debug views.
+//!
+//! ```ignore
+//! let features = tmf_render::wanted_features(&adapter);   // pass to request_device
+//! let limits = tmf_render::wanted_limits(&adapter);
+//! let mut r = SceneRenderer::new(&device, &queue, format, Settings::default(), Some(&adapter));
+//! r.resize(w, h);
+//! r.load_scene(&scene, Arc::new(my_texture_source));
+//! // per frame:
+//! r.render(&mut encoder, &view, &camera, &dynamic_objects);
+//! queue.submit(Some(encoder.finish()));
+//! ```
+//! Coordinates as in tmf-scene: Y up, right-handed, CCW front faces.
+
+pub mod activity;
+pub mod blocklight;
+pub mod car;
+pub mod clouds;
+pub mod env;
+#[cfg(feature = "lightmap")]
+pub mod lightmap;
+pub mod linked;
+mod light_from_map;
+mod loader;
+pub mod particles;
+pub mod material;
+pub mod media;
+pub mod menu_bg;
+#[cfg(feature = "pak")]
+pub mod pak;
+mod postfx;
+mod renderer;
+mod sprites;
+mod sunocc;
+mod tween;
+pub mod scene;
+pub mod synth;
+pub mod texture;
+#[cfg(feature = "video")]
+pub mod video;
+#[cfg(all(feature = "video", feature = "fv"))]
+pub mod video_audio;
+
+pub use car::CarHandle;
+pub use particles::{
+    Particle, ParticleBatch, ParticleBlend, ParticleTextureId, RibbonBatch, RibbonVertex,
+};
+pub use env::Environment;
+pub use media::{Grade, MediaFx, MediaOverlay, MediaOverlayKind};
+pub use material::{MaterialClass, MaterialDesc, classify, classify_desc, pick_diffuse};
+pub use renderer::{
+    Camera, Caps, DEPTH_FORMAT, DebugView, DrawMode, DynamicMaterial, DynamicMeshId, DynamicObject,
+    BackdropSwitch, CarLamp, FrameStats, GpuTimings, Headlight, LightmapData, LightmapEncoding, QualityLevel, RenderQuality, SceneExtras, SceneRenderer, Settings, ShadowRoles, StartLights, Viewport, material_setup, read_back,
+    wanted_features, wanted_limits,
+};
+pub use texture::{
+    NoTextures, TexFormat, TextureError, TextureImage, TextureQuality, TextureSource, TweenTrack,
+};
