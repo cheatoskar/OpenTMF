@@ -21,3 +21,15 @@ workflows:
     artifacts:
       - macos-results.zip
       - out/report.md
+
+  artifact-probe:
+    name: artifact probe
+    instance_type: mac_mini_m2
+    max_build_duration: 5
+    scripts:
+      - name: Probe
+        script: |
+          mkdir -p out && echo probe > out/probe.txt && (cd out && zip -q ../probe.zip probe.txt) && ls -la probe.zip out
+    artifacts:
+      - probe.zip
+      - out/probe.txt
