@@ -11,7 +11,8 @@ workflows:
         CARGO_TERM_COLOR: never
         CARGO_INCREMENTAL: "0"
         CI_CACHE_DIR: $HOME/tmnf-ci-cache
-    # No cache section and no cargo target inside the clone: with either, publishing failed ("Something went wrong").
+    # No cache section: runs with a cache, with the cargo target inside the clone or with brew upgrades failed in
+    # the publishing step ("Something went wrong"); scripts/ci/macos.sh avoids all three (cause not isolated).
     scripts:
       - name: Build and check
         script: bash scripts/ci/macos.sh
