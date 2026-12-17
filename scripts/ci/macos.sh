@@ -98,7 +98,16 @@ step build build
 
 rel="$CARGO_TARGET_DIR/release"
 if [ -x "$rel/replay-check" ]; then
-    # build.rs copies the shim next to the binaries; the rpath @loader_path finds it there.
+    # tmf-physics-sys/build.rs should copy the shim next to the binaries (rpath @loader_path); on the first
+    # macOS runs it was missing there, so record that and copy it.
+    {
+        echo "shim next to binaries after build: $(ls "$rel"/libfv_shim.dylib 2>&1)"
+        find "$CARGO_TARGET_DIR" -name 'libfv_shim*' 2>&1 | head
+        cat "$rel"/build/tmf-physics-sys-*/output 2>&1
+        ls -la "$TMF_FV_DIST"
+    } > "$out/logs/shim-copy.log" 2>&1
+    cat "$out/logs/shim-copy.log"
+    [ -f "$rel/libfv_shim.dylib" ] || cp "$TMF_FV_DIST/libfv_shim.dylib" "$rel/"
     {
         ls -la "$rel"
         otool -L "$rel/replay-check"
@@ -106,7 +115,7 @@ if [ -x "$rel/replay-check" ]; then
         "$rel/replay-check" --help
         echo "exit $?"
     } > "$out/logs/loader.log" 2>&1
-    cat "$out/logs/loader.log" | grep -v '^-' | head -n 40
+    grep -v '^[-d]' "$out/logs/loader.log" | head -n 40
     bash "$repo/scripts/ci/checks.sh" "$CARGO_TARGET_DIR/release" "$game" "$out"
 fi
 python3 "$repo/scripts/ci/report.py" summary "$out"

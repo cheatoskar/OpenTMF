@@ -11,10 +11,7 @@ workflows:
         CARGO_TERM_COLOR: never
         CARGO_INCREMENTAL: "0"
         CI_CACHE_DIR: $HOME/tmnf-ci-cache
-    cache:
-      cache_paths:
-        - $HOME/.cargo/registry
-        - $HOME/tmnf-ci-cache
+    # No cache section: with it, the publishing step failed ("Something went wrong") on the personal plan.
     scripts:
       - name: Build and check
         script: bash scripts/ci/macos.sh
@@ -22,14 +19,3 @@ workflows:
       - macos-results.zip
       - out/report.md
 
-  artifact-probe:
-    name: artifact probe
-    instance_type: mac_mini_m2
-    max_build_duration: 5
-    scripts:
-      - name: Probe
-        script: |
-          mkdir -p out && echo probe > out/probe.txt && (cd out && zip -q ../probe.zip probe.txt) && ls -la probe.zip out
-    artifacts:
-      - probe.zip
-      - out/probe.txt
