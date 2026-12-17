@@ -1,0 +1,31 @@
+# Advanced editor (--new Stadium): start line, straight road, finish, block bar and cursor.
+cursor 16 1 10
+look-cursor
+camera 200 40 260
+wait-scene
+shot shots/editor-advanced-empty.png
+select StadiumRoadMainStartLine
+cursor 14 1 8
+dir E
+place
+select StadiumRoadMain
+cursor 15 1 8
+place
+cursor 16 1 8
+place
+select StadiumRoadMainFinishLine
+cursor 17 1 8
+place
+cursor 16 1 9
+look-cursor
+camera 200 40 200
+wait-scene 120
+shot shots/editor-advanced-edit.png
+expect-complete
+drive 30
+end-drive
+expect-validated
+editor-menu
+frames 3
+shot shots/editor-advanced-menu.png
+quit

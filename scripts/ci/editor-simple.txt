@@ -1,0 +1,27 @@
+# Simple editor (--simple --new Stadium): start, two roads, finish, test drive validates the track.
+frames 3
+shot shots/editor-simple-empty.png
+slot 1
+cursor 12 1 8
+dir W
+place
+slot 4
+cursor 13 1 8
+place
+cursor 14 1 8
+place
+slot 3
+cursor 15 1 8
+place
+cursor 14 1 10
+look-cursor
+camera 200 40 220
+wait-scene 120
+shot shots/editor-simple-edit.png
+expect-complete
+drive 30
+end-drive
+expect-validated
+wait-scene 120
+shot shots/editor-simple-validated.png
+quit

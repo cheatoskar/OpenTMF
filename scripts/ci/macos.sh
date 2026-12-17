@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# macOS CI job (codemagic.yaml): build the ForeverValidator shim and the Rust tools for arm64, fetch the free
+# TrackMania Nations Forever installer from Ubisoft's download host, unpack it (7-Zip SFX around an Inno Setup
+# installer) and run scripts/ci/checks.sh. Everything lands in $CM_BUILD_DIR/out (artifacts).
+# Build failures are recorded in out/results.tsv like any other check; the job itself only fails on setup errors
+# so that caches and artifacts are always kept.
+
+set -uo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+out="$repo/out"
+cache="${CI_CACHE_DIR:-$HOME/tmnf-ci-cache}"
+mkdir -p "$out/logs" "$cache"
+: > "$out/results.tsv"
+
+step() { # <name> <cmd...>: like checks.sh `check`, without timeout
+    local name=$1 t0 rc
+    shift
+    t0=$(date +%s)
+    "$@" > "$out/logs/$name.log" 2>&1
+    rc=$?
+    printf '%s\t%s\t%s\n' "$name" "$rc" "$(($(date +%s) - t0))" >> "$out/results.tsv"
+    echo "[$rc] $name ($(($(date +%s) - t0)) s)"
+    tail -n 5 "$out/logs/$name.log"
+    return $rc
+}
+
+installer_url="https://nadeo-download.cdn.ubi.com/trackmaniaforever/tmnationsforever_setup.exe"
+installer_sha="2f659138ed4409da404970841e18f03d29921beaf6a424824c8312ddb20f6355"
+game="$cache/tmnf/app"
+
+tools() {
+    brew install cmake ninja pkg-config openssl@3 innoextract sevenzip || return 1
+    if ! command -v cargo > /dev/null; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal || return 1
+    fi
+    . "$HOME/.cargo/env"
+    rustc -V && cargo -V && cmake --version | head -n 1 && clang --version | head -n 1 && innoextract --version | head -n 1
+}
+
+game_data() {
+    if [ -f "$game/Packs/Stadium.pak" ]; then
+        echo "game data from cache"
+        return 0
+    fi
+    local dl="$cache/dl"
+    rm -rf "$dl" "$cache/tmnf"
+    mkdir -p "$dl"
+    curl -fsSL --retry 3 -o "$dl/setup.exe" "$installer_url" || return 1
+    echo "$installer_sha  $dl/setup.exe" | shasum -a 256 -c - || return 1
+    7zz x -y -o"$dl/sfx" "$dl/setup.exe" > /dev/null || return 1
+    innoextract -s -d "$cache/tmnf" "$dl/sfx/TmNationsForever_Setup_Tmp.exe" || return 1
+    rm -rf "$dl"
+    ls "$game" "$game/Packs"
+}
+
+shim() {
+    local stamp
+    stamp="$(cat "$repo/scripts/build-fv.sh" "$repo"/cpp/fv_shim/* 2> /dev/null | shasum -a 256 | cut -c1-16)"
+    if [ -f "$TMF_FV_DIST/libfv_shim.dylib" ] && [ "$(cat "$TMF_FV_DIST/.stamp" 2> /dev/null)" = "$stamp" ]; then
+        echo "shim from cache ($stamp)"
+        return 0
+    fi
+    bash "$repo/scripts/build-fv.sh" --fetch || return 1
+    echo "$stamp" > "$TMF_FV_DIST/.stamp"
+    otool -L "$TMF_FV_DIST/libfv_shim.dylib"
+    # FMA check: -ffp-contract=off must leave the physics without fused multiply-add.
+    echo "fmadd/fmsub in the shim: $(otool -tv "$TMF_FV_DIST/libfv_shim.dylib" | grep -cE '\bf(n)?m(add|sub)\b')"
+}
+
+# render-bench selects VULKAN | DX12 only; on macOS there is neither (no MoltenVK). Add Metal for this job.
+metal_patch() {
+    local f="$repo/crates/tmf-render/src/bin/render-bench.rs"
+    grep -q 'Backends::METAL' "$f" && return 0
+    perl -0pi -e 's/wgpu::Backends::VULKAN \| wgpu::Backends::DX12/wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL/g' "$f"
+    grep -c 'Backends::METAL' "$f"
+}
+
+build() {
+    cd "$repo" && cargo build --release --locked -p tmf-client -p tmf-render -p replay-check -p tmf-editor-app \
+        -p tmf-audio --features tmf-client/fv,tmf-render/fv --bins
+}
+
+export TMF_FV_DIST="$cache/fv-dist"
+# Only the shim, the game data and the cargo registry are cached (personal plan: 3 GB per workflow).
+export TMF_FV_BUILD_DIR="$HOME/fv-work/build"
+export CARGO_TARGET_DIR="$repo/target"
+export MACOSX_DEPLOYMENT_TARGET=11.0
+
+step tools tools || exit 1
+. "$HOME/.cargo/env"
+step game-data game_data || exit 1
+step shim shim
+step metal-patch metal_patch
+step build build
+
+if [ -x "$CARGO_TARGET_DIR/release/replay-check" ]; then
+    # build.rs copies the shim next to the binaries; the rpath @loader_path finds it there.
+    ls "$CARGO_TARGET_DIR/release" > "$out/logs/release-dir.log"
+    bash "$repo/scripts/ci/checks.sh" "$CARGO_TARGET_DIR/release" "$game" "$out"
+fi
+python3 "$repo/scripts/ci/report.py" summary "$out"
+exit 0
