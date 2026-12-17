@@ -11,7 +11,7 @@ workflows:
         CARGO_TERM_COLOR: never
         CARGO_INCREMENTAL: "0"
         CI_CACHE_DIR: $HOME/tmnf-ci-cache
-    # No cache section: with it, the publishing step failed ("Something went wrong") on the personal plan.
+    # No cache section and no cargo target inside the clone: with either, publishing failed ("Something went wrong").
     scripts:
       - name: Build and check
         script: bash scripts/ci/macos.sh
@@ -20,20 +20,3 @@ workflows:
       - out/report.md
 
 
-  artifact-probe:
-    name: artifact probe
-    instance_type: mac_mini_m2
-    max_build_duration: 5
-    environment:
-      xcode: latest
-      vars:
-        CARGO_TERM_COLOR: never
-        CI_CACHE_DIR: $HOME/tmnf-ci-cache
-    scripts:
-      - name: Probe
-        script: |
-          mkdir -p out/shots && head -c 120000000 /dev/urandom > out/shots/big.bin && echo probe > out/report.md
-          (cd out && zip -qr ../macos-results.zip .) && ls -la macos-results.zip
-    artifacts:
-      - macos-results.zip
-      - out/report.md

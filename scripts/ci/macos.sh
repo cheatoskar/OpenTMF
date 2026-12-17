@@ -85,7 +85,8 @@ build() {
 export TMF_FV_DIST="$cache/fv-dist"
 # Only the shim, the game data and the cargo registry are cached (personal plan: 3 GB per workflow).
 export TMF_FV_BUILD_DIR="$HOME/fv-work/build"
-export CARGO_TARGET_DIR="$repo/target"
+# Outside the clone: with the target inside it, Codemagic failed to gather the artifacts.
+export CARGO_TARGET_DIR="$HOME/cargo-target"
 export MACOSX_DEPLOYMENT_TARGET=11.0
 # An inherited RUSTFLAGS would replace the rpath of .cargo/config.toml; set it explicitly.
 export RUSTFLAGS="-C link-arg=-Wl,-rpath,@loader_path"
@@ -104,7 +105,8 @@ if [ -x "$rel/replay-check" ]; then
     {
         echo "shim next to binaries after build: $(ls "$rel"/libfv_shim.dylib 2>&1)"
         find "$CARGO_TARGET_DIR" -name 'libfv_shim*' 2>&1 | head
-        cat "$rel"/build/tmf-physics-sys-*/output 2>&1
+        echo "build-script dirs of tmf-physics-sys (cargo build-dir layout):"
+        find "$rel/build" -maxdepth 3 -path '*tmf-physics-sys*' -name out 2>&1 | head
         ls -la "$TMF_FV_DIST"
     } > "$out/logs/shim-copy.log" 2>&1
     cat "$out/logs/shim-copy.log"
@@ -127,5 +129,6 @@ for l in physics-C15-Speed rb-C15-Speed-0.4 fps-1080p-msaa4 client-menu-main cli
 done
 cat "$out/physics/finish.tsv" 2> /dev/null
 # One archive as the artifact (fewer files to publish and download).
+rm -rf "$out/work"
 (cd "$out" && zip -qr ../macos-results.zip .) && ls -la "$repo/macos-results.zip"
 exit 0
