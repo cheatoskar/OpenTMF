@@ -6,6 +6,7 @@
 # so that caches and artifacts are always kept.
 
 set -uo pipefail
+job_start=$(date +%s)
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 out="$repo/out"
@@ -116,7 +117,8 @@ if [ -x "$rel/replay-check" ]; then
         echo "exit $?"
     } > "$out/logs/loader.log" 2>&1
     grep -v '^[-d]' "$out/logs/loader.log" | head -n 40
-    bash "$repo/scripts/ci/checks.sh" "$CARGO_TARGET_DIR/release" "$game" "$out"
+    # max_build_duration is 60 min: stop starting checks 52 min after the job began, so artifacts are kept.
+    CHECKS_DEADLINE=$((job_start + 52 * 60)) bash "$repo/scripts/ci/checks.sh" "$CARGO_TARGET_DIR/release" "$game" "$out"
 fi
 python3 "$repo/scripts/ci/report.py" summary "$out"
 for l in physics-C15-Speed rb-C15-Speed-0.4 fps-1080p-msaa4 client-menu-main client-race-hud editor-simple audio-bank; do

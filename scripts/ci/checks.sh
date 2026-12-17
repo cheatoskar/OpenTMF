@@ -9,7 +9,8 @@
 #   <bin-dir>   cargo release dir (tmf-client, render-bench, replay-check, tmf-editor-app, audio-inspect)
 #   <game-dir>  TMNF install root (Packs/, GameData/)
 # Environment: CHECKS_SKIP_FPS=1 skips the long render-bench measurements, CHECKS_REFERENCE=N runs the
-# Reference physics backend on the first N replays as well (default 10).
+# Reference physics backend on the first N replays as well (default 10), CHECKS_DEADLINE=<epoch seconds> skips
+# every check that would start later (CI time limit; skipped checks are recorded with exit code "skipped").
 
 set -u
 
@@ -53,6 +54,10 @@ check() {
     shift 2
     local t0 t1 rc
     t0=$(date +%s)
+    if [ -n "${CHECKS_DEADLINE:-}" ] && [ "$t0" -ge "$CHECKS_DEADLINE" ]; then
+        printf '%s\tskipped\t0\n' "$name" >> results.tsv
+        return 125
+    fi
     with_timeout "$secs" "$@" > "logs/$name.log" 2>&1
     rc=$?
     t1=$(date +%s)
@@ -105,7 +110,7 @@ rb="$bin/render-bench$exe"
 shot_bench() { # <name> <replay> <extra args...>
     local name=$1 replay=$2
     shift 2
-    check "rb-$name" 300 "$rb" --fv --packs "$game/Packs" --replay "$replay" --size 1280x720 --frames 10 --warmup 0 \
+    check "rb-$name" 120 "$rb" --fv --packs "$game/Packs" --replay "$replay" --size 1280x720 --frames 10 --warmup 0 \
         --anim-time 0 --screenshot "shots/rb-$name.png" "$@"
 }
 for t in A01-Race B04-Acrobatic C15-Speed D08-Speed; do
@@ -122,14 +127,14 @@ for m in sunrise day sunset night; do
 done
 shot_bench "ghost" "$a01" --shot-time 6 --ghost-time 6.5
 shot_bench "postfx" "$c15" --shot-at 0.4 --postfx
-check "rb-retina2x" 300 "$rb" --fv --packs "$game/Packs" --replay "$c15" --size 2560x1440 --frames 10 --warmup 0 \
+check "rb-retina2x" 120 "$rb" --fv --packs "$game/Packs" --replay "$c15" --size 2560x1440 --frames 10 --warmup 0 \
     --anim-time 0 --screenshot "shots/rb-retina2x.png" --shot-at 0.4
 
 if [ "${CHECKS_SKIP_FPS:-0}" != 1 ]; then
     echo "== fps"
-    check "fps-1080p-msaa4" 600 "$rb" --fv --packs "$game/Packs" --replay "$c15" --size 1920x1080 --frames 1500 --warmup 150
-    check "fps-1440p-msaa8" 600 "$rb" --fv --packs "$game/Packs" --replay "$c15" --size 2560x1440 --msaa 8 --frames 1500 --warmup 150
-    check "fps-1080p-postfx" 600 "$rb" --fv --packs "$game/Packs" --replay "$c15" --size 1920x1080 --postfx --frames 1500 --warmup 150
+    check "fps-1080p-msaa4" 240 "$rb" --fv --packs "$game/Packs" --replay "$c15" --size 1920x1080 --frames 1500 --warmup 150
+    check "fps-1440p-msaa8" 240 "$rb" --fv --packs "$game/Packs" --replay "$c15" --size 2560x1440 --msaa 8 --frames 1500 --warmup 150
+    check "fps-1080p-postfx" 240 "$rb" --fv --packs "$game/Packs" --replay "$c15" --size 1920x1080 --postfx --frames 1500 --warmup 150
 fi
 
 echo "== client"
@@ -137,7 +142,7 @@ cl="$bin/tmf-client$exe"
 client_shot() { # <name> <args...>
     local name=$1
     shift
-    check "client-$name" 180 "$cl" --no-audio --size 1280x720 --frames 120 --screenshot "shots/client-$name.png" "$@"
+    check "client-$name" 90 "$cl" --no-audio --size 1280x720 --frames 120 --screenshot "shots/client-$name.png" "$@"
 }
 client_shot menu-main
 client_shot solo --menu-script 'go:CardSolo'
@@ -150,21 +155,21 @@ client_shot editors --menu-script 'go:CardEditor'
 client_shot editor-new --menu-script 'go:CardEditor,go:CardCreateTrack'
 client_shot settings-modern --menu settings
 a01c="$(find_track 'A01-Race.Challenge.Gbx')"
-check "client-race-hud" 180 "$cl" --no-audio --size 1280x720 --ui original --replay "$a01c" --countdown 0 \
+check "client-race-hud" 90 "$cl" --no-audio --size 1280x720 --ui original --replay "$a01c" --countdown 0 \
     --frames 240 --screenshot "shots/client-race-hud.png"
-check "client-replay-hud" 180 "$cl" --no-audio --size 1280x720 --ui original --replay "$a01" \
+check "client-replay-hud" 90 "$cl" --no-audio --size 1280x720 --ui original --replay "$a01" \
     --screenshot-time 8 --screenshot "shots/client-replay-hud.png"
-check "client-replay-retina" 180 "$cl" --no-audio --size 2560x1440 --ui original --replay "$a01" \
+check "client-replay-retina" 90 "$cl" --no-audio --size 2560x1440 --ui original --replay "$a01" \
     --screenshot-time 8 --screenshot "shots/client-replay-retina.png"
-check "client-fps" 300 "$cl" --no-audio --size 1920x1080 --replay "$c15" --frames 3000 --profile
+check "client-fps" 120 "$cl" --no-audio --size 1920x1080 --replay "$c15" --frames 3000 --profile
 
 echo "== editors"
 ed="$bin/tmf-editor-app$exe"
-check "editor-simple" 240 "$ed" --simple --new Stadium --size 1280x720 --script "$here/editor-simple.txt"
-check "editor-advanced" 240 "$ed" --new Stadium --size 1280x720 --script "$here/editor-advanced.txt"
-check "editor-open" 240 "$ed" --open "$a01c" --size 1280x720 --script "$here/editor-open.txt"
-check "editor-mediatracker" 240 "$ed" --replay "$a01" --size 1280x720 --script "$here/editor-mediatracker.txt"
-check "editor-painter" 240 "$ed" --painter Stadium --size 1280x720 --script "$here/editor-painter.txt"
+check "editor-simple" 120 "$ed" --simple --new Stadium --size 1280x720 --script "$here/editor-simple.txt"
+check "editor-advanced" 120 "$ed" --new Stadium --size 1280x720 --script "$here/editor-advanced.txt"
+check "editor-open" 120 "$ed" --open "$a01c" --size 1280x720 --script "$here/editor-open.txt"
+check "editor-mediatracker" 120 "$ed" --replay "$a01" --size 1280x720 --script "$here/editor-mediatracker.txt"
+check "editor-painter" 120 "$ed" --painter Stadium --size 1280x720 --script "$here/editor-painter.txt"
 
 echo "== audio"
 check "audio-bank" 120 "$bin/audio-inspect$exe" --bank Stadium
