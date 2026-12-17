@@ -20,3 +20,17 @@ workflows:
       - out/report.md
 
 
+
+  artifact-probe:
+    name: artifact probe
+    instance_type: mac_mini_m2
+    max_build_duration: 5
+    scripts:
+      - name: Probe
+        script: |
+          mkdir -p out && echo probe > out/report.md && (cd out && zip -qr ../macos-results.zip .)
+          (sleep 600) &
+          echo left a background sleep running
+    artifacts:
+      - macos-results.zip
+      - out/report.md
