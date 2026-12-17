@@ -39,7 +39,14 @@ with_timeout() {
     shift
     "$@" &
     local pid=$!
-    (sleep "$secs" && kill -9 "$pid" 2>/dev/null && echo "TIMEOUT after ${secs}s" >&2) &
+    # The watchdog must not outlive the check: a leftover `sleep` made Codemagic's publishing step fail.
+    (
+        sleep "$secs" &
+        local s=$!
+        trap 'kill "$s" 2>/dev/null; exit 0' TERM
+        wait "$s"
+        kill -9 "$pid" 2>/dev/null && echo "TIMEOUT after ${secs}s" >&2
+    ) &
     local watch=$!
     wait "$pid"
     local rc=$?

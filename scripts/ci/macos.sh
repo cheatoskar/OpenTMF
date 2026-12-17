@@ -131,4 +131,7 @@ cat "$out/physics/finish.tsv" 2> /dev/null
 # One archive as the artifact (fewer files to publish and download).
 rm -rf "$out/work"
 (cd "$out" && zip -qr ../macos-results.zip .) && ls -la "$repo/macos-results.zip"
+# Nothing may keep running into the publishing step (left-over processes made it fail).
+pkill -P $$ 2> /dev/null
+pgrep -fl 'sleep|tmf-|render-bench|replay-check' || true
 exit 0
