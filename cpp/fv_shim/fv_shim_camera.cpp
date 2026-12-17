@@ -323,6 +323,20 @@ FV_API int32_t fv_camera_rig_open(const FvSandbox *sandbox, const char *packs_di
         rig->names[i] = std::string(rig->environment.ResourceName(profile, rig->counts[i] - 1u));
         rig->sessions[i] = std::make_unique<fvc::RaceCameraSession>(rig->environment, profile);
     }
+    // Desert, Rally and Snow cars declare only the classic class, four times. Their collector lists the cameras
+    // (chunk 0x0301c009, camera key n = entry n-1) as Normale2, Rally, Interne, Raprochee, Supercars, Normale; FV's
+    // default session takes the final declaration (Normale, Fov 70, MaxDist 9), keys 1 and 2 are the first two
+    // (Fov 75, MaxDist 7.5 / 6). The reference table lists them in the same order. Slot RACE takes key 1, the
+    // otherwise empty slot RACE3 key 2.
+    const fvc::RaceCameraProfile classic = fvc::RaceCameraProfile::Race;
+    const std::size_t classicCount = rig->environment.ResourceCount(classic);
+    if (classicCount > 1u && !rig->sessions[FV_CAMERA_RACE2] && !rig->sessions[FV_CAMERA_RACE3]) {
+        rig->names[FV_CAMERA_RACE] = std::string(rig->environment.ResourceName(classic, 0u));
+        rig->sessions[FV_CAMERA_RACE] = std::make_unique<fvc::RaceCameraSession>(rig->environment, classic, 0u);
+        rig->counts[FV_CAMERA_RACE3] = classicCount;
+        rig->names[FV_CAMERA_RACE3] = std::string(rig->environment.ResourceName(classic, 1u));
+        rig->sessions[FV_CAMERA_RACE3] = std::make_unique<fvc::RaceCameraSession>(rig->environment, classic, 1u);
+    }
     timer.Lap("camera: sessions");
     if (sandbox != nullptr) rig->grid.Build(sandbox->scene.collisionTriangles);
     timer.Lap("camera: collision grid");

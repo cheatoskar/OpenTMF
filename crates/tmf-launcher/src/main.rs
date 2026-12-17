@@ -12,6 +12,7 @@ mod presets;
 mod strings;
 mod system;
 mod theme;
+mod update;
 mod widgets;
 
 use std::path::{Path, PathBuf};

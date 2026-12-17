@@ -41,6 +41,8 @@ pub struct MaterialDesc {
     /// Texture coordinate set the shader's `PreLightGen` (lightmap) apply reads (chunk 0x09047007 coord_index,
     /// bits 15-19); `None` without such an apply or for generated coordinates.
     pub lightmap_set: Option<usize>,
+    /// The shader's own `Fresnel` default, also when the material overrides it.
+    pub shader_fresnel: Option<String>,
 }
 
 /// `CFuncShaderLayerUV` kind 4 (chunk 0x0501500d `[u0, v0, u1, v1, su, sv]`): `uv' = uv * s + lerp(p0, p1, t / period)`.
@@ -742,6 +744,7 @@ mod tests {
             uv_transforms: Vec::new(),
             uv_anims: Vec::new(),
             lightmap_set: None,
+            shader_fresnel: None,
         }
     }
 

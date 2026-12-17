@@ -5,15 +5,25 @@ use std::path::{Path, PathBuf};
 use tmf_scene::SimSnapshot;
 use tmf_ui::Split;
 
-/// Tint of the ghost car: alpha < 1 makes the renderer blend the (opaque) car materials.
-pub const GHOST_TINT: [f32; 4] = [0.85, 0.9, 1.0, 0.38];
-
-/// Tints of the opponents in the order they were chosen; the first is the plain ghost's.
-const TINTS: [[f32; 4]; 4] = [GHOST_TINT, [1.0, 0.85, 0.7, 0.38], [0.8, 1.0, 0.8, 0.38], [1.0, 0.8, 1.0, 0.38]];
-
-pub fn ghost_tint(slot: usize) -> [f32; 4] {
-    TINTS[slot % TINTS.len()]
+/// Tint of the player's own ghost (the best run): `Ghosts_UpdateAsync` sets the diffuse colour of the
+/// ghost's replacement shader (no texture, every part of the car) to white with alpha 0.4, faded linearly to 0 as the
+/// player's car comes closer than 5 m. The renderer draws those parts with `SceneRenderer::set_ghost_glass`.
+pub fn own_ghost_tint(distance_to_player: f32) -> [f32; 4] {
+    let a = if distance_to_player >= 5.0 { 0.4 } else { 0.4 * distance_to_player.max(0.0) / 5.0 };
+    [1.0, 1.0, 1.0, a]
 }
+
+/// Opponent ghosts (medal ghosts) are drawn as a plain opaque car: `Ghosts_Restart` starts them without the
+/// ghost look the best run gets (a video of the original shows the opponent car hiding the road behind it).
+pub const OPPONENT_TINT: [f32; 4] = [1.0; 4];
+
+/// Ghost slot of a medal (1 bronze .. 4 author) for its skin: 0 author .. 3 bronze (`skin::ghost_cars`).
+pub fn ghost_slot(medal: u8) -> usize {
+    usize::from(4 - medal.clamp(1, 4))
+}
+
+/// Medal msgids, bronze first (1 bronze .. 4 author).
+pub const MEDAL_NAMES: [&str; 4] = ["Bronze Medal", "Silver Medal", "Gold Medal", "Author Medal"];
 
 /// Whether the ghost in slot `slot` is drawn: slot 0 is the player's ghost (`IsShowPlayerGhost`), the others are
 /// opponents (`TmOpponents`, at most `max` of them, `TmMaxOpponents`).
@@ -38,6 +48,28 @@ pub struct GhostSource {
 impl From<PathBuf> for GhostSource {
     fn from(path: PathBuf) -> Self {
         GhostSource { path, nth: 0, medal: None, own: false }
+    }
+}
+
+impl GhostSource {
+    /// Entry in `Profile::chosen_opponents`: the replay path, a medal ghost with `|<nth>|<medal>` behind it.
+    pub fn saved_key(&self) -> String {
+        let p = self.path.to_string_lossy();
+        match self.medal {
+            Some(m) => format!("{p}|{}|{m}", self.nth),
+            None => p.into_owned(),
+        }
+    }
+
+    /// Inverse of [`GhostSource::saved_key`].
+    pub fn from_saved(key: &str) -> GhostSource {
+        let mut parts = key.rsplitn(3, '|');
+        if let (Some(m), Some(n), Some(p)) = (parts.next(), parts.next(), parts.next())
+            && let (Ok(medal), Ok(nth)) = (m.parse::<u8>(), n.parse::<usize>())
+        {
+            return GhostSource { path: PathBuf::from(p), nth, medal: Some(medal), own: false };
+        }
+        GhostSource::from(PathBuf::from(key))
     }
 }
 
@@ -155,7 +187,7 @@ impl Ghost {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_drawn, medal_index};
+    use super::{GhostSource, is_drawn, medal_index, own_ghost_tint};
 
     #[test]
     fn medal_ghost_index_follows_the_file_order_only_with_four_ghosts() {
@@ -188,6 +220,22 @@ mod tests {
         assert!(super::is_drawn_ghost(true, 0, true, false, 0), "own run ignores the opponent options");
         assert!(!super::is_drawn_ghost(true, 0, false, true, 3));
         assert!(!super::is_drawn_ghost(false, 1, true, false, 3));
+    }
+
+    #[test]
+    fn saved_keys_round_trip() {
+        use std::path::PathBuf;
+        let medal = GhostSource { path: PathBuf::from("C:/G/Campaigns/A01.Replay.Gbx"), nth: 1, medal: Some(3), own: false };
+        assert_eq!(GhostSource::from_saved(&medal.saved_key()), medal);
+        let plain = GhostSource::from(PathBuf::from("C:/Docs/Replays/a.Replay.Gbx"));
+        assert_eq!(GhostSource::from_saved(&plain.saved_key()), plain);
+    }
+
+    #[test]
+    fn own_ghost_fades_near_the_car() {
+        assert_eq!(own_ghost_tint(20.0), [1.0, 1.0, 1.0, 0.4]);
+        assert!((own_ghost_tint(2.5)[3] - 0.2).abs() < 1e-6);
+        assert_eq!(own_ghost_tint(0.0)[3], 0.0);
     }
 
     #[test]

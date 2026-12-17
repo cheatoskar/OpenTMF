@@ -291,7 +291,7 @@ fn setup(bank: SoundBank) -> Setup {
 pub struct AudioEngine {
     control: AudioControl,
     bank: Arc<SoundBank>,
-    stop: Option<mpsc::Sender<()>>,
+    stop: Option<mpsc::Sender<bool>>,
     thread: Option<JoinHandle<()>>,
     pub device: String,
     pub sample_rate: u32,
@@ -334,14 +334,21 @@ impl AudioEngine {
         let device = device.map(str::to_string);
         let (bank, control, rx, shared, music) = setup(bank);
         let (init_tx, init_rx) = mpsc::channel::<Result<(String, u32), String>>();
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (stop_tx, stop_rx) = mpsc::channel::<bool>();
         let thread_bank = bank.clone();
         let thread = std::thread::Builder::new()
             .name("tmf-audio".into())
             .spawn(move || match start_stream(device.as_deref(), thread_bank, shared, rx, music) {
                 Ok((stream, device, rate)) => {
                     let _ = init_tx.send(Ok((device, rate)));
-                    let _ = stop_rx.recv();
+                    // `true`/`false` pause and resume the stream; a closed channel stops it.
+                    while let Ok(paused) = stop_rx.recv() {
+                        if paused {
+                            let _ = stream.pause();
+                        } else {
+                            let _ = stream.play();
+                        }
+                    }
                     drop(stream);
                 }
                 Err(e) => {
@@ -364,6 +371,13 @@ impl AudioEngine {
 
     pub fn bank(&self) -> &SoundBank {
         &self.bank
+    }
+
+    /// Stops or restarts the output stream (app in the background) without losing the engine's state.
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(s) = &self.stop {
+            let _ = s.send(paused);
+        }
     }
 }
 

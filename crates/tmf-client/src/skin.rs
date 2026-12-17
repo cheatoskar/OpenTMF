@@ -146,6 +146,10 @@ impl TextureSource for SkinnedTextures {
         self.inner.headlight(environment)
     }
 
+    fn car_lamps(&self, environment: &str) -> Vec<tmf_render::CarLamp> {
+        self.inner.car_lamps(environment)
+    }
+
     fn prelight(&self, environment: &str) -> Option<[f32; 2]> {
         self.inner.prelight(environment)
     }
@@ -167,9 +171,226 @@ impl TextureSource for SkinnedTextures {
     }
 }
 
+/// Skins the medal ghosts drive with. analysis of the original executable calls
+/// `Ghosts_SetRandomGhostSkin` for official ghosts only, with index = crc32 of the challenge UID
+/// (analysis of the original executable, zlib's) plus 0 author, 1 gold, 2 silver, 3 bronze; the skin is entry
+/// `index % count` of the vehicle article's skin list. That list (analysis of the original executable, `InstallChapterSkin`
+/// analysis of the original executable appends) holds the game folder's zips first, then the user folder's, each in
+/// directory order; the user folder adds `CarCommon` (valid for every vehicle) next to the vehicle's own folder.
+pub fn ghost_skin_list(folder: &str, user_dir: Option<&Path>, game_dir: &Path) -> Vec<PathBuf> {
+    let zips = |dir: PathBuf| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")))
+            .collect();
+        v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_uppercase()));
+        v
+    };
+    let vehicles = |root: &Path| tmf_paths::child_ci(&tmf_paths::child_ci(root, "Skins"), "Vehicles");
+    let mut list = zips(tmf_paths::child_ci(&vehicles(&tmf_paths::child_ci(game_dir, "GameData")), folder));
+    if let Some(u) = user_dir {
+        let mut folders = [folder, crate::profiles::COMMON_SKIN_FOLDER];
+        folders.sort_by_key(|f| f.to_ascii_uppercase());
+        for f in folders {
+            list.extend(zips(tmf_paths::child_ci(&vehicles(u), f)));
+        }
+    }
+    list
+}
+
+/// zlib's CRC-32.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in bytes {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// Skin of ghost slot `slot` (0 author .. 3 bronze) on the track with `uid`.
+pub fn ghost_skin<'a>(uid: &str, slot: u8, list: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    let n = list.len() as u32;
+    (n > 0).then(|| &list[(crc32(uid.as_bytes()).wrapping_add(u32::from(slot)) % n) as usize])
+}
+
+const GHOST_TAG: &str = "|ghostskin";
+
+/// `car` with its skinned materials renamed for ghost slot `slot`, so that [`GhostSkins`] answers them. The bitmap
+/// list is renamed too: the renderer takes the diffuse texture from it before the material description.
+pub fn ghost_model(car: &CarModel, slot: usize) -> CarModel {
+    let mut m = car.clone();
+    for mat in &mut m.materials {
+        let s = stem(&mat.source_path).to_ascii_lowercase();
+        if let Some((entry, _)) = TEXTURES.iter().find(|(_, key)| s.ends_with(key)) {
+            mat.source_path = format!("{}{GHOST_TAG}{slot}", mat.source_path);
+            for b in &mut mat.bitmap_paths {
+                *b = format!("{b}{GHOST_TAG}{slot}|{entry}");
+            }
+        }
+    }
+    m
+}
+
+/// One ghost slot's skin zip; the textures are read on first use.
+pub struct GhostSkin {
+    pub zip: PathBuf,
+    images: std::sync::OnceLock<Vec<(&'static str, TextureImage)>>,
+}
+
+impl GhostSkin {
+    pub fn new(zip: PathBuf) -> GhostSkin {
+        GhostSkin { zip, images: std::sync::OnceLock::new() }
+    }
+}
+
+/// Texture source for the ghost cars of [`ghost_model`]: their skinned materials show the slot's skin, entries the
+/// zip lacks keep the stock texture (`stock`, the source without the player's skin).
+pub struct GhostSkins {
+    inner: Arc<dyn TextureSource>,
+    stock: Arc<dyn TextureSource>,
+    slots: Arc<[Option<GhostSkin>; 4]>,
+}
+
+impl GhostSkins {
+    pub fn new(inner: Arc<dyn TextureSource>, stock: Arc<dyn TextureSource>, slots: [Option<GhostSkin>; 4]) -> GhostSkins {
+        GhostSkins { inner, stock, slots: Arc::new(slots) }
+    }
+}
+
+fn split_ghost(path: &str) -> Option<(&str, usize, &str)> {
+    let (base, rest) = path.split_once(GHOST_TAG)?;
+    let (slot, entry) = rest.split_once('|').unwrap_or((rest, ""));
+    Some((base, slot.parse().ok().filter(|s| *s < 4)?, entry))
+}
+
+impl TextureSource for GhostSkins {
+    fn load(&self, path: &str) -> Result<TextureImage, TextureError> {
+        let Some((base, slot, entry)) = split_ghost(path) else { return self.inner.load(path) };
+        let Some(skin) = self.slots[slot].as_ref() else { return self.stock.load(base) };
+        let images = skin.images.get_or_init(|| {
+            load(&skin.zip).inspect_err(|e| eprintln!("Ghost skin {}: {e}", skin.zip.display())).unwrap_or_default()
+        });
+        match images.iter().find(|(e, _)| *e == entry) {
+            Some((_, i)) => Ok(i.clone()),
+            None => self.stock.load(base),
+        }
+    }
+
+    fn describe_material(&self, source_path: &str) -> Option<tmf_render::MaterialDesc> {
+        let Some((base, slot, _)) = split_ghost(source_path) else { return self.inner.describe_material(source_path) };
+        let mut desc = self.stock.describe_material(base)?;
+        let key = stem(base).to_ascii_lowercase();
+        let entry = TEXTURES.iter().find(|(_, k)| key.ends_with(k))?.0;
+        let m = tmf_scene::Material { source_path: base.to_string(), bitmap_paths: Vec::new(), surface_id: 0, water: false };
+        let texture = tmf_render::material_setup(self.stock.as_ref(), &m).1?;
+        for (_, p) in &mut desc.bitmaps {
+            if *p == texture {
+                *p = format!("{texture}{GHOST_TAG}{slot}|{entry}");
+            }
+        }
+        Some(desc)
+    }
+
+    fn for_mood(&self, mood: &tmf_mood::MoodParams) -> Option<Arc<dyn TextureSource>> {
+        let inner = self.inner.for_mood(mood)?;
+        let stock = self.stock.for_mood(mood).unwrap_or_else(|| self.stock.clone());
+        Some(Arc::new(GhostSkins { inner, stock, slots: self.slots.clone() }))
+    }
+
+    fn headlight(&self, environment: &str) -> Option<tmf_render::Headlight> {
+        self.inner.headlight(environment)
+    }
+
+    fn car_lamps(&self, environment: &str) -> Vec<tmf_render::CarLamp> {
+        self.inner.car_lamps(environment)
+    }
+
+    fn prelight(&self, environment: &str) -> Option<[f32; 2]> {
+        self.inner.prelight(environment)
+    }
+
+    fn linked_model(&self, solid_path: &str, block_name: &str) -> Option<Arc<tmf_render::linked::LinkedModel>> {
+        self.inner.linked_model(solid_path, block_name)
+    }
+
+    fn solid_lights(&self, solid_path: &str) -> Option<Arc<tmf_render::blocklight::SolidLights>> {
+        self.inner.solid_lights(solid_path)
+    }
+
+    fn clouds(&self, environment: &str) -> Option<tmf_render::clouds::CloudData> {
+        self.inner.clouds(environment)
+    }
+
+    fn tween_tracks(&self, material_path: &str) -> Vec<tmf_render::TweenTrack> {
+        self.inner.tween_tracks(material_path)
+    }
+}
+
+/// Skins and car models of the four medal ghost slots of a track ([`ghost_skin_list`]).
+pub struct GhostCars {
+    pub skins: [Option<GhostSkin>; 4],
+    pub models: [Option<CarModel>; 4],
+}
+
+/// `None` when the track has no UID or vehicle folder or no skin is installed. A skin with its own body replaces the
+/// ghost's car only with the profile option "custom car models", as for the player's car.
+pub fn ghost_cars(track: &Path, packs: &Path, car: &CarModel, custom_car_models: bool) -> Option<GhostCars> {
+    let ident = tmf_mood::ident::ident_of_file(&std::fs::read(track).ok()?).ok()?;
+    let folder = vehicle_folder(&ident.environment)?;
+    let user_dirs = tmf_paths::user_dirs_for(Some(packs));
+    let list = ghost_skin_list(folder, user_dirs.first().map(PathBuf::as_path), &tmf_paths::game_dir_of(packs));
+    if ident.uid.is_empty() || list.is_empty() {
+        return None;
+    }
+    let mut skins: [Option<GhostSkin>; 4] = std::array::from_fn(|_| None);
+    let mut models: [Option<CarModel>; 4] = std::array::from_fn(|_| None);
+    for slot in 0..4 {
+        let Some(zip) = ghost_skin(&ident.uid, slot as u8, &list) else { continue };
+        // As for the player's car, a skin with its own body is dropped as a whole without that option.
+        let geom = tmf_skin::body::has_geometry(zip);
+        let body = (custom_car_models && geom)
+            .then(|| tmf_skin::body::read(zip).inspect_err(|e| eprintln!("Ghost skin body {}: {e}", zip.display())).ok().flatten())
+            .flatten();
+        let base = body.map(|b| tmf_skin::body::apply(car, &b));
+        models[slot] = Some(ghost_model(base.as_ref().unwrap_or(car), slot));
+        skins[slot] = (custom_car_models || !geom).then(|| GhostSkin::new(zip.clone()));
+    }
+    Some(GhostCars { skins, models })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ghost_skin_index_is_zlib_crc_of_the_uid_plus_the_slot() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32(b"4kQ_0mHdJtnSdsQty9ZX0W8SDb1"), 0xf692_45a3);
+        let list: Vec<PathBuf> = (0..91).map(|i| PathBuf::from(format!("{i}.zip"))).collect();
+        // 0xf69245a3 % 91 = 25 (author), gold one further.
+        assert_eq!(ghost_skin("4kQ_0mHdJtnSdsQty9ZX0W8SDb1", 0, &list), Some(&PathBuf::from("25.zip")));
+        assert_eq!(ghost_skin("4kQ_0mHdJtnSdsQty9ZX0W8SDb1", 1, &list), Some(&PathBuf::from("26.zip")));
+        assert_eq!(ghost_skin("x", 0, &[]), None);
+    }
+
+    #[test]
+    fn ghost_model_tags_only_the_skinned_materials() {
+        let mat = |p: &str| tmf_scene::Material { source_path: p.into(), bitmap_paths: Vec::new(), surface_id: 0, water: false };
+        let mut car = CarModel { materials: vec![mat(r"Vehicles\Media\Material\StadiumCarSkin"), mat(r"Vehicles\Media\Material\Glass")], ..Default::default() };
+        car.materials[0].bitmap_paths.push("Skin.dds".into());
+        let m = ghost_model(&car, 2);
+        assert_eq!(m.materials[0].source_path, r"Vehicles\Media\Material\StadiumCarSkin|ghostskin2");
+        assert_eq!(m.materials[0].bitmap_paths, ["Skin.dds|ghostskin2|Diffuse.dds"]);
+        assert_eq!(m.materials[1].source_path, r"Vehicles\Media\Material\Glass");
+        assert_eq!(split_ghost("a.dds|ghostskin2|Diffuse.dds"), Some(("a.dds", 2, "Diffuse.dds")));
+        assert_eq!(split_ghost("a.dds"), None);
+    }
 
     #[test]
     fn profile_skin_finds_the_vehicle_entry() {

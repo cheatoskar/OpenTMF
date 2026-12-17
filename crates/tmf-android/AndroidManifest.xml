@@ -5,8 +5,8 @@
      shared storage with the optional permission below. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="opentmf.app"
-    android:versionCode="1"
-    android:versionName="0.1.0">
+    android:versionCode="2"
+    android:versionName="0.2.0">
 
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
@@ -17,6 +17,8 @@
          (e.g. /sdcard/TmUnitedForever). Android 11+: "All files access"; Android 9/10: storage permission. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- Update notice (src/update.rs): hands the verified new APK to the system installer; the player confirms. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- enableOnBackInvokedCallback=false: with targetSdk 36 Android 16 no longer sends the back key to the app (predictive
          back) and moves the task to the background; the app needs the key (pause in the race, back in the menus). -->
@@ -116,5 +118,11 @@
                 <data android:scheme="tmtp" />
             </intent-filter>
         </activity>
+        <!-- The verified update for the package installer only (java/ApkProvider.java, read grant per intent). -->
+        <provider
+            android:name=".ApkProvider"
+            android:authorities="opentmf.app.update"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

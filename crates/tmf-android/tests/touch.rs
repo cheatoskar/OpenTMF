@@ -192,7 +192,7 @@ fn default_pause_button_clears_the_hud_and_the_edit_controls() {
         // HUD: boxes top left and top right (outer 30 % of the width), timer and speed at the bottom.
         assert!(c[0] - r > w * 0.30 && c[0] + r < w * 0.70, "{w}x{h}");
         assert!(c[1] - r > 0.0 && c[1] + r < h * 0.40, "{w}x{h}");
-        for icon in [ICON_EDIT, ICON_DONE, ICON_RESET, ICON_SEAM_NARROW] {
+        for icon in [ICON_EDIT, ICON_DONE, ICON_RESET, ICON_SEAM_NARROW, ICON_FPS_60] {
             let (cc, cr) = t.control(icon);
             assert!((c[0] - cc[0]).hypot(c[1] - cc[1]) > r + cr * 1.15, "{w}x{h} icon {icon}");
         }
@@ -237,6 +237,36 @@ fn edit_screen_cycles_the_seam_and_saves_it() {
     assert!(t.on_touch(5, Phase::Down, done).edit_done);
     t.set_mode(Mode::Drive);
     assert_eq!(hint(&t), 0);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn edit_screen_cycles_the_frame_rate_limit_and_saves_it() {
+    let path = temp_file("fps");
+    let mut t = Touch::new(Some(path.clone()));
+    assert_eq!(t.layout.fps, 60, "default");
+    t.set_screen(2000.0, 1000.0);
+    t.set_mode(Mode::Paused);
+    let (sw, _) = t.control(ICON_EDIT);
+    t.on_touch(1, Phase::Down, sw);
+    t.on_touch(1, Phase::Up, sw);
+    let (c, _) = t.control(ICON_FPS_60);
+    assert!(t.shapes().iter().any(|s| s.2 == ICON_FPS_60 && s.0 == c));
+    for (id, want, icon) in [
+        (2, 90, ICON_FPS_90),
+        (3, 120, ICON_FPS_120),
+        (4, 0, ICON_FPS_MAX),
+        (5, 30, ICON_FPS_30),
+        (6, 40, ICON_FPS_40),
+        (7, 60, ICON_FPS_60),
+    ] {
+        assert!(t.on_touch(id, Phase::Down, c).consumed);
+        t.on_touch(id, Phase::Up, c);
+        assert_eq!(t.layout.fps, want);
+        assert!(t.shapes().iter().any(|s| s.2 == icon));
+        assert_eq!(Layout::load(&path).fps, want);
+    }
+    assert_eq!(Layout::parse("fps 45\n").fps, 60, "only the offered choices");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 

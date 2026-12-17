@@ -460,6 +460,27 @@ fn static_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     return v * 0.25;
 }
 
+// Whether the static cascade covers `world`: there the original's shadow buffer is complete.
+fn static_covers(world: vec3<f32>) -> bool {
+    if (g.shadow3.x == 0.0) {
+        return false;
+    }
+    let p = g.shadow_view_proj2 * vec4<f32>(world, 1.0);
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && p.z < 1.0;
+}
+
+// Sun factor of the RG-lightmap shaders (TOcc, grass, soil). With a shadow buffer the original takes the sun from
+// ShadowDiffus alone and drops LightGenP.g (`#ifndef DGbxPDefinedPC3_Shadow` in `TDiff_Spec_Nrm TOcc CSpecSoft PC3`
+// and the grass shaders), so sunlight falls through gaps the lightmap bake closed (StadiumA1 hall). Outside the
+// static cascade, and for receivers without it, the baked G stands in for the missing casters.
+fn sun_rg(s: Surface, lm_g: f32) -> f32 {
+    if (s.buffer && (g.modes.w & 8388608u) == 0u) {
+        return s.sun;
+    }
+    return min(lm_g * g.lm.z, s.sun);
+}
+
 fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     return min(car_shadow(world), static_shadow(world, n));
 }
@@ -573,6 +594,8 @@ struct Surface {
     sun: f32,
     // multiplier of TLight (RGB lightmap) surfaces
     tlight: f32,
+    // `vis` includes the static cascade at this point (stands in for the original's full shadow buffer)
+    buffer: bool,
 };
 
 // Terrain materials: two layers mixed by the red channel of the blend-index map, all three planar on the
@@ -721,8 +744,10 @@ fn surface_plain(i: VOut) -> Surface {
     s.has_lm = g.modes.y == 1u && i.class_lm.y == 1u;
     if ((i.class_lm.z & CLASS_CAR_SHADOW_ONLY) != 0u) {
         s.vis = car_shadow(i.world);
+        s.buffer = false;
     } else {
         s.vis = sun_shadow(i.world, s.n);
+        s.buffer = static_covers(i.world);
     }
     s.sun = g.shadow.y + (1.0 - g.shadow.y) * s.vis;
     s.tlight = 1.0 - g.shadow.w * (1.0 - s.vis);
@@ -757,7 +782,7 @@ fn surface_plain(i: VOut) -> Surface {
         // ambient, no vertex colour.
         if (g.lm.w > 0.5) {
             let amb = g.lm.x + lmc.r * (g.lm.y - g.lm.x);
-            s.light = saturate(amb * vec3<f32>(0.52, 0.6, 0.7) + g.sun_color.rgb * (min(lmc.g * g.lm.z, s.sun) * ndl));
+            s.light = saturate(amb * vec3<f32>(0.52, 0.6, 0.7) + g.sun_color.rgb * (sun_rg(s, lmc.g) * ndl));
         } else {
             s.light = lmc * s.tlight;
         }
@@ -767,7 +792,7 @@ fn surface_plain(i: VOut) -> Surface {
             // TOcc: saturate(ambient x lm.r + sun x N.L x lm.g), lm = lightmap rg scaled by the instance's scale/offset.
             let amb = g.lm.x + lmc.r * (g.lm.y - g.lm.x);
             // With the shadow map the original replaces lm.g by the shadow factor; min keeps both.
-            s.light = saturate(hemi * amb + g.sun_color.rgb * (min(lmc.g * g.lm.z, s.sun) * ndl)) * vc;
+            s.light = saturate(hemi * amb + g.sun_color.rgb * (sun_rg(s, lmc.g) * ndl)) * vc;
         } else {
             // TLight without occlusion/lighting maps: ambient + lightmap.rgb. The sun shadow is not
             // applied here; the original darkens the lit surface in a separate grey multiplicative pass.
@@ -809,7 +834,7 @@ fn grass(s: Surface, i: VOut, m: Material) -> vec3<f32> {
             light = s.lm.rgb * s.tlight;
         } else {
             let r = g.lm.x + s.lm.r * (g.lm.y - g.lm.x);
-            let d = 0.2 + 0.8 * min(s.lm.g * g.lm.z, s.sun);
+            let d = 0.2 + 0.8 * sun_rg(s, s.lm.g);
             light = saturate(r * vec3<f32>(0.52, 0.6, 0.7) + d * g.sun_color.rgb * ndl);
         }
     }
@@ -983,9 +1008,9 @@ fn lit(s: Surface, i: VOut) -> vec3<f32> {
         return s.albedo.rgb * s.light;
     }
     // Trilinear like the other maps: anisotropic specular cost 0.15 ms at 1080p for no visible gain.
+    // The occlusion map is read only by the RG branch, the lighting map only by the RGB branch (flat and uniform
+    // conditions: the quad stays together for the implicit derivatives).
     let spec_tex = aux_tex(m.spec_slot, i.uv0);
-    let occ_tex = aux_tex(m.occ_slot, occ_uv);
-    let light_tex = aux_tex(m.light_slot, i.uv2);
     let amb = to_work(textureSample(env_ambient, lm_samp, n, m.amb_layer).rgb);
     let soft_tex = textureSample(env_reflect, lm_samp, r, m.refl_layer);
     // Written from a functional specification (clean-room).
@@ -1022,6 +1047,7 @@ fn lit(s: Surface, i: VOut) -> vec3<f32> {
         var occl = 1.0;
         var extra = vec3<f32>(0.0);
         if (has_uv2 && m.light_slot != 0u) {
+            let light_tex = aux_tex(m.light_slot, i.uv2);
             occl = light_tex.a;
             extra = to_work(light_tex.rgb);
         }
@@ -1037,17 +1063,20 @@ fn lit(s: Surface, i: VOut) -> vec3<f32> {
     // RG lightmap (day: R ambient, G sun visibility) or no lightmap.
     var amb_w = 1.0;
     var sun_w = s.sun;
+    // The sun lobe keeps LightGenP.g with the shadow buffer too (`SpecIntens *= ShadowSpecular; *= LightGenP.g`).
+    var glint_w = s.sun;
     if (s.has_lm) {
         amb_w = g.lm.x + s.lm.r * (g.lm.y - g.lm.x);
-        sun_w = min(s.lm.g * g.lm.z, s.sun);
+        sun_w = sun_rg(s, s.lm.g);
+        glint_w = min(s.lm.g * g.lm.z, s.sun);
     }
     var occl = 1.0;
     if (has_uv2 && m.occ_slot != 0u) {
-        occl = occ_tex.x;
+        occl = aux_tex(m.occ_slot, occ_uv).x;
     }
     let diffuse = saturate(amb * amb_w * occl + n_dot_sun * sun_rgb * facing_sun * sun_w);
     let soft = fres * refl_rgb * amb_w * gloss_rgb;
-    let glint = sun_lobe * facing_sun * gloss * sun_w;
+    let glint = sun_lobe * facing_sun * gloss * glint_w;
     // Developer views (renderer DebugView::Ambient / Specular), not part of the shading.
     if (g.modes.x == 8u) {
         return amb;
@@ -1148,6 +1177,12 @@ fn finish(s: Surface, i: VOut, c: vec3<f32>, alpha: f32) -> vec4<f32> {
         default: { o = mix(c, g.fog_color.rgb, fog_factor(i.world)); }
     }
     return vec4<f32>(to_out(o), alpha);
+}
+
+// Depth pre-pass (renderer `Pipelines::prepass`): colour writes masked off.
+@fragment
+fn fs_depth() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }
 
 @fragment
@@ -1258,20 +1293,43 @@ fn fs_blend(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     return finish(s, i, lit(s, i), s.albedo.a);
 }
 
+// Own best-run ghost (renderer INSTANCE_GHOST_GLASS): the original's empty replacement
+// shader runs the fixed-function light on a white material, saturate(ambient + sun x max(0, N.L)) in gamma space, alpha
+// from the material colour (the tint). Per pixel here, per vertex in the original. No texture, specular, reflection
+// or received shadow; fogged like the world. The pipeline culls back faces (one-sided).
+@fragment
+fn fs_ghost_glass(i: VOut) -> @location(0) vec4<f32> {
+    let nl = length(i.normal);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), i.normal / nl, nl > 1e-5);
+    let gamma = vec3<f32>(1.0 / g.params.z);
+    let amb = pow(max(g.ambient_sky.rgb, vec3<f32>(0.0)), gamma);
+    let sun = pow(max(g.sun_color.rgb, vec3<f32>(0.0)), gamma);
+    let c = to_work(saturate(amb + sun * max(dot(n, g.sun_dir.xyz), 0.0)));
+    var s: Surface;
+    s.albedo = vec4<f32>(1.0, 1.0, 1.0, i.tint.a);
+    s.light = c;
+    s.n = n;
+    return finish(s, i, c, i.tint.a);
+}
+
 // One/One blending: fades out in fog instead of tinting.
 @fragment
 fn fs_additive(i: VOut) -> @location(0) vec4<f32> {
-    let s = surface(i);
+    let start_glow = (materials[i.mat].flags & FLAG_START_GLOW) != 0u;
+    var j = i;
+    if (start_glow) {
+        // StadiumStartSign.FuncShader (TransSubTexture, 3 sub-textures, one per line): each lamp quad spans the
+        // 3x3 atlas along u (lens = u third), the countdown picks the v third; the lit lens is the diagonal cell.
+        // g.wave.w: 3 green, 2 yellow, 1 red, 0 none; atlas rows 0 green, 1 yellow, 2 red.
+        j.uv0 = vec2<f32>(i.uv0.x, (i.uv0.y + clamp(3.0 - g.wave.w, 0.0, 2.0)) / 3.0);
+    }
+    let s = surface(j);
     if (g.modes.x != 0u) {
         return finish(s, i, s.albedo.rgb, 1.0);
     }
     let fade = 1.0 - fog_factor(i.world);
-    if ((materials[i.mat].flags & FLAG_START_GLOW) != 0u) {
-        // atlas cells: 0 green, 1 yellow, 2 red; g.wave.w = lit lens (3 green, 2 yellow, 1 red, 0 none)
-        let cell = f32(clamp(i32(floor(i.uv0.x * 3.0)), 0, 2));
-        if (abs(g.wave.w - (3.0 - cell)) > 0.5) {
-            return vec4<f32>(0.0);
-        }
+    if (start_glow && g.wave.w < 0.5) {
+        return vec4<f32>(0.0);
     }
     // source factor One (`TSelfI Add`) ignores the texture alpha; SrcAlpha (`TAdd`) uses it
     let a = select(s.albedo.a, 1.0, (materials[i.mat].flags & FLAG_SRC_ONE) != 0u);

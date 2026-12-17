@@ -146,6 +146,7 @@ pub fn build_groups(
     mats: &MaterialInfo,
     merge_materials: bool,
     lm_rects: Option<&[[f32; 4]]>,
+    cell: &dyn Fn(&MeshRange) -> f32,
 ) -> BuiltScene {
     struct Item {
         key: (MaterialClass, u32, u32, u32, i32, i32),
@@ -192,14 +193,15 @@ pub fn build_groups(
             .unwrap_or([0.0; 4]);
         let material = if mi < mats.class.len() { i.material } else { 0 };
         let shading = mats.shading.get(mi).copied().unwrap_or(0);
+        let cell = cell(r);
         items.push(Item {
             key: (
                 class,
                 shading,
                 slot,
                 i.mesh,
-                (t.x / CELL).floor() as i32,
-                (t.z / CELL).floor() as i32,
+                (t.x / cell).floor() as i32,
+                (t.z / cell).floor() as i32,
             ),
             inst: GpuInstance::new(m, lm, material, class, WHITE_RGBA8),
             scene_index: si as u32,
@@ -368,12 +370,12 @@ mod tests {
             shading: &[],
             visible: &[],
         };
-        let per_tex = build_groups(&sc, &ranges(), &mats, false, None);
+        let per_tex = build_groups(&sc, &ranges(), &mats, false, None, &|_| CELL);
         assert_eq!(per_tex.instances.len(), 7);
         // without bindless: (opaque, slot1, m0, z0), (opaque, slot2, m0), (opaque, slot1, m1),
         // (opaque, slot1, m0, far), (blend), (sky)
         assert_eq!(per_tex.groups.len(), 6);
-        let merged = build_groups(&sc, &ranges(), &mats, true, None);
+        let merged = build_groups(&sc, &ranges(), &mats, true, None, &|_| CELL);
         assert_eq!(
             merged.groups.len(),
             5,
@@ -427,6 +429,7 @@ mod tests {
                 },
             true,
             None,
+            &|_| CELL,
         );
         assert_eq!(b.instances.len(), 1);
         assert_eq!(b.instances[0].misc[0], 0);
@@ -451,6 +454,7 @@ mod tests {
                 },
             true,
             Some(&rects),
+            &|_| CELL,
         );
         for (gi, si) in b.scene_index.iter().enumerate() {
             assert_eq!(b.instances[gi].lm, rects[*si as usize]);

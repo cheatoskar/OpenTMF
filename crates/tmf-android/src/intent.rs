@@ -209,6 +209,25 @@ fn read_stream(env: &mut JNIEnv, stream: &JObject) -> Result<Vec<u8>, Fail> {
     }
 }
 
+/// Hands the verified update (`update::APK_FILE`) to the system's package installer (`MainActivity.installUpdate`).
+pub fn install_apk(app: &AndroidApp) -> Result<(), String> {
+    // SAFETY: as in `take`.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    void(&mut env, &activity, "installUpdate").map_err(|f| f.0)
+}
+
+/// `MainActivity.keepScreenOn`. `AndroidApp::set_window_flags` cannot be used here: it takes the app's state for
+/// writing, which the event callback (where the client runs) already holds for reading.
+pub fn keep_screen_on(app: &AndroidApp, on: bool) -> Result<(), String> {
+    // SAFETY: as in `take`.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    env.call_method(&activity, "keepScreenOn", "(Z)V", &[JValue::Bool(on.into())]).map(|_| ()).map_err(|e| fail(&mut env, e).0)
+}
+
 /// `Activity.finish()`, for ending the app from native code.
 pub fn finish(app: &AndroidApp) -> Result<(), String> {
     // SAFETY: as in `take`.

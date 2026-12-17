@@ -38,6 +38,9 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const DYNAMIC_INSTANCES: usize = 256;
 /// `GpuInstance::misc[3]` bit: alpha comes from the tint only (ghost of an opaque material).
 const INSTANCE_ALPHA_FROM_TINT: u32 = 1;
+/// `GpuInstance::misc[3]` bit of dynamic instances: part of the player's own best-run ghost, drawn with
+/// `fs_ghost_glass` (see [`SceneRenderer::set_ghost_glass`]). Bits 2, 4 and 8 are taken by static instances.
+const INSTANCE_GHOST_GLASS: u32 = 16;
 /// Rebuilding the bindless bind group is costly; throttle it while textures stream in.
 const REBIND_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -166,6 +169,35 @@ impl Default for Settings {
 
 fn env_on(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Culling cell of the draw groups of small meshes without indirect draws (phones): there one draw call costs the
+/// Adreno 750 about 1.7 us of GPU time, more than binning the few triangles a coarser cell lets through the frustum
+/// test. Heavier meshes keep `scene::CELL`: 512 m cells for all meshes cost C15 more triangles than draws
+/// (phone 114 -> 104..108 FPS while Bay/Island/Coast gained 8..14 %).
+const DIRECT_CELL: f32 = 512.0;
+/// Meshes up to this many triangles count as small. Phone (S24 Ultra, FPS): IslandA1 64 -> 67.6/65.7, 256 -> 69.1,
+/// 1024 -> 69.6; C15 64 -> 107.3/110.2, 256 -> 108.4, 1024 -> 102.1 (128 m everywhere: 110.1).
+const DIRECT_CELL_TRIS: u32 = 256;
+
+/// Cell of a mesh's draw groups; `TMF_GROUP_CELL=<m>` and `TMF_GROUP_CELL_TRIS=<n>` override the direct path's
+/// values (measurement).
+fn group_cell(direct: bool) -> impl Fn(&crate::scene::MeshRange) -> f32 {
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok());
+    let big = env("TMF_GROUP_CELL").filter(|c| *c > 0.0).unwrap_or(DIRECT_CELL);
+    let tris = env("TMF_GROUP_CELL_TRIS").map_or(DIRECT_CELL_TRIS, |t| t as u32);
+    move |r: &crate::scene::MeshRange| if direct && r.index_count / 3 <= tris { big } else { crate::scene::CELL }
+}
+
+/// Depth pre-pass for the static opaque groups: on for immediate-mode GPUs, off for tilers, whose own hidden
+/// surface removal already culls (a second geometry pass only costs binning there). `TMF_DEPTH_PREPASS=0|1`
+/// overrides.
+fn depth_prepass_on(adapter: Option<&wgpu::Adapter>) -> bool {
+    if let Some(v) = std::env::var_os("TMF_DEPTH_PREPASS") {
+        return v != "0";
+    }
+    const TILERS: [u32; 4] = [QUALCOMM_VENDOR_ID, 0x13B5, 0x1010, 0x106B];
+    adapter.is_some_and(|a| !TILERS.contains(&a.get_info().vendor))
 }
 
 /// Features tmf-render uses, limited to what the adapter offers. Pass to `request_device`.
@@ -573,6 +605,8 @@ pub struct Caps {
     pub indirect_first_instance: bool,
     pub texture_slots: u32,
     pub samples: u32,
+    /// Static opaque groups get a depth-only pass first (`depth_prepass_on`, `Pipelines::prepass`).
+    pub depth_prepass: bool,
 }
 
 #[repr(C)]
@@ -919,12 +953,16 @@ struct Pipelines {
     refract_solid: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
     blend_one_sided: wgpu::RenderPipeline,
+    /// Parts of the own best-run ghost (`INSTANCE_GHOST_GLASS`): blended, one-sided, no texture reads.
+    ghost_glass: wgpu::RenderPipeline,
     additive: wgpu::RenderPipeline,
     wire: Option<wgpu::RenderPipeline>,
     /// Depth only, into the sun shadow map.
     shadow: wgpu::RenderPipeline,
     /// Static cascade casters with a texture alpha (cut-outs, `Trans` foliage): alpha tested at 0.5.
     shadow_cut: wgpu::RenderPipeline,
+    /// `Caps::depth_prepass`: depth only for the static opaque class, pushed slightly towards the far plane.
+    prepass: Option<wgpu::RenderPipeline>,
 }
 
 impl Pipelines {
@@ -1120,10 +1158,12 @@ pub struct SceneRenderer {
     /// All bits set for every dynamic instance (cars take every selected block light).
     dyn_mask_buf: wgpu::Buffer,
     dyn_scratch: Vec<GpuInstance>,
-    dyn_draws: Vec<(u32, u32, MaterialClass)>,
+    /// (mesh, first instance, class, own-ghost glass) runs of `dyn_scratch`.
+    dyn_draws: Vec<(u32, u32, MaterialClass, bool)>,
     /// Shadow role (`ROLE_*`) of each entry of `dyn_scratch`.
     dyn_roles: Vec<u8>,
     shadow_roles: Option<ShadowRoles>,
+    ghost_glass: std::ops::Range<usize>,
     /// `ShadowRoles::map_key` of the map parts last drawn into the static cascade.
     map_shadow_key: u64,
     shadow: ShadowMap,
@@ -1544,6 +1584,7 @@ impl SceneRenderer {
                     || std::env::var_os("TMF_FORCE_INDIRECT").is_some()),
             texture_slots: if bindless { slots_cap } else { u32::MAX },
             samples,
+            depth_prepass: depth_prepass_on(adapter),
         };
 
         let tex_entry = |binding, count| wgpu::BindGroupLayoutEntry {
@@ -1897,6 +1938,7 @@ impl SceneRenderer {
             dyn_draws: Vec::new(),
             dyn_roles: Vec::with_capacity(DYNAMIC_INSTANCES),
             shadow_roles: None,
+            ghost_glass: 0..0,
             map_shadow_key: 0,
             shadow,
             shadow_vp: None,
@@ -2015,6 +2057,14 @@ impl SceneRenderer {
         self.shadow_roles = roles;
     }
 
+    /// Entries of the `dynamic` slice of the following renders that form the player's own best-run ghost.
+    /// The original (analysis of the original executable)
+    /// gives every part of that car one replacement shader: no texture, white material lit by the mood's ambient and
+    /// sun, the tint's alpha, alpha blended without depth writes, one-sided, fogged. Other entries are unaffected.
+    pub fn set_ghost_glass(&mut self, parts: std::ops::Range<usize>) {
+        self.ghost_glass = parts;
+    }
+
     pub fn viewport(&self) -> Option<Viewport> {
         self.viewport
     }
@@ -2031,7 +2081,10 @@ impl SceneRenderer {
     /// (back to the glow of the sky shader), 1024 show the backdrop blur texture instead of the scene, 2048 no clouds, 4096 clouds and sun after the blended
     /// classes (the order before render12, for A/B), 8192 the static sun cascade, 16384 the sun occlusion query, 262144 the blended sprites,
     /// 524288 the block lights of the vertex prelight, 1048576 the refraction scissor (whole target again), 2097152 the
-    /// discard-free pipelines of the water passes, 4194304 the per-instance block light masks (every slot again).
+    /// discard-free pipelines of the water passes, 4194304 the per-instance block light masks (every slot again),
+    /// 8388608 the lightmap G as sun limit inside the static cascade too (the rule before light2), 33554432 the material's
+    /// own Fresnel table on block shaders (read at scene load; the rule before light3), 67108864 the depth pre-pass,
+    /// 134217728 the water refraction pass even where no water reads it.
     #[doc(hidden)]
     pub fn set_debug_features(&mut self, bits: u32) {
         self.debug_features = bits;
@@ -2080,7 +2133,11 @@ impl SceneRenderer {
     }
 
     pub fn set_quality(&mut self, q: RenderQuality) {
+        let pc2 = self.sea_pc2();
         self.quality = q;
+        if self.sea_pc2() != pc2 {
+            self.upload_materials();
+        }
         self.shadows_on = q.shadows != QualityLevel::Off;
         let size = shadow_size(q.shadows);
         if size != self.shadow.size {
@@ -2887,7 +2944,15 @@ impl SceneRenderer {
             let aux: Vec<(AuxMap, String)> = match desc.as_ref().filter(|_| self.caps.bindless) {
                 Some(d) => roles
                     .iter()
-                    .filter_map(|&(k, role)| d.bitmap(role).map(|p| (k, p.to_string())))
+                    .filter_map(|&(k, role)| {
+                        // Draft: the original draws StadiumFabricFloorNoOcc (own GrassFresnel) like the shader's
+                        // FresnelSpec next to it (uniform hall floor); bit 33554432 restores the material's table.
+                        let shader_default = matches!(k, AuxMap::Fresnel)
+                            && is_block(shading)
+                            && self.debug_features & 33_554_432 == 0;
+                        let p = if shader_default { d.shader_fresnel.as_deref().or(d.bitmap(role)) } else { d.bitmap(role) };
+                        p.map(|p| (k, p.to_string()))
+                    })
                     .collect(),
                 None => Vec::new(),
             };
@@ -2899,7 +2964,7 @@ impl SceneRenderer {
                 amb_layer = layer(&mut amb_paths, a);
                 refl_layer = layer(&mut refl_paths, r);
                 if fresnel.is_none() {
-                    fresnel = d.bitmap("Fresnel").map(str::to_string);
+                    fresnel = d.shader_fresnel.as_deref().or(d.bitmap("Fresnel")).map(str::to_string);
                 }
             } else if let Some(d) = desc.as_ref().filter(|d| d.island_windows())
                 && let Some(e) = d.bitmap("EnvCubic")
@@ -3207,6 +3272,7 @@ impl SceneRenderer {
             },
             self.caps.bindless,
             None,
+            &group_cell(!self.indirect_draws()),
         );
         self.dome_height = dome_height(scene, &built.groups, &built.scene_index);
         self.water_level = water_level(scene, &built.groups, &built.scene_index);
@@ -3573,7 +3639,13 @@ impl SceneRenderer {
             );
             self.rebuild_bind0();
         }
-        if !self.materials.is_empty() {
+        if self.sea_pc2() && !self.materials.is_empty() {
+            // No bump map: the white slot 0 gives `water_normal` a flat height field, the normal straight up.
+            let water = MaterialClass::Water.index();
+            let flat: Vec<GpuMaterial> =
+                self.materials.iter().map(|m| GpuMaterial { normal_slot: if m.class == water { 0 } else { m.normal_slot }, ..*m }).collect();
+            self.queue.write_buffer(&self.material_buf, 0, bytemuck::cast_slice(&flat));
+        } else if !self.materials.is_empty() {
             self.queue
                 .write_buffer(&self.material_buf, 0, bytemuck::cast_slice(&self.materials));
         }
@@ -4267,6 +4339,35 @@ impl SceneRenderer {
         Some([lo.x as u32, lo.y as u32, (hi.x - lo.x) as u32, (hi.y - lo.y) as u32])
     }
 
+    /// Whether a visible water group samples the refraction target: Multi-Y seas use a fixed deep colour and flat
+    /// lakes no refraction (`fs_water`), so for them the pass is skipped and the stale target is never read.
+    /// Switch 0x8000000 draws it anyway.
+    fn water_reads_refraction(&self) -> bool {
+        const NO_REFRACTION: u32 = crate::env::MATERIAL_FLAG_MULTI_Y | crate::env::MATERIAL_FLAG_FLAT_LAKE;
+        self.debug_features & 0x8000000 != 0
+            || self.visible[class_slot(MaterialClass::Water)].iter().any(|&gi| {
+                let g = &self.groups[gi as usize];
+                self.instances[g.first_instance as usize..(g.first_instance + g.count) as usize]
+                    .iter()
+                    .any(|i| self.materials.get(i.misc[0] as usize).is_none_or(|m| m.flags & NO_REFRACTION == 0))
+            })
+    }
+
+    /// Shader quality below High draws the sea like `SeaTransPC2` (no bump map; Island, Bay, Coast and Stadium ship
+    /// that level). The lower levels `SeaPC1`/`SeaPC0` are fixed-function stages that are not decoded, so Low and Off
+    /// use PC2 as well. Rally and Speed seas have no PC2 shader (only `SeaTransPC2_4`/PC3) and stay as they are.
+    fn sea_pc2(&self) -> bool {
+        self.quality.shader_quality < QualityLevel::High
+            && !self.mood.as_ref().is_some_and(|m| {
+                m.environment.eq_ignore_ascii_case("Rally") || m.environment.eq_ignore_ascii_case("Speed")
+            })
+    }
+
+    /// The groups go through `multi_draw_indexed_indirect` (not on Qualcomm, see `Caps::indirect_first_instance`).
+    fn indirect_draws(&self) -> bool {
+        self.settings.draw_mode == DrawMode::Indirect && self.caps.bindless && self.caps.indirect_first_instance
+    }
+
     fn plan(&mut self, cam: &Camera) {
         for v in &mut self.visible {
             v.clear();
@@ -4474,37 +4575,50 @@ impl SceneRenderer {
         self.dyn_draws.clear();
         // A tint alpha below 1 on an opaque material (ghost car) blends with the tint alpha only:
         // the texture alpha of opaque materials is gloss, not coverage.
-        let class_of = |o: &DynamicObject, c: MaterialClass| {
-            if o.tint[3] < 1.0 && !c.is_transparent() {
-                (MaterialClass::AlphaBlend, true)
+        // Own-ghost parts are all blended whatever their material; those of opaque materials keep the alpha-from-tint
+        // bit, which also keeps their shadow as before.
+        let glass = self.ghost_glass.clone();
+        let class_of = |i: usize, o: &DynamicObject, c: MaterialClass| {
+            let from_tint = if o.tint[3] < 1.0 && !c.is_transparent() { INSTANCE_ALPHA_FROM_TINT } else { 0 };
+            if glass.contains(&i) {
+                (MaterialClass::AlphaBlend, INSTANCE_GHOST_GLASS | if c.is_transparent() { 0 } else { INSTANCE_ALPHA_FROM_TINT })
+            } else if from_tint != 0 {
+                (MaterialClass::AlphaBlend, from_tint)
             } else {
-                (c, false)
+                (c, 0)
             }
         };
         self.dyn_roles.clear();
-        let mut sorted: Vec<(&DynamicObject, MaterialClass, bool, u8)> = dynamic
+        let eye = camera.position;
+        let mut sorted: Vec<(&DynamicObject, MaterialClass, u32, u8)> = dynamic
             .iter()
             .enumerate()
             .filter(|(_, o)| (o.mesh.0 as usize) < self.dyn_meshes.len())
             .map(|(i, o)| {
                 let dm = &self.dyn_meshes[o.mesh.0 as usize];
-                let (c, ghost) = class_of(o, self.dyn_materials[dm.material as usize].class);
-                (o, c, ghost, ShadowRoles::role(roles.as_ref(), i))
+                let (c, flags) = class_of(i, o, self.dyn_materials[dm.material as usize].class);
+                (o, c, flags, ShadowRoles::role(roles.as_ref(), i))
             })
             .collect();
-        sorted.sort_by_key(|(o, c, _, _)| (o.mesh.0, *c));
-        for (o, class, ghost, role) in sorted {
+        // Own-ghost parts last, far to near (the original sorts each blended part by depth); the others keep their order.
+        sorted.sort_by_key(|(o, c, flags, _)| {
+            let glass = flags & INSTANCE_GHOST_GLASS != 0;
+            let far_first = if glass { u32::MAX - o.transform.w_axis.truncate().distance(eye).to_bits() } else { 0 };
+            (glass, far_first, o.mesh.0, *c)
+        });
+        for (o, class, flags, role) in sorted {
             self.dyn_roles.push(role);
             let dm = &self.dyn_meshes[o.mesh.0 as usize];
             let table = (self.scene_material_count + dm.material as usize) as u32;
             let first = self.dyn_scratch.len() as u32;
             let mut inst =
                 GpuInstance::new(o.transform, [0.0; 4], table, class, pack_rgba8(o.tint));
-            inst.misc[3] = u32::from(ghost) * INSTANCE_ALPHA_FROM_TINT;
+            inst.misc[3] = flags;
             self.dyn_scratch.push(inst);
+            let glass = flags & INSTANCE_GHOST_GLASS != 0;
             match self.dyn_draws.last() {
-                Some(d) if d.0 == o.mesh.0 && d.2 == class => {}
-                _ => self.dyn_draws.push((o.mesh.0, first, class)),
+                Some(d) if d.0 == o.mesh.0 && d.2 == class && d.3 == glass => {}
+                _ => self.dyn_draws.push((o.mesh.0, first, class, glass)),
             }
         }
         let need = (self.dyn_scratch.len() * std::mem::size_of::<GpuInstance>()) as u64;
@@ -4527,17 +4641,20 @@ impl SceneRenderer {
         }
 
         let mode = match self.settings.draw_mode {
-            DrawMode::Indirect
-                if self.caps.bindless && self.caps.indirect_first_instance && !wire =>
-            {
-                DrawMode::Indirect
-            }
+            DrawMode::Indirect if self.indirect_draws() && !wire => DrawMode::Indirect,
             DrawMode::Bundles if !wire => DrawMode::Bundles,
             _ => DrawMode::Direct,
         };
         if mode == DrawMode::Bundles && self.bundles.is_none() {
             self.bundles = Some(self.build_bundles());
         }
+        // Measured at 2560x1440, MSAA 8 (GTX 1080 Ti): the pre-pass saves 0.06 to 0.16 ms on Stadium, whose block
+        // shading is the most expensive per fragment, and costs up to 0.17 ms elsewhere (CoastA1), so Stadium only.
+        let prepass = self.pipes.prepass.is_some()
+            && !wire
+            && mode != DrawMode::Bundles
+            && self.debug_features & 0x4000000 == 0
+            && self.mood.as_ref().is_some_and(|m| m.environment.eq_ignore_ascii_case("Stadium"));
         // indirect args for all visible groups; per class runs of one shading model
         // (byte offset, count, shading)
         let mut class_ranges: [Vec<(u64, u32, u32)>; 8] = Default::default();
@@ -4663,8 +4780,10 @@ impl SceneRenderer {
                 self.encode_water_list(&mut pass, &rf.bind, mode, k, &fixed_runs, [&self.pipes.reflect_solid, p], &mut st);
             }
             drop(pass);
-            // Refraction: the main camera's view of what lies below the water level; alpha
-            // holds the depth below the water (0 = nothing drawn).
+        }
+        // Refraction: the main camera's view of what lies below the water level; alpha
+        // holds the depth below the water (0 = nothing drawn).
+        if reflection && self.water_reads_refraction() && let Some(rf) = &self.reflection {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tmf-render-water-refraction"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4771,6 +4890,22 @@ impl SceneRenderer {
                     self.visible[class_slot(c)] = list;
                 }
             } else {
+                // Depth of the static opaque groups first, a few steps behind their own depth: the shading pass (strict
+                // greater with writes, unchanged) then skips what lies clearly behind, while every fragment at the front
+                // depth still passes in the same order as without the pre-pass, so ties resolve as before.
+                if prepass && let Some(pp) = &self.pipes.prepass {
+                    if mode == DrawMode::Indirect {
+                        let runs = &class_ranges[class_slot(MaterialClass::Opaque)];
+                        if let Some(first) = runs.first() {
+                            let count = runs.iter().map(|r| r.1).sum();
+                            self.encode_fixed_indirect(&mut pass, &self.bind0, (first.0, count), pp, &mut st);
+                        }
+                    } else {
+                        let list = std::mem::take(&mut self.visible[class_slot(MaterialClass::Opaque)]);
+                        self.encode_list(&mut pass, MaterialClass::Opaque, &list, &mut st, Some(pp));
+                        self.visible[class_slot(MaterialClass::Opaque)] = list;
+                    }
+                }
                 // opaque first to fill depth early
                 match mode {
                     DrawMode::Bundles => {
@@ -4781,12 +4916,7 @@ impl SceneRenderer {
                     }
                     DrawMode::Indirect => {
                         for c in opaque_classes {
-                            self.encode_indirect(
-                                &mut pass,
-                                c,
-                                &class_ranges[class_slot(c)],
-                                &mut st,
-                            );
+                            self.encode_indirect(&mut pass, c, &class_ranges[class_slot(c)], &mut st);
                         }
                     }
                     DrawMode::Direct => {
@@ -4955,7 +5085,7 @@ impl SceneRenderer {
         pass.set_vertex_buffer(1, self.dyn_inst_buf.slice(..));
         pass.set_vertex_buffer(2, self.dyn_mask_buf.slice(..));
         pass.set_index_buffer(self.dyn_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-        for (k, &(mesh, first, class)) in self.dyn_draws.iter().enumerate() {
+        for (k, &(mesh, first, class, _)) in self.dyn_draws.iter().enumerate() {
             if class == MaterialClass::Sky {
                 continue;
             }
@@ -5059,7 +5189,7 @@ impl SceneRenderer {
         pass.set_vertex_buffer(2, self.dyn_mask_buf.slice(..));
         pass.set_index_buffer(self.dyn_ibuf.slice(..), wgpu::IndexFormat::Uint32);
         let mut cur: Option<(bool, u32)> = None;
-        for (k, &(mesh, first, class)) in self.dyn_draws.iter().enumerate() {
+        for (k, &(mesh, first, class, _)) in self.dyn_draws.iter().enumerate() {
             let cut = match class {
                 MaterialClass::Opaque => false,
                 MaterialClass::AlphaTest | MaterialClass::AlphaBlend => true,
@@ -5156,7 +5286,7 @@ impl SceneRenderer {
             return;
         }
         let mut set = false;
-        for (k, &(mesh, first, class)) in self.dyn_draws.iter().enumerate() {
+        for (k, &(mesh, first, class, glass)) in self.dyn_draws.iter().enumerate() {
             if class.is_transparent() != transparent || class == MaterialClass::Sky {
                 continue;
             }
@@ -5174,7 +5304,11 @@ impl SceneRenderer {
             }
             let dm = &self.dyn_meshes[mesh as usize];
             let gm = &self.materials[self.scene_material_count + dm.material as usize];
-            pass.set_pipeline(self.pipes.for_class(class, class_pipeline_shading(class, gm.shading, gm.flags)));
+            pass.set_pipeline(if glass {
+                &self.pipes.ghost_glass
+            } else {
+                self.pipes.for_class(class, class_pipeline_shading(class, gm.shading, gm.flags))
+            });
             let slot = gm.slot;
             pass.set_bind_group(1, self.slot_bind(slot), &[]);
             let r = dm.range;
@@ -5918,6 +6052,7 @@ struct PipeDesc<'a> {
     shading: Option<u32>,
     /// Lean pipeline (`LEAN` in the shader).
     lean: bool,
+    color_writes: wgpu::ColorWrites,
 }
 
 /// On-disk pipeline cache (Vulkan only): the driver's compiled pipelines, keyed by adapter and by the
@@ -6022,6 +6157,9 @@ fn particle_target(format: wgpu::TextureFormat, caps: &Caps) -> crate::particles
     }
 }
 
+/// Depth steps the pre-pass lies behind the shading pass (`Pipelines::prepass`).
+const PREPASS_BIAS: i32 = 16;
+
 fn make_pipelines(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
@@ -6075,7 +6213,7 @@ fn make_pipelines(
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: d.blend,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: d.color_writes,
                 })],
             }),
             primitive: wgpu::PrimitiveState {
@@ -6115,6 +6253,7 @@ fn make_pipelines(
         bias: wgpu::DepthBiasState::default(),
         shading: None,
         lean: false,
+        color_writes: wgpu::ColorWrites::ALL,
     };
     let additive = wgpu::BlendState {
         color: wgpu::BlendComponent {
@@ -6174,7 +6313,21 @@ fn make_pipelines(
         cull: None,
         ..PipeDesc { ..base_copy(&base) }
     };
+    // Pre-pass depth = own depth minus PREPASS_BIAS steps (reversed depth: towards far). A float depth step is
+    // 2^(e - 23) of the primitive's largest depth exponent, so the result lies strictly behind every fragment of the
+    // primitive, also when the pre-pass computes the position a few ulps differently. The shading pass keeps its
+    // strict greater test with writes: whatever passed before at the front depth still passes, in the same order.
+    let prepass = caps.depth_prepass.then(|| {
+        make(PipeDesc {
+            label: "tmf-render-depth-prepass",
+            fs: "fs_depth",
+            color_writes: wgpu::ColorWrites::empty(),
+            bias: wgpu::DepthBiasState { constant: -PREPASS_BIAS, slope_scale: 0.0, clamp: 0.0 },
+            ..base_copy(&base)
+        })
+    });
     Pipelines {
+        prepass,
         opaque: SHADING_ALL.map(|sh| {
             make(PipeDesc {
                 shading: Some(sh),
@@ -6318,6 +6471,10 @@ fn make_pipelines(
             cull: Some(wgpu::Face::Back),
             ..transparent("tmf-render-blend-one-sided", "fs_blend", wgpu::BlendState::ALPHA_BLENDING)
         }),
+        ghost_glass: make(PipeDesc {
+            cull: Some(wgpu::Face::Back),
+            ..transparent("tmf-render-ghost-glass", "fs_ghost_glass", wgpu::BlendState::ALPHA_BLENDING)
+        }),
         additive: make(PipeDesc {
             cull: Some(wgpu::Face::Back),
             ..transparent("tmf-render-additive", "fs_additive", additive)
@@ -6392,6 +6549,7 @@ mod tests {
                 uv_transforms: Vec::new(),
                 uv_anims: Vec::new(),
                 lightmap_set: None,
+                shader_fresnel: None,
             })
         }
     }

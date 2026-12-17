@@ -11,13 +11,14 @@ use tmf_ui::settings::{BindDevice, Graphics, Settings};
 use crate::bindings::{self, BindRow};
 use crate::branding::{self, APP_NAME, CLIENT_EXE};
 use crate::pages::{self, Filter};
-use crate::strings::{app as SA, nav as SN, paths as SP_TXT, play as SP};
+use crate::strings::{app as SA, nav as SN, paths as SP_TXT, play as SP, update as SU};
 use crate::system::{self, GamepadProbe, MonitorInfo, PathsDraft, ShimStatus};
 use crate::theme::{
-    ACCENT_LIGHT, BORDER, CARD_GAP, H_REGULAR, R_CARD, R_CONTROL, SURFACE_SIDEBAR, TEXT, TEXT_DIM, TEXT_MUTED,
-    WARN, ty,
+    ACCENT, ACCENT_LIGHT, BAD, BORDER, CARD_GAP, H_REGULAR, H_SMALL, R_CARD, R_CONTROL, R_ROW, ROW_PAD,
+    SURFACE_SIDEBAR, TEXT, TEXT_DIM, TEXT_MUTED, WARN, ty,
 };
-use crate::widgets::{self, BtnSize, Icon, button, font, nav_item, r};
+use crate::update::{InstallState, Phase, Updater};
+use crate::widgets::{self, BtnSize, Icon, alpha, button, button_width, font, nav_item, r};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -215,6 +216,16 @@ pub struct LauncherState {
     /// Screenshot runs only: scroll offset forced on the settings page, and where the camera keys start.
     pub shot_scroll: Option<f32>,
     pub camera_keys_y: Option<f32>,
+    pub updater: Updater,
+    restarted: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BannerAction {
+    Update,
+    Notes,
+    Later,
+    Close,
 }
 
 impl LauncherState {
@@ -291,6 +302,8 @@ impl LauncherState {
             shot,
             shot_scroll: None,
             camera_keys_y: None,
+            updater: Updater::new(shot),
+            restarted: false,
         }
     }
 
@@ -336,6 +349,10 @@ impl LauncherState {
     }
 
     pub fn launch(&mut self, target: Option<&Path>) {
+        if self.updater.busy() {
+            self.launch_status = Some((false, SU::BLOCKED_BY_UPDATE().into()));
+            return;
+        }
         if !self.shot && (self.dirty || !self.settings_path.is_file()) {
             self.save();
         }
@@ -442,6 +459,105 @@ impl LauncherState {
         {
             self.launch_status = Some((st.success(), format!("{} ({st}).", SP::CLIENT_EXITED())));
             self.child = None;
+        }
+        self.updater.poll();
+        if let InstallState::Restart(exe) = &self.updater.install
+            && !self.restarted
+        {
+            self.restarted = true;
+            let mut cmd = Command::new(exe);
+            if let Some(d) = exe.parent() {
+                cmd.current_dir(d);
+            }
+            match cmd.spawn() {
+                Ok(_) => self.quit = true,
+                Err(e) => self.updater.install = InstallState::Failed(format!("{} ({e}).", SU::RESTART_FAILED())),
+            }
+        }
+    }
+
+    fn draw_update_banner(&mut self, ui: &mut Ui) {
+        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let mut progress = None;
+        let (msg, tint, actions): (String, Color32, Vec<(&str, bool, BannerAction)>) = match &self.updater.install {
+            InstallState::Running { phase, done, total } => {
+                let m = match phase {
+                    Phase::Preparing => SU::PREPARING().to_string(),
+                    Phase::Downloading if *total > 0 => {
+                        progress = Some(*done as f32 / *total as f32);
+                        format!("{} {:.1} / {:.1} MB", SU::DOWNLOADING(), mb(*done), mb(*total))
+                    }
+                    Phase::Downloading => format!("{} {:.1} MB", SU::DOWNLOADING(), mb(*done)),
+                    Phase::Verifying => SU::VERIFYING().to_string(),
+                    Phase::Installing => SU::INSTALLING().to_string(),
+                };
+                (m, ACCENT, Vec::new())
+            }
+            InstallState::Restart(_) => (SU::RESTARTING().to_string(), ACCENT, Vec::new()),
+            InstallState::Failed(e) => (
+                format!("{} {e}", SU::FAILED()),
+                BAD,
+                vec![(SU::BTN_DOWNLOAD_PAGE(), false, BannerAction::Notes), (SU::BTN_CLOSE(), false, BannerAction::Close)],
+            ),
+            InstallState::Idle => {
+                let Some(rel) = self.updater.banner_release() else { return };
+                let mut a = Vec::new();
+                if self.updater.can_install(rel) {
+                    a.push((SU::BTN_UPDATE(), true, BannerAction::Update));
+                }
+                a.push((SU::BTN_NOTES(), false, BannerAction::Notes));
+                a.push((SU::BTN_LATER(), false, BannerAction::Later));
+                (format!("{APP_NAME} v{} {}", rel.version, SU::BANNER_AVAILABLE()), ACCENT, a)
+            }
+        };
+
+        let gap = 8.0;
+        // Same right edge as the cards, which keep a gutter for the scroll bar.
+        let w = ui.available_width() - SCROLL_GUTTER;
+        let mut clicked = None;
+        egui::Frame::new()
+            .fill(alpha(tint, 22))
+            .stroke(Stroke::new(1.0, alpha(tint, 95)))
+            .corner_radius(r(R_ROW))
+            .inner_margin(ROW_PAD)
+            .show(ui, |ui| {
+                let inner = w - (ROW_PAD.leftf() + ROW_PAD.rightf()) - 2.0;
+                ui.set_width(inner);
+                let btns_w: f32 = actions.iter().map(|(l, _, _)| button_width(ui, l, BtnSize::Small) + gap).sum();
+                let text_w = (inner - btns_w).max(160.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(vec2(text_w, H_SMALL), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_width(text_w);
+                        ui.add(egui::Label::new(egui::RichText::new(&msg).font(font(ty::CONTROL)).color(TEXT)).wrap());
+                    });
+                    for (label, primary, act) in &actions {
+                        if button(ui, label, BtnSize::Small, *primary, true) {
+                            clicked = Some(*act);
+                        }
+                    }
+                });
+                if let Some(t) = progress {
+                    ui.add_space(6.0);
+                    let (bar, _) = ui.allocate_exact_size(vec2(inner, 4.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar, r(2), Color32::from_white_alpha(30));
+                    let mut fill = bar;
+                    fill.set_width(bar.width() * t.clamp(0.0, 1.0));
+                    ui.painter().rect_filled(fill, r(2), ACCENT_LIGHT);
+                }
+            });
+        ui.add_space(CARD_GAP);
+
+        match clicked {
+            Some(BannerAction::Update) => self.updater.start_install(self.child.is_some()),
+            Some(BannerAction::Notes) => {
+                if let Err(e) = crate::update::open_release_page(&self.updater.release_page()) {
+                    eprintln!("release page: {e}");
+                }
+            }
+            Some(BannerAction::Later) => self.updater.later(),
+            Some(BannerAction::Close) => self.updater.close_error(),
+            None => {}
         }
     }
 
@@ -627,6 +743,7 @@ impl LauncherState {
                 let msg = format!("{} ({e}). {}", SA::SETTINGS_CORRUPT_PREFIX(), SA::SETTINGS_CORRUPT_HINT());
                 widgets::banner(ui, WARN, WARN, &msg);
             }
+            self.draw_update_banner(ui);
 
             if !q.is_empty() {
                 egui::ScrollArea::vertical()
@@ -653,7 +770,8 @@ impl LauncherState {
 
             if self.page == Page::Play {
                 // Same right edge as the scrolling pages, which keep a gutter for the scroll bar.
-                let mut body = ui.max_rect();
+                // Below any banner above.
+                let mut body = ui.available_rect_before_wrap();
                 body.max.x -= SCROLL_GUTTER;
                 ui.scope_builder(UiBuilder::new().max_rect(body), |ui| pages::play::show(ui, self));
                 return;

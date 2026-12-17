@@ -130,7 +130,7 @@ pub(super) fn known_chunk(class: u32, c: u32) -> bool {
                 || c == 0x0400_3004
                 || (class != GX_LIGHT_POINT && c == 0x0400_2006)
                 || (class == GX_LIGHT_FRUSTUM && c == 0x0400_a006)
-                || (class == GX_LIGHT_SPOT && c == 0x0400_b001)
+                || (class == GX_LIGHT_SPOT && (c == 0x0400_b001 || c == 0x0400_b002))
         }
         CPLUG_SOUND | CPLUG_SOUND_ENGINE | CPLUG_SOUND_SURFACE => {
             sound_base_known(c)
@@ -937,7 +937,13 @@ fn gx_light(r: &mut Reader, f: &mut F, c: u32) -> Result<()> {
             r.floats(f, "frustum", 4)?;
             r.skip(f, "padding", 12)
         }
-        0x0400_b001 => r.floats(f, "spot", 12).map(|_| ()),
+        // analysis of the original executable: 0x0400b001 reads inner/outer/flare angle (+0x94..+0x9c) and the exponent
+        // (+0xa8); 0x0400b002 a flag word (+0x90) and the six floats +0x94..+0xa8.
+        0x0400_b001 => r.floats(f, "spot", 4).map(|_| ()),
+        0x0400_b002 => {
+            r.u32(f, "spot_flags")?;
+            r.floats(f, "spot2", 6).map(|_| ())
+        }
         _ => Err(r.err("light chunk")),
     }
 }

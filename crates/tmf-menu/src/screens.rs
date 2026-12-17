@@ -2719,18 +2719,29 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
         }
         "quick-ghosts" => {
             let card = |n: &str, t: &str, m: usize, a: bool| GhostCard { name: n.into(), time: t.into(), medal: Some(m), available: a };
+            // Values of the reference capture of the original (over the loaded race, track author "Nadeo").
             let cards = [
-                card("Author Medal", &race_clock(48_690), 3, true),
-                card("Gold Medal", &race_clock(51_020), 2, false),
-                card("Silver Medal", &race_clock(53_000), 1, false),
-                card("Bronze Medal", &race_clock(58_000), 0, false),
+                card("Nadeo", &race_clock(29_140), 3, true),
+                card("Gold Medal", &race_clock(30_970), 2, true),
+                card("Silver Medal", &race_clock(35_150), 1, true),
+                card("Bronze Medal", &race_clock(43_240), 0, true),
             ];
-            quick_choose_ghosts(main_menu(set), set, &cards)
+            quick_choose_ghosts(None, set, &cards)
         }
         "choose-ghosts" => {
             let row = |n: &str, t: u32, p: bool| GhostRow { name: n.into(), time: race_clock(t), picked: p };
-            let rows = [row("Nadeo", 48_690, true), row("Player 2 (Replay)", 51_020, false), row("TestPlayer (best)", 53_410, true), row("Autosave 06.12.", 60_120, false)];
-            choose_ghosts(None, set, &rows, (1, 1))
+            // Rows of the reference capture of the in-race list (page 1 of 2), player names replaced.
+            let rows = [
+                row("Bronze Medal", 38_030, false),
+                row("Player 1", 31_180, false),
+                row("Player 2", 30_180, false),
+                row("Silver Medal", 29_190, false),
+                row("Gold Medal", 25_870, true),
+                row("Author Medal", 24_540, false),
+                row("Player 3", 24_500, false),
+                row("Player 4", 24_390, false),
+            ];
+            choose_ghosts(None, set, &rows, (1, 2), false, GhostSwitches { own_ghost: true, names: true })
         }
         "use-ghost" => use_ghost(
             None,

@@ -278,7 +278,15 @@ impl Particles {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module,
-                    entry_point: Some(if nofog { "fs_particle_nofog" } else if additive { "fs_particle_add" } else { "fs_particle" }),
+                    entry_point: Some(if nofog {
+                        "fs_particle_nofog"
+                    } else if on_top {
+                        "fs_particle_lamp"
+                    } else if additive {
+                        "fs_particle_add"
+                    } else {
+                        "fs_particle"
+                    }),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: t.format,

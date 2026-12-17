@@ -1,6 +1,6 @@
 [package]
 name = "tmf-android"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -59,6 +59,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 libc = "0.2"
 # Reading the intent of "Open with" (src/intent.rs); same version as cpal (no second jni build).
 jni = "0.21"
+# Update notice (src/update.rs).
+tmf-update = { path = "../tmf-update" }
 
 [dev-dependencies]
 tmf-paths = { path = "../tmf-paths" }
+tmf-update = { path = "../tmf-update" }

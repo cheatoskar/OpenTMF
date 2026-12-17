@@ -10,7 +10,8 @@
 //! - `GxLightFrustum` chunk 0x0400a006: `is_ortho`, then for a perspective projector `-0.8038 -0.2679 0.5 0.8038`:
 //!   the horizontal and vertical tangents have exactly the ratio 3:1 (tan 15 degrees), i.e. 30 degrees
 //!   vertical field of view and a 3:1 aspect. The last 12 bytes are uninitialised memory.
-//! - `GxLightSpot` chunk 0x0400b001: twelve floats (flare distances 40, 80, 90..160 m, ...).
+//! - `GxLightSpot` chunk 0x0400b001: inner, outer and flare angle (degrees) and the cone exponent; chunk 0x0400b002
+//!   (written after it): a flag word and six floats that overwrite them (analysis of the original executable).
 
 use tmf_pak::PackSet;
 
@@ -39,7 +40,8 @@ pub struct PlugLight {
     pub flare_bias_z: f32,
     pub ball_mode: u32,
     pub ball: [f32; 10],
-    pub spot: Option<[f32; 12]>,
+    /// Spot cone: inner, outer and flare angle in degrees, exponent (`GxLightSpot` +0x94, +0x98, +0x9c, +0xa8).
+    pub spot: Option<[f32; 4]>,
     /// `is_ortho` and the four extents of the frustum chunk (only for [`LightShape::Frustum`]).
     pub frustum: Option<(bool, [f32; 4])>,
     /// Far distance of the frustum chunk (second float after the extents, read as `padding` by the archive
@@ -83,6 +85,14 @@ fn floats<const N: usize>(n: &NodeDump, name: &str) -> Option<[f32; N]> {
     v.get(..N)?.try_into().ok()
 }
 
+/// The later chunk 0x0400b002 overwrites the angles of 0x0400b001 (+0x94..+0x9c) and the exponent (+0xa8).
+fn spot_cone(gx: &NodeDump) -> Option<[f32; 4]> {
+    match floats::<6>(gx, "spot2") {
+        Some(v) => Some([v[0], v[1], v[2], v[5]]),
+        None => floats::<4>(gx, "spot"),
+    }
+}
+
 fn bitmap(a: &Archive, source: &str, n: &NodeDump, name: &str) -> Option<String> {
     match n.field(name)?.as_node()? {
         NodeRef::External(i) => a.ref_path(source, i),
@@ -120,7 +130,7 @@ pub fn plug_light(a: &Archive, source: &str) -> Result<PlugLight> {
         flare_bias_z: flare.map_or(0.0, |f| f[1]),
         ball_mode: gx.field("ball_mode").and_then(Value::as_u32).unwrap_or(0),
         ball: floats::<10>(gx, "ball").unwrap_or([0.0; 10]),
-        spot: floats::<12>(gx, "spot"),
+        spot: spot_cone(gx),
         frustum: floats::<4>(gx, "frustum")
             .map(|e| (gx.field("is_ortho").and_then(Value::as_u32) == Some(1), e)),
         frustum_far: match gx.field("padding") {

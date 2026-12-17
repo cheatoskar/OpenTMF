@@ -51,12 +51,16 @@ pub enum FrameResult {
 pub struct TrackGpu {
     pub car: Option<CarHandle>,
     pub sphere: DynamicMeshId,
+    /// Cars of the medal ghost slots, uploaded on first use (`crate::skin::ghost_cars`).
+    pub ghost_cars: [Option<CarHandle>; 4],
 }
 
 /// What to draw below the UI: a loaded track seen from a camera, or the plain menu background.
 pub struct SceneView<'a> {
     pub camera: Camera,
     pub dynamic: &'a [DynamicObject],
+    /// Entries of `dynamic` that form the own best-run ghost.
+    pub ghost_glass: std::ops::Range<usize>,
 }
 
 pub struct Gfx {
@@ -89,6 +93,26 @@ pub struct Gfx {
     /// Swapchain image taken by [`Gfx::acquire_early`] and how long that took.
     pending: Option<(wgpu::SurfaceTexture, Duration)>,
     gpu_log: GpuLog,
+    /// Size of the window; the surface may be smaller (`render_res`).
+    window_px: (u32, u32),
+    /// Resolution chosen in the original's display dialog. Used on Android only, where it sizes the swapchain and the
+    /// compositor scales it to the screen as a monitor scales a lower fullscreen mode; the PC changes the window.
+    render_res: Option<[u32; 2]>,
+    /// The editor draws for the window size it was given: no scaling while it runs.
+    render_scaling: bool,
+}
+
+/// The size the frame is drawn at in a `window` sized window: `res` if it is smaller with the window's aspect ratio
+/// (within 1 %, so a stale PC resolution such as 1920 x 1080 on a 19.5:9 phone never stretches the picture).
+pub fn target_size(window: (u32, u32), res: Option<[u32; 2]>) -> (u32, u32) {
+    let (w, h) = window;
+    match res {
+        Some([rw, rh]) if rw > 0 && rh > 0 && rw <= w && rh <= h && (rw, rh) != (w, h) => {
+            let cross = (f64::from(rw) * f64::from(h) - f64::from(rh) * f64::from(w)).abs();
+            if cross <= 0.01 * f64::from(w) * f64::from(h) { (rw, rh) } else { (w, h) }
+        }
+        _ => (w, h),
+    }
 }
 
 /// `TMF_GPUTIME=1`: GPU sections averaged over about 5 s, printed to stderr (logcat on Android).
@@ -275,6 +299,9 @@ impl Gfx {
             adapter_info,
             pending: None,
             gpu_log: GpuLog::default(),
+            window_px: (size.width.max(1), size.height.max(1)),
+            render_res: None,
+            render_scaling: true,
         })
     }
 
@@ -290,9 +317,16 @@ impl Gfx {
         self.pending = None;
         self.surface = self.instance.create_surface(self.window.clone()).map_err(|e| format!("Surface: {e}"))?;
         let size = self.window.inner_size();
-        self.config.width = size.width.max(1);
-        self.config.height = size.height.max(1);
+        self.window_px = (size.width.max(1), size.height.max(1));
+        let (w, h) = self.target();
+        let changed = (w, h) != (self.config.width, self.config.height);
+        self.config.width = w;
+        self.config.height = h;
         self.surface.configure(&self.device, &self.config);
+        if changed {
+            self.scene.resize(w, h);
+            self.ui.resize(w, h);
+        }
         Ok(())
     }
 
@@ -381,16 +415,55 @@ impl Gfx {
         self.scene.set_settings(s, Some(&self.adapter));
     }
 
+    /// The window's new size; the frame size follows ([`target_size`]).
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
+        self.window_px = (width, height);
+        let (width, height) = self.target();
         self.pending = None;
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.scene.resize(width, height);
         self.ui.resize(width, height);
+    }
+
+    fn target(&self) -> (u32, u32) {
+        self.frame_size_for(self.window_px.0, self.window_px.1)
+    }
+
+    /// The frame size a window of this size gets.
+    pub fn frame_size_for(&self, w: u32, h: u32) -> (u32, u32) {
+        target_size((w, h), self.render_res.filter(|_| self.render_scaling))
+    }
+
+    pub fn window_size(&self) -> (u32, u32) {
+        self.window_px
+    }
+
+    /// Frame size per window pixel (1 unless a smaller resolution is drawn): touch points go through this.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn pointer_scale(&self) -> [f32; 2] {
+        [self.config.width as f32 / self.window_px.0 as f32, self.config.height as f32 / self.window_px.1 as f32]
+    }
+
+    /// Resolution of the display dialog for the swapchain (Android); applies at once.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_render_resolution(&mut self, res: Option<[u32; 2]>) {
+        if self.render_res != res {
+            self.render_res = res;
+            self.resize(self.window_px.0, self.window_px.1);
+        }
+    }
+
+    /// Off while the editor runs (it lays out for the window size).
+    pub fn set_render_scaling(&mut self, on: bool) {
+        if self.render_scaling != on {
+            self.render_scaling = on;
+            self.resize(self.window_px.0, self.window_px.1);
+        }
     }
 
     /// Reuses the `SceneRenderer` (pipelines stay compiled); dynamic meshes of the previous track
@@ -437,7 +510,7 @@ impl Gfx {
         );
         let car = car.map(|m| self.scene.add_car_model(m)).filter(|h| h.part_count() > 0);
         self.has_track = true;
-        (TrackGpu { car, sphere }, lightmap_error)
+        (TrackGpu { car, sphere, ghost_cars: Default::default() }, lightmap_error)
     }
 
     pub fn unload_track(&mut self) {
@@ -451,6 +524,7 @@ impl Gfx {
         match scene.filter(|_| self.has_track) {
             Some(s) => {
                 let t = Instant::now();
+                self.scene.set_ghost_glass(s.ghost_glass.clone());
                 self.scene.render(enc, view, &s.camera, s.dynamic);
                 self.scene_time = t.elapsed();
             }

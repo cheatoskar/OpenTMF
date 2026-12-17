@@ -301,6 +301,13 @@ impl BtnSize {
     }
 }
 
+/// Width `button` takes for `label`.
+pub fn button_width(ui: &Ui, label: &str, size: BtnSize) -> f32 {
+    let (_, fs, pad, min_w, _) = size.metrics();
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font(fs), TEXT);
+    (galley.size().x + 2.0 * pad).max(min_w)
+}
+
 /// Primary (accent) or secondary button.
 pub fn button(ui: &mut Ui, label: &str, size: BtnSize, primary: bool, enabled: bool) -> bool {
     let (h, fs, pad, min_w, rad) = size.metrics();

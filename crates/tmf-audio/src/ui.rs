@@ -172,7 +172,7 @@ pub struct UiSounds {
     events: Producer<u8>,
     volume: Arc<AtomicF32>,
     music: MusicControl,
-    stop: Option<mpsc::Sender<()>>,
+    stop: Option<mpsc::Sender<bool>>,
     thread: Option<JoinHandle<()>>,
     pub device: String,
     pub sample_rate: u32,
@@ -195,13 +195,20 @@ impl UiSounds {
         let volume = Arc::new(AtomicF32::new(1.0));
         let v = volume.clone();
         let (init_tx, init_rx) = mpsc::channel::<Result<(String, u32, MusicControl), String>>();
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (stop_tx, stop_rx) = mpsc::channel::<bool>();
         let thread = std::thread::Builder::new()
             .name("tmf-ui-sound".into())
             .spawn(move || match start(device.as_deref(), samples, rx, v) {
                 Ok((stream, name, rate, music)) => {
                     let _ = init_tx.send(Ok((name, rate, music)));
-                    let _ = stop_rx.recv();
+                    // `true`/`false` pause and resume the stream; a closed channel stops it.
+                    while let Ok(paused) = stop_rx.recv() {
+                        if paused {
+                            let _ = stream.pause();
+                        } else {
+                            let _ = stream.play();
+                        }
+                    }
                     drop(stream);
                 }
                 Err(e) => {
@@ -239,6 +246,15 @@ impl UiSounds {
 
     pub fn music(&mut self) -> &mut MusicControl {
         &mut self.music
+    }
+}
+
+impl UiSounds {
+    /// Stops or restarts the output stream (app in the background); music and volumes are kept.
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(s) = &self.stop {
+            let _ = s.send(paused);
+        }
     }
 }
 

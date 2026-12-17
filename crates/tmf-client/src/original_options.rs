@@ -58,6 +58,29 @@ pub fn display_modes(raw: impl IntoIterator<Item = [u32; 2]>) -> Vec<[u32; 2]> {
     v
 }
 
+/// Heights of the reference list's first page (`28-optionen-monitor.png`, "640 x 480" to "1440 x 1080").
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const REFERENCE_HEIGHTS: [u32; 11] = [480, 576, 600, 664, 720, 768, 800, 864, 960, 1024, 1080];
+
+/// The resolution list on a phone. The original lists the monitor's video modes; a phone screen has one, but its
+/// compositor scales any frame size to the screen as a monitor scales a lower mode. So: the reference heights below
+/// the screen's height at the screen's aspect ratio (even widths), then the screen's own size. `window` is in pixels.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn phone_modes(window: [u32; 2]) -> Vec<[u32; 2]> {
+    let [w, h] = window;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut v: Vec<[u32; 2]> = REFERENCE_HEIGHTS
+        .iter()
+        .filter(|&&rh| rh < h)
+        .map(|&rh| [((f64::from(w) * f64::from(rh) / f64::from(h) / 2.0).round() as u32 * 2).min(w), rh])
+        .collect();
+    v.push([w, h]);
+    v.dedup();
+    v
+}
+
 /// Entry text of a mode, spaced as in the reference ("1280 x 720").
 pub fn mode_label(r: [u32; 2]) -> String {
     format!("{} x {}", r[0], r[1])
@@ -120,6 +143,25 @@ mod tests {
         assert_eq!(current_mode(&modes, [1080, 607]), None);
         assert_eq!(mode_pages(0), 1);
         assert!(mode_page(&[], 0).is_empty());
+    }
+
+    #[test]
+    fn phone_modes_keep_the_screen_aspect() {
+        let m = phone_modes([2340, 1080]);
+        assert_eq!(m.first(), Some(&[1040, 480]));
+        assert_eq!(m.last(), Some(&[2340, 1080]));
+        assert!(m.contains(&[1560, 720]), "the S24's own HD+ size");
+        assert_eq!(m.len(), 11);
+        assert!(m.len() <= RESOLUTION_PAGE);
+        for r in &m {
+            // Every entry is drawn (crate::gfx::target_size accepts it) instead of being ignored.
+            assert_eq!(crate::gfx::target_size((2340, 1080), Some(*r)), (r[0], r[1]), "{r:?}");
+        }
+        assert_eq!(crate::gfx::target_size((2340, 1080), Some([1920, 1080])), (2340, 1080), "stale PC value");
+        assert_eq!(crate::gfx::target_size((2340, 1080), Some([4680, 2160])), (2340, 1080), "larger than the screen");
+        assert_eq!(phone_modes([3120, 1440]).last(), Some(&[3120, 1440]));
+        assert_eq!(phone_modes([3120, 1440]).len(), 12);
+        assert!(phone_modes([0, 0]).is_empty());
     }
 
     #[test]

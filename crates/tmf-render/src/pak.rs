@@ -193,7 +193,7 @@ impl Inner {
             let Ok(l) = tmf_gbx::light::read_plug_light(self.packs, &path) else { continue };
             if std::env::var_os("TMF_LIGHTDUMP").is_some() {
                 eprintln!("LIGHT {solid} | {path} | {:?} flags {:#x} plug {:#x} params {:?} flare {} {} ball_mode {} ball {:?} spot {:?} color {:?}",
-                    l.shape, l.gx_flags, l.flags, l.params, l.flare_size, l.flare_bias_z, l.ball_mode, l.ball, l.spot.map(|s| [s[0], s[1], s[2], s[3]]), l.color);
+                    l.shape, l.gx_flags, l.flags, l.params, l.flare_size, l.flare_bias_z, l.ball_mode, l.ball, l.spot, l.color);
             }
             // The original keeps light kinds 3 (ball) and 5 (spot), for the prelight and for the flares
             // (`LensFlaresFindVisible` 00959730 walks the same two kinds).
@@ -216,7 +216,7 @@ impl Inner {
                     bias_z: l.flare_bias_z,
                     color: l.color,
                     intensity,
-                    // chunk 0x0400b001 floats: inner, outer, flare angle, falloff
+                    // spot cone: inner, outer, flare angle, exponent
                     cone_deg: l.spot.map_or(360.0, |s| s[2]),
                     texture,
                     night_only: l.night_only(),
@@ -233,7 +233,7 @@ impl Inner {
             }
             let spot = match l.spot {
                 Some(s) => s,
-                None if ball => [0.0; 12],
+                None if ball => [0.0; 4],
                 None => continue,
             };
             let k = l.params[0] * l.params[1];
@@ -715,6 +715,7 @@ impl TextureSource for PakTextureSource {
         {
             d.shader_flags = sh.flags;
             d.blend = sh.blend;
+            d.shader_fresnel = sh.bitmaps.iter().find(|(r, _)| r.eq_ignore_ascii_case("Fresnel")).map(|(_, p)| p.clone());
             for (role, p) in &sh.bitmaps {
                 if d.bitmap(role).is_none() {
                     d.bitmaps.push((role.clone(), p.clone()));

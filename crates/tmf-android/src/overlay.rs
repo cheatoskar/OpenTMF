@@ -93,6 +93,27 @@ fn seam_dots(p: vec2<f32>) -> f32 {
     return min(length(p - vec2(-0.3, 0.0)), length(p - vec2(0.3, 0.0))) - 0.2;
 }
 
+// Seven-segment digit centred at the origin, 0.18 wide and 0.36 high (-y is up on screen).
+fn digit(p: vec2<f32>, n: u32) -> f32 {
+    var masks = array<u32, 10>(0x3Fu, 0x06u, 0x5Bu, 0x4Fu, 0x66u, 0x6Du, 0x7Du, 0x07u, 0x7Fu, 0x6Fu);
+    let m = masks[min(n, 9u)];
+    let w = 0.09;
+    let h = 0.18;
+    var d = 1.0;
+    if (m & 1u) != 0u { d = min(d, seg(p, vec2(-w, -h), vec2(w, -h))); }
+    if (m & 2u) != 0u { d = min(d, seg(p, vec2(w, -h), vec2(w, 0.0))); }
+    if (m & 4u) != 0u { d = min(d, seg(p, vec2(w, 0.0), vec2(w, h))); }
+    if (m & 8u) != 0u { d = min(d, seg(p, vec2(-w, h), vec2(w, h))); }
+    if (m & 16u) != 0u { d = min(d, seg(p, vec2(-w, 0.0), vec2(-w, h))); }
+    if (m & 32u) != 0u { d = min(d, seg(p, vec2(-w, -h), vec2(-w, 0.0))); }
+    if (m & 64u) != 0u { d = min(d, seg(p, vec2(-w, 0.0), vec2(w, 0.0))); }
+    return d - 0.04;
+}
+
+fn two_digits(p: vec2<f32>, a: u32, b: u32) -> f32 {
+    return min(digit(p + vec2(0.15, 0.0), a), digit(p - vec2(0.15, 0.0), b));
+}
+
 // Signed distance of the icon (negative inside), in units of the button radius.
 fn icon_d(icon: u32, p: vec2<f32>) -> f32 {
     switch icon {
@@ -119,6 +140,13 @@ fn icon_d(icon: u32, p: vec2<f32>) -> f32 {
         case 17u: { return seam_dots(p); }
         case 18u: { return min(seam_dots(p), box(p, vec2(0.0), vec2(0.14, 0.05))); }
         case 19u: { return min(seam_dots(p), box(p, vec2(0.0), vec2(0.14, 0.16))); }
+        // Frame rate limit: 30, 40, 60, 90, 120, none (infinity sign).
+        case 21u: { return two_digits(p * 0.7, 3u, 0u) / 0.7; }
+        case 25u: { return two_digits(p * 0.7, 4u, 0u) / 0.7; }
+        case 22u: { return two_digits(p * 0.7, 6u, 0u) / 0.7; }
+        case 26u: { return two_digits(p * 0.7, 9u, 0u) / 0.7; }
+        case 23u: { return min(digit(p + vec2(0.3, 0.0), 1u), two_digits(p - vec2(0.15, 0.0), 2u, 0u)); }
+        case 24u: { return min(abs(length(p + vec2(0.16, 0.0)) - 0.14), abs(length(p - vec2(0.16, 0.0)) - 0.14)) - 0.05; }
         default: { return 1.0; }
     }
 }

@@ -16,6 +16,8 @@ mod android;
 mod args;
 mod camera;
 mod catalog;
+#[cfg(not(target_os = "android"))]
+mod cursor;
 mod einbindung;
 mod gfx;
 mod fx;
@@ -304,6 +306,8 @@ struct Race {
     /// Replays: race times of the recorded horn presses, and the race time the horn was last checked at.
     horns: Vec<i64>,
     horn_checked_ms: i64,
+    /// Medal ghost cars with their skins, uploaded into `gpu.ghost_cars` when a medal ghost is drawn.
+    ghost_models: [Option<tmf_scene::CarModel>; 4],
     /// Set while pictures still arrive after the GPU upload; the loading screen stays up.
     settle: Option<Settle>,
 }
@@ -407,6 +411,10 @@ struct App {
     focused: bool,
     interp: InterpolatedCar,
     dynamic: Vec<DynamicObject>,
+    /// Opponents drawn this frame that carry a name tag: tag anchor (car lifted by 1 m) and the name or medal msgid.
+    tag_sources: Vec<(Vec3, String, bool)>,
+    /// Entries of `dynamic` that form the own best-run ghost (`SceneRenderer::set_ghost_glass`).
+    ghost_glass: std::ops::Range<usize>,
     cmd_scratch: Vec<tmf_scene::Input>,
     title_last: (String, Instant),
     shot_request: Option<PathBuf>,
@@ -449,6 +457,8 @@ struct App {
     hotseat: Option<hotseat::HotSeat>,
     /// Opponents beyond the first for the race being loaded.
     pending_ghosts: Vec<GhostSource>,
+    /// Every ghost the loading race starts with (the opponent list marks them).
+    race_ghosts: Vec<GhostSource>,
     /// A TMX page link being downloaded (`tmxlink.rs`).
     link_job: Option<tmxlink::LinkJob>,
     /// Why a link failed before the menus were up; shown once they are.
@@ -584,6 +594,8 @@ impl App {
             focused: true,
             interp: InterpolatedCar::default(),
             dynamic: Vec::new(),
+            tag_sources: Vec::new(),
+            ghost_glass: 0..0,
             cmd_scratch: Vec::new(),
             title_last: (String::new(), Instant::now()),
             shot_request: None,
@@ -617,6 +629,7 @@ impl App {
             replay_cam: 1,
             hotseat: None,
             pending_ghosts: Vec::new(),
+            race_ghosts: Vec::new(),
             link_job: None,
             link_note: None,
             ctrl_held: false,
@@ -658,11 +671,13 @@ impl App {
         let first = ghosts.next();
         self.start_load(track, first, true);
         self.pending_ghosts = ghosts.take(opponents::MAX_GHOSTS).collect();
+        self.race_ghosts.extend(self.pending_ghosts.iter().cloned());
     }
 
     fn start_load(&mut self, track: TrackRequest, ghost: Option<GhostSource>, from_menu: bool) {
         self.leave_race();
         self.pending_ghosts.clear();
+        self.race_ghosts = ghost.iter().cloned().collect();
         sim_factory::RECORDING_MUTED.store(false, Ordering::Release);
         let path = track.path.clone();
         let name = race_rules::track_display_name(path.as_deref(), path.as_deref().and_then(|p| self.catalog.track_name(p)));
@@ -914,6 +929,7 @@ impl App {
         if let Some(m) = self.menu.as_mut() {
             let solo = (mode == Mode::Live && self.hotseat.is_none()).then_some(track_path.as_deref()).flatten();
             m.set_race_track(solo, &self.catalog);
+            m.set_active_ghosts(self.race_ghosts.clone());
         }
         self.phase = Phase::Race(Box::new(Race {
             sim,
@@ -951,6 +967,7 @@ impl App {
             media,
             horns: track_path.as_deref().filter(|_| mode == Mode::Replay).map(replay_horns).unwrap_or_default(),
             horn_checked_ms: 0,
+            ghost_models: loaded.ghost_cars,
             settle: std::env::var_os("TMF_SETTLE")
                 .is_none_or(|v| v != "0")
                 .then(|| Settle { started: Instant::now(), frames: 0, quiet: 0, pending_max: 0, map_name: map_name.clone() }),
@@ -967,6 +984,7 @@ impl App {
         self.camera.replay_view = None;
         self.replay_cam = 1;
         self.camera.set_mode(self.preferred_cam);
+        self.camera.reset_free_camera();
         self.camera.snap_chase();
         // The intro clip of the track replaces the default drive; replays and automated runs show neither.
         let track_intro = matches!(&self.phase, Phase::Race(r) if r.media.as_ref().is_some_and(media::MediaRun::intro_active));
@@ -1034,7 +1052,10 @@ impl App {
         if grab {
             let ok = w.set_cursor_grab(CursorGrabMode::Confined).is_ok() || w.set_cursor_grab(CursorGrabMode::Locked).is_ok();
             self.grabbed = ok;
-            w.set_cursor_visible(!ok);
+            // The game's pointer stays visible in the free camera, also while it turns with the right button
+            // (observed in the original; which state of the exe's `ShowCursor` analysis of the original executable the camera uses is
+            // not decoded).
+            w.set_cursor_visible(true);
         } else {
             let _ = w.set_cursor_grab(CursorGrabMode::None);
             w.set_cursor_visible(true);
@@ -1460,11 +1481,9 @@ impl App {
         self.devices_read = settings_open;
         // The loading screen stays up while the race settles; it keeps the menu music.
         let in_race = matches!(&self.phase, Phase::Race(r) if r.settle.is_none());
+        let audible = self.focused && !self.gfx.as_ref().and_then(|g| g.window.is_minimized()).unwrap_or(false);
         if let Some(u) = self.ui_sounds.as_mut() {
-            let a = &self.ui.settings.audio;
-            let v = sound::effective_volumes(a, false, self.focused);
-            u.set_volume(if a.enabled { v.master * v.effects } else { 0.0 });
-            u.set_music_volume(if a.enabled { v.master * v.music } else { 0.0 });
+            sound::apply_ui_volumes(u, &self.ui.settings.audio, audible);
             for s in sounds {
                 u.play(s);
             }
@@ -1601,6 +1620,14 @@ impl App {
                 }
                 menu::Request::Editor(start) => self.start_editor(&start),
                 menu::Request::Quit => self.finish(el),
+                #[cfg(target_os = "android")]
+                menu::Request::UpdateNow => self.android_update_now(),
+                menu::Request::UpdateLater(version) => {
+                    self.ui.settings.updates.skipped_version = Some(version);
+                    self.save_settings();
+                }
+                #[cfg(not(target_os = "android"))]
+                menu::Request::UpdateNow => {}
                 menu::Request::Pause if matches!(self.phase, Phase::Race(_)) => self.handle_actions(el, vec![UiAction::OpenPause]),
                 menu::Request::Pause => {}
                 menu::Request::Shot(path) => self.shot_request = Some(path),
@@ -1960,6 +1987,10 @@ impl App {
         if std::env::var("TMF_EDITOR").is_ok_and(|v| v == "process") || self.gfx.is_none() {
             self.launch_editor(start);
             return;
+        }
+        // The editor lays out for the window: full size while it runs (the next menu frame scales again).
+        if let Some(g) = self.gfx.as_mut() {
+            g.set_render_scaling(false);
         }
         let Some(gfx) = self.gfx.as_ref() else { return };
         let mut args = tmf_editor_app::Args {
@@ -2333,6 +2364,9 @@ impl App {
         gfx.set_quality(u32::from(g.msaa), u16::from(g.anisotropy));
         gfx.set_extras(gfx::texture_quality(g.texture_detail), g.post_fx);
         gfx.scene.set_quality(gfx::render_quality(&g));
+        // The phone has one screen mode: the chosen resolution sizes the frame instead of the window.
+        #[cfg(target_os = "android")]
+        gfx.set_render_resolution(Some(g.resolution));
         let agent = tmf_devwin::is_agent_run() || self.args.automated();
         if prev.as_ref().is_none_or(|p| p.fullscreen != g.fullscreen) {
             let fs = fullscreen_mode(g.fullscreen, agent);
@@ -2713,6 +2747,7 @@ impl App {
     /// Advances the race state for this frame and fills `self.dynamic`; returns the race time.
     fn update_race(&mut self, now: Instant, dt: f32, sample: &mut FrameSample) -> Option<f32> {
         let held = self.start_held();
+        let audible = self.audible();
         let Phase::Race(race) = &mut self.phase else { return None };
         let t_refresh = Instant::now();
         sample.new_snapshot = race.view.refresh(&race.sim.shared);
@@ -2840,7 +2875,7 @@ impl App {
         }
         let t_sound = Instant::now();
         if let Some(snd) = race.sound.as_mut().filter(|_| race.settle.is_none()) {
-            snd.set_volumes(sound::effective_volumes(&self.ui.settings.audio, race.paused, self.focused));
+            snd.set_volumes(sound::effective_volumes(&self.ui.settings.audio, race.paused, audible));
             let controls = (race.mode == Mode::Live).then(|| {
                 let c = self.keys.controls(self.camera.mode == CamMode::Free, &self.pad.state);
                 tmf_audio::Controls { throttle: f32::from(u8::from(c.gas)), brake: f32::from(u8::from(c.brake)) }
@@ -2942,6 +2977,8 @@ impl App {
 
         // Cars
         self.dynamic.clear();
+        self.tag_sources.clear();
+        self.ghost_glass = 0..0;
         // The game hides the own car in the internal view (capture 406 shows no body or wheels).
         let hide_car = self.camera.mode == CamMode::Race(camera::CAM3_INTERNAL);
         match &race.gpu.car {
@@ -2975,6 +3012,16 @@ impl App {
         let race_ms = p.race_time_ms as f32 + (s.race_time_ms as f32 - p.race_time_ms as f32).max(0.0) * alpha;
         // The ghosts show from the start signal on, not during the countdown.
         let started = race.sim.shared.start_phase(now) == StartPhase::Running;
+        if started && let Some(gfx) = self.gfx.as_mut() {
+            for g in race.ghost.iter().chain(&race.extra_ghosts).filter(|g| !g.own) {
+                let Some(slot) = g.medal.map(ghost::ghost_slot) else { continue };
+                if race.gpu.ghost_cars[slot].is_none()
+                    && let Some(m) = race.ghost_models[slot].as_ref()
+                {
+                    race.gpu.ghost_cars[slot] = Some(gfx.scene.add_car_model(m)).filter(|h| h.part_count() > 0);
+                }
+            }
+        }
         if let Some(car) = race.gpu.car.as_ref().filter(|_| started) {
             let (show_first, game) = (self.ui.settings.profile.show_ghosts, &self.ui.settings.game);
             let mut opponent_no = 0;
@@ -2983,10 +3030,30 @@ impl App {
                 if !ghost::is_drawn_ghost(g.own, opponent_no, show_first, game.opponents, game.max_opponents) {
                     continue;
                 }
+                // Medal ghosts drive with the track's skins of `Ghosts_SetRandomGhostSkin` (`skin::ghost_cars`).
+                let car = match g.medal.filter(|_| !g.own) {
+                    Some(m) => race.gpu.ghost_cars[ghost::ghost_slot(m)].as_ref().unwrap_or(car),
+                    None => car,
+                };
                 if let Some((pos, rot)) = g.pose_at(f64::from(race_ms)) {
                     let pose = tmf_scene::CarState { position: pos.to_array(), rotation: rot.to_array(), ..Default::default() };
-                    let tint = if g.own { ghost::GHOST_TINT } else { ghost::ghost_tint(opponent_no) };
+                    let own_distance = pos.distance(Vec3::from_array(self.interp.car.position));
+                    let tint = if g.own { ghost::own_ghost_tint(own_distance) } else { ghost::OPPONENT_TINT };
+                    let first = self.dynamic.len();
                     car.objects(&pose, None, tint, &mut self.dynamic);
+                    if g.own {
+                        self.ghost_glass = first..self.dynamic.len();
+                    }
+                    // Only opponents carry a name (`Ghosts_ResetGhost` creates the best-run ghost without one).
+                    if !g.own {
+                        let (name, msgid) = match g.medal {
+                            Some(m) => (ghost::MEDAL_NAMES[usize::from(m.clamp(1, 4)) - 1].to_string(), true),
+                            // Automated runs never show player names.
+                            None if self.args.automated() => ("Ghost".to_string(), false),
+                            None => (tmf_ui::colorcode::strip(&g.player), false),
+                        };
+                        self.tag_sources.push((pos + Vec3::Y, name, msgid));
+                    }
                 }
             }
         }
@@ -3029,8 +3096,9 @@ impl App {
         }
         // A missed resize (DPI change at creation, monitor move) would draw the menus for one size onto another.
         if let Some(g) = self.gfx.as_mut() {
+            g.set_render_scaling(true);
             let s = g.window.inner_size();
-            if s.width > 0 && s.height > 0 && (s.width, s.height) != g.size() {
+            if s.width > 0 && s.height > 0 && (s.width, s.height) != g.window_size() {
                 g.resize(s.width, s.height);
             }
         }
@@ -3205,6 +3273,14 @@ impl App {
             let (w, h) = gfx.size();
             m.resize(w, h);
             let t_hud = Instant::now();
+            let tags = if hud_on && m.shows_opponent_names() {
+                let aspect = gfx.scene.scene_aspect();
+                let clip = self.camera.proj(aspect) * self.camera.view();
+                name_tags(&self.tag_sources, clip, self.camera.pos, (w as f32, h as f32), |id| m.translate(id))
+            } else {
+                Vec::new()
+            };
+            m.set_name_tags(tags);
             if let Some((list, textures)) = m.draw() {
                 sample.hud_draw = us(t_hud.elapsed());
                 let t_set = Instant::now();
@@ -3269,9 +3345,9 @@ impl App {
         let blank = matches!(&self.phase, Phase::Race(r) if r.settle.is_none()) && self.menu.as_ref().is_some_and(menu::MenuFront::holds_start);
         gfx.blank = blank;
         let scene = if in_race && !blank {
-            Some(SceneView { camera: cam, dynamic: &self.dynamic })
+            Some(SceneView { camera: cam, dynamic: &self.dynamic, ghost_glass: self.ghost_glass.clone() })
         } else {
-            garage_view.as_ref().map(|(c, d)| SceneView { camera: *c, dynamic: d })
+            garage_view.as_ref().map(|(c, d)| SceneView { camera: *c, dynamic: d, ghost_glass: 0..0 })
         };
         if let Phase::Race(r) = &mut self.phase {
             gfx.scene.set_start_lights(r.sim.shared.start_phase(now).lights());
@@ -3399,8 +3475,47 @@ impl App {
             g.window.request_redraw();
         }
         self.last_tail = us(t_after.elapsed());
-        self.limit_fps(t_frame);
+        // From the previous frame's end: the event-loop time before `t_frame` would otherwise come on top of the limit.
+        self.limit_fps(self.last_end);
+        self.background_sleep();
         self.last_end = Instant::now();
+    }
+
+    /// The original's message loop (`CGbxApp`, after the frame analysis of the original executable) sleeps every frame while the
+    /// window is in the background: `SleepEx(7)` while minimised (analysis of the original executable, set from `IsIconic` on WM_SIZE and
+    /// on WM_KILLFOCUS/WM_ACTIVATEAPP in fullscreen), else `SleepEx(20)` without keyboard focus (analysis of the original executable,
+    /// cleared on WM_KILLFOCUS). Automated runs open unfocused on purpose and are left alone. The minimised case is
+    /// paced in `about_to_wait`, which also runs when no frame is drawn.
+    fn background_sleep(&self) {
+        if self.focused || self.args.automated() || self.minimised() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    fn minimised(&self) -> bool {
+        self.gfx.as_ref().and_then(|g| g.window.is_minimized()).unwrap_or(false)
+    }
+
+    /// analysis of the original executable sets every source's gain to 0 while `s_IsApplicationMinimized`
+    /// or not `s_IsApplicationFocused` (both set in `WndProc`).
+    fn audible(&self) -> bool {
+        self.focused && !self.minimised()
+    }
+
+    /// Applies the background mute at once: a minimised window may draw no further frame, and the volumes are
+    /// otherwise only set per frame.
+    fn apply_background_volumes(&mut self) {
+        let audible = self.audible();
+        let a = &self.ui.settings.audio;
+        if let Some(u) = self.ui_sounds.as_mut() {
+            sound::apply_ui_volumes(u, a, audible);
+        }
+        if let Phase::Race(r) = &mut self.phase
+            && let Some(snd) = r.sound.as_mut()
+        {
+            snd.set_volumes(sound::effective_volumes(a, r.paused, audible));
+        }
     }
 
     /// Frames that count for `--frames`: with a track on the command line only race frames.
@@ -3420,15 +3535,22 @@ impl App {
         }
         // Menus and the loading screen never need more than the menu cap; races keep the setting.
         let menu = matches!(self.phase, Phase::Menu | Phase::Loading { .. } | Phase::Editor(_)) || self.loading_active();
-        let limit = match (g.fps_limit, menu) {
+        // The phone's limit is chosen on the touch edit screen; automated runs keep the settings file's.
+        #[cfg(target_os = "android")]
+        let fps_limit = if self.args.automated() { g.fps_limit } else { crate::android::fps_limit() };
+        #[cfg(not(target_os = "android"))]
+        let fps_limit = g.fps_limit;
+        let limit = match (fps_limit, menu) {
             (0, true) => MENU_FPS_LIMIT,
             (l, true) => l.min(MENU_FPS_LIMIT),
             (0, false) => return,
             (l, false) => l,
         };
         let deadline = frame_start + Duration::from_secs_f64(1.0 / f64::from(limit));
-        // The coarse sleep can overshoot by a timer tick; the last stretch spins.
-        if let Some(rest) = deadline.checked_duration_since(Instant::now()).and_then(|r| r.checked_sub(Duration::from_micros(1500))) {
+        // Windows sleeps can overshoot by a timer tick, so the last stretch spins there; elsewhere the sleep is
+        // precise enough and spinning would only cost battery.
+        let spin = if cfg!(windows) { Duration::from_micros(1500) } else { Duration::ZERO };
+        if let Some(rest) = deadline.checked_duration_since(Instant::now()).and_then(|r| r.checked_sub(spin)) {
             std::thread::sleep(rest);
         }
         while Instant::now() < deadline {
@@ -3487,6 +3609,12 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        #[cfg(not(target_os = "android"))]
+        if let Some(c) = self.packs.clone().or_else(|| tmf_paths::find_packs(None)).and_then(|p| cursor::load_game_cursor(&p))
+            && let Ok(src) = winit::window::CustomCursor::from_rgba(c.rgba, c.width, c.height, c.hotspot.0, c.hotspot.1)
+        {
+            window.set_cursor(el.create_custom_cursor(src));
+        }
         // Measurement (`TMF_MEASURE_SIZE=1`): keep the `--size` that `place` shrank to the portrait monitor; the part past
         // its right edge stays off screen, the frame costs what it costs on a 1440p screen.
         if let Some([w, h]) = self.args.size.filter(|_| std::env::var_os("TMF_MEASURE_SIZE").is_some()) {
@@ -3529,6 +3657,7 @@ impl ApplicationHandler for App {
                     .unwrap_or_default();
                 if let Some(m) = self.menu.as_mut() {
                     m.set_video_modes(res.iter().copied());
+                    m.set_msaa_levels(gfx.supported_msaa());
                 }
                 res.retain(|r| r[0] >= 800 && r[1] >= 600);
                 res.sort_unstable();
@@ -3582,6 +3711,10 @@ impl ApplicationHandler for App {
                         self.leave_editor();
                     }
                 }
+            }
+            if let WindowEvent::Focused(f) = event {
+                self.focused = f;
+                self.apply_background_volumes();
             }
             return;
         }
@@ -3642,6 +3775,7 @@ impl ApplicationHandler for App {
                 if let Some(g) = &mut self.gfx {
                     g.resize(size.width, size.height);
                 }
+                self.apply_background_volumes();
             }
             WindowEvent::Focused(f) => {
                 self.focused = f;
@@ -3652,7 +3786,9 @@ impl ApplicationHandler for App {
                 // The OS drops the cursor capture with the focus (also on minimise): apply it again on return.
                 self.grab_state.set_focused(f);
                 self.apply_grab();
+                self.apply_background_volumes();
             }
+            WindowEvent::Occluded(_) => self.apply_background_volumes(),
             WindowEvent::MouseWheel { delta, .. } if !consumed && !menu_on && self.camera.mode == CamMode::Free && self.focused => {
                 let y = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
@@ -3697,12 +3833,22 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if crate::android::suspended() {
+            el.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         self.poll_video();
         if self.poll_editor() {
             el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250)));
             return;
         }
-        el.set_control_flow(ControlFlow::Poll);
+        // Minimised: the original's loop sleeps 7 ms per pass (see `background_sleep`).
+        if !self.focused && !self.args.automated() && self.minimised() {
+            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(7)));
+        } else {
+            el.set_control_flow(ControlFlow::Poll);
+        }
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
@@ -3933,4 +4079,29 @@ mod tests {
         // The egui settings page is gone from the game (settings live in the launcher).
         assert_eq!(menu_screen(Some("settings")), Screen::MainMenu);
     }
+}
+
+/// Screen tags of the opponents in `sources` (see `App::tag_sources`) for a window of `size` pixels; behind the camera
+/// none.
+fn name_tags(
+    sources: &[(Vec3, String, bool)],
+    clip: Mat4,
+    eye: Vec3,
+    size: (f32, f32),
+    tr: impl Fn(&str) -> String,
+) -> Vec<tmf_menu::scene::NameTag> {
+    sources
+        .iter()
+        .filter_map(|(p, name, msgid)| {
+            let c = clip * p.extend(1.0);
+            if c.w <= 1e-3 {
+                return None;
+            }
+            let alpha = tmf_menu::scene::name_tag_alpha(p.distance(eye));
+            let ndc = [c.x / c.w, c.y / c.w];
+            let anchor = [(ndc[0] + 1.0) * 0.5 * size.0, (1.0 - ndc[1]) * 0.5 * size.1];
+            let text = if *msgid { tr(name) } else { name.clone() };
+            (alpha > 0.0).then_some(tmf_menu::scene::NameTag { anchor, alpha, text })
+        })
+        .collect()
 }

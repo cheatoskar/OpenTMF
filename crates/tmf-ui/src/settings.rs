@@ -1063,6 +1063,9 @@ pub struct Profile {
     pub display_race_help: bool,
     /// Own ghost and opponent ghosts visible (`IsShowPlayerGhost`); the keys G and O toggle.
     pub show_ghosts: bool,
+    /// Name tags over opponent ghosts (`ForceDisplayNames`, per race kind in the original's profile; the solo
+    /// slot starts off in `CTrackManiaPlayerProfile`'s analysis of the original executable).
+    pub show_opponent_names: bool,
     /// Chosen own opponent ghosts per track (lower-case track path -> replay paths), like
     /// `SChallengeOpponents` in the original's profile. With an entry the game does not ask after loading
     /// any more (the original then holds back the quick-select).
@@ -1096,6 +1099,7 @@ impl Default for Profile {
             help_off: Vec::new(),
             display_race_help: true,
             show_ghosts: true,
+            show_opponent_names: false,
             chosen_opponents: Default::default(),
         }
     }
@@ -1132,6 +1136,24 @@ pub struct Settings {
     pub interface: Interface,
     pub game: Game,
     pub profile: Profile,
+    pub updates: Updates,
+}
+
+/// Update notice of the Android app (own feature, not in the original; the PC launcher keeps its own
+/// `launcher.toml`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updates {
+    /// Ask GitHub for the latest release when the app starts.
+    pub check_on_start: bool,
+    /// Release the player answered "Later" for; only a newer one is offered again.
+    pub skipped_version: Option<String>,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Updates { check_on_start: true, skipped_version: None }
+    }
 }
 
 impl Settings {

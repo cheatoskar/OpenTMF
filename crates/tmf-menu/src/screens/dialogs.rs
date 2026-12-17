@@ -129,17 +129,20 @@ pub fn quick_choose_ghosts(base: Option<Screen>, set: &MenuSet, cards: &[GhostCa
         s.runtime.set(&format!("{id}/EntryStrInt2"), &c.time);
         card_medal(&mut s, id, c.medal.or(Some(m)));
         s.hide(&[&format!("{id}/BaseNod1"), &format!("{id}/BaseNod2")]);
+        // `DialogQuickChooseGhostOpponents` (analysis of the original executable, Nations exe map) never greys a card: all five are shown and
+        // only `CardNadeo` is hidden when `IsNadeoGhostAvailable` says no.
         if !c.available {
-            s.runtime.disabled.insert((*id).to_string());
-            s.runtime.colors.insert(format!("{id}/EntryStrInt1"), [0.72, 0.72, 0.72, 1.0]);
-            s.runtime.colors.insert(format!("{id}/EntryStrInt2"), [0.72, 0.72, 0.72, 1.0]);
+            s.runtime.hide(id);
         }
     }
     for (id, text) in [("CardNone", "None")] {
         s.runtime.set(&format!("{id}/EntryStrInt1"), text);
-        // Reference `abgleich/paare/09`: an empty circle and an empty time bar stay.
+        // The original keeps `QuadIcon` visible on all five cards and fills `CardNone` from `ListItemMedal` entry 0
+        // (analysis of the original executable): the empty medal slot. The time bar stays empty.
         s.hide(&[&format!("{id}/BaseNod1"), &format!("{id}/BaseNod2")]);
-        s.runtime.hide(&format!("{id}/QuadIcon"));
+        let icon = format!("{id}/QuadIcon");
+        s.runtime.styles.insert(icon.clone(), "MedalsBig".into());
+        s.runtime.icons.insert(icon, "MedalSlot".into());
     }
     Some(place(base, s))
 }
@@ -155,17 +158,35 @@ pub struct GhostRow {
     pub picked: bool,
 }
 
+/// The two display switches under the opponent list (both on in the reference capture).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GhostSwitches {
+    /// "Show your ghost" (`ButtonDisplayPlayerGhost`, `IsBestRaceGhostVisible`).
+    pub own_ghost: bool,
+    /// "Show opponents names" (`ButtonDisplayGhostNames`, `ForceDisplayNames`).
+    pub names: bool,
+}
+
 /// Opponent list (`FrameDialogChooseGhostOpponents`): one page of `rows` in `GridReplays` (cards
-/// `GridReplays#<i>`), picked ones drawn selected. The display switches of the frame are hidden: the
-/// client shows neither ghost names nor a switchable own ghost.
-pub fn choose_ghosts(base: Option<Screen>, set: &MenuSet, rows: &[GhostRow], page: (u32, u32)) -> Option<Screen> {
+/// `GridReplays#<i>`), picked ones drawn selected, and the two display switches.
+pub fn choose_ghosts(base: Option<Screen>, set: &MenuSet, rows: &[GhostRow], page: (u32, u32), empty: bool, switches: GhostSwitches) -> Option<Screen> {
     let mut s = open(set, "FrameDialogChooseGhostOpponents")?;
     s.runtime.set("ButtonOk/EntryStrInt1", "Ok");
-    s.hide(&["FrameOptions"]);
+    // `DialogChooseGhostOpponents` titles the list by whether it holds any ghost.
+    set_texts(&mut s, &[("LabelChooseOpponents", if empty { "No opponent ghosts available" } else { "Choose opponent ghosts:" })]);
+    s.runtime.set("ButtonDisplayPlayerGhost2/EntryStrInt1", "Show your ghost");
+    s.runtime.set("ButtonDisplayGhostNames2/EntryStrInt1", "Show opponents names");
+    for (on, id) in [(switches.own_ghost, "ButtonDisplayPlayerGhost"), (switches.names, "ButtonDisplayGhostNames")] {
+        if on {
+            s.runtime.selected.insert(id.to_string());
+        }
+    }
     for (id, r) in s.fill_from("GridReplays", rows.len(), None, 0).iter().zip(rows) {
-        s.runtime.set(&format!("{id}/EntryName"), &r.name);
+        // Names as they are: the original lists the medal ghosts untranslated ("Gold Medal" in the German game).
+        s.runtime.set_literal(&format!("{id}/EntryName"), &r.name);
         s.runtime.set(&format!("{id}/EntryTime"), &r.time);
         if r.picked {
+            s.runtime.selected.insert(id.clone());
             s.runtime.selected.insert(format!("{id}/EntryName"));
             s.runtime.selected.insert(format!("{id}/EntryTime"));
         }

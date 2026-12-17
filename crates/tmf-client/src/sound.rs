@@ -52,6 +52,21 @@ pub fn effective_volumes(a: &Audio, paused: bool, focused: bool) -> Volumes {
     Volumes { master, engine: if paused { 0.0 } else { a.engine }, effects: a.effects, music: a.music }
 }
 
+/// (effects, music) gain of the menu sounds and music.
+pub fn ui_gains(a: &Audio, focused: bool) -> (f32, f32) {
+    if !a.enabled {
+        return (0.0, 0.0);
+    }
+    let v = effective_volumes(a, false, focused);
+    (v.master * v.effects, v.master * v.music)
+}
+
+pub fn apply_ui_volumes(u: &mut tmf_audio::UiSounds, a: &Audio, focused: bool) {
+    let (effects, music) = ui_gains(a, focused);
+    u.set_volume(effects);
+    u.set_music_volume(music);
+}
+
 /// Countdown number for the sound events: 3, 2, 1 while counting, 0 at "go". The tones change with the digit
 /// (analysis of the original executable: three equal thirds of the countdown, sounds 0x1e, 0x1d, 0x1c), so with
 /// 2500 ms they start at 0, 833 and 1667 ms.
@@ -82,6 +97,11 @@ impl Sound {
             self.engine.set_volumes(v);
             self.applied = Some(v);
         }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_paused(&self, paused: bool) {
+        self.engine.set_paused(paused);
     }
 
     /// Time difference of the next checkpoint to the reference run (ghost or personal best) in ms, negative =
@@ -198,6 +218,15 @@ mod tests {
         assert_eq!(effective_volumes(&a, false, false).master, 0.0);
         let keep = Audio { mute_in_background: false, ..Audio::default() };
         assert_eq!(effective_volumes(&keep, false, false).master, keep.master);
+    }
+
+    #[test]
+    fn menu_sounds_and_music_silent_in_background() {
+        let a = Audio::default();
+        assert_eq!(ui_gains(&a, false), (0.0, 0.0));
+        let (fx, music) = ui_gains(&a, true);
+        assert!(fx > 0.0 && music > 0.0);
+        assert_eq!(ui_gains(&Audio { enabled: false, ..Audio::default() }, true), (0.0, 0.0));
     }
 
     #[test]

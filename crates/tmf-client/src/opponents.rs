@@ -19,6 +19,22 @@ pub struct Opponent {
     pub own: bool,
 }
 
+/// A row of the opponent list (`FrameDialogChooseGhostOpponents`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListEntry {
+    pub source: ghost::GhostSource,
+    /// Medal msgid (shown untranslated, like the original's list) or the player name with colour codes.
+    pub name: String,
+    pub time_ms: u32,
+}
+
+impl ListEntry {
+    /// Whether `s` (a ghost in the race) is this row's ghost.
+    pub fn is(&self, s: &ghost::GhostSource) -> bool {
+        s.path == self.source.path && s.medal == self.source.medal
+    }
+}
+
 /// What a track offers: the campaign's author ghost and every other replay, fastest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Opponents {
@@ -45,13 +61,32 @@ impl Opponents {
         Some(ghost::GhostSource { path: a.path.clone(), nth: ghost::medal_index(self.medals, medal), medal: Some(4 - medal as u8), own: false })
     }
 
+    /// The list's rows: the medal ghosts the campaign replay holds (at their medal times `medal_times`, author first)
+    /// and every other replay, slowest first as in the original's list (reference capture of the in-race dialog). The
+    /// original leaves the author ghost out when `IsNadeoGhostAvailable` says no
+    /// (analysis of the original executable); here a missing ghost or time leaves a medal out. The
+    /// player's best run (`own_best`) is the race's own ghost and not listed, as there.
+    pub fn list(&self, medal_times: [Option<u32>; 4], own_best: Option<&Path>) -> Vec<ListEntry> {
+        let mut rows: Vec<ListEntry> = (0..4)
+            .filter_map(|m| {
+                let source = self.medal_source(m)?;
+                let name = ghost::MEDAL_NAMES[3 - m].to_string();
+                Some(ListEntry { source, name, time_ms: medal_times[m]? })
+            })
+            .chain(self.others.iter().filter(|o| Some(o.path.as_path()) != own_best).map(|o| ListEntry { source: ghost::GhostSource::from(o.path.clone()), name: o.name.clone(), time_ms: o.time_ms }))
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.time_ms));
+        rows
+    }
+
     pub fn is_empty(&self) -> bool {
         self.author.is_none() && self.others.is_empty()
     }
+}
 
-    pub fn pages(&self) -> usize {
-        self.others.len().div_ceil(LIST_PAGE).max(1)
-    }
+/// Pages of a list of `n` rows.
+pub fn pages(n: usize) -> usize {
+    n.div_ceil(LIST_PAGE).max(1)
 }
 
 /// The replays that ship with the campaigns hold the medal ghosts (author first).
@@ -88,7 +123,7 @@ mod tests {
         ]);
         assert_eq!(o.author.as_ref().map(|a| a.time_ms), Some(45_000));
         assert_eq!(o.others.iter().map(|r| r.time_ms).collect::<Vec<_>>(), [47_000, 50_000]);
-        assert_eq!(o.pages(), 1);
+        assert_eq!(pages(o.others.len()), 1);
     }
 
     #[test]
@@ -96,6 +131,23 @@ mod tests {
         let o = Opponents::collect(vec![entry("C:/Docs/Campaigns/a.Replay.Gbx", 50_000, true)]);
         assert!(o.author.is_none());
         assert_eq!(o.others.len(), 1);
+    }
+
+    #[test]
+    fn list_holds_medals_and_replays_slowest_first() {
+        let mut o = Opponents::collect(vec![entry("C:/Docs/Replays/a.Replay.Gbx", 31_180, false), entry("C:/Docs/Replays/b.Replay.Gbx", 24_390, true)]);
+        o.author = Some(Opponent { path: PathBuf::from("C:/Game/Campaigns/A01.Replay.Gbx"), name: "Nadeo".into(), time_ms: 24_540, own: false });
+        o.medals = [true; 4];
+        let rows = o.list([Some(24_540), Some(25_870), Some(29_190), Some(38_030)], None);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Bronze Medal", "P", "Silver Medal", "Gold Medal", "Author Medal", "P"]);
+        assert_eq!(rows[3].source.medal, Some(3));
+        assert!(rows[3].is(&o.medal_source(1).unwrap()));
+        assert!(!rows[1].is(&o.medal_source(1).unwrap()));
+        let no_author = Opponents { medals: [false, true, true, true], ..o.clone() };
+        assert!(!no_author.list([Some(1), Some(2), Some(3), Some(4)], None).iter().any(|r| r.name == "Author Medal"));
+        let own = Path::new("C:/Docs/Replays/b.Replay.Gbx");
+        assert_eq!(o.list([None; 4], Some(own)).len(), 1, "the own best run is the race's ghost, not an opponent");
     }
 
     #[test]

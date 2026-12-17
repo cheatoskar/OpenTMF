@@ -106,6 +106,14 @@ pub const FREE_FOV_MIN: f32 = 10.0;
 pub const FREE_FOV_MAX: f32 = 100.0;
 /// Velocity below this squared length is zeroed (1e-10 in the original).
 const FREE_VEL_EPS2: f32 = 1e-10;
+/// Pose the race's free camera is created with, once per player and race (analysis of the original executable,
+/// Nations exe with its map analysis of the original executable): position (5 SQUARE_SIZE, 50 SQUARE_HEIGHT, 5 SQUARE_SIZE), the
+/// collection's cell size, high above the corner of the map; angles +0x184 and +0x188 = pi/4, roll 0. The instance
+/// keeps its pose while other cameras are shown (analysis of the original executable does not move it).
+const FREE_SPAWN_CELLS: Vec3 = Vec3::new(5.0, 50.0, 5.0);
+const FREE_SPAWN_YAW: f32 = std::f32::consts::FRAC_PI_4;
+/// The original's RotateX(+pi/4) tilts the view down; our pitch is positive upwards.
+const FREE_SPAWN_PITCH: f32 = -std::f32::consts::FRAC_PI_4;
 
 /// Cursor capture of the free camera. The original reads the mouse deltas of the input port
 /// and has no capture of its own; the relative motion needs one here
@@ -320,6 +328,8 @@ pub struct Camera {
     free_vel: Vec3,
     free_notch: i32,
     free_moving: bool,
+    /// Pose of the free camera while another camera is shown (position, yaw, pitch, roll); `None` = not used yet in this race.
+    free_saved: Option<(Vec3, f32, f32, f32)>,
     intro: IntroState,
     finish: Option<FinishClip>,
     /// Replay camera shown in place of the chase camera (`CamMode::Chase`); cleared by other modes.
@@ -367,6 +377,7 @@ impl Camera {
             free_vel: Vec3::ZERO,
             free_notch: FREE_SPEED_NOTCH,
             free_moving: false,
+            free_saved: None,
             intro: IntroState::Off,
             finish: None,
             replay_view: None,
@@ -515,10 +526,13 @@ impl Camera {
 
     pub fn set_mode(&mut self, mode: CamMode) {
         if mode == CamMode::Free && self.mode != CamMode::Free {
-            self.roll = 0.0;
+            let spawn = (FREE_SPAWN_CELLS * BLOCK_CELL, FREE_SPAWN_YAW, FREE_SPAWN_PITCH, 0.0);
+            (self.pos, self.yaw, self.pitch, self.roll) = self.free_saved.unwrap_or(spawn);
             self.free_speed = 0.0;
             self.free_vel = Vec3::ZERO;
             self.free_moving = false;
+        } else if self.mode == CamMode::Free && mode != CamMode::Free {
+            self.free_saved = Some((self.pos, self.yaw, self.pitch, self.roll));
         }
         self.mode = mode;
         if mode != CamMode::Chase {
@@ -636,6 +650,11 @@ impl Camera {
         // Keep yaw/pitch current for switching to the free camera.
         self.yaw = d.x.atan2(d.z);
         self.pitch = d.y.clamp(-1.0, 1.0).asin();
+    }
+
+    /// A new race: the free camera starts again at its spawn pose (the original creates it per player and race).
+    pub fn reset_free_camera(&mut self) {
+        self.free_saved = None;
     }
 
     pub fn snap_chase(&mut self) {
@@ -1137,5 +1156,24 @@ mod tests {
         cam.snap_chase();
         cam.update_chase(0.01, Vec3::new(500.0, 3.0, 500.0), Quat::IDENTITY, 0.0);
         assert!(cam.chase_yaw.abs() < 1e-3);
+    }
+
+    #[test]
+    fn free_camera_spawns_high_above_the_map_and_keeps_its_pose_within_a_race() {
+        let mut cam = Camera::new();
+        cam.update_chase(0.01, Vec3::new(500.0, 3.0, 500.0), Quat::IDENTITY, 0.0);
+        cam.set_mode(CamMode::Free);
+        assert_eq!(cam.pos, Vec3::new(160.0, 400.0, 160.0));
+        let d = cam.free_rotation() * Vec3::Z;
+        assert!(d.y < -0.7 && d.x > 0.4 && d.z > 0.4, "looks down into the map: {d}");
+        cam.pos = Vec3::new(1.0, 2.0, 3.0);
+        cam.set_mode(CamMode::Chase);
+        cam.update_chase(0.01, Vec3::new(500.0, 3.0, 500.0), Quat::IDENTITY, 0.0);
+        cam.set_mode(CamMode::Free);
+        assert_eq!(cam.pos, Vec3::new(1.0, 2.0, 3.0), "the same instance comes back");
+        cam.set_mode(CamMode::Chase);
+        cam.reset_free_camera();
+        cam.set_mode(CamMode::Free);
+        assert_eq!(cam.pos.y, 400.0, "a new race spawns it again");
     }
 }

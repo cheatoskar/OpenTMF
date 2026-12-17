@@ -85,6 +85,10 @@ pub enum Request {
     Volumes { sound: f32, music: f32 },
     /// Window mode button of the system overlay.
     ToggleFullscreen,
+    /// Update notice (Android, own feature): "Update" pressed.
+    UpdateNow,
+    /// Update notice: "Later" pressed for this version (it is not offered again).
+    UpdateLater(String),
 }
 
 /// What the editor opens (`tmf-editor-app --new <collection>` / `--open <path>`).
@@ -157,11 +161,17 @@ const MAX_FILE_NAME: usize = 64;
 const DISPLAY_RESOLUTIONS: [[u32; 2]; 9] =
     [[1024, 768], [1280, 720], [1280, 1024], [1366, 768], [1600, 900], [1920, 1080], [2560, 1080], [2560, 1440], [3840, 2160]];
 const DISPLAY_ANTIALIAS: [u8; 4] = [1, 2, 4, 8];
+/// Row of the antialiasing list for the setting: a value above the device's highest level (8 on a phone that has 4)
+/// shows the level in effect.
+fn msaa_row(levels: &[u8], msaa: u8) -> usize {
+    levels.iter().rposition(|m| *m <= msaa).unwrap_or(0)
+}
+
 /// Rows of the filtering list (two fixed rows, then one per anisotropic
 /// level of the adapter): Bilinear and Trilinear both mean "no anisotropy" here (the renderer has no such choice).
 const DISPLAY_FILTERING: [u8; 6] = [1, 1, 2, 4, 8, 16];
-/// Catalogue msgids of those lists (`de.mo`); the assignment of the two fixed rows is a draft.
-const ANTIALIAS_NAMES: [&str; 4] = ["|Antialiasing|None", "|Antialiasing| 2 samples", "|Antialiasing| 4 samples", "|Antialiasing| 8 samples"];
+/// Catalogue msgids of the filtering list (`de.mo`, antialiasing: `original_options::antialias_names`); the
+/// assignment of the two fixed rows is a draft.
 const FILTERING_NAMES: [&str; 6] = [
     "|MaxFiltering|Bilinear",
     "|MaxFiltering|Trilinear",
@@ -200,10 +210,12 @@ struct Prewarmed {
 }
 
 /// Opponent choice before a solo race: the quick choice (medal ghost, none, more) or the list of
-/// replays with its page. `picked` indexes `Opponents::others`.
+/// replays with its page. `picked` indexes `entries`.
 struct GhostDialog {
     track: PathBuf,
     opponents: Opponents,
+    /// Rows of the list (medal ghosts and replays, slowest first).
+    entries: Vec<opponents::ListEntry>,
     picked: Vec<usize>,
     /// `None` shows the quick choice, `Some(page)` the list.
     list: Option<usize>,
@@ -215,6 +227,12 @@ struct GhostDialog {
     preselect: usize,
     /// Login of the track's author, the name on the author card.
     author: String,
+}
+
+/// Control of the opponent dialogs an activation stands for: the display switches are cards whose inner button
+/// (`ButtonSelection`) is the target, so they go by the card.
+fn ghost_target<'a>(card: &'a str, base: &'a str) -> &'a str {
+    if card.starts_with("ButtonDisplay") { card } else { base }
 }
 
 /// Key of a track in `Profile::chosen_opponents`.
@@ -250,6 +268,7 @@ struct RaceOpponents {
     medals: [Option<u32>; 4],
     preselect: usize,
     author: String,
+    own_best: Option<PathBuf>,
 }
 
 /// Card the opponent choice opens on: the medal above the player's best (bronze without one); with the author medal
@@ -385,6 +404,8 @@ pub struct MenuFront {
     /// The original race HUD while racing, with the values it was last filled with.
     hud: Option<(Screen, screens::RaceHudValues)>,
     hud_on: bool,
+    /// Name tags over the opponents, drawn with the HUD.
+    name_tags: Vec<scene::NameTag>,
     /// System overlay over the race HUD (pointer at the top edge) with its own hover state.
     hud_bar: Option<MenuState>,
     /// When the pointer last left the strip that opens the overlay, and when it last moved over the race.
@@ -393,6 +414,8 @@ pub struct MenuFront {
     sounds: Vec<UiSound>,
     /// "Quit the game?" is open over the current page.
     asking_quit: bool,
+    /// The update notice (Android) is open for this version.
+    asking_update: Option<String>,
     /// Profile name per seat (eight seats), the seat whose profile is
     /// being chosen, and an open hot seat message.
     hotseat_seats: Vec<Option<String>>,
@@ -461,6 +484,8 @@ pub struct MenuFront {
     display_page: usize,
     /// The monitor's video modes (sizes), empty until the client sets them.
     video_modes: Vec<[u32; 2]>,
+    /// Sample counts of the antialiasing list ([`MenuFront::set_msaa_levels`]).
+    msaa_levels: Vec<u8>,
     profile: tmf_ui::settings::Profile,
     /// Edition the install runs as; United until `set_entitlement` says otherwise.
     entitlement: tmf_account::Entitlement,
@@ -491,6 +516,8 @@ pub struct MenuFront {
     profile_active: usize,
     profile_dialog: Option<ProfileDialog>,
     ghost_dialog: Option<GhostDialog>,
+    /// Opponents of the race in progress as last chosen here (rows of the list start picked with them).
+    active_ghosts: Vec<GhostSource>,
     race_opponents: Option<RaceOpponents>,
     /// A track was started that offers the quick opponent choice once it has loaded.
     ask_after_load: Option<PathBuf>,
@@ -751,12 +778,14 @@ impl MenuFront {
             banner_tex: HashMap::new(),
             race: None,
             hud: None,
+            name_tags: Vec::new(),
             hud_on: false,
             hud_bar: None,
             hud_left: None,
             hud_moved: None,
             sounds: Vec::new(),
             asking_quit: false,
+            asking_update: None,
             replay_pick: None,
             video_dialog: false,
             video: VideoParams::default(),
@@ -790,6 +819,7 @@ impl MenuFront {
             profile_active: 0,
             profile_dialog: None,
             ghost_dialog: None,
+            active_ghosts: Vec::new(),
             race_opponents: None,
             ask_after_load: None,
             start_hold: false,
@@ -841,6 +871,7 @@ impl MenuFront {
             display_rows: [0; 3],
             display_page: 0,
             video_modes: Vec::new(),
+            msaa_levels: DISPLAY_ANTIALIAS.to_vec(),
             profile: tmf_ui::settings::Profile::default(),
             entitlement: united_edition(),
             accounts: HashMap::new(),
@@ -984,8 +1015,14 @@ impl MenuFront {
         if self.screen.is_none() {
             return Vec::new();
         }
-        if matches!(input, Input::PointerMove(_)) && self.race.is_none() && self.bar_wanted() != self.bar_on {
-            self.refresh_bar();
+        if matches!(input, Input::PointerMove(_)) {
+            if self.race.is_none() {
+                if self.bar_wanted() != self.bar_on {
+                    self.refresh_bar();
+                }
+            } else {
+                self.refresh_race_bar();
+            }
         }
         if let Input::Key(k @ (Key::Up | Key::Down)) = input
             && self.text_entry_open()
@@ -1046,7 +1083,13 @@ impl MenuFront {
             s.runtime.colors.remove("ButtonSelectOpponents/EntryStrInt1");
         }
         self.show_race(s);
+        self.refresh_race_bar();
         true
+    }
+
+    /// Ghosts the race that just loaded runs with.
+    pub fn set_active_ghosts(&mut self, ghosts: Vec<GhostSource>) {
+        self.active_ghosts = ghosts;
     }
 
     /// The solo race that just loaded (`None` when leaving it): its opponents for the race menu.
@@ -1062,6 +1105,7 @@ impl MenuFront {
                 medals: medal_times(catalog, p),
                 preselect: preselected_card(best),
                 author: crate::race_hud::track_author(p, None),
+                own_best: catalog.own_best_for(p),
             }
         });
         let ask = self.ask_after_load.take().filter(|a| track == Some(a.as_path()));
@@ -1069,6 +1113,7 @@ impl MenuFront {
             self.ghost_dialog = Some(GhostDialog {
                 track: r.track.clone(),
                 opponents: r.opponents.clone(),
+                entries: r.opponents.list(r.medals, r.own_best.as_deref()),
                 picked: Vec::new(),
                 list: None,
                 base: None,
@@ -1088,10 +1133,14 @@ impl MenuFront {
 
     fn open_race_opponents(&mut self) {
         let Some(r) = self.race_opponents.as_ref() else { return };
+        let entries = r.opponents.list(r.medals, r.own_best.as_deref());
+        // The ghosts racing now are the list's selection.
+        let picked = entries.iter().enumerate().filter(|(_, e)| self.active_ghosts.iter().any(|a| e.is(a))).map(|(i, _)| i).collect();
         self.ghost_dialog = Some(GhostDialog {
             track: r.track.clone(),
             opponents: r.opponents.clone(),
-            picked: Vec::new(),
+            entries,
+            picked,
             list: None,
             base: None,
             medals: r.medals,
@@ -1121,7 +1170,7 @@ impl MenuFront {
                 let (card, inner) = id.split_once('/').map_or((id.as_str(), None), |(c, b)| (c, Some(b)));
                 let base = inner.unwrap_or_else(|| card.split('#').next().unwrap_or(card));
                 let index = card.split_once('#').and_then(|(_, i)| i.parse::<usize>().ok());
-                return self.ghost_control(base, index, None);
+                return self.ghost_control(ghost_target(card, base), index, None);
             }
         }
         Vec::new()
@@ -1138,10 +1187,20 @@ impl MenuFront {
         self.video_modes = v;
     }
 
+    /// The device's sample counts (ascending, starting with 1 = none): the original lists only those.
+    pub fn set_msaa_levels(&mut self, levels: Vec<u8>) {
+        if !levels.is_empty() {
+            self.msaa_levels = levels;
+        }
+    }
+
     /// Resolutions of the dialog's list: the monitor's modes (or the fixed choice) plus the one in use.
     fn display_resolutions(&self) -> Vec<[u32; 2]> {
         let mut v = if self.video_modes.is_empty() { DISPLAY_RESOLUTIONS.to_vec() } else { self.video_modes.clone() };
-        if !v.contains(&self.graphics.resolution) {
+        // The phone's list is complete (`original_options::phone_modes`); a PC value from the settings file would
+        // only be ignored there (other aspect ratio).
+        let phone = cfg!(target_os = "android") && !self.video_modes.is_empty();
+        if !phone && !v.contains(&self.graphics.resolution) {
             v.push(self.graphics.resolution);
             v.sort_unstable();
         }
@@ -1182,7 +1241,8 @@ impl MenuFront {
         let page = self.display_page.min(pages - 1);
         let resolutions: Vec<String> =
             self.display_resolutions().iter().skip(page * rows).take(rows).map(|r| format!("{} x {}", r[0], r[1])).collect();
-        let antialias: Vec<String> = ANTIALIAS_NAMES.iter().map(|n| n.to_string()).collect();
+        let antialias: Vec<String> =
+            crate::original_options::antialias_names(&self.msaa_levels).into_iter().map(String::from).collect();
         let filtering: Vec<String> = FILTERING_NAMES.iter().map(|n| n.to_string()).collect();
         let mut chosen = self.display_rows;
         chosen[0] = chosen[0].checked_sub(page * rows).filter(|r| *r < rows).unwrap_or(usize::MAX);
@@ -1204,8 +1264,9 @@ impl MenuFront {
         self.display_base = if self.startup_choice { self.profile_base() } else { self.screen.clone() };
         let res = self.display_resolutions();
         self.display_rows = [
-            res.iter().position(|r| *r == self.graphics.resolution).unwrap_or(0),
-            DISPLAY_ANTIALIAS.iter().position(|m| *m == self.graphics.msaa).unwrap_or(0),
+            // Not in the phone's list: the screen's own size (the last entry) is what is drawn.
+            res.iter().position(|r| *r == self.graphics.resolution).unwrap_or(res.len().saturating_sub(1)),
+            msaa_row(&self.msaa_levels, self.graphics.msaa),
             DISPLAY_FILTERING.iter().position(|a| *a == self.graphics.anisotropy).unwrap_or(0),
         ];
         self.display_page = self.display_rows[0] / screens::GRAPHIC_ROWS[0];
@@ -1237,7 +1298,7 @@ impl MenuFront {
                 let res = self.display_resolutions();
                 let r = self.display_rows;
                 let resolution = res.get(r[0]).copied().unwrap_or(self.graphics.resolution);
-                let msaa = DISPLAY_ANTIALIAS.get(r[1]).copied().unwrap_or(self.graphics.msaa);
+                let msaa = self.msaa_levels.get(r[1]).copied().unwrap_or(self.graphics.msaa);
                 let anisotropy = DISPLAY_FILTERING.get(r[2]).copied().unwrap_or(self.graphics.anisotropy);
                 self.close_display_page();
                 return vec![Request::Display { resolution, msaa, anisotropy }];
@@ -1255,7 +1316,7 @@ impl MenuFront {
                     "GridResolution" if self.display_page * screens::GRAPHIC_ROWS[0] + row < self.display_resolutions().len() => {
                         self.display_rows[0] = self.display_page * screens::GRAPHIC_ROWS[0] + row
                     }
-                    "GridAntialias" if row < DISPLAY_ANTIALIAS.len() => self.display_rows[1] = row,
+                    "GridAntialias" if row < self.msaa_levels.len() => self.display_rows[1] = row,
                     "GridFiltering" if row < DISPLAY_FILTERING.len() => self.display_rows[2] = row,
                     _ => return Vec::new(),
                 }
@@ -1474,6 +1535,13 @@ impl MenuFront {
                 self.open_race_opponents();
                 return Vec::new();
             }
+            // Controls of the system overlay (`refresh_race_bar`).
+            (Some(RaceKind::Menu), Event::Activated(id)) if id == "SliderSoundVolume" || id == "SliderMusicVolume" => {
+                let id = id.clone();
+                return self.slider_fraction(&id).map(|f| self.slider_set(&id, f)).unwrap_or_default();
+            }
+            (Some(RaceKind::Menu), Event::Activated(id)) if id == "ButtonWindowed" => return vec![Request::ToggleFullscreen],
+            (Some(RaceKind::Menu), Event::Activated(id)) if id == "ButtonStereoscopy" => return self.toggle_stereo(),
             (Some(RaceKind::HotSeatMenu), _) => {
                 let answer = match &ev {
                     Event::Activated(id) if id == "ButtonGiveUp" => Request::HotSeatGiveUp,
@@ -2166,15 +2234,16 @@ impl MenuFront {
             .get(&track_key(&path))
             .into_iter()
             .flatten()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .map(GhostSource::from)
+            .map(|k| GhostSource::from_saved(k))
+            .filter(|s| s.path.is_file())
             .collect();
         if !saved.is_empty() {
             self.raced = true;
             self.sounds.push(UiSound::StartChallenge);
+            self.active_ghosts = saved.clone();
             return vec![Request::PlayGhosts(path, saved)];
         }
+        self.active_ghosts.clear();
         if self.profile.solo_opponents || std::env::var_os("TMF_ASK_OPPONENTS").is_some() {
             let opponents = Opponents::collect(catalog.replays_for(&path));
             if opponents.medals.iter().all(|m| *m) {
@@ -2259,9 +2328,41 @@ impl MenuFront {
         }
     }
 
-    fn ghost_name(&self, o: &opponents::Opponent, n: usize) -> String {
-        // Automated runs never show player names.
-        if self.anonymous { format!("Player {n}") } else { tmf_ui::colorcode::strip(&o.name) }
+    /// Update notice (Android, own feature): the original yes/no question (`FrameAskYesNo`) with "Update" and
+    /// "Later", only over the main page with no dialog open and no race. `false`: not shown now, ask again later.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn ask_update(&mut self, version: &str) -> bool {
+        let modal = self.screen.as_ref().is_some_and(|s| s.runtime.modal.is_some());
+        if self.race.is_some() || modal || self.scripted || self.nav.current() != "FrameMain" {
+            return false;
+        }
+        // Own texts, not in the game's catalogue: German when the catalogue is German, English otherwise.
+        let german = self.data.as_ref().is_some_and(|d| d.set.assets.catalog.tr("Yes") == "Ja");
+        let (text, yes) = if german {
+            (format!("OpenTMF {version} ist verfügbar."), "Aktualisieren")
+        } else {
+            (format!("OpenTMF {version} is available."), "Update")
+        };
+        let ask = self.data.as_ref().and_then(|d| screens::ask_yes_no(&d.set, &text));
+        let (Some(mut s), Some(mut ask)) = (self.screen.clone(), ask) else { return false };
+        ask.runtime.set("ButtonYes/EntryStrInt1", yes);
+        ask.runtime.set("ButtonNo/EntryStrInt1", "Later");
+        s.overlay_screen(ask);
+        self.show(s);
+        self.asking_update = Some(version.to_string());
+        self.sounds.push(UiSound::DialogShown);
+        true
+    }
+
+    /// Name of a list row: medal rows keep their msgid, replays their player (none in automated runs).
+    fn entry_name(&self, e: &opponents::ListEntry, n: usize) -> String {
+        if e.source.medal.is_some() {
+            e.name.clone()
+        } else if self.anonymous {
+            format!("Player {n}")
+        } else {
+            tmf_ui::colorcode::strip(&e.name)
+        }
     }
 
     /// Opens or repaints the quick choice: the author ghost of the campaign, the medals below it
@@ -2313,21 +2414,22 @@ impl MenuFront {
     /// Opens or repaints the list of replays at `page`.
     fn ghost_list(&mut self, page: usize) {
         let Some(g) = self.ghost_dialog.as_mut() else { return };
-        let page = page.min(g.opponents.pages() - 1);
+        let pages = opponents::pages(g.entries.len());
+        let page = page.min(pages - 1);
         g.list = Some(page);
         let g = self.ghost_dialog.as_ref().expect("open");
         let rows: Vec<screens::GhostRow> = g
-            .opponents
-            .others
+            .entries
             .iter()
             .enumerate()
             .skip(page * opponents::LIST_PAGE)
             .take(opponents::LIST_PAGE)
-            .map(|(i, o)| screens::GhostRow { name: self.ghost_name(o, i + 1), time: screens::race_clock(o.time_ms), picked: g.picked.contains(&i) })
+            .map(|(i, e)| screens::GhostRow { name: self.entry_name(e, i + 1), time: screens::race_clock(e.time_ms), picked: g.picked.contains(&i) })
             .collect();
-        let pages = (page as u32 + 1, g.opponents.pages() as u32);
+        let pages = (page as u32 + 1, pages as u32);
         let base = g.base.clone();
-        let s = self.data.as_ref().and_then(|d| screens::choose_ghosts(base, &d.set, &rows, pages));
+        let switches = screens::GhostSwitches { own_ghost: self.profile.show_ghosts, names: self.profile.show_opponent_names };
+        let s = self.data.as_ref().and_then(|d| screens::choose_ghosts(base, &d.set, &rows, pages, g.entries.is_empty(), switches));
         match s {
             Some(s) => self.show_ghost(s),
             None => self.ghost_dialog = None,
@@ -2338,6 +2440,7 @@ impl MenuFront {
         let Some(g) = self.ghost_dialog.as_ref() else { return Vec::new() };
         let (track, list) = (g.track.clone(), g.list);
         let go = |me: &mut Self, ghosts: Vec<GhostSource>| {
+            me.active_ghosts = ghosts.clone();
             me.ghost_dialog = None;
             me.start_hold = false;
             me.raced = true;
@@ -2361,7 +2464,7 @@ impl MenuFront {
             }
             (None, "CardNone") => go(self, Vec::new()),
             (Some(page), "GridReplays") => {
-                let Some(i) = index.map(|i| page * opponents::LIST_PAGE + i).filter(|i| *i < g.opponents.others.len()) else { return Vec::new() };
+                let Some(i) = index.map(|i| page * opponents::LIST_PAGE + i).filter(|i| *i < g.entries.len()) else { return Vec::new() };
                 if let Some(g) = self.ghost_dialog.as_mut() {
                     opponents::toggle(&mut g.picked, i, opponents::MAX_GHOSTS);
                 }
@@ -2376,14 +2479,25 @@ impl MenuFront {
                 self.ghost_list(page.saturating_sub(1));
                 Vec::new()
             }
+            (Some(page), "ButtonDisplayPlayerGhost" | "ButtonDisplayPlayerGhost2" | "ButtonDisplayGhostNames" | "ButtonDisplayGhostNames2") => {
+                // `DialogChooseGhostOpponents` binds the pairs to `IsBestRaceGhostVisible` and
+                // `ForceDisplayNames` of the race.
+                if base.starts_with("ButtonDisplayPlayerGhost") {
+                    self.profile.show_ghosts = !self.profile.show_ghosts;
+                } else {
+                    self.profile.show_opponent_names = !self.profile.show_opponent_names;
+                }
+                self.ghost_list(page);
+                vec![Request::Profile(self.profile.clone())]
+            }
             (Some(_), "ButtonOk") => {
                 // Fastest first: that ghost sets the splits.
-                let mut picked = g.picked.clone();
-                picked.sort_unstable();
-                let ghosts: Vec<GhostSource> = picked.iter().filter_map(|&i| g.opponents.others.get(i)).map(|o| GhostSource::from(o.path.clone())).collect();
+                let mut picked: Vec<&opponents::ListEntry> = g.picked.iter().filter_map(|&i| g.entries.get(i)).collect();
+                picked.sort_by_key(|e| e.time_ms);
+                let ghosts: Vec<GhostSource> = picked.iter().map(|e| e.source.clone()).collect();
                 // The list is the custom choice: the original keeps it per track, an empty list forgets it.
                 let key = track_key(&track);
-                let paths: Vec<String> = ghosts.iter().map(|s| s.path.to_string_lossy().into_owned()).collect();
+                let paths: Vec<String> = ghosts.iter().map(GhostSource::saved_key).collect();
                 let changed = if paths.is_empty() { self.profile.chosen_opponents.remove(&key).is_some() } else { self.profile.chosen_opponents.insert(key, paths.clone()).as_ref() != Some(&paths) };
                 let mut reqs = go(self, ghosts);
                 if changed {
@@ -3059,6 +3173,11 @@ impl MenuFront {
                     return vec![Request::Quit];
                 }
             }
+            _ if modal && self.asking_update.is_some() => {
+                let version = self.asking_update.take().unwrap_or_default();
+                self.build(catalog);
+                return vec![if base == "ButtonYes" { Request::UpdateNow } else { Request::UpdateLater(version) }];
+            }
             (_, b) if SLIDERS.contains(&b) => {
                 let Some(f) = self.slider_fraction(b) else { return Vec::new() };
                 return self.slider_set(b, f);
@@ -3085,7 +3204,7 @@ impl MenuFront {
             }
             ("FrameProfile2", "EntryNickName") => self.profile_choose(0),
             _ if modal && self.profile_dialog.is_some() => return self.profile_control(base, index, catalog),
-            _ if modal && self.ghost_dialog.is_some() => return self.ghost_control(base, index, Some(catalog)),
+            _ if modal && self.ghost_dialog.is_some() => return self.ghost_control(ghost_target(card, base), index, Some(catalog)),
             _ if modal && self.hotseat_message => self.build(catalog),
             ("FrameMultiLocal", "CardHotSeat") => {
                 // The first seat takes the profile in use unless
@@ -4075,6 +4194,34 @@ impl MenuFront {
             || (x > 0.38 * w && y >= 0.0 && y < limit)
     }
 
+    /// The system overlay over the race menu (`FrameDialogQuitRace`), with the strip rule of the pages
+    /// ([`Self::bar_wanted`], draft). `FrameSystemOverlay` is the global overlay frame of the menus
+    /// (`Interface\Mobil\Control\FrameSystemOverlay.Frame.Gbx`), not a part of one page.
+    fn refresh_race_bar(&mut self) {
+        let Some(r) = self.race.as_ref() else { return };
+        let open = r.screen.root.find(tmf_menu::interact::SYSTEM_OVERLAY).is_some();
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let [x, y] = self.cursor;
+        let limit = if open { 0.09 } else { 0.045 } * h;
+        let on = r.kind == RaceKind::Menu && (std::env::var_os("TMF_SYSTEM_BAR").is_some() || (x > 0.38 * w && y >= 0.0 && y < limit));
+        if on == open {
+            return;
+        }
+        let v = screens::SystemBarValues { sound: self.sound_vol, music: self.music_vol, time: self.clock.clone() };
+        let (Some(r), Some(d)) = (self.race.as_mut(), self.data.as_ref()) else { return };
+        if on {
+            r.screen.add_system_bar(&d.set, &v);
+        } else {
+            r.screen.remove_system_bar();
+        }
+        let focus = r.state.focused().map(|t| t.id.clone());
+        r.state = MenuState::with_runtime(&r.screen.root, &r.screen.runtime);
+        if let Some(f) = focus {
+            r.state.focus_id(&f);
+        }
+        self.dirty = true;
+    }
+
     /// Adds or removes the overlay of the shown page, keeping the focus.
     fn refresh_bar(&mut self) {
         let on = self.bar_wanted();
@@ -4117,6 +4264,7 @@ impl MenuFront {
     /// Builds the screen of the navigator's current frame.
     fn build(&mut self, catalog: &Catalog) {
         self.asking_quit = false;
+        self.asking_update = None;
         self.choice = None;
         self.profile_dialog = None;
         self.ghost_dialog = None;
@@ -4748,6 +4896,24 @@ impl MenuFront {
         on
     }
 
+    /// Name tags over the opponents for the next HUD list (empty: none).
+    pub fn set_name_tags(&mut self, tags: Vec<scene::NameTag>) {
+        if tags != self.name_tags {
+            self.name_tags = tags;
+            self.dirty = true;
+        }
+    }
+
+    /// `msgid` in the game language (unchanged without menu data).
+    pub fn translate(&self, msgid: &str) -> String {
+        self.data.as_ref().map_or_else(|| msgid.to_string(), |d| d.set.assets.catalog.tr(msgid).to_string())
+    }
+
+    /// Whether opponents carry name tags ("Show opponents names" of the opponent list, solo slot of `ForceDisplayNames`).
+    pub fn shows_opponent_names(&self) -> bool {
+        self.profile.show_opponent_names
+    }
+
     pub fn set_hud(&mut self, v: Option<&screens::RaceHudValues>) -> bool {
         let Some(v) = v else {
             self.hud_bar_close();
@@ -4812,11 +4978,17 @@ impl MenuFront {
             return None;
         }
         let (w, h) = self.size;
-        let list = if over {
+        let mut list = if over {
             scene::draw_over_scene(&screen.root, &d.set.assets, &screen.runtime, w, h, &visuals)
         } else {
             scene::draw_with(&screen.root, &d.set.assets, &screen.runtime, w, h, &visuals)
         };
+        // The tags live in their own overlay under the interface (`PlayerInfosUpdate`: overlay index 0).
+        if loading.is_none() && hud.is_some() && !self.name_tags.is_empty() {
+            let mut q = scene::draw_name_tags(&d.set.assets, &self.name_tags, w, h);
+            q.append(&mut list.quads);
+            list.quads = q;
+        }
         self.dirty = false;
         self.drawn = Some((self.size, over, visuals));
         self.blur_wanted = over && list.quads.iter().any(|q| q.blend == tmf_menu::draw::Blend::Blur);
@@ -5090,6 +5262,14 @@ fn original_statistics(scores: &tmf_account::scores::PlayerScores) -> screens::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antialias_row_is_the_level_in_effect() {
+        assert_eq!(msaa_row(&[1, 2, 4, 8], 8), 3);
+        assert_eq!(msaa_row(&[1, 2, 4], 8), 2);
+        assert_eq!(msaa_row(&[1, 2, 4], 2), 1);
+        assert_eq!(msaa_row(&[1, 4], 2), 0);
+    }
 
     #[test]
     fn save_dialog_lists_folders_then_replays() {

@@ -103,6 +103,10 @@ impl TextureSource for ModTextures {
         self.inner.headlight(environment)
     }
 
+    fn car_lamps(&self, environment: &str) -> Vec<tmf_render::CarLamp> {
+        self.inner.car_lamps(environment)
+    }
+
     fn prelight(&self, environment: &str) -> Option<[f32; 2]> {
         self.inner.prelight(environment)
     }

@@ -19,8 +19,12 @@ mod open_file;
 mod overlay;
 #[path = "pad_devices.rs"]
 mod pad_devices;
+#[path = "screen.rs"]
+mod screen;
 #[path = "touch.rs"]
 mod touch;
+#[path = "update.rs"]
+mod update;
 
 use std::cell::RefCell;
 use gamepad::{PadAxis, PadButton, PadIn, Trigger};
@@ -46,6 +50,31 @@ thread_local! {
     static GESTURES: RefCell<editor_touch::Gestures> = RefCell::new(editor_touch::Gestures::new());
     /// Device of the last touch, for pointer events the gestures send between touches.
     static TOUCH_DEVICE: std::cell::Cell<Option<DeviceId>> = const { std::cell::Cell::new(None) };
+    static UPDATE: RefCell<UpdateState> = RefCell::new(UpdateState::default());
+    static KEEP_ON: RefCell<screen::KeepOn> = RefCell::new(screen::KeepOn::default());
+}
+
+#[derive(Default)]
+struct UpdateState {
+    rx: Option<std::sync::mpsc::Receiver<update::Msg>>,
+    /// The release the notice offers, until the player answered.
+    found: Option<tmf_update::Release>,
+    asked: bool,
+}
+
+/// Starts the update check of the app start (not in automated runs).
+fn start_update_check(settings: &Settings, automated: bool) {
+    let internal = std::env::var_os("TMF_ANDROID_INTERNAL").map(PathBuf::from);
+    // A previous download was installed (this is the new app) or abandoned.
+    if let Some(i) = &internal {
+        let _ = std::fs::remove_dir_all(update::dir(i));
+    }
+    let test = std::env::var_os("TMF_UPDATE_TEST_PORT").is_some();
+    if automated || internal.is_none() || !(settings.updates.check_on_start || test) {
+        return;
+    }
+    let rx = update::start_check(update::client(), settings.updates.skipped_version.clone());
+    UPDATE.with(|u| u.borrow_mut().rx = Some(rx));
 }
 
 #[derive(Default)]
@@ -177,6 +206,16 @@ fn input_filter(ev: &InputEvent<'_>) -> bool {
 /// Pad events for `input::Pad::poll`.
 pub(crate) fn take_pad_events() -> Vec<PadEv> {
     PADS.with(|p| std::mem::take(&mut p.borrow_mut().client))
+}
+
+/// Frame rate limit chosen on the touch edit screen (0: none).
+pub(crate) fn fps_limit() -> u32 {
+    TOUCH.with(|t| t.borrow().layout.fps)
+}
+
+/// In the background: the event loop waits instead of polling (no frames are drawn anyway).
+pub(crate) fn suspended() -> bool {
+    SUSPENDED.with(|s| s.get())
 }
 
 /// A pad is connected, or one was used in the last seconds (injected test events come without a device).
@@ -340,12 +379,41 @@ impl App {
         {
             snd.set_volumes(tmf_audio::Volumes { master: 0.0, engine: 0.0, effects: 0.0, music: 0.0 });
         }
+        self.pause_audio(true);
+    }
+
+    /// A running output stream keeps the audio path and a mixing thread busy even when silent.
+    fn pause_audio(&mut self, paused: bool) {
+        if let Some(u) = self.ui_sounds.as_ref() {
+            u.set_paused(paused);
+        }
+        if let Phase::Race(race) = &self.phase
+            && let Some(snd) = race.sound.as_ref()
+        {
+            snd.set_paused(paused);
+        }
+    }
+
+    /// `FLAG_KEEP_SCREEN_ON` while a race or replay runs (`screen::wanted`).
+    fn sync_keep_screen_on(&self) {
+        let race_view = matches!(self.phase, Phase::Race(_)) && self.ui.screen == Screen::Race;
+        let paused = matches!(&self.phase, Phase::Race(r) if r.paused);
+        let Some(on) = KEEP_ON.with(|k| k.borrow_mut().change(screen::wanted(race_view, paused))) else { return };
+        ANDROID_APP.with(|a| {
+            if let Some(app) = a.borrow().as_ref()
+                && let Err(e) = intent::keep_screen_on(app, on)
+            {
+                eprintln!("tmf-android: keep screen on {on}: {e}");
+            }
+        });
     }
 
     /// Back in the foreground: a new surface for the new native window.
     pub(crate) fn android_resumed(&mut self) {
         SUSPENDED.with(|s| s.set(false));
+        KEEP_ON.with(|k| k.borrow_mut().forget());
         self.focused = true;
+        self.pause_audio(false);
         if let Some(g) = self.gfx.as_mut() {
             if let Err(e) = g.recreate_surface() {
                 eprintln!("Resume: {e}");
@@ -438,6 +506,54 @@ impl App {
         }
     }
 
+    /// Results of the update check and download; shows the notice once the main menu is idle.
+    fn poll_update(&mut self) {
+        let msg = UPDATE.with(|u| u.borrow().rx.as_ref().and_then(|rx| rx.try_recv().ok()));
+        match msg {
+            Some(update::Msg::Found(r)) => {
+                eprintln!("tmf-android: update {} available (app {})", r.version, update::current());
+                UPDATE.with(|u| {
+                    let mut u = u.borrow_mut();
+                    u.rx = None;
+                    u.found = Some(r);
+                });
+            }
+            Some(update::Msg::Ready(p)) => {
+                UPDATE.with(|u| u.borrow_mut().rx = None);
+                eprintln!("tmf-android: update verified: {}", p.display());
+                let res = ANDROID_APP.with(|a| a.borrow().as_ref().map(intent::install_apk));
+                if let Some(Err(e)) = res {
+                    eprintln!("tmf-android: installer not opened: {e}");
+                }
+            }
+            Some(update::Msg::Failed(e)) => {
+                UPDATE.with(|u| *u.borrow_mut() = UpdateState::default());
+                eprintln!("tmf-android: update: {e}");
+            }
+            None => {}
+        }
+        let offer = UPDATE.with(|u| {
+            let u = u.borrow();
+            u.found.as_ref().filter(|_| !u.asked).map(|r| r.version.to_string())
+        });
+        if let Some(v) = offer
+            && !matches!(self.phase, Phase::Race(_) | Phase::Editor(_))
+            && let Some(m) = self.menu.as_mut().filter(|m| m.ready())
+            && m.ask_update(&v)
+        {
+            UPDATE.with(|u| u.borrow_mut().asked = true);
+        }
+    }
+
+    /// "Update" in the notice: download and check in the background, then the system installer.
+    pub(crate) fn android_update_now(&mut self) {
+        let Some(internal) = std::env::var_os("TMF_ANDROID_INTERNAL").map(PathBuf::from) else { return };
+        let Some(r) = UPDATE.with(|u| u.borrow_mut().found.take()) else { return };
+        eprintln!("tmf-android: downloading update {}", r.version);
+        let rx = update::start_download(update::client(), r, update::dir(&internal));
+        UPDATE.with(|u| u.borrow_mut().rx = Some(rx));
+    }
+
     /// Back key: what Esc does (pause in the race, back in the menus).
     fn android_back(&mut self, el: &ActiveEventLoop) {
         let menu_on = self.original_menu_active() || self.race_menu_active();
@@ -504,6 +620,10 @@ impl App {
             return true;
         }
         self.poll_intent(el);
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.poll_update();
+            self.sync_keep_screen_on();
+        }
         poll_pad_devices();
         let mode = self.touch_mode();
         let editor = matches!(self.phase, Phase::Editor(_));
@@ -537,14 +657,25 @@ impl App {
         }
         changed.dedup();
         self.touch_apply(el, changed);
+        // Touch layer, gestures and menus work in frame pixels, which are fewer than the window's when a lower
+        // resolution is chosen in the display dialog (`Gfx::set_render_resolution`).
+        if let Some((w, h)) = self.gfx.as_ref().map(|g| g.size()) {
+            TOUCH.with(|t| t.borrow_mut().set_screen(w as f32, h as f32));
+            GESTURES.with(|g| g.borrow_mut().set_height(h as f32));
+        }
         match event {
             WindowEvent::Resized(size) => {
-                TOUCH.with(|t| t.borrow_mut().set_screen(size.width as f32, size.height as f32));
-                GESTURES.with(|g| g.borrow_mut().set_height(size.height as f32));
+                let frame = self.gfx.as_ref().map_or((size.width, size.height), |g| g.frame_size_for(size.width, size.height));
+                TOUCH.with(|t| t.borrow_mut().set_screen(frame.0 as f32, frame.1 as f32));
+                GESTURES.with(|g| g.borrow_mut().set_height(frame.1 as f32));
+                if let Some(m) = self.menu.as_mut() {
+                    m.set_video_modes(original_options::phone_modes([size.width, size.height]));
+                }
                 false
             }
             WindowEvent::Touch(t) => {
-                let p = [t.location.x as f32, t.location.y as f32];
+                let s = self.gfx.as_ref().map_or([1.0; 2], |g| g.pointer_scale());
+                let p = [t.location.x as f32 * s[0], t.location.y as f32 * s[1]];
                 let phase = match t.phase {
                     TouchPhase::Started => TouchPhaseOwn::Down,
                     TouchPhase::Moved => TouchPhaseOwn::Move,
@@ -575,7 +706,8 @@ impl App {
                 }
                 // The menus and dialogs take a mouse: the touch point becomes the cursor, the finger the left button.
                 let device_id = t.device_id;
-                self.window_event(el, id, WindowEvent::CursorMoved { device_id, position: t.location });
+                let position = winit::dpi::PhysicalPosition::new(f64::from(p[0]), f64::from(p[1]));
+                self.window_event(el, id, WindowEvent::CursorMoved { device_id, position });
                 let state = match t.phase {
                     TouchPhase::Started => Some(ElementState::Pressed),
                     TouchPhase::Ended | TouchPhase::Cancelled => Some(ElementState::Released),
@@ -676,8 +808,16 @@ fn android_main(app: AndroidApp) {
             Args::parse(std::iter::empty()).unwrap_or_else(|_| unreachable!("no arguments always parse"))
         }
     };
+    // As on the PC: automated runs never write the settings; `TMF_SETTINGS=<file>` (env.txt) measures with the
+    // player's real graphics options.
     let (settings, settings_path) = if args.automated() {
-        (Settings::default(), None)
+        let s = std::env::var_os("TMF_SETTINGS").map(PathBuf::from).map(|p| {
+            Settings::load(&p).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                Settings::default()
+            })
+        });
+        (s.unwrap_or_default(), None)
     } else {
         let path = Settings::default_path();
         let s = Settings::load(&path).unwrap_or_else(|e| {
@@ -687,6 +827,7 @@ fn android_main(app: AndroidApp) {
         (s, Some(path))
     };
     export_lightmap_quality(&settings);
+    start_update_check(&settings, args.automated());
 
     let event_loop = match EventLoop::builder().with_android_app(app).build() {
         Ok(l) => l,

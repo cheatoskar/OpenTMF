@@ -390,6 +390,38 @@ pub mod paths {
     }
 }
 
+pub mod update {
+    text! {
+        SEC = "UPDATES";
+        INSTALLED = "Installed version";
+        LATEST = "Latest release";
+        NOT_CHECKED = "Not checked yet";
+        CHECKING = "Checking…";
+        UP_TO_DATE = "Up to date";
+        AVAILABLE_BADGE = "Update available";
+        FAILED_PREFIX = "Update check failed:";
+        BTN_CHECK = "Check for updates";
+        ON_START = "Check for updates on start";
+        ON_START_HINT = "Asks GitHub for the latest OpenTMF release when the launcher opens; nothing else is sent";
+        PREFS_ERR = "launcher.toml could not be written";
+
+        BANNER_AVAILABLE = "is available";
+        BTN_UPDATE = "Update now";
+        BTN_NOTES = "Release notes";
+        BTN_LATER = "Later";
+        BTN_DOWNLOAD_PAGE = "Open download page";
+        BTN_CLOSE = "Close";
+        PREPARING = "Preparing update…";
+        DOWNLOADING = "Downloading update…";
+        VERIFYING = "Verifying the download…";
+        INSTALLING = "Installing files…";
+        RESTARTING = "Update installed. Restarting OpenTMF…";
+        FAILED = "Update failed:";
+        RESTART_FAILED = "Update installed, but the new launcher could not be started. Please start OpenTMF.exe again";
+        BLOCKED_BY_UPDATE = "An update is being installed. Please wait.";
+    }
+}
+
 pub mod info {
     text! {
         SEC_BUILD = "VERSION & SYSTEM";
@@ -407,7 +439,7 @@ pub mod info {
 
         SCOPE_1 = "• All modern graphics, display, sound, path and performance options live here in the launcher. The game itself only has the original menu pages.";
         SCOPE_2 = "• The client also starts directly without the launcher and reads the same settings.toml and paths.toml.";
-        SCOPE_3 = "• Purely local and offline: no data is sent to web services and no original TrackMania is started.";
+        SCOPE_3 = "• The launcher only goes online for the update check below (latest release on GitHub, no account, no telemetry); no other data is sent and no original TrackMania is started.";
         SCOPE_4 = "• All game data and Documents\\TrackMania stay unchanged (read access only).";
         SCOPE_5 = "• Standalone build: if tmf-client is missing next to the launcher, build it with: cargo build --release -p tmf-client --features fv";
 

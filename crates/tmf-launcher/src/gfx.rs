@@ -45,8 +45,10 @@ impl Driver {
             events: std::mem::take(&mut self.events),
             ..Default::default()
         };
-        let full = self.ctx.run_ui(raw, |ui| f(ui));
+        let mut full = self.ctx.run_ui(raw, |ui| f(ui));
         self.painter.apply_textures(&full.textures_delta);
+        // epaint 0.38 debug-asserts that a dropped delta was consumed.
+        full.textures_delta.clear();
         self.jobs = self.ctx.tessellate(full.shapes, full.pixels_per_point);
     }
 

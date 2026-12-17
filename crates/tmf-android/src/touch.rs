@@ -52,6 +52,33 @@ pub const ICON_SEAM_OFF: u32 = 17;
 pub const ICON_SEAM_NARROW: u32 = 18;
 pub const ICON_SEAM_WIDE: u32 = 19;
 pub const ICON_SEAM_HINT: u32 = 20;
+/// Frame rate limit control (one icon per choice of [`FPS_CHOICES`]).
+pub const ICON_FPS_30: u32 = 21;
+pub const ICON_FPS_60: u32 = 22;
+pub const ICON_FPS_120: u32 = 23;
+pub const ICON_FPS_MAX: u32 = 24;
+pub const ICON_FPS_40: u32 = 25;
+pub const ICON_FPS_90: u32 = 26;
+/// Frame rate limits of the edit screen (0: none); a lower limit saves battery and heat.
+pub const FPS_CHOICES: [u32; 6] = [30, 40, 60, 90, 120, 0];
+pub const DEFAULT_FPS: u32 = 60;
+
+pub fn fps_icon(fps: u32) -> u32 {
+    match fps {
+        30 => ICON_FPS_30,
+        40 => ICON_FPS_40,
+        60 => ICON_FPS_60,
+        90 => ICON_FPS_90,
+        120 => ICON_FPS_120,
+        _ => ICON_FPS_MAX,
+    }
+}
+
+/// 30, 60, 120, none, 30, ...
+pub fn next_fps(fps: u32) -> u32 {
+    let i = FPS_CHOICES.iter().position(|f| *f == fps).unwrap_or(0);
+    FPS_CHOICES[(i + 1) % FPS_CHOICES.len()]
+}
 pub const ICON_DIM: u32 = 255;
 
 /// Editor buttons, a layer over the unchanged editor: each sends one key of the original's editor
@@ -173,6 +200,8 @@ impl Seam {
 pub struct Layout {
     pub places: [Place; 7],
     pub seam: Seam,
+    /// Frame rate limit, one of [`FPS_CHOICES`].
+    pub fps: u32,
 }
 
 impl Default for Layout {
@@ -192,6 +221,7 @@ impl Default for Layout {
                 p(0.50, 0.22, 0.11),
             ],
             seam: Seam::Narrow,
+            fps: DEFAULT_FPS,
         }
     }
 }
@@ -205,6 +235,12 @@ impl Layout {
             if name == "seam" {
                 if let Some(s) = it.next().and_then(Seam::from_name) {
                     l.seam = s;
+                }
+                continue;
+            }
+            if name == "fps" {
+                if let Some(f) = it.next().and_then(|v| v.parse().ok()).filter(|f| FPS_CHOICES.contains(f)) {
+                    l.fps = f;
                 }
                 continue;
             }
@@ -225,6 +261,7 @@ impl Layout {
             })
             .collect();
         t.push_str(&format!("seam {}\n", self.seam.name()));
+        t.push_str(&format!("fps {}\n", self.fps));
         t
     }
 
@@ -376,6 +413,7 @@ impl Touch {
             ICON_DONE => ([w * 0.5 - r * 1.5, h * 0.08], r),
             ICON_RESET => ([w * 0.5 + r * 1.5, h * 0.08], r),
             ICON_SEAM_OFF..=ICON_SEAM_WIDE => ([w * 0.5 + r * 4.5, h * 0.08], r),
+            ICON_FPS_30..=ICON_FPS_MAX => ([w * 0.5 - r * 4.5, h * 0.08], r),
             _ => ([w * 0.5, h * 0.08], r),
         }
     }
@@ -628,6 +666,12 @@ impl Touch {
                     self.save();
                     return Some(Grab::Eaten);
                 }
+                let (c, r) = self.control(ICON_FPS_60);
+                if Self::inside(c, r * HIT_SLACK, p) {
+                    self.layout.fps = next_fps(self.layout.fps);
+                    self.save();
+                    return Some(Grab::Eaten);
+                }
                 for b in ALL.iter().rev().copied() {
                     let (c, r) = self.handle(b);
                     if Self::inside(c, r * HIT_SLACK, p) {
@@ -692,7 +736,7 @@ impl Touch {
                     let (c, r) = self.handle(b);
                     v.push((c, r, ICON_EDIT, 3));
                 }
-                for icon in [ICON_DONE, ICON_RESET, self.layout.seam.icon()] {
+                for icon in [ICON_DONE, ICON_RESET, self.layout.seam.icon(), fps_icon(self.layout.fps)] {
                     let (c, r) = self.control(icon);
                     v.push((c, r, icon, 0));
                 }

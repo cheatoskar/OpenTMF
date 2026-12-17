@@ -5,16 +5,16 @@
 //! Start phase: the physics has no countdown (race time 0 = car ready). After start and after each restart
 //! the sim thread therefore holds the simulation for `countdown`; inputs from that time are buffered and fed
 //! in order at the start signal. The render thread reads the remaining time from an atomic (no lock).
-//! While held, the car is shown at its resting pose ([`rest_frame`]), not at the floating tick-0 pose.
+//! While held, the car is shown at its tick-0 pose and settles after the start signal, as in the original.
 
 use crate::timing::{TICK_NS, TickClock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tmf_rules::{ChallengeRules, GameMode, MedalTargets, RaceEvent, RaceHud, RaceTracker, RunResult};
-use tmf_scene::{CameraPose, Input, RaceCamera, SimResult, SimSnapshot, Simulation, WheelState};
+use tmf_scene::{CameraPose, Input, RaceCamera, SimSnapshot, Simulation, WheelState};
 
 /// What the rules say about the current attempt; follows every published snapshot.
 #[derive(Clone, Debug, Default)]
@@ -79,20 +79,21 @@ impl Frame {
 }
 
 /// Tick of the settled start pose: by 0.12 s the car has dropped onto the block (befund-shader-formeln 13.9).
+#[cfg(all(test, feature = "fv"))]
 const SETTLED_TICK: u32 = 12;
 
-/// What the countdown shows: FV's tick-0 car floats ~19 cm above the start block and only settles in the
-/// first ticks of the race, while the original shows it resting during the countdown. Height, wheel contact
-/// and suspension come from a throwaway run of [`SETTLED_TICK`] ticks that `restart()` undoes, so the race
-/// still starts from tick 0. Position x/z, rotation and everything else stay those of tick 0 (in replays the
-/// car already rolls forward by then).
-pub(crate) fn rest_frame(sim: &mut dyn Simulation, start: &Frame) -> SimResult<Frame> {
+/// Resting pose at the start (measurements only): FV's tick-0 car floats ~19 cm above the start block and settles
+/// in the first ticks of the race. Height, wheel contact and suspension come from a throwaway run of
+/// [`SETTLED_TICK`] ticks that `restart()` undoes. The countdown does not show it (see `spawn_with_rules`).
+#[cfg(all(test, feature = "fv"))]
+pub(crate) fn rest_frame(sim: &mut dyn Simulation, start: &Frame) -> tmf_scene::SimResult<Frame> {
     let s = sim.step(SETTLED_TICK)?;
     let settled = Frame::capture(sim, s);
     sim.restart()?;
     Ok(rest_pose(start, &settled))
 }
 
+#[cfg(test)]
 fn rest_pose(start: &Frame, settled: &Frame) -> Frame {
     let mut f = start.clone();
     let dy = settled.snap.car.position[1] - start.snap.car.position[1];
@@ -191,6 +192,9 @@ pub struct Shared {
     go_ns: AtomicU64,
     /// Playback speed in thousandths (1000 = real time), for the interpolation.
     speed_milli: AtomicU64,
+    /// Every published finish in order; a played run shows its finish for a single tick, which a poll can miss.
+    #[cfg(test)]
+    finishes: Mutex<Vec<Arc<RunResult>>>,
 }
 
 impl Shared {
@@ -256,15 +260,11 @@ impl SimThread {
     pub fn spawn_with_rules(mut sim: Box<dyn Simulation>, cfg: SimConfig, rules: ChallengeRules) -> Result<SimThread, String> {
         let snap = sim.snapshot().map_err(|e| format!("Start-Snapshot: {e}"))?;
         let start = Frame::capture(&*sim, snap);
-        let rest = if cfg.countdown.is_zero() {
-            None
-        } else {
-            match rest_frame(&mut *sim, &start) {
-                Ok(rest) => Some(Arc::new(rest)),
-                Err(e) => return Err(format!("Ruhelage am Start: {e}")),
-            }
-        };
-        let first = rest.clone().unwrap_or_else(|| Arc::new(start));
+        // The countdown shows tick 0. A video of the original (StadiumA1, frames around "Go") shows the car still during
+        // the countdown and dropping onto the block smoothly over the first ~0.13 s after the start signal, the race
+        // camera following; a lowered rest pose during the countdown made the car and camera jump up at "Go".
+        let rest: Option<Arc<Frame>> = None;
+        let first = Arc::new(start);
         let epoch = Instant::now();
         let shared = Arc::new(Shared {
             pair: Mutex::new(SnapPair {
@@ -282,6 +282,8 @@ impl SimThread {
             // Until the thread has started its countdown: "waiting", never "running" with a held simulation.
             go_ns: AtomicU64::new(if cfg.countdown.is_zero() && !cfg.wait_for_begin { GO_RUNNING } else { GO_WAITING }),
             speed_milli: AtomicU64::new(1000),
+            #[cfg(test)]
+            finishes: Mutex::new(Vec::new()),
         });
         let (tx, rx) = mpsc::channel::<Cmd>();
         let sh = shared.clone();
@@ -497,6 +499,12 @@ fn run(
         // ignores `timeBeginPeriod` for an occluded window). `thread::sleep` uses a high-resolution timer on Windows.
         let first = match rx.try_recv() {
             Ok(c) => Some(c),
+            // Paused (pause menu, app in the background): nothing is due, so block instead of waking every millisecond.
+            Err(TryRecvError::Empty) if paused => match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
             Err(TryRecvError::Empty) => {
                 wait_for_tick(wait, running);
                 None
@@ -695,6 +703,13 @@ fn run(
         sh.ticks.fetch_add(u64::from(n), Ordering::Relaxed);
         let due = due_time(now, clock.leftover_ns(), speed);
         publish(sh, prev, curr.clone(), due, RaceStatus { hud: tracker.hud(), result: result.clone() });
+        #[cfg(test)]
+        if let Some(r) = &result {
+            let mut f = sh.finishes.lock().unwrap_or_else(|e| e.into_inner());
+            if !f.last().is_some_and(|l| Arc::ptr_eq(l, r)) {
+                f.push(r.clone());
+            }
+        }
         loop_run = playback.is_some() && result.as_ref().is_some_and(|r| r.finish_time_ms.is_some());
         // The replay's timeline can end before the clip does (FV stops at its input duration): loop there too.
         loop_replay = cfg.loop_at_ms.is_some_and(|end| curr.snap.race_time_ms >= end || (curr.snap.race_time_ms == time_before && time_before > 0));
@@ -849,6 +864,29 @@ mod tests {
         f()
     }
 
+    /// Waits for `f` by game progress instead of wall time, so a slow machine only makes the wait longer: fails
+    /// after `max_ticks` sim ticks without `f`, or when the sim thread makes no tick for 10 s.
+    fn wait_ticks(sh: &Shared, max_ticks: u64, mut f: impl FnMut() -> bool) -> bool {
+        let start = sh.ticks.load(Ordering::Relaxed);
+        let (mut seen, mut moved) = (start, Instant::now());
+        loop {
+            if f() {
+                return true;
+            }
+            let t = sh.ticks.load(Ordering::Relaxed);
+            if t != seen {
+                (seen, moved) = (t, Instant::now());
+            }
+            if t - start > max_ticks || moved.elapsed() > Duration::from_secs(10) {
+                return f();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The mock run reaches the finish after ~850 ticks; generous margin.
+    const MOCK_RUN_TICKS: u64 = 3_000;
+
     #[test]
     fn countdown_holds_the_simulation_then_runs() {
         // Long countdown so a loaded machine cannot overrun it before the first check.
@@ -970,13 +1008,13 @@ mod tests {
     }
 
     #[test]
-    fn countdown_shows_the_rest_pose_and_the_race_starts_from_tick_zero() {
+    fn countdown_shows_tick_zero_and_the_race_starts_from_it() {
         let cfg = SimConfig { countdown: Duration::from_millis(1500), wait_for_begin: false, loop_at_ms: None };
         let mut st = SimThread::spawn_with(Box::new(MockSimulation::new(true)), cfg).unwrap();
         let mut v = SimView::new(&st.shared);
         assert_eq!(v.curr.snap.tick, 0);
         let start = MockSimulation::new(true).snapshot().unwrap();
-        assert_eq!(v.curr.snap.car.position[2], start.car.position[2], "no roll-forward while held");
+        assert_eq!(v.curr.snap.car.position, start.car.position, "held at the tick-0 pose");
         assert!(wait_until(
             || {
                 v.refresh(&st.shared);
@@ -1090,15 +1128,14 @@ mod tests {
     fn sim_thread_publishes_the_finish_of_the_mock_run() {
         use tmf_scene::InputAction;
         let mut st = SimThread::spawn(Box::new(MockSimulation::new(false))).unwrap();
+        st.send(Cmd::Speed(8.0));
         st.send(Cmd::Input(Input::Switch { action: InputAction::Accelerate, pressed: true }));
         let mut v = SimView::new(&st.shared);
-        let ok = wait_until(
-            || {
-                v.refresh(&st.shared);
-                v.race.result.is_some()
-            },
-            60,
-        );
+        let sh = st.shared.clone();
+        let ok = wait_ticks(&sh, MOCK_RUN_TICKS, || {
+            v.refresh(&sh);
+            v.race.result.is_some()
+        });
         st.stop();
         assert!(ok, "driving straight reaches the finish of the mock track");
         let r = v.race.result.as_ref().unwrap();
@@ -1112,45 +1149,42 @@ mod tests {
     fn play_run_repeats_the_driven_run_and_ignores_live_input() {
         use tmf_scene::InputAction;
         let mut st = SimThread::spawn(Box::new(MockSimulation::new(false))).unwrap();
+        // The played run loops and shows its finish for one tick only: read the finishes from the log, not a poll.
+        st.send(Cmd::Speed(8.0));
         st.send(Cmd::Input(Input::Switch { action: InputAction::Accelerate, pressed: true }));
         let mut v = SimView::new(&st.shared);
-        assert!(wait_until(|| { v.refresh(&st.shared); v.race.result.is_some() }, 60));
+        let sh = st.shared.clone();
+        assert!(wait_ticks(&sh, MOCK_RUN_TICKS, || { v.refresh(&sh); v.race.result.is_some() }));
         let first = v.race.result.as_ref().unwrap().finish_time_ms;
         let run = v.run_id;
         // Letting go now must not change the replayed run.
+        st.send(Cmd::Speed(8.0));
         st.send(Cmd::Input(Input::Switch { action: InputAction::Accelerate, pressed: false }));
         st.send(Cmd::PlayRun);
-        assert!(wait_until(|| { v.refresh(&st.shared); v.run_id != run && v.race.result.is_none() }, 30));
+        assert!(wait_ticks(&sh, MOCK_RUN_TICKS, || { v.refresh(&sh); v.run_id != run && v.race.result.is_none() }));
         st.send(Cmd::Input(Input::Switch { action: InputAction::Brake, pressed: true }));
-        assert!(wait_until(|| { v.refresh(&st.shared); v.race.result.is_some() }, 60));
+        let done = sh.finishes.lock().unwrap().len();
+        assert!(wait_ticks(&sh, MOCK_RUN_TICKS, || sh.finishes.lock().unwrap().len() > done));
         st.stop();
-        assert_eq!(v.race.result.as_ref().unwrap().finish_time_ms, first);
+        assert_eq!(sh.finishes.lock().unwrap()[done].finish_time_ms, first);
     }
 
     #[test]
     fn played_run_starts_again_when_it_reaches_the_finish() {
         use tmf_scene::InputAction;
         let mut st = SimThread::spawn(Box::new(MockSimulation::new(false))).unwrap();
+        st.send(Cmd::Speed(8.0));
         st.send(Cmd::Input(Input::Switch { action: InputAction::Accelerate, pressed: true }));
         let mut v = SimView::new(&st.shared);
-        assert!(wait_until(|| { v.refresh(&st.shared); v.race.result.is_some() }, 60));
+        let sh = st.shared.clone();
+        assert!(wait_ticks(&sh, MOCK_RUN_TICKS, || { v.refresh(&sh); v.race.result.is_some() }));
         let first = v.race.result.as_ref().unwrap().finish_time_ms;
+        st.send(Cmd::Speed(8.0));
         st.send(Cmd::PlayRun);
-        let mut runs = std::collections::HashSet::new();
-        let mut finishes = 0;
-        assert!(wait_until(
-            || {
-                v.refresh(&st.shared);
-                runs.insert(v.run_id);
-                if v.race.result.as_ref().is_some_and(|r| r.finish_time_ms == first) {
-                    finishes += 1;
-                }
-                runs.len() >= 3
-            },
-            120
-        ));
+        let done = sh.finishes.lock().unwrap().len();
+        assert!(wait_ticks(&sh, 3 * MOCK_RUN_TICKS, || sh.finishes.lock().unwrap().len() >= done + 2));
         st.stop();
-        assert!(finishes >= 1);
+        assert!(sh.finishes.lock().unwrap()[done..].iter().all(|r| r.finish_time_ms == first));
     }
 
     #[test]

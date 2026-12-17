@@ -144,6 +144,9 @@ pub struct Loaded {
     pub mood: Option<tmf_mood::MoodParams>,
     pub mood_note: String,
     pub car: Option<CarModel>,
+    /// Car of each medal ghost slot (0 author .. 3 bronze) with its skin ([`crate::skin::ghost_cars`]); `textures`
+    /// answers their materials.
+    pub ghost_cars: [Option<CarModel>; 4],
     pub fx: Option<crate::fx::ClientFx>,
     pub ghost: Option<Ghost>,
     pub audio: Option<AudioEngine>,
@@ -346,6 +349,11 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         None
     });
     let t_car = t_car0.elapsed();
+    #[cfg(feature = "fv")]
+    let ghost_cars = match (game_track, car.as_ref()) {
+        (Some((track, packs)), Some(c)) => crate::skin::ghost_cars(track, packs, c, req.custom_car_models),
+        _ => None,
+    };
     let t_find_skin0 = Instant::now();
     #[cfg(feature = "fv")]
     let mut preloaded_skin = match (skin_job, car.is_some()) {
@@ -417,6 +425,8 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
     step("Textures");
     let t_skin_tex0 = Instant::now();
     #[cfg(feature = "fv")]
+    let stock_textures = textures.clone();
+    #[cfg(feature = "fv")]
     let textures = match (preloaded_skin.found, car.as_ref()) {
         (Some(s), Some(car)) => apply_preloaded_skin(textures, s, car, &mut warnings),
         _ => textures,
@@ -429,6 +439,16 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         None => textures,
     };
     let t_modpack = t_modpack0.elapsed();
+    #[cfg(feature = "fv")]
+    let (textures, ghost_cars) = match ghost_cars {
+        Some(g) => {
+            let t: Arc<dyn TextureSource> = Arc::new(crate::skin::GhostSkins::new(textures, stock_textures, g.skins));
+            (t, g.models)
+        }
+        None => (textures, std::array::from_fn(|_| None)),
+    };
+    #[cfg(not(feature = "fv"))]
+    let ghost_cars = std::array::from_fn(|_| None);
     step("Skin");
     let load_time = t0.elapsed();
     if load_timing_enabled() {
@@ -463,6 +483,7 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         mood,
         mood_note,
         car,
+        ghost_cars,
         fx,
         ghost,
         audio,

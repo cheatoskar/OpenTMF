@@ -63,6 +63,7 @@ struct Args {
     particles: bool,
     shot_time: Option<f32>,
     car_time: Option<f32>,
+    ghost_time: Option<f32>,
     car_spawn_rest: bool,
     no_headlight: bool,
     no_car: bool,
@@ -86,7 +87,11 @@ struct Args {
     /// Stop (and remove the partial file) when a line `cancel` arrives on stdin or stdin closes.
     video_stdin_cancel: bool,
     ab: Vec<u32>,
+    /// Part of the drive (`--ab-range a,b`, 0..1) the `--ab` blocks run over.
+    ab_range: (f32, f32),
     features: u32,
+    /// `--shader high|medium|low|off`: RenderQuality::shader_quality.
+    shader: tmf_render::QualityLevel,
 }
 
 impl Default for Args {
@@ -137,6 +142,7 @@ impl Default for Args {
             particles: false,
             shot_time: None,
             car_time: None,
+            ghost_time: None,
             car_spawn_rest: false,
             no_headlight: false,
             no_car: false,
@@ -157,7 +163,9 @@ impl Default for Args {
             video_mb: 0,
             video_stdin_cancel: false,
             ab: Vec::new(),
+            ab_range: (0.0, 1.0),
             features: 0,
+            shader: tmf_render::QualityLevel::High,
         }
     }
 }
@@ -192,6 +200,7 @@ const HELP: &str = "render-bench [options]
   --particles           smoke and spark probe at the target point in the screenshot (particle API)
   --shot-time <s>       position along the drive in seconds instead of --shot-at
   --car-time <s>        car pose in the screenshot from this second of the drive (comparison with captures)
+  --ghost-time <s>      also the car at this second of the drive as the player's own best-run ghost (glass look)
   --letterbox T,B       scene only between the bars (fractions of the image height top/bottom), rest black
   --no-headlight        headlight projector off (comparison only)
   --no-car              do not draw the car, headlight stays (cockpit view like the client: CAM3_INTERNAL)
@@ -206,7 +215,8 @@ const HELP: &str = "render-bench [options]
                         --video-horn <wav> (own horn) --video-mb K (motion blur, K time steps)
                         --video-stdin-cancel (a line 'cancel' on stdin or EOF aborts)
   --features N          shader switches (bits) for all frames (profiling/experiments)
-  --ab a,b,...          alternate shader switches (bits) block-wise, GPU time per switch (profiling)";
+  --ab a,b,...          alternate shader switches (bits) block-wise, GPU time per switch (profiling)
+  --ab-range a,b        run the --ab blocks over this part of the drive only (0..1, e.g. 0.75,0.9 the StadiumA1 hall)";
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args::default();
@@ -322,6 +332,7 @@ fn parse_args() -> Result<Args, String> {
             "--particles" => a.particles = true,
             "--shot-time" => a.shot_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
             "--car-time" => a.car_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
+            "--ghost-time" => a.ghost_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
             "--car-spawn-rest" => a.car_spawn_rest = true,
             "--no-headlight" => a.no_headlight = true,
             "--no-car" => a.no_car = true,
@@ -354,6 +365,20 @@ fn parse_args() -> Result<Args, String> {
             "--video-mb" => a.video_mb = val()?.parse().map_err(|e| format!("{e}"))?,
             "--video-stdin-cancel" => a.video_stdin_cancel = true,
             "--features" => a.features = val()?.parse().map_err(|e| format!("{e}"))?,
+            "--shader" => {
+                use tmf_render::QualityLevel as L;
+                a.shader = match val()?.as_str() {
+                    "medium" => L::Medium,
+                    "low" => L::Low,
+                    "off" => L::Off,
+                    _ => L::High,
+                }
+            }
+            "--ab-range" => {
+                let v = val()?;
+                let (x, y) = v.split_once(',').ok_or("--ab-range a,b")?;
+                a.ab_range = (x.parse().map_err(|e| format!("--ab-range: {e}"))?, y.parse().map_err(|e| format!("--ab-range: {e}"))?);
+            }
             "--ab" => {
                 a.ab = val()?.split(',').map(|v| v.parse::<u32>().map_err(|e| format!("--ab: {e}"))).collect::<Result<_, _>>()?
             }
@@ -1395,6 +1420,7 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
     );
     r.resize(a.width, a.height);
     r.set_debug_features(a.features);
+    r.set_quality(tmf_render::RenderQuality { shader_quality: a.shader, ..r.quality() });
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
         size: wgpu::Extent3d {
@@ -1512,6 +1538,7 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
                         let _ = r.take_gpu_timings();
                     }
                     let t = (round * BLOCK + j) as f32 / (rounds * BLOCK) as f32;
+                    let t = a.ab_range.0 + t * (a.ab_range.1 - a.ab_range.0);
                     let cam = match a.shot_cam {
                         Some((eye, look)) => Camera::look_at(eye, look, 70f32.to_radians(), aspect, 0.3, SHOT_FAR),
                         None => loaded.path.camera(t, aspect),
@@ -1637,11 +1664,19 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
             None => println!("Headlight: none"),
         }
         let rest = loaded.path.spawn_rest().filter(|_| a.car_spawn_rest);
-        let dynamic = match &rest {
+        let mut dynamic = match &rest {
             _ if a.no_car => Vec::new(),
             Some(rest) => Path::pose_objects(rest, &dynset),
             None => loaded.path.dynamic(car_at, &dynset),
         };
+        if let (Some(s), Some(car)) = (a.ghost_time, &dynset.car)
+            && let Some(pose) = loaded.path.car_pose(loaded.path.at_seconds(s))
+        {
+            println!("Ghost at {s} s: position {:?}", pose.car.position);
+            let first = dynamic.len();
+            car.objects(&pose.car, pose.wheels, [1.0, 1.0, 1.0, 0.4], &mut dynamic);
+            r.set_ghost_glass(first..dynamic.len());
+        }
         if dynset.car.is_some() && !a.no_headlight {
             let pose = rest.as_ref().or_else(|| loaded.path.car_pose(car_at));
             r.set_headlight_pose(pose.map(|p| tmf_render::CarHandle::car_matrix(&p.car)));

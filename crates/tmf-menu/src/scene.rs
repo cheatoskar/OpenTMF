@@ -66,6 +66,7 @@ fn strip_context(t: &str) -> &str {
 /// Glyphs of a CPlugFontBitmap (SLetter: code, uv rect, then i16 advance, x offset, cell width,
 /// y offset, cell height, page; font units). The third value is the cell: `k` is 17 px = 1088
 /// units on the page and advances 960, so neighbours overlap its empty right edge.
+#[derive(Clone)]
 pub struct Font {
     pub glyphs: HashMap<u32, Glyph>,
     /// Texture index per page.
@@ -1302,6 +1303,89 @@ fn draw_text(
             x -= g.advance * sx;
         }
     }
+}
+
+/// A name tag over an opponent in the race (analysis of the original executable).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NameTag {
+    /// Window pixel of the car position lifted by 1 m.
+    pub anchor: [f32; 2],
+    /// 0..1: fades out between 200 and 250 m from the camera.
+    pub alpha: f32,
+    pub text: String,
+}
+
+/// Distance fade of a name tag (`PlayerInfosUpdate`): full up to 200 m, gone beyond 250 m.
+pub fn name_tag_alpha(distance: f32) -> f32 {
+    if distance > 250.0 {
+        0.0
+    } else if distance <= 200.0 {
+        1.0
+    } else {
+        1.0 - (distance - 200.0) / 50.0
+    }
+}
+
+// `PlayerInfosUpdate` lays the tags out in an overlay spanning [-1, 1] vertically (one unit = half the window height),
+// sized by `PlayerInfoDisplaySize` (system config default 3, analysis of the original executable) and the environment
+// manager's defaults (analysis of the original executable).
+const TAG_DISPLAY_SIZE: f32 = 3.0;
+const TAG_TEXT: f32 = 0.015 * TAG_DISPLAY_SIZE;
+const TAG_BOX: f32 = 0.02 * TAG_DISPLAY_SIZE;
+const TAG_ALTITUDE: f32 = 0.15;
+const TAG_CLIP_RATIO: f32 = 10.0;
+const TAG_LINE_WIDTH: f32 = 0.0025 * TAG_DISPLAY_SIZE;
+// Measured on the reference capture (box 46 x 241 px, text 19 x 217 px at 1362 px window height): the letters are
+// 1.25 times as wide as the menu font at the same height, and the box reaches 0.0225 units past them on each side.
+// Gap: the font format behind both (analysis of the original executable in `PlayerInfosUpdate`) is not traced.
+const TAG_TEXT_STRETCH: f32 = 1.25;
+const TAG_PAD: f32 = 0.0225;
+
+/// Quads of the name tags (drawn under the HUD): `BgRacePlayerName` of `BgsPlayerCard` as the box, the white name in
+/// it, `BgRacePlayerLine` from the box down to the car.
+pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<Quad> {
+    let runtime = Runtime::default();
+    let visuals = HashMap::new();
+    let mut cx = Ctx { vp: Viewport::new(w, h), assets, runtime: &runtime, visuals: &visuals, out: Vec::new(), background: None, root_id: None, chosen: false, chosen_above: false };
+    let atlas = assets.styles.get("BgsPlayerCard").and_then(|s| s.atlas.clone());
+    let font = assets.font.as_ref().filter(|_| !tags.is_empty()).map(|f| Font { aspect: f.aspect * TAG_TEXT_STRETCH, ..f.clone() });
+    let font = font.as_ref();
+    let u = cx.vp.h * 0.5;
+    let half_w = cx.vp.w * 0.5;
+    let to_menu_x = |px: f32| px / half_w;
+    for (k, t) in tags.iter().enumerate() {
+        if t.alpha <= 0.0 {
+            continue;
+        }
+        // Later tags in front, all of them behind the HUD.
+        let z = 1e6 - k as f32;
+        let first = cx.out.len();
+        let size = TAG_TEXT * u / (cx.vp.h / 1.5);
+        let text_w = font.map_or(0.0, |f| text_width(f, cx.vp, &t.text, size, false, Some(to_menu_x(TAG_CLIP_RATIO * TAG_TEXT * u))).0 * cx.vp.w * 0.5);
+        let border = atlas.as_ref().and_then(|a| a.icons.get("BgRacePlayerName")).map_or(0.0, |i| i.border);
+        let (bw, bh) = (text_w + 2.0 * TAG_PAD * u, (TAG_BOX + border) * u);
+        let c = [t.anchor[0], t.anchor[1] - TAG_ALTITUDE * u];
+        let rect = [c[0] - bw * 0.5, c[1] - bh * 0.5, c[0] + bw * 0.5, c[1] + bh * 0.5];
+        if let Some(a) = atlas.as_ref() {
+            if let Some(cell) = a.icons.get("BgRacePlayerName").and_then(|i| i.cell(0)) {
+                nine_slice(&mut cx, z, rect, a.cell_uv_inset(cell), a, a.texture_for(0), (border * u).min(bw * 0.5).min(bh * 0.5));
+            }
+            if let Some(cell) = a.icons.get("BgRacePlayerLine").and_then(|i| i.cell(0))
+                && t.anchor[1] > rect[3]
+            {
+                let lw = TAG_LINE_WIDTH * u * 0.5;
+                let line = [t.anchor[0] - lw, rect[3], t.anchor[0] + lw, t.anchor[1]];
+                cx.out.push((z, atlas_quad(line, a.cell_uv_inset(cell), a, a.texture_for(0))));
+            }
+        }
+        let ts = TextState { flags: 0, color: [1.0; 4], format: String::new() };
+        let anchor = cx.vp.menu(c[0], c[1]);
+        draw_text(&mut cx, font, (z, anchor), Align { h: 1, v: 1 }, &t.text, size, Some(to_menu_x(TAG_CLIP_RATIO * TAG_TEXT * u)), &ts, None);
+        for (_, q) in &mut cx.out[first..] {
+            q.color[3] *= t.alpha;
+        }
+    }
+    cx.out.into_iter().map(|(_, q)| q).collect()
 }
 
 #[cfg(test)]

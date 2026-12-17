@@ -2,7 +2,7 @@
 //! The cached index is shown at once; a background scan replaces it when done.
 
 use crate::records::RecordStore;
-use std::collections::HashMap;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use tmf_library::{Library, MapEntry, MapQuery, MapType};
@@ -462,5 +462,20 @@ mod tests {
         assert!(!c.tracks.is_empty());
         let c15 = c.tracks.iter().find(|t| t.name.contains("C15-Speed")).expect("C15 in der Bibliothek");
         println!("{} tracks, C15: {:?}, ghost {:?}", c.tracks.len(), c15.path, c.own_best_for(&c15.path));
+    }
+
+    #[test]
+    #[ignore = "reads the installed campaign C12-Obstacle (read-only)"]
+    fn campaign_c12_offers_its_author_ghost_with_four_medals() {
+        let packs = tmf_paths::find_packs(None).expect("packs");
+        let track = tmf_paths::game_dir_of(&packs).join("GameData/Tracks/Campaigns/Nations/Blue/C12-Obstacle.Challenge.Gbx");
+        let meta = tmf_library::FileMeta { path: track.to_string_lossy().into_owned(), size: 0, mtime_ns: 0 };
+        let tmf_library::Record::Map(m) = tmf_library::read_record(meta) else { panic!("no map record") };
+        let r = sibling_replay(&track, &m.uid).expect("author replay next to the track");
+        println!("{} {} {:?}", r.player, r.time_ms, r.path);
+        let o = crate::opponents::Opponents::collect(vec![r]);
+        assert!(o.author.is_some());
+        let want = if cfg!(feature = "fv") { [true; 4] } else { [true, false, false, false] };
+        assert_eq!(o.medals, want);
     }
 }

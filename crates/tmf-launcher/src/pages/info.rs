@@ -1,14 +1,18 @@
-//! Info page: build metadata, system summary, Entscheidung 34 notes, and keyboard shortcuts.
+//! Info page: build metadata, system summary, updates, Entscheidung 34 notes, and keyboard shortcuts.
 
-use egui::{Align, Layout, Ui, vec2};
+use egui::{Align, Color32, Layout, Ui, vec2};
 
 use crate::app::LauncherState;
 use crate::branding::{self, APP_NAME};
-use crate::strings::{info as S, play as SP};
-use crate::theme::{TEXT, TEXT_DIM, ty};
-use crate::widgets::{StatusKind, ellipsize_middle, font, row, section_card, status_badge, text};
+use crate::strings::{info as S, play as SP, update as SU};
+use crate::theme::{TEXT, TEXT_DIM, TEXT_MUTED, WARN, ty};
+use crate::update::CheckState;
+use crate::widgets::{
+    BtnSize, StatusKind, button, ellipsize_middle, ellipsize_right, font, row, section_card, setting_row, status_badge,
+    text, toggle,
+};
 
-pub fn show(ui: &mut Ui, st: &LauncherState) {
+pub fn show(ui: &mut Ui, st: &mut LauncherState) {
     section_card(ui, S::SEC_BUILD(), |ui| {
         kv_row(ui, S::PRODUCT(), APP_NAME, None);
         kv_row(ui, S::VERSION(), &branding::build_version(), None);
@@ -42,6 +46,8 @@ pub fn show(ui: &mut Ui, st: &LauncherState) {
         );
     });
 
+    updates_card(ui, st);
+
     section_card(ui, S::SEC_SCOPE(), |ui| {
         for line in [S::SCOPE_1(), S::SCOPE_2(), S::SCOPE_3(), S::SCOPE_4(), S::SCOPE_5()] {
             text(ui, line, ty::CONTROL, TEXT);
@@ -56,7 +62,56 @@ pub fn show(ui: &mut Ui, st: &LauncherState) {
     });
 }
 
+fn updates_card(ui: &mut Ui, st: &mut LauncherState) {
+    let u = &mut st.updater;
+    let mut check_now = false;
+    let mut on_start = None;
+    section_card(ui, SU::SEC(), |ui| {
+        kv_row(ui, SU::INSTALLED(), &format!("v{}", env!("CARGO_PKG_VERSION")), None);
+        let (value, badge, color) = match &u.check {
+            CheckState::NotChecked => (SU::NOT_CHECKED().to_string(), None, TEXT_MUTED),
+            CheckState::Checking => (SU::CHECKING().to_string(), None, TEXT_DIM),
+            CheckState::UpToDate(v) => (format!("v{v}"), Some((StatusKind::Good, SU::UP_TO_DATE())), TEXT_DIM),
+            CheckState::Available(r) => {
+                (format!("v{}", r.version), Some((StatusKind::Neutral, SU::AVAILABLE_BADGE())), TEXT_DIM)
+            }
+            CheckState::Failed(e) => (format!("{} {e}", SU::FAILED_PREFIX()), None, TEXT_MUTED),
+        };
+        kv_row_colored(ui, SU::LATEST(), &value, badge, color);
+        setting_row(ui, SU::ON_START(), Some(SU::ON_START_HINT()), false, |ui| {
+            let mut v = u.prefs.check_on_start;
+            if toggle(ui, &mut v) {
+                on_start = Some(v);
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let idle = !matches!(u.check, CheckState::Checking) && !u.busy();
+            if button(ui, SU::BTN_CHECK(), BtnSize::Small, false, idle) {
+                check_now = true;
+            }
+            if let Some(note) = u.direct_note() {
+                text(ui, note, ty::SMALL, TEXT_MUTED);
+            }
+        });
+        if let Some(e) = &u.prefs_err {
+            ui.add_space(4.0);
+            text(ui, format!("{}: {e}", SU::PREFS_ERR()), ty::SMALL, WARN);
+        }
+    });
+    if let Some(v) = on_start {
+        u.set_check_on_start(v);
+    }
+    if check_now {
+        u.start_check(true);
+    }
+}
+
 fn kv_row(ui: &mut Ui, key: &str, value: &str, badge: Option<(StatusKind, &str)>) {
+    kv_row_colored(ui, key, value, badge, TEXT_DIM);
+}
+
+fn kv_row_colored(ui: &mut Ui, key: &str, value: &str, badge: Option<(StatusKind, &str)>, color: Color32) {
     row(ui, |ui, inner_w| {
         let key_w = (inner_w * 0.26).clamp(110.0, 185.0);
         let right_w = (inner_w - key_w - 12.0).max(120.0);
@@ -71,13 +126,14 @@ fn kv_row(ui: &mut Ui, key: &str, value: &str, badge: Option<(StatusKind, &str)>
                 let text_w = (right_w - badge_reserve).max(90.0);
                 let max_chars = ((text_w / 7.0) as usize).clamp(20, 74);
                 let is_path = value.contains('\\') || value.contains('/');
-                let shown = if is_path { ellipsize_middle(value, max_chars) } else { value.to_string() };
+                let shown =
+                    if is_path { ellipsize_middle(value, max_chars) } else { ellipsize_right(value, max_chars) };
                 if let Some((kind, label)) = badge {
                     status_badge(ui, kind, label);
                     ui.add_space(8.0);
                 }
                 let resp = ui.add(
-                    egui::Label::new(egui::RichText::new(&shown).font(font(ty::SMALL)).color(TEXT_DIM))
+                    egui::Label::new(egui::RichText::new(&shown).font(font(ty::SMALL)).color(color))
                         .sense(egui::Sense::hover()),
                 );
                 if shown != value {

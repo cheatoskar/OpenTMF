@@ -1,6 +1,6 @@
 [package]
 name = "tmf-launcher"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -25,6 +25,10 @@ tmf-devwin = { path = "../tmf-devwin" }
 tmf-paths = { path = "../tmf-paths" }
 tmf-library = { path = "../tmf-library" }
 tmf-ui = { path = "../tmf-ui" }
+# Update check and direct update (src/update): release check, downloads and checksums shared with the Android app;
+# ZIP reader as in tmf-audio.
+tmf-update = { path = "../tmf-update" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 embed-resource = "3"
