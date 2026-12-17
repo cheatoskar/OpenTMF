@@ -21,16 +21,3 @@ workflows:
 
 
 
-  artifact-probe:
-    name: artifact probe
-    instance_type: mac_mini_m2
-    max_build_duration: 8
-    scripts:
-      - name: Probe
-        script: |
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          brew install cmake ninja pkg-config openssl@3 innoextract sevenzip 2>&1 | tail -n 30
-          mkdir -p out && echo probe > out/report.md && (cd out && zip -qr ../macos-results.zip .)
-    artifacts:
-      - macos-results.zip
-      - out/report.md

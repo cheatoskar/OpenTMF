@@ -31,6 +31,7 @@ installer_sha="2f659138ed4409da404970841e18f03d29921beaf6a424824c8312ddb20f6355"
 game="$cache/tmnf/app"
 
 tools() {
+    export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
     brew install cmake ninja pkg-config openssl@3 innoextract sevenzip || return 1
     if ! command -v cargo > /dev/null; then
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal || return 1
@@ -90,6 +91,8 @@ export CARGO_TARGET_DIR="$HOME/cargo-target"
 export MACOSX_DEPLOYMENT_TARGET=11.0
 # An inherited RUSTFLAGS would replace the rpath of .cargo/config.toml; set it explicitly.
 export RUSTFLAGS="-C link-arg=-Wl,-rpath,@loader_path"
+# Without debug info the target stays a few GB smaller (disk space of the build machine).
+export CARGO_PROFILE_RELEASE_DEBUG=0
 
 step tools tools || exit 1
 . "$HOME/.cargo/env"
@@ -130,6 +133,10 @@ done
 cat "$out/physics/finish.tsv" 2> /dev/null
 # One archive as the artifact (fewer files to publish and download).
 rm -rf "$out/work"
+# Free the disk before Codemagic gathers the artifacts (the publishing step failed on every full run).
+df -h "$HOME" | tail -n 1
+rm -rf "$CARGO_TARGET_DIR" "$HOME/fv-work"
+df -h "$HOME" | tail -n 1
 (cd "$out" && zip -qr ../macos-results.zip .) && ls -la "$repo/macos-results.zip"
 # Nothing may keep running into the publishing step (left-over processes made it fail).
 pkill -P $$ 2> /dev/null
