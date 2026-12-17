@@ -107,8 +107,8 @@ All images rendered by OpenTMF from a local install. Game content © Nadeo/Ubiso
 ## Known gaps
 
 - **No online play**, no Nadeo login. Saved replays carry no signature of the original executable and are not meant for official leaderboards.
-- Missing pieces of the original: the puzzle editor, the decoration dialog of the advanced editor, the MediaTracker triangle editor and clip preview, the list of display resolutions.
-- Outside Stadium the lighting still differs from the original in places.
+- Missing pieces of the original: Solo → Puzzle does not open the puzzle editor yet (the puzzle editor itself works); the colour choice of MediaTracker triangles.
+- Outside Stadium the lighting still differs from the original in places (mainly night scenes and some lamp shadows).
 - Linux and macOS: the physics is verified on Linux, the client is untested. Android: tested on one phone.
 
 Each gap is an [issue](https://github.com/cheatoskar/OpenTMF/issues?q=label%3A%22known+gap%22); reports with screenshots are welcome.
