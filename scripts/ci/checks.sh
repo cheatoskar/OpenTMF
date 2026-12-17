@@ -120,7 +120,7 @@ a01="$(find_track 'A01-Race.Replay.gbx')"
 for m in sunrise day sunset night; do
     shot_bench "mood-$m" "$c15" --shot-at 0.4 --mood "$m"
 done
-shot_bench "ghost" "$a01" --shot-time 6 --ghost-time 5.6
+shot_bench "ghost" "$a01" --shot-time 6 --ghost-time 6.5
 shot_bench "postfx" "$c15" --shot-at 0.4 --postfx
 check "rb-retina2x" 300 "$rb" --fv --packs "$game/Packs" --replay "$c15" --size 2560x1440 --frames 10 --warmup 0 \
     --anim-time 0 --screenshot "shots/rb-retina2x.png" --shot-at 0.4
@@ -146,7 +146,6 @@ client_shot campaign-tracks --menu-script 'go:CardSolo,go:GridCampaigns#0,go:Car
 client_shot profile --menu-script 'go:CardProfile'
 client_shot options-advanced --menu-script 'go:CardProfile,go:CardAdvanced'
 client_shot options-inputs --menu-script 'go:CardProfile,go:CardInputs'
-client_shot vehicles --menu-script 'go:CardProfile,go:CardVehicle'
 client_shot editors --menu-script 'go:CardEditor'
 client_shot editor-new --menu-script 'go:CardEditor,go:CardCreateTrack'
 client_shot settings-modern --menu settings

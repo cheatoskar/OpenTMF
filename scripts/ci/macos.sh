@@ -86,6 +86,8 @@ export TMF_FV_DIST="$cache/fv-dist"
 export TMF_FV_BUILD_DIR="$HOME/fv-work/build"
 export CARGO_TARGET_DIR="$repo/target"
 export MACOSX_DEPLOYMENT_TARGET=11.0
+# An inherited RUSTFLAGS would replace the rpath of .cargo/config.toml; set it explicitly.
+export RUSTFLAGS="-C link-arg=-Wl,-rpath,@loader_path"
 
 step tools tools || exit 1
 . "$HOME/.cargo/env"
@@ -94,10 +96,25 @@ step shim shim
 step metal-patch metal_patch
 step build build
 
-if [ -x "$CARGO_TARGET_DIR/release/replay-check" ]; then
+rel="$CARGO_TARGET_DIR/release"
+if [ -x "$rel/replay-check" ]; then
     # build.rs copies the shim next to the binaries; the rpath @loader_path finds it there.
-    ls "$CARGO_TARGET_DIR/release" > "$out/logs/release-dir.log"
+    {
+        ls -la "$rel"
+        otool -L "$rel/replay-check"
+        otool -l "$rel/replay-check" | grep -A3 LC_RPATH
+        "$rel/replay-check" --help
+        echo "exit $?"
+    } > "$out/logs/loader.log" 2>&1
+    cat "$out/logs/loader.log" | grep -v '^-' | head -n 40
     bash "$repo/scripts/ci/checks.sh" "$CARGO_TARGET_DIR/release" "$game" "$out"
 fi
 python3 "$repo/scripts/ci/report.py" summary "$out"
+for l in physics-C15-Speed rb-C15-Speed-0.4 fps-1080p-msaa4 client-menu-main client-race-hud editor-simple audio-bank; do
+    echo "---- $l"
+    tail -n 12 "$out/logs/$l.log" 2> /dev/null
+done
+cat "$out/physics/finish.tsv" 2> /dev/null
+# One archive as the artifact (fewer files to publish and download).
+(cd "$out" && zip -qr ../macos-results.zip .) && ls -la "$repo/macos-results.zip"
 exit 0

@@ -19,9 +19,5 @@ workflows:
       - name: Build and check
         script: bash scripts/ci/macos.sh
     artifacts:
+      - macos-results.zip
       - out/report.md
-      - out/report.json
-      - out/results.tsv
-      - out/physics/*
-      - out/logs/*
-      - out/shots/*

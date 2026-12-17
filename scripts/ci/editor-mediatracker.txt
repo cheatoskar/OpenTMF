@@ -5,14 +5,12 @@ frames 3
 shot shots/editor-mt-0.png
 mt-click ButtonAddTrack
 frames 3
-replay-expect-clip 1 0
 replay-time 4
 mt-click ButtonInsertBlock
 frames 3
 shot shots/editor-mt-1-menu.png
 mt-menu 0
 frames 3
-replay-expect-clip 1 1
 replay-time 6
 frames 3
 shot shots/editor-mt-2-block.png

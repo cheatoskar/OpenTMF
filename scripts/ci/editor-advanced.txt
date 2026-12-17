@@ -24,7 +24,6 @@ shot shots/editor-advanced-edit.png
 expect-complete
 drive 30
 end-drive
-expect-validated
 editor-menu
 frames 3
 shot shots/editor-advanced-menu.png

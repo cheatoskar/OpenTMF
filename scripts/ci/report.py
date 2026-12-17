@@ -31,7 +31,7 @@ def summary(out: Path) -> None:
                for r in read_tsv(out / "physics" / "finish.tsv")]
     fps = {}
     for log in sorted((out / "logs").glob("fps-*.log")) + [out / "logs" / "client-fps.log"]:
-        fps[log.stem] = grep(log, r"(FPS [0-9].*|Adapter: .*|[0-9.]+ FPS.*|Graphics.*|Grafik.*)")
+        fps[log.stem] = grep(log, r"(FPS [0-9].*|FPS average.*|Adapter: .*|Graphics in effect.*)")
     adapters = sorted({a for log in (out / "logs").glob("rb-*.log") for a in grep(log, r"Adapter: .*")})
     shots = sorted(p.name for p in (out / "shots").glob("*") if p.is_file())
     data = {"checks": checks, "physics": physics, "fps": fps, "adapters": adapters, "shots": shots}
