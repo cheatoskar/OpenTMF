@@ -48,11 +48,13 @@ impl OutputFormat {
 }
 
 const LUT_STEPS: usize = 4096;
+/// The game's transfer: the renderer's float target stores `value^2.2` (`write_globals`), not the sRGB curve.
+pub const GAMMA: f32 = 2.2;
 
 struct Luts {
-    /// 8 bit sRGB value to linear light.
+    /// 8 bit display value to linear light.
     decode: [f32; 256],
-    /// Linear 0..1 to sRGB, sampled at LUT_STEPS + 1 points.
+    /// Linear 0..1 to display values, sampled at LUT_STEPS + 1 points.
     encode: Vec<f32>,
 }
 
@@ -61,13 +63,11 @@ fn luts() -> &'static Luts {
     L.get_or_init(|| {
         let mut decode = [0.0; 256];
         for (i, d) in decode.iter_mut().enumerate() {
-            let c = i as f32 / 255.0;
-            *d = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+            *d = (i as f32 / 255.0).powf(GAMMA);
         }
         let encode = (0..=LUT_STEPS)
             .map(|i| {
-                let l = i as f32 / LUT_STEPS as f32;
-                if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+                (i as f32 / LUT_STEPS as f32).powf(1.0 / GAMMA)
             })
             .collect();
         Luts { decode, encode }
@@ -76,6 +76,10 @@ fn luts() -> &'static Luts {
 
 fn encode_srgb(l: f32, lut: &[f32]) -> f32 {
     let x = l.clamp(0.0, 1.0) * LUT_STEPS as f32;
+    // The curve is too steep near black for linear interpolation (up to 4 P010 codes off).
+    if x < 16.0 {
+        return l.max(0.0).powf(1.0 / GAMMA);
+    }
     let i = (x as usize).min(LUT_STEPS - 1);
     let f = x - i as f32;
     lut[i] + (lut[i + 1] - lut[i]) * f
@@ -381,8 +385,8 @@ mod tests {
         a.add(&solid8(4, 4, [255, 255, 255]), SRGB8).unwrap();
         let mut out = vec![0u8; 48];
         a.resolve(OutputFormat::Rgb8, false, 0, &mut out).unwrap();
-        // 0.5 linear is 188 in sRGB
-        assert!((i32::from(out[0]) - 188).abs() <= 1, "{}", out[0]);
+        // 0.5 linear is 186 with gamma 2.2
+        assert!((i32::from(out[0]) - 186).abs() <= 1, "{}", out[0]);
     }
 
     #[test]
@@ -392,7 +396,7 @@ mod tests {
         a.add(&solid16(2, 2, [0.0, 0.0, 0.0]), LIN16).unwrap();
         let mut out = vec![0u8; 12];
         a.resolve(OutputFormat::Rgb8, false, 0, &mut out).unwrap();
-        // mean 2.0 clamps to white; a per-sample clamp would give 0.5 linear (188)
+        // mean 2.0 clamps to white; a per-sample clamp would give 0.5 linear (186)
         assert_eq!(out[0], 255);
     }
 

@@ -188,10 +188,10 @@ fn run() -> Result<(), String> {
         Ok("old") => {
             p.material_table = None;
             p.encoding = match ident.decoration.to_ascii_lowercase().as_str() {
-                "day" => tmf_lightmap::Encoding::AmbDirOcc { r: [0.58, 0.38], g: [0.18, 0.65] },
-                "sunrise" => tmf_lightmap::Encoding::AmbDirOcc { r: [0.86, 0.105], g: [0.07, 0.75] },
-                "night" => tmf_lightmap::Encoding::Rgb { bias: [0.36, 0.35, 0.34], sun: [0.0; 3], sky: [0.62, 0.61, 0.6] },
-                _ => tmf_lightmap::Encoding::Rgb { bias: [0.33, 0.31, 0.29], sun: [0.17, 0.0, 0.0], sky: [0.4, 0.4, 0.43] },
+                "day" => tmf_lightmap::Encoding::AmbDirOcc { r: [0.58, 0.38, 1.0], g: [0.18, 0.65, 1.0] },
+                "sunrise" => tmf_lightmap::Encoding::AmbDirOcc { r: [0.86, 0.105, 1.0], g: [0.07, 0.75, 1.0] },
+                "night" => tmf_lightmap::Encoding::Rgb { bias: [0.36, 0.35, 0.34], sun: [0.0; 3], sky: [0.62, 0.61, 0.6], light: [0.0; 3] },
+                _ => tmf_lightmap::Encoding::Rgb { bias: [0.33, 0.31, 0.29], sun: [0.17, 0.0, 0.0], sky: [0.4, 0.4, 0.43], light: [0.0; 3] },
             };
         }
         Ok("global") => p.material_table = None,
@@ -202,6 +202,16 @@ fn run() -> Result<(), String> {
     }
     if let Ok(v) = std::env::var("LM_BAKE_SKIP") {
         p.skip_occluders.extend(v.split(',').filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()));
+    }
+    if let Ok(v) = std::env::var("LM_BAKE_SKY_SKIP") {
+        p.sky_skip_occluders.extend(v.split(',').filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()));
+    }
+    if let Some(c) = std::env::var("LM_BAKE_SKY_CULL").ok().and_then(|v| v.parse().ok()) {
+        p.sky_cull = c;
+    }
+    if let Some(path) = std::env::var_os("LM_BAKE_LIGHTS") {
+        p.lights = read_lights(Path::new(&path))?;
+        println!("Block lights: {} from {}", p.lights.len(), Path::new(&path).display());
     }
     if let Some((s1, s2)) = a.filter {
         p.sun_filter = s1;
@@ -260,6 +270,51 @@ fn run() -> Result<(), String> {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let name = format!("{}.{}.{}.f32", ident.uid, ident.decoration, if s.gpu { "gpu" } else { "cpu" });
         std::fs::write(Path::new(&dir).join(name), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| e.to_string())?;
+        if !f.lights.is_empty() {
+            let mut v = vec![0f32; f.index.len() * 3];
+            for (t, &k) in f.index.iter().enumerate() {
+                if let Some(l) = f.lights.get(k as usize) {
+                    v[t * 3..t * 3 + 3].copy_from_slice(l);
+                }
+            }
+            let name = format!("{}.{}.lights.f32", ident.uid, ident.decoration);
+            std::fs::write(Path::new(&dir).join(name), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| e.to_string())?;
+        }
+        // Same atlas order: the game's atlas (RGBA8) and ours, for offline calibration.
+        if let Some(g) = &game {
+            std::fs::write(Path::new(&dir).join(format!("{}.{}.game.rgba", ident.uid, ident.decoration)), g.atlas.to_rgba8())
+                .map_err(|e| e.to_string())?;
+            // Per texel: 1 when the mesh's lightmap UV set is the one the game's atlas implies.
+            let prepared = tmf_lightmap::prepare::prepare(Ok(g.clone()), &scene, Some(&extras), None, false);
+            let agree: Vec<bool> = out
+                .mesh_set
+                .iter()
+                .enumerate()
+                .map(|(mi, k)| {
+                    let sets = extras.mesh_uv_sets.get(mi);
+                    k.zip(sets).is_some_and(|(k, s)| s.get(k).is_some_and(|u| *u == prepared.mesh_uv[mi]))
+                })
+                .collect();
+            let mask: Vec<u8> = f
+                .index
+                .iter()
+                .map(|&k| u8::from(k != u32::MAX && agree.get(f.mesh[k as usize] as usize).copied().unwrap_or(false)))
+                .collect();
+            std::fs::write(Path::new(&dir).join(format!("{}.{}.agree.u8", ident.uid, ident.decoration)), mask)
+                .map_err(|e| e.to_string())?;
+        }
+        std::fs::write(Path::new(&dir).join(format!("{}.{}.ours.rgba", ident.uid, ident.decoration)), &out.atlas.mips[0])
+            .map_err(|e| e.to_string())?;
+        let mats: Vec<String> = f
+            .index
+            .iter()
+            .map(|&k| if k == u32::MAX { "-1".to_string() } else { f.material[k as usize].to_string() })
+            .collect();
+        let names: Vec<String> = scene.materials.iter().map(|m| m.source_path.clone()).collect();
+        std::fs::write(Path::new(&dir).join(format!("{}.{}.mat.txt", ident.uid, ident.decoration)), mats.join("\n"))
+            .map_err(|e| e.to_string())?;
+        std::fs::write(Path::new(&dir).join(format!("{}.{}.matnames.txt", ident.uid, ident.decoration)), names.join("\n"))
+            .map_err(|e| e.to_string())?;
     }
     if s.estimated_tiles {
         println!("  cell count per corpus estimated from the UVs (shim without PreLightGenTileCountU for this environment)");
@@ -305,6 +360,38 @@ fn run() -> Result<(), String> {
 
 /// `LM_SET_DUMP=<file>`: appends, per mesh the game's own atlas maps, `material \t chosen set \t number of sets`
 /// (source of `uv_set_table`).
+/// `BLK BlockLight { pos: Vec3(..), dir: Vec3(..), diffuse: [..], radius: .., cos_inner: .., cos_outer: .. }` lines
+/// of `render-bench` with `BLKDUMP=1`.
+fn read_lights(path: &Path) -> Result<Vec<tmf_lightmap::BakeLight>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let nums = |s: &str, key: &str| -> Option<Vec<f32>> {
+        let i = s.find(key)? + key.len();
+        let rest = &s[i..];
+        let end = rest.find([')', ']'])?;
+        rest[..end].split(',').map(|v| v.trim().parse().ok()).collect()
+    };
+    let one = |s: &str, key: &str| -> Option<f32> {
+        let i = s.find(key)? + key.len();
+        s[i..].split([',', ' ', '}']).find(|v| !v.is_empty())?.parse().ok()
+    };
+    let mut out = Vec::new();
+    for l in text.lines().filter(|l| l.starts_with("BLK ")) {
+        let parsed = (|| {
+            let v3 = |v: Vec<f32>| -> Option<[f32; 3]> { v.try_into().ok() };
+            Some(tmf_lightmap::BakeLight {
+                pos: v3(nums(l, "pos: Vec3(")?)?,
+                dir: v3(nums(l, "dir: Vec3(")?)?,
+                color: v3(nums(l, "diffuse: [")?)?,
+                radius: one(l, "radius: ")?,
+                cos_inner: one(l, "cos_inner: ")?,
+                cos_outer: one(l, "cos_outer: ")?,
+            })
+        })();
+        out.push(parsed.ok_or_else(|| format!("unreadable light line: {l}"))?);
+    }
+    Ok(out)
+}
+
 fn set_dump(
     scene: &tmf_scene::RenderScene,
     extras: &tmf_scene::RenderSceneExtras,
@@ -333,7 +420,17 @@ fn set_dump(
             continue;
         }
         let mat = &scene.materials[scene.instances[i].material as usize].source_path;
-        out += &format!("{}\t{}\t{}\t{}\n", mat, same.join(","), sets.len(), ident.name);
+        let mesh = &scene.meshes[mi];
+        let tiles = extras
+            .instance_corpus
+            .get(i)
+            .copied()
+            .flatten()
+            .map(|c| &extras.corpora[c as usize])
+            .map_or(1, |c| if c.outside { 1 } else { c.tile_count_u.unwrap_or(1).max(1) });
+        let own = tmf_lightmap::bake::baked_uv_set(mat, &sets, &mesh.indices, mesh.vertices.len(), tiles);
+        let metrics = tmf_lightmap::bake::uv_set_metrics(&sets, &mesh.indices, mesh.vertices.len(), tiles);
+        out += &format!("{}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\n", mat, same.join(","), sets.len(), ident.name, mi, own, metrics);
     }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
     f.write_all(out.as_bytes()).map_err(|e| e.to_string())?;

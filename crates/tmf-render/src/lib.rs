@@ -14,6 +14,7 @@
 //! Coordinates as in tmf-scene: Y up, right-handed, CCW front faces.
 
 pub mod activity;
+mod bink;
 pub mod blocklight;
 pub mod car;
 pub mod clouds;
@@ -29,6 +30,7 @@ pub mod media;
 pub mod menu_bg;
 #[cfg(feature = "pak")]
 pub mod pak;
+mod improved;
 mod postfx;
 mod renderer;
 mod sprites;
@@ -47,6 +49,10 @@ pub use particles::{
     Particle, ParticleBatch, ParticleBlend, ParticleTextureId, RibbonBatch, RibbonVertex,
 };
 pub use env::Environment;
+pub use improved::{
+    IMPROVED_ALL, IMPROVED_AO, IMPROVED_DEPTH_ORDER, IMPROVED_GLOW, IMPROVED_GRADE, IMPROVED_HAZE, IMPROVED_NIGHT_SKY,
+    IMPROVED_SHADOWS, IMPROVED_SHAFTS, IMPROVED_SPOT_SHADOWS, IMPROVED_WATER, ImprovedStrength,
+};
 pub use media::{Grade, MediaFx, MediaOverlay, MediaOverlayKind};
 pub use material::{MaterialClass, MaterialDesc, classify, classify_desc, pick_diffuse};
 pub use renderer::{

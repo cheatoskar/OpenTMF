@@ -72,9 +72,15 @@ fn main() {
     // For dependent build scripts/tools: DEP_FV_SHIM_DIST
     println!("cargo:dist={}", dist.display());
 
-    // OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out  ->  <target>/<profile>
+    // OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out (cargo <= 1.99) or <target>/<profile>/build/<pkg>/<hash>/out
+    // (cargo 1.100 build-dir layout)  ->  <target>/<profile>, the parent of the nearest `build` folder.
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let Some(profile_dir) = out_dir.ancestors().nth(3) else {
+    let profile_dir = out_dir
+        .ancestors()
+        .skip(1)
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(Path::parent);
+    let Some(profile_dir) = profile_dir else {
         println!("cargo:warning=Target folder cannot be derived from OUT_DIR; libraries not copied");
         return;
     };

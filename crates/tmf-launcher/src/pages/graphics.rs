@@ -251,13 +251,14 @@ fn show_quality_card(ui: &mut Ui, s: &mut Settings, f: &mut Filter) {
 fn show_effects_card(ui: &mut Ui, s: &mut Settings, f: &mut Filter) {
     let mut probe = Filter::new(f.query);
     let v_pfx = probe.visible(S::POST_FX(), Some(S::POST_FX_HINT()));
+    let v_il = probe.visible(S::IMPROVED_LOOK(), Some(S::IMPROVED_LOOK_HINT()));
     let v_bl = probe.visible(S::FORCE_BLOOM(), Some(S::FORCE_BLOOM_HINT()));
     let v_dc = probe.visible(S::DYNAMIC_COLORS(), Some(S::DYNAMIC_COLORS_HINT()));
     let v_mb = probe.visible(S::MOTION_BLUR(), Some(S::MOTION_BLUR_HINT()));
     let v_wg = probe.visible(S::WATER_GEOMETRY(), Some(S::WATER_GEOMETRY_HINT()));
     let v_sw = probe.visible(S::STADIUM_WATER(), Some(S::STADIUM_WATER_HINT()));
     let v_tr = probe.visible(S::HIGH_TREES(), Some(S::HIGH_TREES_HINT()));
-    if !(v_pfx || v_bl || v_dc || v_mb || v_wg || v_sw || v_tr) {
+    if !(v_pfx || v_il || v_bl || v_dc || v_mb || v_wg || v_sw || v_tr) {
         return;
     }
     f.matches += probe.matches;
@@ -267,6 +268,11 @@ fn show_effects_card(ui: &mut Ui, s: &mut Settings, f: &mut Filter) {
         if v_pfx {
             setting_row(ui, S::POST_FX(), Some(S::POST_FX_HINT()), false, |ui| {
                 f.changed |= crate::widgets::toggle(ui, &mut g.post_fx);
+            });
+        }
+        if v_il {
+            setting_row(ui, S::IMPROVED_LOOK(), Some(S::IMPROVED_LOOK_HINT()), false, |ui| {
+                f.changed |= crate::widgets::toggle(ui, &mut g.improved_look);
             });
         }
         if v_bl {

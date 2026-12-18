@@ -703,6 +703,94 @@ impl Default for Camera {
     }
 }
 
+/// `p` lies inside the view frustum of `view_proj` (wgpu clip space, depth 0..1).
+pub fn in_frustum(view_proj: Mat4, p: Vec3) -> bool {
+    let c = view_proj * p.extend(1.0);
+    c.w > 0.0 && c.x.abs() <= c.w && c.y.abs() <= c.w && c.z >= 0.0 && c.z <= c.w
+}
+
+/// `TMF_CAMLOG=<prefix>`: per frame of a race the shown camera, the car and whether the car is in view go to
+/// `<prefix>.log`; from the first finish on a shot every 0.25 s of wall time goes to `<prefix>-<ms>.png` (diagnosis).
+pub mod diag {
+    use super::{Camera, in_frustum};
+    use glam::Vec3;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    pub struct Frame<'a> {
+        pub race_ms: u64,
+        pub watching: bool,
+        pub finished: bool,
+        pub clip: bool,
+        pub car: Vec3,
+        pub aspect: f32,
+        pub phase: &'a str,
+    }
+
+    struct State {
+        prefix: String,
+        file: std::fs::File,
+        start: Instant,
+        shots_from: Option<Instant>,
+        next_shot: u32,
+    }
+
+    static STATE: Mutex<Option<Option<State>>> = Mutex::new(None);
+
+    /// Logs one frame; returns the path of a shot that is due.
+    pub fn frame(cam: &Camera, f: &Frame) -> Option<PathBuf> {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = g.get_or_insert_with(|| {
+            let prefix = std::env::var("TMF_CAMLOG").ok()?;
+            let file = std::fs::File::create(format!("{prefix}.log")).ok()?;
+            Some(State { prefix, file, start: Instant::now(), shots_from: None, next_shot: 0 })
+        });
+        let st = st.as_mut()?;
+        let now = Instant::now();
+        let (eye, rot, fov) = cam.eye_pose();
+        let fwd = rot * Vec3::Z;
+        let vp = cam.proj(f.aspect) * cam.view();
+        let seen = in_frustum(vp, f.car + Vec3::Y * 0.5);
+        let aim = (f.car - eye).normalize_or_zero().dot(fwd.normalize_or_zero()).clamp(-1.0, 1.0).acos().to_degrees();
+        let _ = writeln!(
+            st.file,
+            "t {:8.3} race {:6} watch {} fin {} clip {} phase {} mode {:?} rv {:?} eye {:.2} {:.2} {:.2} fwd {:.3} {:.3} {:.3} fov {:.1} car {:.2} {:.2} {:.2} dist {:.1} off {:.1} seen {}",
+            now.duration_since(st.start).as_secs_f32(),
+            f.race_ms,
+            u8::from(f.watching),
+            u8::from(f.finished),
+            u8::from(f.clip),
+            f.phase,
+            cam.mode,
+            cam.replay_view,
+            eye.x,
+            eye.y,
+            eye.z,
+            fwd.x,
+            fwd.y,
+            fwd.z,
+            fov,
+            f.car.x,
+            f.car.y,
+            f.car.z,
+            (f.car - eye).length(),
+            aim,
+            u8::from(seen),
+        );
+        if f.finished || f.watching {
+            st.shots_from.get_or_insert(now);
+        }
+        let from = st.shots_from?;
+        let ms = now.duration_since(from).as_millis() as u32;
+        (ms >= st.next_shot * 250).then(|| {
+            st.next_shot = ms / 250 + 1;
+            PathBuf::from(format!("{}-{:06}.png", st.prefix, ms))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

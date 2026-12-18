@@ -2,7 +2,7 @@
 //! (`FrameDialogEditorHelp`) and the question when leaving (`FrameDialogQuitEditor`). `tmf-menu` fills the frames;
 //! here they are drawn over the editor and their buttons become editor actions.
 
-use egui::{Color32, Pos2, Rect, Vec2};
+use egui::{Color32, Pos2, Rect};
 use tmf_menu::screens;
 
 use crate::orig::{Map, OrigUi, Panel};
@@ -85,10 +85,11 @@ impl Dialog {
         self.value = v.chars().take(COMMENTS_MAX).collect();
     }
 
-    /// The dialogs are laid out in the menu's 4:3 space; it sits in the middle of the window.
+    /// The editor's dialogs span the whole window, stretched to its aspect: in 16:9 reference captures the help
+    /// window covers 0.54 of the width and 0.72 of the height, the message window 0.51 of the width, the same
+    /// fractions of the nominal space our dialogs have.
     fn map(screen: Rect) -> Map {
-        let h = screen.height() * 0.80;
-        Map::stretched(Rect::from_center_size(screen.center(), Vec2::new(h * 4.0 / 3.0, h)))
+        Map::stretched(screen)
     }
 
     /// Progress bar of the wait message (0..=1).

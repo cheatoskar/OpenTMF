@@ -91,4 +91,7 @@ impl Simulation for ScriptedSim {
     fn render_scene_extras(&self) -> SimResult<Option<RenderSceneExtras>> {
         self.inner.render_scene_extras()
     }
+    fn instance_block_names(&self) -> SimResult<Option<Vec<String>>> {
+        self.inner.instance_block_names()
+    }
 }

@@ -1123,8 +1123,8 @@ pub fn countdown_effect(n: u8, age: f32) -> (f32, f32) {
 const POSITION_MEDALS: [&str; 4] = ["MedalBronze", "MedalSilver", "MedalGold", "MedalNadeo"];
 
 /// Checkpoint delta colours: red is `TextRaceChronoError`; the blue of a lead is not in the
-/// styles (approximated from the original's look).
-const DELTA_AHEAD: [f32; 4] = [0.35, 0.55, 1.0, 1.0];
+/// styles (measured on an original capture: glyph core 0,0,221).
+const DELTA_AHEAD: [f32; 4] = [0.0, 0.0, 0.867, 1.0];
 const DELTA_BEHIND: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 
 impl Screen {
@@ -1428,6 +1428,132 @@ pub struct VideoValues {
     pub motion_blur: bool,
     /// The entry that is being typed into (`EntryResX`, ...) and its text.
     pub typing: Option<(String, String)>,
+    /// Rows below the original ones (TMVS' video page, an approved addition); `None` shows the original dialog.
+    pub extra: Option<VideoExtra>,
+}
+
+/// Values of the added rows. Texts are msgids unless noted.
+#[derive(Clone, Debug, Default)]
+pub struct VideoExtra {
+    /// Shutter angle in degrees (row shown with the motion blur check on).
+    pub shutter: u16,
+    /// Preset name (`YouTube`, `Best`, ..., `Custom settings`).
+    pub preset: String,
+    /// `MP4 (H.264)` and the like, or `PNG + WAV (ffmpeg not found)`.
+    pub format: String,
+    /// 0..=100; the slider sits there and the value shows next to it.
+    pub quality: u8,
+    /// Value text next to the slider (`80` or `8 Mbit/s` for a fixed bitrate).
+    pub quality_text: String,
+    pub ten_bit: bool,
+    /// 10 bit is offered (HEVC, AV1).
+    pub ten_bit_possible: bool,
+    pub hardware: bool,
+    pub hdr_blend: bool,
+    /// Output folder, shown as it is.
+    pub folder: String,
+    /// No ffmpeg: format, quality, 10 bit and encoder rows are greyed.
+    pub ffmpeg_missing: bool,
+}
+
+/// Row pitch of the dialog (`LabelResX` 0.227, `LabelResY` 0.180).
+const VIDEO_ROW: f32 = 0.047;
+
+/// Rows added under `LabelVideoHqMB`, in this order: (label id, label msgid, control id, template of the control).
+/// The templates are the dialog's own controls, the slider is the input settings' (`FrameDialogInputSettings`).
+const VIDEO_ROWS: [(&str, &str, &str, &str); 8] = [
+    ("LabelVideoShutter", "Shutter angle", "EnumVideoShutter", "EnumVideoHqAA"),
+    ("LabelVideoPreset", "Preset", "EnumVideoPreset", "EnumVideoHqAA"),
+    ("LabelVideoFormat", "Format", "EnumVideoFormat", "EnumVideoHqAA"),
+    ("LabelVideoQuality", "Quality", "SliderVideoQuality", "SliderRumbleIntensity"),
+    ("LabelVideo10Bit", "10 bit", "ButtonVideo10Bit", "ButtonVideoHqMB"),
+    ("LabelVideoHardware", "Graphics card encoder", "ButtonVideoHardware", "ButtonVideoHqMB"),
+    ("LabelVideoHdrBlend", "HDR blend", "ButtonVideoHdrBlend", "ButtonVideoHqMB"),
+    ("LabelVideoFolder", "Folder", "EntryVideoFolder", "EntryResX"),
+];
+
+/// Own texts of the added rows in the languages of the menu (the game's catalogue has `Preset`, `Best` and
+/// `Custom settings`).
+pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
+    match lang {
+        "de" => &[
+            ("Shutter angle", "Verschlusswinkel"),
+            ("Format", "Format"),
+            ("Quality", "Qualität"),
+            ("10 bit", "10 Bit"),
+            ("Graphics card encoder", "Grafikkarten-Encoder"),
+            ("HDR blend", "HDR-Mischung"),
+            ("Folder", "Ordner"),
+            ("Editing", "Schnitt"),
+            ("Small", "Klein"),
+            ("PNG + WAV (ffmpeg not found)", "PNG + WAV (ffmpeg fehlt)"),
+        ],
+        _ => &[],
+    }
+}
+
+/// Clones template `template` (searched in the screen, then in the other frames) as `id`, centred vertically at `y`
+/// and placed at the x of `x_of` (the screen's control whose left edge the clone takes), into `parent`.
+fn add_row_control(s: &mut Screen, set: &MenuSet, parent: &str, template: &str, id: &str, y: f32, left_of: Option<f32>, z: f32) {
+    let found = s.root.find(template).cloned().or_else(|| set.frame("FrameDialogInputSettings").and_then(|f| f.find(template)).cloned());
+    let Some(mut it) = found else { return };
+    let Some(e) = it.extent() else { return };
+    // Menu x is mirrored: the left edge is the larger x.
+    let dx = left_of.map_or(0.0, |l| l - e[2]);
+    it.translate(dx, y - (e[1] + e[3]) * 0.5);
+    it.shift_z(z - it.pos[2]);
+    it.id = Some(id.to_string());
+    if let Some(p) = s.root.find_mut(parent) {
+        p.children.push(it);
+    }
+}
+
+fn add_video_rows(s: &mut Screen, set: &MenuSet, v: &VideoValues, x: &VideoExtra) {
+    let Some((base_y, z)) = s.root.find("LabelVideoHqMB").and_then(|l| Some(((l.extent()?[1] + l.extent()?[3]) * 0.5, l.pos[2]))) else { return };
+    let value_left = s.root.find("EntryResX").and_then(Item::extent).map(|e| e[2]);
+    for (k, (label, msgid, control, template)) in VIDEO_ROWS.iter().enumerate() {
+        let y = base_y - VIDEO_ROW * (k + 1) as f32;
+        add_row_control(s, set, "FrameParameters", "LabelVideoHqMB", label, y, None, z);
+        s.runtime.set(&format!("/{label}"), msgid);
+        // Checks keep the column of the original checks; values and the slider start where the entries start.
+        let left = if template.starts_with("Button") { None } else { value_left };
+        add_row_control(s, set, "FrameParameters", template, control, y, left, z);
+        if *template == "SliderRumbleIntensity" {
+            let e = s.root.find(control).and_then(Item::extent);
+            add_row_control(s, set, "FrameParameters", "EntryRumbleIntensity", "EntryVideoQuality", y, e.map(|e| e[0] - 0.02), z);
+        }
+    }
+    s.runtime.set_literal("/EnumVideoShutter", &format!("{}\u{b0}", x.shutter));
+    // Enum values are drawn as they are: translated here.
+    let tr = |m: &str| set.assets.catalog.tr(m).to_string();
+    s.runtime.set_literal("/EnumVideoPreset", &tr(&x.preset));
+    s.runtime.set_literal("/EnumVideoFormat", &tr(&x.format));
+    s.runtime.sliders.insert("/SliderVideoQuality".into(), f32::from(x.quality.min(100)) / 100.0);
+    s.runtime.set_literal("/EntryVideoQuality", &x.quality_text);
+    s.runtime.set_literal("/EntryVideoFolder", &x.folder);
+    for id in ["EnumVideoShutter", "EnumVideoPreset", "EnumVideoFormat"] {
+        s.runtime.clickable.insert(format!("/{id}"));
+    }
+    for (on, id) in [(x.ten_bit && x.ten_bit_possible, "ButtonVideo10Bit"), (x.hardware, "ButtonVideoHardware"), (x.hdr_blend, "ButtonVideoHdrBlend")] {
+        if on {
+            s.runtime.selected.insert(id.to_string());
+        }
+    }
+    if x.ffmpeg_missing {
+        s.runtime.disabled.extend(["EnumVideoFormat", "SliderVideoQuality", "ButtonVideo10Bit", "ButtonVideoHardware"].map(String::from));
+    } else if !x.ten_bit_possible {
+        s.runtime.disabled.insert("ButtonVideo10Bit".into());
+    }
+    if !(v.hq && v.samples > 2 && v.motion_blur) {
+        s.hide(&["LabelVideoShutter", "EnumVideoShutter"]);
+    }
+    // The window grows by the added rows; the buttons move down with it and the window stays centred.
+    let extra = VIDEO_ROW * VIDEO_ROWS.len() as f32;
+    for b in ["ButtonOk", "ButtonCancel"] {
+        s.shift(b, -extra);
+    }
+    s.runtime.grow.insert("FrameDialogShootVideo>QuadBg".into(), extra);
+    s.shift("FrameDialogShootVideo", extra * 0.5);
 }
 
 /// "Shoot the video" (`FrameDialogShootVideo`) over the replay browser. Visibility as in the original:
@@ -1459,6 +1585,9 @@ pub fn video_dialog(s: &mut Screen, set: &MenuSet, v: &VideoValues) -> bool {
     }
     if !(v.hq && v.samples > 2) {
         s.hide(&["LabelVideoHqMB", "ButtonVideoHqMB"]);
+    }
+    if let Some(x) = &v.extra {
+        add_video_rows(s, set, v, x);
     }
     true
 }
@@ -2527,6 +2656,43 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
                 e.push(FileEntry { name: n.into(), time: Some(t.into()), selected: false });
             }
             replays(set, "", 7, &e, (0, 1))
+        }
+        "video" => {
+            let mut s = by_name(set, packs, game_dir, "replays")?;
+            let extra = VideoExtra {
+                shutter: 360,
+                preset: "YouTube".into(),
+                format: "MP4 (H.264)".into(),
+                quality: 80,
+                quality_text: "80".into(),
+                hardware: true,
+                hdr_blend: true,
+                folder: "%LOCALAPPDATA%\\tmnf-rust\\video".into(),
+                ..Default::default()
+            };
+            let v = VideoValues { width: 1920, height: 1080, fps: 60, audio: true, hq: true, samples: 3, motion_blur: true, typing: None, extra: Some(extra) };
+            video_dialog(&mut s, set, &v).then_some(s)
+        }
+        "video-original" => {
+            let mut s = by_name(set, packs, game_dir, "replays")?;
+            let v = VideoValues { width: 512, height: 384, fps: 24, audio: false, hq: true, samples: 1, motion_blur: false, typing: None, extra: None };
+            video_dialog(&mut s, set, &v).then_some(s)
+        }
+        "video-no-ffmpeg" => {
+            let mut s = by_name(set, packs, game_dir, "replays")?;
+            let extra = VideoExtra {
+                shutter: 180,
+                preset: "Custom settings".into(),
+                format: "PNG + WAV (ffmpeg not found)".into(),
+                quality: 80,
+                quality_text: "80".into(),
+                hdr_blend: true,
+                folder: "%LOCALAPPDATA%\\tmnf-rust\\video".into(),
+                ffmpeg_missing: true,
+                ..Default::default()
+            };
+            let v = VideoValues { width: 1280, height: 720, fps: 30, audio: true, hq: true, samples: 4, motion_blur: true, typing: None, extra: Some(extra) };
+            video_dialog(&mut s, set, &v).then_some(s)
         }
         "stereo" => stereoscopy_settings(set, &StereoValues::new()),
         "editors" => editors(set),

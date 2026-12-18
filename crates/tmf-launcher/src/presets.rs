@@ -43,6 +43,7 @@ pub fn apply(g: &mut Graphics, preset: OpticPreset) {
             g.texture_detail = TextureDetail::Quarter;
             g.car_particles = Quality::Off;
             g.post_fx = false;
+            g.improved_look = false;
             g.force_bloom = false;
             g.dynamic_colors = false;
             g.motion_blur = false;
@@ -60,6 +61,7 @@ pub fn apply(g: &mut Graphics, preset: OpticPreset) {
             g.texture_detail = TextureDetail::Half;
             g.car_particles = Quality::Medium;
             g.post_fx = false;
+            g.improved_look = true;
             g.force_bloom = false;
             g.dynamic_colors = true;
             g.motion_blur = false;
@@ -77,6 +79,7 @@ pub fn apply(g: &mut Graphics, preset: OpticPreset) {
             g.texture_detail = TextureDetail::Full;
             g.car_particles = Quality::High;
             g.post_fx = false;
+            g.improved_look = true;
             g.force_bloom = false;
             g.dynamic_colors = true;
             g.motion_blur = false;
@@ -95,6 +98,7 @@ pub fn apply(g: &mut Graphics, preset: OpticPreset) {
             g.texture_detail = m.texture_detail;
             g.car_particles = m.car_particles;
             g.post_fx = m.post_fx;
+            g.improved_look = true;
             g.force_bloom = m.force_bloom;
             g.dynamic_colors = m.dynamic_colors;
             g.motion_blur = m.motion_blur;
@@ -127,6 +131,7 @@ fn quality_eq(a: &Graphics, b: &Graphics) -> bool {
         && a.texture_detail == b.texture_detail
         && a.car_particles == b.car_particles
         && a.post_fx == b.post_fx
+        && a.improved_look == b.improved_look
         && a.force_bloom == b.force_bloom
         && a.dynamic_colors == b.dynamic_colors
         && a.motion_blur == b.motion_blur
@@ -150,5 +155,17 @@ mod tests {
         }
         g.msaa = 2;
         assert_eq!(detect(&g), OpticPreset::Custom);
+    }
+
+    #[test]
+    fn improved_look_is_part_of_the_presets() {
+        let mut g = Graphics::maximum();
+        g.improved_look = false;
+        assert_eq!(detect(&g), OpticPreset::Custom);
+        apply(&mut g, OpticPreset::Maximum);
+        assert!(g.improved_look);
+        apply(&mut g, OpticPreset::Low);
+        assert!(!g.improved_look);
+        assert_eq!(detect(&g), OpticPreset::Low);
     }
 }

@@ -10,6 +10,8 @@ on:
   pull_request:
   push:
     branches: [main, master, weg-c-client]
+    # Tags only run the `binaries` job (and the checks); release publishing is not part of this workflow.
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -46,7 +48,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config libssl-dev zlib1g-dev g++
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config libssl-dev zlib1g-dev g++ clang
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
         run: brew install cmake ninja pkg-config openssl@3
@@ -129,6 +131,127 @@ jobs:
         run: brew install openssl@3
       - name: cargo test
         run: cargo test --workspace --locked --no-fail-fast
+
+  # 4. Experimental, unsigned release binaries for Linux x86_64 and macOS arm64 as workflow artifacts
+  #    (opentmf-linux-x64, opentmf-macos-arm64). Only on version tags and by hand; nothing is published.
+  #    Game data never enters the artifact: the client reads the user's own TMNF/TMUF install.
+  binaries:
+    name: binaries (${{ matrix.name }})
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: shim
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: opentmf-linux-x64
+            shim: libfv_shim.so
+          - os: macos-latest
+            name: opentmf-macos-arm64
+            shim: libfv_shim.dylib
+    env:
+      TMF_FV_DIST: ${{ github.workspace }}/fv-dist
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      STAGE: ${{ github.workspace }}/stage/${{ matrix.name }}
+      # No RUSTFLAGS: it would replace the $ORIGIN / @loader_path rpath from .cargo/config.toml.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fv-dist-${{ runner.os }}
+          path: fv-dist
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: binaries
+      - name: Install system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev zlib1g-dev libasound2-dev libudev-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - name: Install system libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install openssl@3
+      - name: Build client, render-bench and launcher
+        run: |
+          cargo build --release --locked -p tmf-client --features fv
+          # The client starts render-bench next to itself for the video export (ffmpeg from PATH).
+          cargo build --release --locked -p tmf-render --features video,fv --bin render-bench
+          cargo build --release --locked -p tmf-launcher
+      - name: Stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          rel="$CARGO_TARGET_DIR/release"
+          mkdir -p "$STAGE"
+          cp "$rel/tmf-client" "$rel/render-bench" "$STAGE/"
+          cp "$rel/tmf-launcher" "$STAGE/opentmf"
+          cp "fv-dist/${{ matrix.shim }}" "$STAGE/"
+          # License texts: repository root in the public tree, docs/release/public in the development repository.
+          for d in . docs/release/public; do
+            for f in LICENSE THIRD_PARTY_LICENSES.md CHANGELOG.md; do
+              [ -f "$d/$f" ] && [ ! -e "$STAGE/$f" ] && cp "$d/$f" "$STAGE/"
+            done
+            [ -d "$d/LICENSES" ] && [ ! -e "$STAGE/LICENSES" ] && cp -R "$d/LICENSES" "$STAGE/"
+          done
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Homebrew's OpenSSL is not on a user's Mac: ship libcrypto next to the shim and load it via @loader_path.
+            ssl="$(brew --prefix openssl@3)/lib"
+            crypto_ref="$(otool -L "$STAGE/libfv_shim.dylib" | awk '/libcrypto/ {print $1; exit}')"
+            if [ -n "$crypto_ref" ]; then
+              crypto="$(basename "$crypto_ref")"
+              cp "$ssl/$crypto" "$STAGE/"
+              chmod u+w "$STAGE/$crypto"
+              install_name_tool -id "@rpath/$crypto" "$STAGE/$crypto"
+              install_name_tool -change "$crypto_ref" "@loader_path/$crypto" "$STAGE/libfv_shim.dylib"
+            fi
+            for f in "$STAGE"/*.dylib "$STAGE/tmf-client" "$STAGE/render-bench" "$STAGE/opentmf"; do
+              codesign --force --sign - "$f"
+              if otool -L "$f" | tail -n +2 | grep -E '/(opt/homebrew|usr/local)/'; then
+                echo "$f still references a Homebrew library" >&2; exit 1
+              fi
+            done
+            run_line='Run: xattr -dr com.apple.quarantine . && ./opentmf   (unsigned, not notarized: Gatekeeper blocks it otherwise)'
+            needs_line='Needs: macOS 11+ on Apple Silicon (arm64).'
+          else
+            run_line='Run: ./opentmf   (launcher; Play starts ./tmf-client next to it)'
+            needs_line='Needs: x86_64 Linux (glibc 2.39+, built on Ubuntu 24.04) with a Vulkan driver, OpenSSL 3, zlib, libasound2, libudev1.'
+          fi
+          cat > "$STAGE/README-${{ matrix.name }}.txt" <<EOF
+          OpenTMF ${GITHUB_REF_NAME} (${GITHUB_SHA::7}), ${{ matrix.name }} - EXPERIMENTAL, unsigned, untested on this platform by the maintainers.
+
+          ${run_line}
+          ${needs_line}
+          Game data is NOT included: OpenTMF reads it from your own TrackMania Nations/United Forever install.
+          Copy the whole TmUnitedForever (or TmNationsForever) folder (Packs, GameData and Nadeo.ini) to ~/Games/TmUnitedForever,
+          or point to it with TMF_GAME_DIR=/path/to/TmUnitedForever. Without Nadeo.ini and your Documents/TrackMania folder
+          (copy it to ~/Documents/TrackMania: Config holds the key registration, Profiles your progress) only Nations is offered.
+          Wine/Proton/CrossOver installs are found automatically. Command line: ./tmf-client --help
+          Physics: libfv_shim (ForeverValidator, MIT) next to the binaries. Licenses: LICENSE, THIRD_PARTY_LICENSES.md, LICENSES/.
+          EOF
+          # Keep the executable bits: upload-artifact zips without permissions, a tarball inside keeps them.
+          tar -C "$(dirname "$STAGE")" -czf "${{ matrix.name }}.tar.gz" "${{ matrix.name }}"
+          ls -l "$STAGE"
+      - name: Smoke test (binaries load their libraries)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Linux ]; then
+            ldd "$STAGE/tmf-client" | tee /dev/stderr | { ! grep -q 'not found'; }
+          else
+            otool -L "$STAGE/tmf-client" "$STAGE/libfv_shim.dylib"
+          fi
+          # render-bench links the shim like the client; --help exits before any GPU work. 126+ = loader failure.
+          rc=0; "$STAGE/render-bench" --help > /dev/null 2>&1 || rc=$?
+          [ "$rc" -lt 126 ] || { echo "render-bench failed to start ($rc)" >&2; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.tar.gz
+          if-no-files-found: error
 
   # Windows shim + tests are deliberately absent: scripts/build-fv.ps1 needs Visual Studio Build Tools,
   # clang-cl and a vcpkg tree. Windows is the verified platform locally.

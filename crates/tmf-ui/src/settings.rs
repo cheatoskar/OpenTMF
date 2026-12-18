@@ -288,6 +288,52 @@ pub struct Graphics {
     pub force_bloom: bool,
     /// Stadium water geometry (`StadiumWater` in original display config).
     pub stadium_water_geometry: bool,
+    /// Improved look (`SceneRenderer::set_improved`): soft sun shadows, light shafts, water glint, neon and lamp
+    /// glow, night sky. Not in the original; off gives the original look. Default on on the PC, off on phones.
+    pub improved_look: bool,
+    /// Strength of each effect of the improved look; not in the menu (the menu has one switch).
+    pub improved_strength: ImprovedStrength,
+}
+
+/// Strength per effect of the improved look in percent (`tmf_render::ImprovedStrength`): 100 = default, 0 = off,
+/// 200 = twice as strong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImprovedStrength {
+    /// Soft sun shadows (penumbra width).
+    pub shadows: u16,
+    /// Light shafts towards the sun.
+    pub shafts: u16,
+    /// Clearer water mirror and sun glint.
+    pub water: u16,
+    /// Glow of lamps, floodlights and neon strips.
+    pub glow: u16,
+    /// Milky way and stars at night.
+    pub night_sky: u16,
+    /// Contact shadows (ambient occlusion).
+    pub ao: u16,
+    /// Colour grade (contrast, soft highlights, warm/cool, vignette).
+    pub grade: u16,
+    /// Sun haze and the glow around the sun.
+    pub haze: u16,
+    /// Shadows of the floodlights at night.
+    pub spot_shadows: u16,
+}
+
+impl Default for ImprovedStrength {
+    fn default() -> Self {
+        ImprovedStrength {
+            shadows: 100,
+            shafts: 100,
+            water: 100,
+            glow: 100,
+            night_sky: 100,
+            ao: 100,
+            grade: 100,
+            haze: 100,
+            spot_shadows: 100,
+        }
+    }
 }
 
 impl Default for Graphics {
@@ -314,6 +360,8 @@ impl Default for Graphics {
             monitor: None,
             force_bloom: false,
             stadium_water_geometry: true,
+            improved_look: cfg!(not(target_os = "android")),
+            improved_strength: ImprovedStrength::default(),
         }
     }
 }
@@ -1470,6 +1518,7 @@ sensitivity = 99.0
         assert_eq!(old.graphics.monitor, None);
         assert!(!old.graphics.force_bloom);
         assert!(old.graphics.stadium_water_geometry);
+        assert_eq!(old.graphics.improved_look, cfg!(not(target_os = "android")));
         assert_eq!(old.controls.preferred_gamepad, None);
         assert!(old.controls.rumble);
         assert!(old.controls.freeze_unused_axes);
@@ -1478,6 +1527,7 @@ sensitivity = 99.0
         s.graphics.monitor = Some("Display 2".into());
         s.graphics.force_bloom = true;
         s.graphics.stadium_water_geometry = false;
+        s.graphics.improved_look = !s.graphics.improved_look;
         s.controls.preferred_gamepad = Some("Xbox Controller".into());
         s.controls.rumble = false;
         s.controls.freeze_unused_axes = false;

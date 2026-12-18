@@ -80,6 +80,12 @@ struct Globals {
     // (diffuse, k2), (cos inner, cos outer, k1, 1 - (d/r)^2 attenuation)
     blk_n: vec4<f32>,
     blk: array<vec4<f32>, 128>,
+    // improved look (improved.rs `scene_params`): strengths (shadows, water, night sky, spot shadows); spot count,
+    // static cascade depth range (m); per spot its map's camera, (position, range) and (beam, cos outer)
+    imp: vec4<f32>,
+    imp1: vec4<f32>,
+    imp_spot_vp: array<mat4x4<f32>, 4>,
+    imp_spot: array<vec4<f32>, 8>,
 };
 
 struct Material {
@@ -169,6 +175,7 @@ const FLAG_MULTI_Y: u32 = 2048u;
 const FLAG_SELF_ILLUM: u32 = 4096u;
 const FLAG_WINDOWS: u32 = 8192u;
 const FLAG_ONE_SIDED: u32 = 16384u;
+const FLAG_CAR_GLASS: u32 = 32768u;
 const FLAG_SKY_PANORAMA: u32 = 0x40000000u;
 const FLAG_TRAFFIC_GLOW: u32 = 0x20000000u;
 
@@ -335,6 +342,7 @@ fn vs_world(v: VIn) -> VOut {
     // with float depth they fight and flicker with the camera. A per-instance step of 3e-6 of the depth (0.3 mm at 100 m, 3 um at 1 m) orders them [M].
     let h = u32(abs(v.r0.w * 7.0 + v.r1.w * 13.0 + v.r2.w * 17.0) * 8.0) * 2654435761u;
     if ((v.misc.w & 8u) != 0u) {
+        //#HOOK tie
         o.clip.z *= 1.0 + f32((h >> 13u) & 7u) * TIE_STEP;
     }
     return o;
@@ -450,6 +458,7 @@ fn static_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
         return 1.0;
     }
     let t = g.shadow3.y;
+    //#HOOK shadow
     if (t == 0.0) {
         return textureSampleCompareLevel(shadow_tex, shadow_samp, uv, 2, p.z);
     }
@@ -530,6 +539,7 @@ fn vs_background_refl(v: VIn) -> VOut {
     var o = transform(v);
     let c = g.refl_view_proj * vec4<f32>(o.world, 1.0);
     o.clip = vec4<f32>(c.xy, 0.0, c.w);
+    //#HOOK refl_bg
     return o;
 }
 
@@ -703,6 +713,23 @@ fn windows_terms(i: VOut, m: Material, n: vec3<f32>, vis: f32) -> vec2<f32> {
     return vec2<f32>(fa, spec);
 }
 
+// Car glass, `CarGlassMultiSpecPC3`: pass 1 Translucent x Fresnel(N.E) x 2 x clouds, pass 2 Fresnel(R towards the
+// view axis) x environment cube, x the map light below the car by day. Table rows are stored flipped (v = 1 - x).
+// The pass blend states are not read [V]: pass 1 is taken as a tint of what lies behind (dst x colour) and pass 2 as
+// added, which matches the reference captures of the original (Desert, Bay, Island: the interior and engine show
+// through darkened glass). One alpha-blended pass carries both with the tint's grey: a = 1 - tint, rgb = pass 2 / a.
+fn car_glass(i: VOut, m: Material, n: vec3<f32>, tex: vec4<f32>) -> vec4<f32> {
+    let eye_to_pos = normalize(i.world - g.cam_pos.xyz);
+    let f1 = tex_level(m.fresnel_slot, vec2<f32>(0.5, 1.0 - saturate(dot(n, -eye_to_pos)))).r;
+    let r = reflect(eye_to_pos, n);
+    let f2 = tex_level(m.fresnel_slot, vec2<f32>(0.5, 1.0 - saturate(dot(r, eye_to_pos)))).r;
+    let tint = saturate(to_work(tex.rgb) * f1 * 2.0 * pow(g.clouds_gain.rgb, vec3<f32>(g.params.z)));
+    let under = select(1.0, g.car_lfm.x, g.car_lfm.y > 0.5);
+    let c2 = f2 * under * to_work(textureSampleLevel(env_reflect, lm_samp, r, m.refl_layer, 0.0).rgb);
+    let a = saturate(1.0 - dot(tint, vec3<f32>(1.0 / 3.0)));
+    return vec4<f32>(saturate(c2 / max(a, 1e-3)), a);
+}
+
 fn surface_plain(i: VOut) -> Surface {
     let m = materials[i.mat];
     var tex: vec4<f32>;
@@ -757,6 +784,12 @@ fn surface_plain(i: VOut) -> Surface {
         s.light = vec3<f32>(1.0);
         return s;
     }
+    if (special(m, FLAG_CAR_GLASS)) {
+        let cg = car_glass(i, m, s.n, tex);
+        s.albedo = vec4<f32>(cg.rgb, cg.a * i.tint.a);
+        s.light = vec3<f32>(1.0);
+        return s;
+    }
     if (special(m, FLAG_VLIT)) {
         // Vertex-lit Techno shaders: an ambient-only and a sun-lit vertex colour are
         // blended per pixel by the sun shadow (two-sided variant: separate sun term). The original's shadow buffer (sun shadow, ambient occlusion) is
@@ -806,6 +839,7 @@ fn surface_plain(i: VOut) -> Surface {
 }
 
 fn fog_at(d: f32) -> f32 {
+    //#HOOK haze
     if (g.fog.w == 0.0) {
         return 0.0;
     }
@@ -867,7 +901,9 @@ fn car_paint(s: Surface, i: VOut, m: Material, env_tex: vec4<f32>, r: vec3<f32>,
     let sparkle = saturate(g.sun_color.rgb) * aim * s.vis;
     let glint = 2.0 * sparkle * pow(aim, 50.0);
     let facing_sun = select(0.0, 1.0, dot(i.normal, to_sun) > 0.0);
-    let direct = g.sun_color.rgb * max(0.0, dot(s.n, to_sun)) * facing_sun * s.sun;
+    // LDiffus = ball and spot lights (CarSkinMultiSpecPC3.VHlsl: GbxLight8Ball/Spot, the block lights per vertex)
+    // + sun x shadow.
+    let direct = g.sun_color.rgb * max(0.0, dot(s.n, to_sun)) * facing_sun * s.sun + to_work(i.prelit);
     let paint = s.albedo.rgb;
     let a = s.albedo.a;
     if (m.fresnel_slot == 0u) {
@@ -977,6 +1013,9 @@ fn lit(s: Surface, i: VOut) -> vec3<f32> {
         let soft_tex = textureSample(env_reflect, lm_samp, r, m.refl_layer);
         let w = windows_terms(i, m, n, s.vis);
         return w.x * to_work(soft_tex.rgb) * pow(g.clouds_gain.rgb, vec3<f32>(g.params.z)) + w.y * g.sun_color.rgb;
+    }
+    if (special(m, FLAG_CAR_GLASS)) {
+        return s.albedo.rgb;
     }
     if (model == SHADING_SELF_ILLUM) {
         if (has_uv2 && m.occ_slot != 0u) {
@@ -1123,6 +1162,7 @@ fn sky_dome(i: VOut) -> vec4<f32> {
         let h = aux_tex(m.occ_slot, i.uv2);
         c = mix(c, mix(g.clouds_min.rgb, g.clouds_max.rgb, h.a), h.a);
     }
+    //#HOOK dome
     return vec4<f32>(to_out(c), 1.0);
 }
 
@@ -1190,6 +1230,7 @@ fn fs_opaque(i: VOut) -> @location(0) vec4<f32> {
     // Grass blades (VDep Fence) are cut-outs and never reach the opaque pipelines; their branch in `surface` cost
     // registers in every opaque pixel (C15 1440p, GTX 1080 Ti: 0.15 ms).
     let s = surface_plain(i);
+    //#HOOK spots
     return finish(s, i, lit(s, i), 1.0);
 }
 
@@ -1282,7 +1323,7 @@ fn fs_blend(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // The alpha `surface_plain` will give, where it comes from uv0 alone. At 0 the fragment leaves colour and alpha of
     // the target unchanged under ALPHA_BLENDING, so it is dropped before the shadow taps and the lighting
     // (RallyA3 1440p: the tree walls and bushes are mostly empty texels).
-    if ((m.flags & (FLAG_POS_UV | FLAG_GRASS_PLANAR)) == 0u && !special(m, FLAG_WINDOWS)) {
+    if ((m.flags & (FLAG_POS_UV | FLAG_GRASS_PLANAR)) == 0u && !special(m, FLAG_WINDOWS | FLAG_CAR_GLASS)) {
         let a = select(albedo_tex(m.slot, i.uv0).a * m.color.a, 1.0, (i.class_lm.z & 1u) != 0u) * i.tint.a;
         if (a == 0.0) {
             discard;
@@ -1431,6 +1472,7 @@ fn fs_water(i: VOut) -> @location(0) vec4<f32> {
         let a = clamp(1.0 - (1.0 - fr) * lum, 1e-3, 1.0);
         return finish(s, i, refl * vc * fr / a, a);
     }
+    //#HOOK water
     return finish(s, i, mix(refr, refl, fr) * vc, 1.0);
 }
 
@@ -1447,6 +1489,7 @@ fn sky_panorama(i: VOut) -> vec4<f32> {
         let offset = unpack2x16float(m.amb_layer) + unpack2x16float(m.refl_layer) * g.wave.y;
         c = mix(aux_tex(m.occ_slot, i.uv0 * scale + offset).rgb, pano.rgb, pano.a);
     }
+    //#HOOK pano
     return vec4<f32>(to_out(to_work(c * m.color.rgb * i.tint.rgb) * to_work(i.color.rgb)), 1.0);
 }
 

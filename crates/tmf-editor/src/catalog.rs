@@ -186,15 +186,15 @@ pub struct Grid {
 impl Grid {
     /// Cell size per environment and the largest map size of its decorations (`decoration_sizes`).
     /// Stadium cell size confirmed in FV (start block at cell (16, 1, 4) spawns the car at
-    /// (528, 10.21, 139.2) = cell * (32, 8, 32) + spawn offset); the cell sizes of the other
-    /// environments are not verified yet.
+    /// (528, 10.21, 139.2) = cell * (32, 8, 32) + spawn offset); the cell sizes of all environments match the
+    /// FV instance positions of the stock campaigns. The map sizes are not verified.
     pub fn for_environment(env: &str) -> Grid {
         let (square_size, square_height, size) = match env {
             "Stadium" => (32.0, 8.0, [32, 32, 32]),
             "Island" => (64.0, 8.0, [45, 36, 45]),
             "Coast" => (16.0, 4.0, [45, 36, 45]),
             "Bay" => (32.0, 8.0, [45, 36, 45]),
-            "Rally" => (32.0, 16.0, [45, 18, 45]),
+            "Rally" => (32.0, 8.0, [45, 18, 45]),
             "Alpine" | "Snow" => (32.0, 16.0, [45, 18, 45]),
             "Speed" | "Desert" => (32.0, 16.0, [45, 18, 45]),
             _ => (32.0, 8.0, [32, 32, 32]),

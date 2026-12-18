@@ -127,6 +127,12 @@ pub trait TextureSource: Send + Sync {
     fn solid_lights(&self, _solid_path: &str) -> Option<Arc<crate::blocklight::SolidLights>> {
         None
     }
+
+    /// The Bink file of a texture path whose image is a video (`SignRight.Texture.gbx` -> `SignRight.bik`), for
+    /// which [`Self::load`] fails; `None` for everything else. Called off the render thread.
+    fn video(&self, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// `CFuncTreeSubVisualSequence`: which pair of stored vertex frames a `Tween` mesh shows at a time.
@@ -211,6 +217,10 @@ impl<T: TextureSource + ?Sized> TextureSource for Arc<T> {
 
     fn solid_lights(&self, solid_path: &str) -> Option<Arc<crate::blocklight::SolidLights>> {
         (**self).solid_lights(solid_path)
+    }
+
+    fn video(&self, path: &str) -> Option<Vec<u8>> {
+        (**self).video(path)
     }
 }
 

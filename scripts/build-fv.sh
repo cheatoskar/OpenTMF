@@ -172,6 +172,13 @@ if [ -z "$generator" ] && command -v ninja >/dev/null 2>&1; then generator="Ninj
 cxx="${CXX:-}"
 if [ -z "$cxx" ]; then
     if [ "$os" = Linux ]; then order="g++ clang++ c++"; else order="clang++ g++ c++"; fi
+    # g++ 13 and 14 (Ubuntu 24.04, GitHub's ubuntu-latest) reject FV's AVX2 traversal: its GCC-only
+    # optimize("no-inline-functions") attribute breaks always_inline target("avx2") callees ("target specific option
+    # mismatch"). g++ 16 and clang++ 18 build it; both give C15 = 48690 ms (docs/befund-linux-test.md).
+    if [ "$os" = Linux ] && command -v g++ >/dev/null 2>&1 &&
+        [ "$(g++ -dumpversion 2>/dev/null | cut -d. -f1)" -lt 16 ] 2>/dev/null; then
+        order="clang++ g++ c++"
+    fi
     for c in $order; do
         if command -v "$c" >/dev/null 2>&1; then cxx="$c"; break; fi
     done

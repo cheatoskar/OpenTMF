@@ -1,5 +1,6 @@
 //! What the renderer provides: one sub-frame rendered at a given time and sub-pixel offset.
 
+use crate::accum::OutputFormat;
 use crate::error::Result;
 use crate::timing::SubFrame;
 
@@ -81,6 +82,40 @@ pub trait FrameSource {
     /// `-2 * jitter / size` to the NDC y of the projection.
     fn render(&mut self, sub: &SubFrame, out: &mut FrameBuffer) -> Result<()>;
 
+    /// Optional path where the source averages and converts itself (on the GPU): `Ok(true)` makes the
+    /// export call [`FrameSource::submit_frame`] and [`FrameSource::receive_frame`] instead of `render`.
+    /// Called after `prepare`.
+    fn begin_converted(&mut self, _spec: &ConvertSpec) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Renders all sub-frames of video frame `frame` (ascending time), averages them and queues the
+    /// conversion. Must not wait for the result.
+    fn submit_frame(&mut self, _frame: u64, _subs: &[SubFrame]) -> Result<()> {
+        Err(crate::VideoError::Source("this source has no converted path".into()))
+    }
+
+    /// Frames submitted and not yet received.
+    fn frames_in_flight(&self) -> usize {
+        0
+    }
+
+    /// Waits for the oldest submitted frame and writes it into `out` (`spec.format.frame_bytes`); returns its number.
+    fn receive_frame(&mut self, _out: &mut [u8]) -> Result<u64> {
+        Err(crate::VideoError::Source("this source has no converted path".into()))
+    }
+
     /// Called after the last frame (or on cancel) to release GPU resources.
     fn finish(&mut self) {}
+}
+
+/// What a converting source delivers: the average of each frame's sub-frames in `format`, with the same
+/// meaning as [`crate::Accumulator`] (`average_in_linear` for 8-bit display values, dither for 8-bit YUV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvertSpec {
+    pub width: u32,
+    pub height: u32,
+    pub format: OutputFormat,
+    pub dither: bool,
+    pub average_in_linear: bool,
 }

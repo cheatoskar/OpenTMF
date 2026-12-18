@@ -157,8 +157,8 @@ fn horn_bytes(game: &Path, rel: &str) -> Option<Vec<u8>> {
 
 /// `render-bench` arguments for the values of the video dialog (`FrameDialogShootVideo`). The motion blur check only
 /// exists with Video HQ and a sample size above 2 (`VideoHqSetVisible`); its n x n time steps replace the sub-pixel
-/// samples, in the order of the game.
-fn video_args(p: &menu::VideoParams, secs: f32) -> Vec<String> {
+/// samples, in the order of the game. `prefs` are the rows added from TMVS (format, quality, encoder, shutter).
+fn video_args(p: &menu::VideoParams, prefs: &tmf_video::VideoPrefs, secs: f32) -> Vec<String> {
     let samples = if p.hq { p.samples } else { 1 };
     let mut a = vec![
         "--video-size".into(),
@@ -172,9 +172,58 @@ fn video_args(p: &menu::VideoParams, secs: f32) -> Vec<String> {
     ];
     if p.hq && p.motion_blur && samples > 2 {
         a.extend(["--video-mb".into(), (samples * samples).to_string()]);
+        a.extend(["--video-shutter".into(), prefs.shutter_deg.to_string()]);
     }
     if p.audio {
         a.push("--video-audio".into());
+    }
+    a.extend(["--video-codec".into(), tmf_video::VideoPrefs::codec_key(prefs.codec).into()]);
+    if prefs.bitrate_mbps > 0.0 {
+        a.extend(["--video-bitrate".into(), prefs.bitrate_mbps.to_string()]);
+    } else {
+        a.extend(["--video-quality".into(), prefs.quality.to_string()]);
+    }
+    if prefs.ten_bit && prefs.ten_bit_possible() {
+        a.push("--video-10bit".into());
+    }
+    a.extend(["--video-encoder".into(), if prefs.hardware { "hw" } else { "sw" }.into()]);
+    if prefs.hdr_blend {
+        a.push("--video-linear".into());
+    }
+    a
+}
+
+/// A partial export: the MP4, or the PNG folder written without ffmpeg.
+fn remove_video_output(out: &Path) {
+    if out.is_dir() {
+        let _ = std::fs::remove_dir_all(out);
+    } else {
+        let _ = std::fs::remove_file(out);
+    }
+}
+
+/// The game's graphics options as `render-bench` arguments: the video shows the look the player plays with.
+fn graphics_args(g: &tmf_ui::settings::Graphics) -> Vec<String> {
+    use tmf_ui::settings::Quality as Q;
+    let shader = match g.shader_quality {
+        Q::Off => "off",
+        Q::Low => "low",
+        Q::Medium => "medium",
+        Q::High => "high",
+    };
+    let improved = if g.improved_look { tmf_render::IMPROVED_ALL } else { 0 };
+    let mut a = vec![
+        "--msaa".into(),
+        g.msaa.max(1).to_string(),
+        "--aniso".into(),
+        g.anisotropy.max(1).to_string(),
+        "--shader".into(),
+        shader.into(),
+        "--improved".into(),
+        improved.to_string(),
+    ];
+    if g.post_fx {
+        a.push("--postfx".into());
     }
     a
 }
@@ -310,6 +359,8 @@ struct Race {
     ghost_models: [Option<tmf_scene::CarModel>; 4],
     /// Set while pictures still arrive after the GPU upload; the loading screen stays up.
     settle: Option<Settle>,
+    /// Which lightmap atlas is shown (for the session performance log).
+    lightmap_info: String,
 }
 
 /// Wait between "track handed to the GPU" and the countdown: textures stream in on loader threads
@@ -341,6 +392,7 @@ struct PendingBake {
     mood: Option<tmf_mood::MoodParams>,
     textures: Arc<dyn tmf_render::TextureSource>,
     car: Option<tmf_scene::CarModel>,
+    skins: Option<Arc<tmf_bink::MapSkins>>,
 }
 
 enum Phase {
@@ -369,7 +421,7 @@ impl Drop for VideoJob {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            let _ = std::fs::remove_file(&self.out);
+            remove_video_output(&self.out);
         }
     }
 }
@@ -475,6 +527,8 @@ struct App {
     replay_cam: u8,
     /// The running track editor; the client window is hidden meanwhile.
     editor: Option<std::process::Child>,
+    /// Solo > Puzzle in the embedded editor: the puzzle's rules and record, fed with the editor's finishes.
+    puzzle_rules: Option<RaceRules>,
     /// The running video export (`render-bench --video`); the menu shows its progress.
     video: Option<VideoJob>,
     /// Presented frames after the menus were ready and `--menu-script` was done (`--frames`).
@@ -625,6 +679,7 @@ impl App {
             devices_read: false,
             race_music: None,
             editor: None,
+            puzzle_rules: None,
             video: None,
             replay_cam: 1,
             hotseat: None,
@@ -771,7 +826,8 @@ impl App {
         let Some(s) = race.settle.as_mut() else { return };
         let pending = gfx.scene.textures_pending();
         s.pending_max = s.pending_max.max(pending);
-        let baking = race.bake.is_some();
+        // An upgrade bake (higher quality than the game's atlas) runs behind the shown picture: nobody waits for it.
+        let baking = race.bake.as_ref().is_some_and(|b| !b.job.upgrade);
         // The bar fills before the screen goes, so it never flashes by half empty.
         s.quiet = if pending == 0 && !baking && bar_full { s.quiet + 1 } else { 0 };
         let limit = if baking { SETTLE_BAKE_LIMIT } else { SETTLE_TEXTURE_LIMIT };
@@ -810,6 +866,7 @@ impl App {
         }
         let mode = loaded.mode;
         let t = Instant::now();
+        gfx.scene.set_block_skins(loaded.skins.clone());
         let (gpu, lightmap_error) = gfx.load_track(
             &loaded.scene,
             loaded.extras.as_ref(),
@@ -831,6 +888,7 @@ impl App {
             Some(e) => eprintln!("Lightmap not uploaded ({e}), neutral light"),
             None => println!("{}", loaded.lightmap_note),
         }
+        println!("{}", loaded.lightmap_info);
         println!(
             "Track '{}': {} instances ({} triangles) | car model {} | ghost {} | {} | {:?} | MSAA {}x | loading {:.2} s ({}) + GPU {:.0} ms",
             loaded.scene.map_name,
@@ -924,6 +982,7 @@ impl App {
                 mood: loaded.mood,
                 textures: loaded.textures,
                 car: loaded.car,
+                skins: loaded.skins,
             })
         });
         if let Some(m) = self.menu.as_mut() {
@@ -971,6 +1030,7 @@ impl App {
             settle: std::env::var_os("TMF_SETTLE")
                 .is_none_or(|v| v != "0")
                 .then(|| Settle { started: Instant::now(), frames: 0, quiet: 0, pending_max: 0, map_name: map_name.clone() }),
+            lightmap_info: loaded.lightmap_info,
         }));
         if mode == Mode::Live {
             self.play_stats.race_started();
@@ -1374,11 +1434,11 @@ impl App {
                     let base = LOADER + UPLOAD;
                     match bake {
                         // The bake has no steps: its share fills the longer it runs.
-                        Some(b) => {
+                        Some(b) if !b.job.upgrade => {
                             let t = b.job.elapsed_secs() as f32;
                             base + 0.1 * done + 0.2 * t / (t + 12.0)
                         }
-                        None => base + (1.0 - base) * done,
+                        _ => base + (1.0 - base) * done,
                     }
                 }
                 _ => 1.0,
@@ -1804,7 +1864,7 @@ impl App {
                     self.apply_controls();
                     self.save_settings();
                 }
-                menu::Request::ShootVideo { replay, params, secs } => self.shoot_video(&replay, params, secs),
+                menu::Request::ShootVideo { replay, params, prefs, secs } => self.shoot_video(&replay, params, &prefs, secs),
                 menu::Request::AbortVideo => {
                     if let Some(j) = self.video.as_mut() {
                         j.abort = true;
@@ -1821,7 +1881,7 @@ impl App {
     /// Video export of a replay by the render-bench tool next to the client (it renders with `tmf-video`; the
     /// export loop is not part of this window). The file goes to the video folder of `tmf_video::ExportSettings`;
     /// the menu shows the progress ([`App::poll_video`]).
-    fn shoot_video(&mut self, replay: &Path, p: menu::VideoParams, secs: f32) {
+    fn shoot_video(&mut self, replay: &Path, p: menu::VideoParams, prefs: &tmf_video::VideoPrefs, secs: f32) {
         use std::io::BufRead;
         if self.video.is_some() {
             return;
@@ -1836,12 +1896,14 @@ impl App {
         let name: String = stem.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
         let dir = tmf_paths::video_dir().unwrap_or_else(|| PathBuf::from("."));
         let _ = std::fs::create_dir_all(&dir);
-        let mut out = dir.join(format!("{name}.mp4"));
+        // Without ffmpeg the exporter writes a folder of PNG files and audio.wav.
+        let ext = if tmf_video::FfmpegInfo::locate(None).is_ok() { ".mp4" } else { "" };
+        let mut out = dir.join(format!("{name}{ext}"));
         for n in 2.. {
             if !out.exists() {
                 break;
             }
-            out = dir.join(format!("{name} ({n}).mp4"));
+            out = dir.join(format!("{name} ({n}){ext}"));
         }
         let mut cmd = std::process::Command::new(&exe);
         let Some(packs) = self.packs.clone().or_else(|| tmf_paths::find_packs(None)) else {
@@ -1858,7 +1920,9 @@ impl App {
         // Offscreen render without the benchmark run that precedes the video by default.
         cmd.arg("--frames").arg("10").arg("--warmup").arg("0");
         cmd.arg("--fv").arg("--replay").arg(replay).arg("--video").arg(&out);
-        cmd.args(video_args(&p, secs));
+        cmd.args(video_args(&p, prefs, secs));
+        let g = self.applied.clone().unwrap_or_else(|| self.ui.settings.graphics.clone());
+        cmd.args(graphics_args(&g));
         if p.audio {
             let a = &self.ui.settings.audio;
             cmd.arg("--video-vol").arg(format!("{},{},{},{}", a.master, a.engine, a.effects, a.music));
@@ -1941,7 +2005,7 @@ impl App {
                     let _ = job.child.kill();
                 }
                 let _ = job.child.wait();
-                let _ = std::fs::remove_file(&job.out);
+                remove_video_output(&job.out);
                 Some(true)
             } else {
                 None
@@ -1953,7 +2017,7 @@ impl App {
                     false
                 } else {
                     eprintln!("Video export failed ({st}); file removed, cause in {}", job.log.display());
-                    let _ = std::fs::remove_file(&job.out);
+                    remove_video_output(&job.out);
                     true
                 }
             })
@@ -2031,6 +2095,10 @@ impl App {
                 args.simple = true;
             }
             menu::EditorStart::Replay(p) => args.replay = Some(p.clone()),
+            menu::EditorStart::Puzzle(p) => {
+                args.open = Some(p.clone());
+                args.solo_puzzle = true;
+            }
             menu::EditorStart::Painter(env, skin) => match tmf_editor_app::environment_id(env) {
                 Some(id) => {
                     args.painter = Some(id);
@@ -2052,6 +2120,10 @@ impl App {
         };
         gfx.attach_editor(&mut ed);
         println!("Editor started in the game window ({:.0} ms)", t.elapsed().as_secs_f64() * 1e3);
+        self.puzzle_rules = match start {
+            menu::EditorStart::Puzzle(p) => Some(RaceRules::load(Some(p), self.records.clone(), None)),
+            _ => None,
+        };
         gfx.window.set_cursor_visible(true);
         self.cursor_visible = Some(true);
         self.release_driving();
@@ -2060,7 +2132,9 @@ impl App {
 
     /// Back from the embedded editor: the menu, with the track index read again (new tracks).
     fn leave_editor(&mut self) {
-        if let Phase::Editor(ed) = std::mem::replace(&mut self.phase, Phase::Menu) {
+        if let Phase::Editor(mut ed) = std::mem::replace(&mut self.phase, Phase::Menu) {
+            self.score_puzzle_finishes(&mut ed);
+            self.puzzle_rules = None;
             let code = ed.exit_code;
             if code != 0 {
                 eprintln!("Editor: script finished with errors (exit {code})");
@@ -2083,15 +2157,42 @@ impl App {
             self.leave_editor();
             return;
         }
+        let finishes = ed.take_finishes();
         if gfx.render_editor(ed) == FrameResult::Presented {
             self.frames += 1;
         }
+        self.score_finishes(&finishes);
         self.apply_graphics();
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
         self.limit_fps(t_start);
         self.last_end = Instant::now();
+    }
+
+    /// Solo > Puzzle: each finish in the puzzle editor's race counts like a race of the puzzle track (record and
+    /// medal under its UID, analysis of the original executable -> `GetOrAddScore`).
+    fn score_finishes(&mut self, finishes: &[u32]) {
+        let Some(rules) = self.puzzle_rules.as_mut() else { return };
+        if finishes.is_empty() {
+            return;
+        }
+        // Driven runs, as in a race; automated runs have no record folder, so nothing is written there.
+        let changed = rules.submit_finishes(finishes, true);
+        println!("Puzzle finish {:?}: medal {:?}, record changed {changed}", finishes, rules.best().1);
+        if changed {
+            self.catalog.refresh_records();
+            self.ui.tracks = self.catalog.tracks.clone();
+            self.ui.tracks_version = self.catalog.version;
+            if let Some(m) = self.menu.as_mut() {
+                m.catalog_changed(&self.catalog);
+            }
+        }
+    }
+
+    fn score_puzzle_finishes(&mut self, ed: &mut tmf_editor_app::App) {
+        let finishes = ed.take_finishes();
+        self.score_finishes(&finishes);
     }
 
     /// The track editor as its own program next to ours (fallback); the client window hides while
@@ -2135,6 +2236,7 @@ impl App {
                 &mut cmd
             }
             menu::EditorStart::Replay(p) => cmd.arg("--replay").arg(p),
+            menu::EditorStart::Puzzle(p) => cmd.arg("--solo-puzzle").arg("--open").arg(p),
         };
         if let Some(f) = &script {
             cmd.arg("--script").arg(f);
@@ -2363,6 +2465,7 @@ impl App {
         gfx.set_vsync(g.vsync);
         gfx.set_quality(u32::from(g.msaa), u16::from(g.anisotropy));
         gfx.set_extras(gfx::texture_quality(g.texture_detail), g.post_fx);
+        gfx.set_improved(g.improved_look);
         gfx.scene.set_quality(gfx::render_quality(&g));
         // The phone has one screen mode: the chosen resolution sizes the frame instead of the window.
         #[cfg(target_os = "android")]
@@ -2657,7 +2760,12 @@ impl App {
             let (w, h) = gfx.size();
             ([w, h], format!("{:?}", gfx.present_mode()), gfx.adapter_info.clone())
         });
+        let lightmap = match &self.phase {
+            Phase::Race(r) => r.lightmap_info.clone(),
+            _ => String::new(),
+        };
         livelog::Meta {
+            lightmap,
             track: self.ui.current_track_name.clone(),
             resolution,
             present_mode,
@@ -2974,6 +3082,18 @@ impl App {
         } else {
             self.camera.cancel_finish_clip();
         }
+        let cam_frame = camera::diag::Frame {
+            race_ms: race.view.curr.snap.race_time_ms,
+            watching: race.watching,
+            finished: matches!(self.ui.race.phase, RacePhase::Finished(_)),
+            clip: clip_camera.is_some(),
+            car: Vec3::from_array(self.interp.car.position),
+            aspect: self.gfx.as_ref().map_or(16.0 / 9.0, |g| g.scene.scene_aspect()),
+            phase: if race.mode == Mode::Replay { "replay" } else { "live" },
+        };
+        if let Some(p) = camera::diag::frame(&self.camera, &cam_frame) {
+            self.shot_request.get_or_insert(p);
+        }
 
         // Cars
         self.dynamic.clear();
@@ -3070,12 +3190,25 @@ impl App {
         match result {
             Ok((lm, line)) => {
                 let t = Instant::now();
+                gfx.scene.set_block_skins(p.skins.clone());
                 let (gpu, err) =
                     gfx.load_track(&p.scene, p.extras.as_ref(), Some(&lm), p.mood.as_ref(), p.textures.clone(), p.car.as_ref());
                 race.gpu = gpu;
                 match err {
                     Some(e) => eprintln!("Lightmap not uploaded ({e}), neutral light"),
-                    None => println!("{line} (eingetauscht in {:.0} ms)", t.elapsed().as_secs_f64() * 1e3),
+                    None => {
+                        println!("{line} (eingetauscht in {:.0} ms)", t.elapsed().as_secs_f64() * 1e3);
+                        race.lightmap_info = format!(
+                            "Lightmap atlas: source own, size {}, mood {} (own bake {:.1} s, swapped in; before: {})",
+                            lm.data.atlas.width,
+                            p.job.mood,
+                            p.job.elapsed_secs(),
+                            race.lightmap_info.trim_start_matches("Lightmap atlas: ")
+                        );
+                        if let Some(l) = self.live.as_mut() {
+                            l.set_lightmap(race.lightmap_info.clone());
+                        }
+                    }
                 }
             }
             Err(e) => eprintln!("Lightmap bake after {:.0} s: {e}", p.job.elapsed_secs()),
@@ -4003,13 +4136,25 @@ mod tests {
     fn video_dialog_values_reach_the_exporter() {
         use super::{menu::VideoParams, video_args};
         let p = VideoParams { width: 1280, height: 720, fps: 30, audio: true, hq: true, samples: 3, motion_blur: true };
-        let a = video_args(&p, 12.5).join(" ");
-        assert_eq!(a, "--video-size 1280x720 --video-fps 30 --video-secs 12.50 --video-ss 3 --video-mb 9 --video-audio");
+        let prefs = tmf_video::VideoPrefs { shutter_deg: 180, ..Default::default() };
+        let a = video_args(&p, &prefs, 12.5).join(" ");
+        assert_eq!(
+            a,
+            "--video-size 1280x720 --video-fps 30 --video-secs 12.50 --video-ss 3 --video-mb 9 --video-shutter 180 --video-audio \
+             --video-codec h264 --video-quality 80 --video-encoder hw --video-linear"
+        );
         // Blur needs more than 2 samples and Video HQ; without audio the flag is absent.
-        let b = video_args(&VideoParams { samples: 2, audio: false, ..p }, 1.0).join(" ");
-        assert_eq!(b, "--video-size 1280x720 --video-fps 30 --video-secs 1.00 --video-ss 2");
-        let c = video_args(&VideoParams { hq: false, ..p }, 1.0).join(" ");
+        let b = video_args(&VideoParams { samples: 2, audio: false, ..p }, &prefs, 1.0).join(" ");
+        assert!(b.starts_with("--video-size 1280x720 --video-fps 30 --video-secs 1.00 --video-ss 2 --video-codec"), "{b}");
+        assert!(!b.contains("--video-shutter"));
+        let c = video_args(&VideoParams { hq: false, ..p }, &prefs, 1.0).join(" ");
         assert!(c.contains("--video-ss 1") && !c.contains("--video-mb"));
+        // Discord: a fixed bitrate instead of the quality; HEVC 10 bit for "Small".
+        let mut d = tmf_video::VideoPrefs::default();
+        d.apply_preset(tmf_video::UsePreset::Discord);
+        assert!(video_args(&p, &d, 1.0).join(" ").contains("--video-bitrate 8 --video-encoder hw"));
+        d.apply_preset(tmf_video::UsePreset::Small);
+        assert!(video_args(&p, &d, 1.0).join(" ").contains("--video-codec hevc --video-quality 70 --video-10bit"));
     }
 
     #[test]

@@ -86,7 +86,14 @@ struct Args {
     video_mb: u32,
     /// Stop (and remove the partial file) when a line `cancel` arrives on stdin or stdin closes.
     video_stdin_cancel: bool,
+    /// Encoder settings (`--video-codec`, `--video-quality`, ...), applied over `ExportSettings::default()`.
+    #[cfg(feature = "video")]
+    video_enc: VideoEnc,
     ab: Vec<u32>,
+    /// `--ab` values are improved-look masks (`IMPROVED_*`) instead of debug features.
+    ab_improved: bool,
+    /// `--improved <mask>`: effects of the improved look (31 = all).
+    improved: u32,
     /// Part of the drive (`--ab-range a,b`, 0..1) the `--ab` blocks run over.
     ab_range: (f32, f32),
     features: u32,
@@ -104,7 +111,7 @@ impl Default for Args {
             msaa: 4,
             aniso: 16,
             mode: DrawMode::Indirect,
-            backend: wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+            backend: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
             window: false,
             screenshot: None,
             shot_at: 0.3,
@@ -162,7 +169,11 @@ impl Default for Args {
             video_horn: None,
             video_mb: 0,
             video_stdin_cancel: false,
+            #[cfg(feature = "video")]
+            video_enc: VideoEnc::default(),
             ab: Vec::new(),
+            ab_improved: false,
+            improved: 0,
             ab_range: (0.0, 1.0),
             features: 0,
             shader: tmf_render::QualityLevel::High,
@@ -173,7 +184,7 @@ impl Default for Args {
 const HELP: &str = "render-bench [options]
   --frames N            Measured frames (2000)     --warmup N    Warm-up frames (200)
   --size WxH            Resolution (1920x1080)     --msaa 1|2|4|8 (4)   --aniso 1..16 (16)
-  --mode direct|indirect|bundles                   --backend dx12|vulkan|auto
+  --mode direct|indirect|bundles                   --backend dx12|vulkan|metal|auto
   --window              own window instead of offscreen
   --screenshot <png>    save an image of the own rendering; --shot-at 0..1 (position along the drive)
   --debug albedo|light|class|wire                  --no-textures  --no-fog  --postfx  --backdrop-blur S  --no-cull
@@ -214,6 +225,10 @@ const HELP: &str = "render-bench [options]
                         --video-audio (mix the sound offline) --video-vol master,engine,effects,music (0.8,0.9,1,0.5)
                         --video-horn <wav> (own horn) --video-mb K (motion blur, K time steps)
                         --video-stdin-cancel (a line 'cancel' on stdin or EOF aborts)
+                        --video-codec h264|hevc|av1 --video-quality 0-100 (80) --video-bitrate Mbit/s
+                        --video-effort fast|balanced|best --video-10bit --video-shutter deg (360)
+                        --video-encoder hw|sw|<ffmpeg name> --video-ffmpeg <exe> --video-linear (8-bit samples
+                        averaged in light) --video-cpu (average and convert on the CPU) --video-no-dither
   --features N          shader switches (bits) for all frames (profiling/experiments)
   --ab a,b,...          alternate shader switches (bits) block-wise, GPU time per switch (profiling)
   --ab-range a,b        run the --ab blocks over this part of the drive only (0..1, e.g. 0.75,0.9 the StadiumA1 hall)";
@@ -246,7 +261,8 @@ fn parse_args() -> Result<Args, String> {
                 a.backend = match val()?.as_str() {
                     "dx12" => wgpu::Backends::DX12,
                     "vulkan" => wgpu::Backends::VULKAN,
-                    _ => wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+                    "metal" => wgpu::Backends::METAL,
+                    _ => wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
                 }
             }
             "--window" => a.window = true,
@@ -364,6 +380,8 @@ fn parse_args() -> Result<Args, String> {
             "--video-horn" => a.video_horn = Some(val()?.into()),
             "--video-mb" => a.video_mb = val()?.parse().map_err(|e| format!("{e}"))?,
             "--video-stdin-cancel" => a.video_stdin_cancel = true,
+            #[cfg(feature = "video")]
+            k if k.starts_with("--video-") => a.video_enc.parse(k, &mut val)?,
             "--features" => a.features = val()?.parse().map_err(|e| format!("{e}"))?,
             "--shader" => {
                 use tmf_render::QualityLevel as L;
@@ -379,6 +397,8 @@ fn parse_args() -> Result<Args, String> {
                 let (x, y) = v.split_once(',').ok_or("--ab-range a,b")?;
                 a.ab_range = (x.parse().map_err(|e| format!("--ab-range: {e}"))?, y.parse().map_err(|e| format!("--ab-range: {e}"))?);
             }
+            "--improved" => a.improved = val()?.parse().map_err(|e| format!("{e}"))?,
+            "--ab-improved" => a.ab_improved = true,
             "--ab" => {
                 a.ab = val()?.split(',').map(|v| v.parse::<u32>().map_err(|e| format!("--ab: {e}"))).collect::<Result<_, _>>()?
             }
@@ -599,6 +619,8 @@ struct Loaded {
     linked: Vec<tmf_scene::LinkedSolid>,
     block_lights: Vec<tmf_render::blocklight::BlockLight>,
     block_flares: Vec<tmf_render::blocklight::BlockFlare>,
+    /// Block skins of the map (`tmf_bink::map::map_skins`).
+    skins: Option<Arc<tmf_bink::MapSkins>>,
     /// Physics state per 10 ms tick for the video's sound (only with `--video-audio`).
     #[cfg(all(feature = "video", feature = "fv"))]
     audio_ticks: Vec<tmf_render::video_audio::AudioTick>,
@@ -612,6 +634,7 @@ fn upload_scene(r: &mut SceneRenderer, loaded: &Loaded, a: &Args) -> Result<(), 
     r.set_sprites(loaded.sprites.clone());
     r.set_linked_solids(loaded.linked.clone());
     r.set_block_lights(loaded.block_lights.clone());
+    r.set_block_skins(loaded.skins.clone());
     if a.block_flares {
         r.set_block_flares(loaded.block_flares.clone());
     }
@@ -734,6 +757,7 @@ fn load_synthetic(a: &Args) -> Loaded {
         linked: Vec::new(),
         block_lights: Vec::new(),
         block_flares: Vec::new(),
+        skins: None,
         #[cfg(all(feature = "video", feature = "fv"))]
         audio_ticks: Vec::new(),
     }
@@ -1011,6 +1035,7 @@ fn load_fv(a: &Args) -> Result<Loaded, String> {
     } else {
         real_lightmap(a, &sim, &scene, packs, replay)
     };
+    let skins = block_skins(&sim, &scene, packs, replay);
     Ok(Loaded {
         scene,
         source,
@@ -1024,9 +1049,40 @@ fn load_fv(a: &Args) -> Result<Loaded, String> {
         linked,
         block_lights,
         block_flares,
+        skins,
         #[cfg(all(feature = "video", feature = "fv"))]
         audio_ticks,
     })
+}
+
+/// Block skins of the replay's map; `None` without any (or with `TMF_NO_BLOCK_SKINS=1`).
+#[cfg(feature = "fv")]
+fn block_skins(
+    sim: &tmf_physics::ForeverSimulation,
+    scene: &RenderScene,
+    packs: &std::path::Path,
+    replay: &std::path::Path,
+) -> Option<Arc<tmf_bink::MapSkins>> {
+    use tmf_scene::Simulation;
+    if std::env::var_os("TMF_NO_BLOCK_SKINS").is_some() {
+        return None;
+    }
+    let t = Instant::now();
+    let bytes = std::fs::read(replay).ok()?;
+    let (env, blocks) = tmf_bink::map::map_blocks(&bytes).map_err(|e| eprintln!("Block skins: {e}")).ok()?;
+    let names = sim.instance_block_names().ok().flatten()?;
+    let s = tmf_bink::map::map_skins(&env, &blocks, &names, scene, packs);
+    eprintln!(
+        "Block skins: {} instances, {} files, {} missing, {:.0} ms",
+        s.instances.len(),
+        s.files.len(),
+        s.missing.len(),
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    for (p, why) in &s.missing {
+        eprintln!("Block skin {p}: {why}");
+    }
+    (!s.instances.is_empty()).then(|| Arc::new(s))
 }
 
 /// Answers the diffuse path of the car's `*CarSkin` material with a skin zip's `Diffuse.dds`, and that of
@@ -1420,6 +1476,7 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
     );
     r.resize(a.width, a.height);
     r.set_debug_features(a.features);
+    r.set_improved(a.improved);
     r.set_quality(tmf_render::RenderQuality { shader_quality: a.shader, ..r.quality() });
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
@@ -1497,6 +1554,7 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
         frames += 1;
     }
     r.wait_for_textures(Duration::from_secs(5));
+    r.wait_for_videos(Duration::from_secs(20));
     device
         .poll(wgpu::PollType::wait_indefinitely())
         .map_err(|e| e.to_string())?;
@@ -1527,15 +1585,22 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
         const BLOCK: usize = 60;
         const SKIP: usize = 10;
         let rounds = (a.frames / BLOCK).max(1);
-        let mut acc = vec![(0.0f64, 0.0f64, 0u32); a.ab.len()];
+        let mut acc = vec![(0.0f64, 0.0f64, 0u32, 0.0f64); a.ab.len()];
+        let mut wall = vec![(0.0f64, 0u32); a.ab.len()];
         for round in 0..rounds {
             for (k, &bits) in a.ab.iter().enumerate() {
-                r.set_debug_features(bits);
+                if a.ab_improved {
+                    r.set_improved(bits);
+                } else {
+                    r.set_debug_features(bits);
+                }
+                let mut t_block = None;
                 // Timings arrive a few frames late: the first SKIP frames absorb the previous block's.
                 let mut prev = None;
                 for j in 0..BLOCK {
                     if j == SKIP {
                         let _ = r.take_gpu_timings();
+                        t_block = Some(std::time::Instant::now());
                     }
                     let t = (round * BLOCK + j) as f32 / (rounds * BLOCK) as f32;
                     let t = a.ab_range.0 + t * (a.ab_range.1 - a.ab_range.0);
@@ -1553,18 +1618,34 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
                             .map_err(|e| e.to_string())?;
                     }
                 }
+                if let Some(p) = prev {
+                    device.poll(wgpu::PollType::Wait { submission_index: p, timeout: None }).map_err(|e| e.to_string())?;
+                }
+                if let Some(t) = t_block {
+                    wall[k].0 += t.elapsed().as_secs_f64() * 1e3;
+                    wall[k].1 += (BLOCK - SKIP) as u32;
+                }
                 if let Some(g) = r.take_gpu_timings().filter(|g| g.frames > 0) {
                     let n = f64::from(g.frames);
                     acc[k].0 += g.total_ms * n;
                     acc[k].1 += g.opaque_ms * n;
                     acc[k].2 += g.frames;
+                    acc[k].3 += g.post_ms * n;
                 }
             }
         }
         r.set_debug_features(a.features);
+        r.set_improved(a.improved);
         for (k, &bits) in a.ab.iter().enumerate() {
             let n = f64::from(acc[k].2.max(1));
-            println!("AB {bits:>5}: GPU {:.3} ms, opaque {:.3} ms ({} frames)", acc[k].0 / n, acc[k].1 / n, acc[k].2);
+            let w = wall[k].0 / f64::from(wall[k].1.max(1));
+            println!(
+                "AB {bits:>5}: GPU {:.3} ms, opaque {:.3} ms, post {:.3} ms, wall {w:.3} ms/frame ({} frames)",
+                acc[k].0 / n,
+                acc[k].1 / n,
+                acc[k].3 / n,
+                acc[k].2
+            );
         }
     }
     let mut times = Vec::with_capacity(a.frames);
@@ -1699,6 +1780,91 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
     Ok(())
 }
 
+/// Encoder side of the export (`--video-codec`, `--video-quality`, ...). Unset fields keep `ExportSettings::default()`.
+#[cfg(feature = "video")]
+#[derive(Clone, Debug, Default)]
+struct VideoEnc {
+    codec: Option<tmf_video::Codec>,
+    quality: Option<u8>,
+    bitrate_mbps: Option<f64>,
+    effort: Option<tmf_video::Preset>,
+    ten_bit: bool,
+    shutter: Option<f32>,
+    /// `hw`, `sw` or an ffmpeg encoder name.
+    encoder: Option<String>,
+    ffmpeg: Option<PathBuf>,
+    linear: bool,
+    cpu: bool,
+    no_dither: bool,
+}
+
+#[cfg(feature = "video")]
+impl VideoEnc {
+    fn parse(&mut self, k: &str, val: &mut dyn FnMut() -> Result<String, String>) -> Result<(), String> {
+        let num = |v: String| v.parse::<f64>().map_err(|e| format!("{k}: {e}"));
+        match k {
+            "--video-codec" => {
+                self.codec = Some(match val()?.as_str() {
+                    "h264" => tmf_video::Codec::H264,
+                    "hevc" => tmf_video::Codec::Hevc,
+                    "av1" => tmf_video::Codec::Av1,
+                    v => return Err(format!("--video-codec {v}: h264, hevc or av1")),
+                })
+            }
+            "--video-quality" => self.quality = Some(num(val()?)?.clamp(0.0, 100.0) as u8),
+            "--video-bitrate" => self.bitrate_mbps = Some(num(val()?)?).filter(|&b| b > 0.0),
+            "--video-effort" => {
+                self.effort = Some(match val()?.as_str() {
+                    "fast" => tmf_video::Preset::Fast,
+                    "best" => tmf_video::Preset::Best,
+                    _ => tmf_video::Preset::Balanced,
+                })
+            }
+            "--video-10bit" => self.ten_bit = true,
+            "--video-shutter" => self.shutter = Some(num(val()?)?.clamp(1.0, 360.0) as f32),
+            "--video-encoder" => self.encoder = Some(val()?),
+            "--video-ffmpeg" => self.ffmpeg = Some(val()?.into()),
+            "--video-linear" => self.linear = true,
+            "--video-cpu" => self.cpu = true,
+            "--video-no-dither" => self.no_dither = true,
+            _ => return Err(format!("unknown: {k}\n{HELP}")),
+        }
+        Ok(())
+    }
+
+    fn apply(&self, s: &mut tmf_video::ExportSettings) {
+        use tmf_video::{BitDepth, EncoderChoice, RateControl};
+        if let Some(c) = self.codec {
+            s.codec = c;
+        }
+        if let Some(q) = self.quality {
+            s.rate_control = RateControl::Quality(q);
+        }
+        if let Some(b) = self.bitrate_mbps {
+            s.rate_control = RateControl::Bitrate((b * 1e6) as u32);
+        }
+        if let Some(p) = self.effort {
+            s.preset = p;
+        }
+        if self.ten_bit {
+            s.bit_depth = BitDepth::Ten;
+        }
+        if let (Some(mb), Some(angle)) = (s.motion_blur.as_mut(), self.shutter) {
+            mb.shutter_angle_deg = angle;
+        }
+        match self.encoder.as_deref() {
+            Some("hw") => s.encoder_choice = EncoderChoice::PreferHardware,
+            Some("sw") => s.encoder_choice = EncoderChoice::Auto,
+            Some(name) => s.encoder_name = Some(name.to_string()),
+            None => {}
+        }
+        s.ffmpeg_path = self.ffmpeg.clone();
+        s.average_in_linear = self.linear;
+        s.source_converts = !self.cpu;
+        s.dither = !self.no_dither;
+    }
+}
+
 #[cfg(feature = "video")]
 fn export_video(a: &Args, out: &std::path::Path, r: &mut SceneRenderer, loaded: &Loaded, dynset: &Dyn) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1706,7 +1872,7 @@ fn export_video(a: &Args, out: &std::path::Path, r: &mut SceneRenderer, loaded: 
     let (w, h) = a.video_size;
     let aspect = w as f32 / h as f32;
     let png = out.extension().is_none();
-    let s = ExportSettings {
+    let mut s = ExportSettings {
         width: w,
         height: h,
         fps: Rational::new(a.video_fps, 1),
@@ -1718,6 +1884,7 @@ fn export_video(a: &Args, out: &std::path::Path, r: &mut SceneRenderer, loaded: 
         output: out.to_path_buf(),
         ..Default::default()
     };
+    a.video_enc.apply(&mut s);
     let total = s.frame_count();
     println!("  Video 0/{total} frames, 0.0 frames/s");
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1755,7 +1922,8 @@ fn export_video(a: &Args, out: &std::path::Path, r: &mut SceneRenderer, loaded: 
         on_progress: Some(Box::new(|p: &tmf_video::Progress| {
             println!("  Video {}/{} frames, {:.1} frames/s", p.frame, p.total_frames, p.frames_per_s);
         })),
-        ..Default::default()
+        // No ffmpeg: PNG sequence + WAV next to where the MP4 would have been.
+        fallback_to_png: true,
     };
     let rep = run_export(&s, &mut src, audio, ctl).map_err(|e| e.to_string())?;
     println!(
@@ -1767,6 +1935,12 @@ fn export_video(a: &Args, out: &std::path::Path, r: &mut SceneRenderer, loaded: 
         rep.bytes as f64 / 1e6,
         rep.description
     );
+    if let Some(n) = &rep.note {
+        println!("Video note: {n}");
+    }
+    if let Some(c) = &rep.command {
+        eprintln!("ffmpeg: {c}");
+    }
     Ok(())
 }
 
@@ -1899,6 +2073,7 @@ mod window {
             upload_scene(&mut r, &loaded, a)?;
             let dynset = register_dynamic(&mut r, loaded.car.as_ref());
             r.wait_for_textures(Duration::from_secs(60));
+            r.wait_for_videos(Duration::from_secs(20));
             let now = Instant::now();
             self.state = Some(State {
                 window,

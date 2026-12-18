@@ -44,6 +44,13 @@ impl Catalog {
         Some(Catalog(m))
     }
 
+    /// Adds translations for msgids the catalogue does not have (own texts of added controls); existing ones stay.
+    pub fn add_missing(&mut self, pairs: &[(&str, &str)]) {
+        for (k, v) in pairs {
+            self.0.entry((*k).to_string()).or_insert_with(|| (*v).to_string());
+        }
+    }
+
     pub fn knows(&self, msgid: &str) -> bool {
         self.0.contains_key(msgid)
     }

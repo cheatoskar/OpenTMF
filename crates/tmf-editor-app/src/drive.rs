@@ -21,6 +21,9 @@ pub struct Drive {
     pose: Option<CameraPose>,
     wheels: Option<[WheelState; 4]>,
     best: Option<u32>,
+    /// Finish of the current run as last seen, and finishes not yet taken ([`Drive::take_finishes`]).
+    last_finish: Option<u32>,
+    finishes: Vec<u32>,
     /// Set while the race menu is open: the clock stands still.
     paused_at: Option<Instant>,
 }
@@ -41,7 +44,7 @@ impl Drive {
         let snap = sim.restart().map_err(|e| e.to_string())?;
         let pose = sim.race_camera(BEHIND);
         let wheels = sim.wheel_states();
-        Ok(Drive { sim, started: Instant::now(), ticks: 0, snap, pose, wheels, best: None, paused_at: None })
+        Ok(Drive { sim, started: Instant::now(), ticks: 0, snap, pose, wheels, best: None, last_finish: None, finishes: Vec::new(), paused_at: None })
     }
 
     pub fn key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
@@ -76,7 +79,16 @@ impl Drive {
         self.wheels = self.sim.wheel_states();
         if let Some(f) = self.snap.finish_time_ms {
             self.best = Some(self.best.map_or(f, |b| b.min(f)));
+            if self.last_finish.is_none() {
+                self.finishes.push(f);
+            }
         }
+        self.last_finish = self.snap.finish_time_ms;
+    }
+
+    /// Finish times of the runs since the last call, one per run.
+    pub fn take_finishes(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.finishes)
     }
 
     pub fn step(&mut self, ticks: u32) -> Result<(), String> {
@@ -162,6 +174,30 @@ impl Drive {
     pub fn finish(mut self) -> (Option<u32>, Option<Box<dyn Simulation>>) {
         let sim = self.sim.restart().ok().map(|_| self.sim);
         (self.best, sim)
+    }
+
+    /// Scripted runs over a track with turns: full throttle, analogue steering towards each point in turn (the next
+    /// one once the car is within `reach` metres), as fast as the CPU allows. A test tool, not a game feature.
+    pub fn follow_path(&mut self, path: &[Vec3], reach: f32, max_ms: u32) -> Result<Option<u32>, String> {
+        self.push(Input::Switch { action: InputAction::Accelerate, pressed: true })?;
+        let mut next = 0;
+        for _ in 0..max_ms / TICK_MS {
+            let c = self.snap.car;
+            let pos = Vec3::from(c.position);
+            while next + 1 < path.len() && (path[next] - pos).with_y(0.0).length() < reach {
+                next += 1;
+            }
+            let fwd = (Quat::from_array(c.rotation) * Vec3::Z).with_y(0.0);
+            let to = (path[next] - pos).with_y(0.0);
+            // Car forward is local +Z, so its left is +X: a target on the left gives a positive cross product.
+            let angle = (fwd.z * to.x - fwd.x * to.z).atan2(fwd.dot(to));
+            self.push(Input::Steer((-angle * 2.0).clamp(-1.0, 1.0)))?;
+            self.step(1)?;
+            if let Some(t) = self.snap.finish_time_ms {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
     }
 
     /// Scripted validation: full throttle, no steering, as fast as the CPU allows.

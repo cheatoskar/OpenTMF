@@ -142,6 +142,21 @@ fn anchor_and_target_follow_the_player() {
 }
 
 #[test]
+fn target_offset_is_in_the_car_frame_and_the_key_angles_are_ignored() {
+    // Car at (0, 0, 50) facing +X; target 2 m ahead of it = (2, 0, 50) in the world.
+    let player = Pose { position: [0.0, 0.0, 50.0], rotation: rotation_from_pyr([0.0, std::f32::consts::FRAC_PI_2, 0.0]) };
+    let ctx = Context { player: Some(player), follow_targets: true };
+    let mut k = key(0.0, Interpolation::None, [2.0, 0.0, 0.0], [1.2, -2.0, 0.7], 70.0);
+    k.target = 0;
+    k.target_position = [0.0, 0.0, 2.0];
+    let c = cam_at(k, &ctx);
+    assert!(close3(forward(c.rotation), [0.0, 0.0, 1.0]), "{:?}", forward(c.rotation));
+    assert!(close(pyr_from_rotation(c.rotation)[2], 0.0), "world up, no roll");
+    let off = Context { player: Some(player), follow_targets: false };
+    assert!(close3(forward(cam_at(k, &off).rotation), forward(rotation_from_pyr([1.2, -2.0, 0.7]))), "stored angles when off");
+}
+
+#[test]
 fn fades_interpolate_and_compose() {
     let fade = |c: [f32; 3], a: f32, b: f32| Block::Fade {
         keys: vec![FadeKey { time: 0.0, opacity: a }, FadeKey { time: 2.0, opacity: b }],

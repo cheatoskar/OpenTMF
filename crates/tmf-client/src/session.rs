@@ -138,6 +138,8 @@ pub struct Loaded {
     pub lightmap: Option<TrackLightmap>,
     /// One line about the lightmap (source and mapping, or why lighting stays neutral).
     pub lightmap_note: String,
+    /// Which atlas is shown (source, size, mood) for the session performance log.
+    pub lightmap_info: String,
     /// Running background bake (track without a lightmap); swap its result in when done.
     pub bake: Option<crate::bake::BakeJob>,
     /// Mood of the track (sky gradient, fog, sun); `None` keeps the renderer's estimate.
@@ -152,6 +154,8 @@ pub struct Loaded {
     pub audio: Option<AudioEngine>,
     pub outcome: Option<OutcomeSlot>,
     pub textures: Arc<dyn TextureSource>,
+    /// Block skins of the map for `SceneRenderer::set_block_skins`; `None` without any.
+    pub skins: Option<Arc<tmf_bink::MapSkins>>,
     pub warnings: Vec<String>,
     pub load_time: Duration,
     pub steps: Vec<(&'static str, Duration)>,
@@ -310,6 +314,9 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         None
     });
     let t_extras = t_extras0.elapsed();
+    let t_skins0 = Instant::now();
+    let skins = game_track.and_then(|(track, packs)| block_skins(sim.as_ref(), &scene, track, packs, &mut warnings));
+    let t_skins = t_skins0.elapsed();
     let t_mood_wait0 = Instant::now();
     let (mood_result, fx_result) = match mood_fx_job {
         Some(job) => match job.join() {
@@ -327,17 +334,17 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
     let mut fx = fx_result.and_then(|r| r.map_err(|e| eprintln!("Partikel aus: {e}")).ok());
     step("Mood");
     let t_lm0 = Instant::now();
-    let (lightmap, lightmap_note, missing_ident) = match game_track {
+    let (lightmap, lightmap_note, missing_ident, lightmap_info) = match game_track {
         Some(_) => {
             let r = crate::lightmap::prepare_read(atlas_read, &scene, extras.as_ref(), mood.as_ref());
-            (r.lightmap, r.note, r.missing_ident)
+            (r.lightmap, r.note, r.missing_ident, r.info)
         }
-        None => (None, "Lightmap: neutral light (no track from the game data)".to_string(), None),
+        None => (None, "Lightmap: neutral light (no track from the game data)".to_string(), None, String::new()),
     };
     let t_lm = t_lm0.elapsed();
     let t_bake0 = Instant::now();
-    let bake = if req.bake && lightmap.is_none() {
-        crate::bake::start_if_missing(missing_ident, &scene, extras.as_ref(), mood.as_ref())
+    let bake = if req.bake && missing_ident.is_some() {
+        crate::bake::start_if_missing(missing_ident, &scene, extras.as_ref(), mood.as_ref(), lightmap.is_some(), req.textures.clone())
     } else {
         None
     };
@@ -453,11 +460,12 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
     let load_time = t0.elapsed();
     if load_timing_enabled() {
         println!(
-            "[load-timing] loader_breakdown: total {:.1} ms | physik {:.1} ms | scene {:.1} ms | extras {:.1} ms | mood_wait {:.1} ms | lm_prepare_read {:.1} ms | bake_start {:.1} ms | car_model {:.1} ms | find_skin {:.1} ms | skin_body {:.1} ms | aux_wait {:.1} ms | skin_eng {:.1} ms | open_bank {:.1} ms | tex_wait {:.1} ms | skin_tex {:.1} ms | modpack {:.1} ms",
+            "[load-timing] loader_breakdown: total {:.1} ms | physik {:.1} ms | scene {:.1} ms | extras {:.1} ms | block_skins {:.1} ms | mood_wait {:.1} ms | lm_prepare_read {:.1} ms | bake_start {:.1} ms | car_model {:.1} ms | find_skin {:.1} ms | skin_body {:.1} ms | aux_wait {:.1} ms | skin_eng {:.1} ms | open_bank {:.1} ms | tex_wait {:.1} ms | skin_tex {:.1} ms | modpack {:.1} ms",
             load_time.as_secs_f64() * 1e3,
             t_phys.as_secs_f64() * 1e3,
             t_scene.as_secs_f64() * 1e3,
             t_extras.as_secs_f64() * 1e3,
+            t_skins.as_secs_f64() * 1e3,
             t_mood_wait.as_secs_f64() * 1e3,
             t_lm.as_secs_f64() * 1e3,
             t_bake.as_secs_f64() * 1e3,
@@ -479,6 +487,7 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         extras,
         lightmap,
         lightmap_note,
+        lightmap_info,
         bake,
         mood,
         mood_note,
@@ -489,10 +498,39 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         audio,
         outcome: created.outcome,
         textures,
+        skins,
         warnings,
         load_time,
         steps,
     })
+}
+
+/// Which render instances show which block skin file. `None` when the map has no
+/// skins or they cannot be bound (no block names from the simulation, unreadable map).
+fn block_skins(
+    sim: &dyn Simulation,
+    scene: &RenderScene,
+    track: &std::path::Path,
+    packs: &std::path::Path,
+    warnings: &mut Vec<String>,
+) -> Option<Arc<tmf_bink::MapSkins>> {
+    let bytes = std::fs::read(track).ok()?;
+    let (env, blocks) = match tmf_bink::map::map_blocks(&bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            warnings.push(format!("Block skins: {e}"));
+            return None;
+        }
+    };
+    if !blocks.iter().any(|b| b.skin.is_some()) {
+        return None;
+    }
+    let names = sim.instance_block_names().ok().flatten()?;
+    let s = tmf_bink::map::map_skins(&env, &blocks, &names, scene, packs);
+    for (p, why) in &s.missing {
+        eprintln!("Block skin {p}: {why}");
+    }
+    (!s.instances.is_empty()).then(|| Arc::new(s))
 }
 
 /// Preloaded car skin data (zip lookup, optional custom body, decoded textures).

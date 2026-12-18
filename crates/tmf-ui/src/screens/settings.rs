@@ -222,6 +222,7 @@ fn graphics_tab(ui: &mut Ui, nav: &mut Nav, s: &mut Settings, video: &VideoCaps)
     let d = select_row(ui, nav, "Texture resolution", g.texture_detail.label(), Some("applies from the next race"));
     g.texture_detail = cycle(&TextureDetail::ALL, g.texture_detail, d);
     toggle_row(ui, nav, "Post-processing (bloom)", &mut g.post_fx, None);
+    toggle_row(ui, nav, "Improved look", &mut g.improved_look, Some("soft shadows, light shafts, glow, night sky; off = original look"));
     let d = select_row(ui, nav, "Shader quality", g.shader_quality.label(), Some("effect follows in the renderer"));
     g.shader_quality = cycle(&Quality::ALL, g.shader_quality, d);
     toggle_row(ui, nav, "Dynamic colours", &mut g.dynamic_colors, Some("effect follows in the renderer"));

@@ -162,6 +162,10 @@ impl TextureSource for SkinnedTextures {
         self.inner.solid_lights(solid_path)
     }
 
+    fn video(&self, path: &str) -> Option<Vec<u8>> {
+        self.inner.video(path)
+    }
+
     fn clouds(&self, environment: &str) -> Option<tmf_render::clouds::CloudData> {
         self.inner.clouds(environment)
     }
@@ -321,6 +325,10 @@ impl TextureSource for GhostSkins {
 
     fn solid_lights(&self, solid_path: &str) -> Option<Arc<tmf_render::blocklight::SolidLights>> {
         self.inner.solid_lights(solid_path)
+    }
+
+    fn video(&self, path: &str) -> Option<Vec<u8>> {
+        self.inner.video(path)
     }
 
     fn clouds(&self, environment: &str) -> Option<tmf_render::clouds::CloudData> {

@@ -11,7 +11,7 @@ default = []
 # TextureSource backed by the game packs.
 pak = ["dep:tmf-pak", "dep:tmf-gbx", "tmf-mood/read"]
 # render-bench loads the real track through ForeverValidator.
-fv = ["pak", "lightmap", "dep:tmf-physics", "tmf-skin/body"]
+fv = ["pak", "lightmap", "dep:tmf-physics", "tmf-skin/body", "tmf-bink/map"]
 # Original lightmaps from the TM cache.
 lightmap = ["dep:tmf-lightmap"]
 # tmf_video::FrameSource for the video export (tmf-video stays GPU-free).
@@ -30,6 +30,7 @@ tmf-devwin = { path = "../tmf-devwin" }
 tmf-paths = { path = "../tmf-paths" }
 tmf-skin = { path = "../tmf-skin" }
 tmf-media = { path = "../tmf-media" }
+tmf-bink = { path = "../tmf-bink" }
 tmf-mood = { path = "../tmf-mood", default-features = false }
 tmf-pak = { path = "../tmf-pak", optional = true }
 tmf-gbx = { path = "../tmf-gbx", optional = true }

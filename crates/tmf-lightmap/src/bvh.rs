@@ -111,6 +111,22 @@ impl Bvh {
         Bvh { nodes, tris }
     }
 
+    /// Nodes (8 words: min, index, max, count) followed by the triangles (9 floats: v0, e1, e2), for the GPU;
+    /// returns the words and the node count.
+    pub fn flat(&self) -> (Vec<u32>, u32) {
+        let mut out = Vec::with_capacity(self.nodes.len() * 8 + self.tris.len() * 9);
+        for n in &self.nodes {
+            out.extend(n.min.map(f32::to_bits));
+            out.push(n.index);
+            out.extend(n.max.map(f32::to_bits));
+            out.push(n.count);
+        }
+        for t in &self.tris {
+            out.extend(t.v0.iter().chain(&t.e1).chain(&t.e2).map(|v| v.to_bits()));
+        }
+        (out, self.nodes.len() as u32)
+    }
+
     /// Largest leaf (diagnostics: a degenerate build shows as huge leaves).
     pub fn max_leaf(&self) -> usize {
         self.nodes.iter().filter(|n| n.count & INNER == 0).map(|n| n.count as usize).max().unwrap_or(0)

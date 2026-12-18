@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-android"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "gilrs",
@@ -3006,6 +3006,7 @@ dependencies = [
  "pollster",
  "tmf-account",
  "tmf-audio",
+ "tmf-bink",
  "tmf-devwin",
  "tmf-editor-app",
  "tmf-fx",
@@ -3027,6 +3028,7 @@ dependencies = [
  "tmf-tmx",
  "tmf-ui",
  "tmf-update",
+ "tmf-video",
  "wgpu",
  "winit",
 ]
@@ -3047,8 +3049,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "tmf-client"
+name = "tmf-bink"
 version = "0.1.0"
+dependencies = [
+ "png",
+ "tmf-editor",
+ "tmf-paths",
+ "tmf-scene",
+ "zip",
+]
+
+[[package]]
+name = "tmf-client"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "embed-resource",
@@ -3059,6 +3072,7 @@ dependencies = [
  "pollster",
  "tmf-account",
  "tmf-audio",
+ "tmf-bink",
  "tmf-devwin",
  "tmf-editor-app",
  "tmf-fx",
@@ -3079,6 +3093,7 @@ dependencies = [
  "tmf-skin",
  "tmf-tmx",
  "tmf-ui",
+ "tmf-video",
  "wgpu",
  "winit",
 ]
@@ -3155,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-launcher"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "egui",
  "embed-resource",
@@ -3282,6 +3297,7 @@ dependencies = [
  "naga",
  "pollster",
  "tmf-audio",
+ "tmf-bink",
  "tmf-devwin",
  "tmf-gbx",
  "tmf-lightmap",

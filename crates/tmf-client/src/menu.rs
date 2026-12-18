@@ -39,7 +39,7 @@ pub enum Request {
     /// Start the track editor (`tmf-editor-app`).
     Editor(EditorStart),
     /// Export a replay as video (`render-bench --video`, built on `tmf-video`).
-    ShootVideo { replay: PathBuf, params: VideoParams, secs: f32 },
+    ShootVideo { replay: PathBuf, params: VideoParams, prefs: tmf_video::VideoPrefs, secs: f32 },
     /// Stop the running video export (Cancel or Escape in the wait dialog); the partial file is removed.
     AbortVideo,
     Quit,
@@ -104,6 +104,8 @@ pub enum EditorStart {
     Painter(String, Option<PathBuf>),
     /// Replay editor (MediaTracker) on this replay.
     Replay(PathBuf),
+    /// Solo > Puzzle: the puzzle editor on this track; its test drives score like a race of the track.
+    Puzzle(PathBuf),
 }
 
 /// Size, over-the-scene flag and control states of the last draw list.
@@ -470,6 +472,10 @@ pub struct MenuFront {
     /// Entry of the video dialog being typed into (id, text, untouched: the first digit replaces the value) and
     /// the replay page under the dialog.
     video_typing: Option<(String, String, bool)>,
+    /// The added rows of the video dialog (TMVS' video settings), stored in `video.cfg`.
+    video_prefs: tmf_video::VideoPrefs,
+    /// Codecs the found ffmpeg can write (probed when the dialog opens); `None`: no ffmpeg.
+    video_codecs: Option<Vec<tmf_video::Codec>>,
     video_base: Option<Screen>,
     /// A video export runs (progress 0..=1): the wait dialog is up.
     video_wait: Option<f32>,
@@ -657,8 +663,44 @@ impl VideoParams {
     }
 }
 
-/// Sliders of the original frames: system overlay volumes, profile trail colour, input settings dialog.
-const SLIDERS: [&str; 10] = [
+/// Values of the rows added to the video dialog.
+fn video_extra(p: &tmf_video::VideoPrefs, ffmpeg_missing: bool) -> screens::VideoExtra {
+    let codec = match p.codec {
+        tmf_video::Codec::H264 => "H.264",
+        tmf_video::Codec::Hevc => "HEVC",
+        tmf_video::Codec::Av1 => "AV1",
+    };
+    let folder = tmf_paths::video_dir().map(|d| short_path(&d)).unwrap_or_default();
+    screens::VideoExtra {
+        shutter: p.shutter_deg,
+        preset: p.preset.map_or("Custom settings", tmf_video::UsePreset::name).to_string(),
+        format: if ffmpeg_missing { "PNG + WAV (ffmpeg not found)".into() } else { format!("MP4 ({codec})") },
+        quality: p.quality,
+        quality_text: if p.bitrate_mbps > 0.0 { format!("{} Mbit/s", p.bitrate_mbps) } else { p.quality.to_string() },
+        ten_bit: p.ten_bit,
+        ten_bit_possible: p.ten_bit_possible(),
+        hardware: p.hardware,
+        hdr_blend: p.hdr_blend,
+        folder,
+        ffmpeg_missing,
+    }
+}
+
+/// The folder with the user folders written as `%LOCALAPPDATA%` / `~`, so it fits the dialog.
+fn short_path(p: &std::path::Path) -> String {
+    let s = p.display().to_string();
+    for (var, name) in [("LOCALAPPDATA", "%LOCALAPPDATA%"), ("HOME", "~"), ("USERPROFILE", "%USERPROFILE%")] {
+        if let Some(rest) = std::env::var(var).ok().filter(|v| !v.is_empty()).and_then(|v| s.strip_prefix(&v).map(str::to_string)) {
+            return format!("{name}{rest}");
+        }
+    }
+    s
+}
+
+/// Sliders of the original frames: system overlay volumes, profile trail colour, input settings dialog; and the
+/// quality slider added to the video dialog.
+const SLIDERS: [&str; 11] = [
+    "SliderVideoQuality",
     "SliderSoundVolume",
     "SliderMusicVolume",
     "BgColorTrailSlider",
@@ -790,6 +832,8 @@ impl MenuFront {
             video_dialog: false,
             video: VideoParams::default(),
             video_typing: None,
+            video_prefs: tmf_video::VideoPrefs::load(),
+            video_codecs: None,
             video_base: None,
             video_wait: None,
             video_message: false,
@@ -1788,7 +1832,17 @@ impl MenuFront {
     /// The video dialog over the replay page: from the stored page, so typing repaints without a catalog.
     fn paint_video_dialog(&mut self) {
         let p = self.video;
-        let v = screens::VideoValues { width: p.width, height: p.height, fps: p.fps, audio: p.audio, hq: p.hq, samples: p.samples, motion_blur: p.motion_blur, typing: self.video_typing.clone().map(|(f, t, _)| (f, t)) };
+        let v = screens::VideoValues {
+            width: p.width,
+            height: p.height,
+            fps: p.fps,
+            audio: p.audio,
+            hq: p.hq,
+            samples: p.samples,
+            motion_blur: p.motion_blur,
+            typing: self.video_typing.clone().map(|(f, t, _)| (f, t)),
+            extra: Some(video_extra(&self.video_prefs, self.video_codecs.is_none())),
+        };
         if let (Some(d), Some(mut s)) = (self.data.as_ref(), self.video_base.clone())
             && screens::video_dialog(&mut s, &d.set, &v)
         {
@@ -1820,6 +1874,27 @@ impl MenuFront {
             "ButtonVideoHQ" => self.video.hq = !self.video.hq,
             "ButtonVideoHqMB" => self.video.motion_blur = !self.video.motion_blur,
             "EnumVideoHqAA" => self.video.samples = self.video.samples % VideoParams::MAX_SAMPLES + 1,
+            "EnumVideoShutter" | "EnumVideoPreset" | "EnumVideoFormat" | "ButtonVideo10Bit" | "ButtonVideoHardware" | "ButtonVideoHdrBlend" => {
+                let p = &mut self.video_prefs;
+                match base {
+                    "EnumVideoShutter" => p.next_shutter(),
+                    "EnumVideoPreset" => p.next_preset(),
+                    "EnumVideoFormat" => p.next_codec(self.video_codecs.as_deref().unwrap_or_default()),
+                    "ButtonVideo10Bit" if p.ten_bit_possible() => {
+                        p.ten_bit = !p.ten_bit;
+                        p.preset = None;
+                    }
+                    "ButtonVideoHardware" => {
+                        p.hardware = !p.hardware;
+                        p.preset = None;
+                    }
+                    "ButtonVideoHdrBlend" => p.hdr_blend = !p.hdr_blend,
+                    _ => {}
+                }
+                if let Err(e) = p.save() {
+                    eprintln!("video.cfg: {e}");
+                }
+            }
             "ButtonOk" | "ButtonCancel" => {
                 self.video_dialog = false;
                 self.video_base = None;
@@ -1829,7 +1904,7 @@ impl MenuFront {
                     && base == "ButtonOk"
                 {
                     let secs = r.time_ms.map_or(60.0, |t| t as f32 / 1000.0 + 1.0);
-                    return vec![Request::ShootVideo { replay: r.path, params: self.video, secs }];
+                    return vec![Request::ShootVideo { replay: r.path, params: self.video, prefs: self.video_prefs.clone(), secs }];
                 }
                 return Vec::new();
             }
@@ -2222,6 +2297,15 @@ impl MenuFront {
                 self.sounds.push(UiSound::DialogShown);
             }
             return Vec::new();
+        }
+        // A puzzle opens the puzzle editor, not the race: the solo card sets challenge type 1
+        // (analysis of the original executable) and `GetEditorTypeFromChallengeType` maps it to
+        // editor type 3, `CTrackManiaEditorPuzzle`.
+        if track_mode(&path) == "Puzzle" {
+            self.ask_after_load = None;
+            self.active_ghosts.clear();
+            self.sounds.push(UiSound::StartChallenge);
+            return vec![Request::Editor(EditorStart::Puzzle(path))];
         }
         // `TMF_ASK_OPPONENTS=1` forces the quick choice (scripted layout checks; automated runs use default settings).
         // The original asks after loading, over the race (`ChallengeMainLoop` calls `DialogQuickChooseGhostOpponents`
@@ -3285,6 +3369,7 @@ impl MenuFront {
                 self.video_base = self.screen.clone();
                 self.video_typing = None;
                 self.video_dialog = true;
+                self.video_codecs = tmf_video::FfmpegInfo::locate(None).ok().map(|i| i.available_codecs());
                 self.paint_video_dialog();
             }
             _ if modal && self.replay_pick.is_some() => {
@@ -3856,6 +3941,7 @@ impl MenuFront {
             "SliderAnalogSensitivity" => (self.controls.0 - s0) / (s1 - s0),
             "SliderAnalogDeadZone" => (self.controls.1 - d0) / (d1 - d0),
             "SliderRumbleIntensity" => self.rumble,
+            "SliderVideoQuality" => tmf_video::prefs::quality_to_slider(self.video_prefs.quality),
             _ => self.stereo_slot(id).map(|i| self.stereo.sliders[i])?,
         })
     }
@@ -3867,6 +3953,20 @@ impl MenuFront {
         let (d0, d1) = tmf_ui::settings::DEAD_ZONE_RANGE;
         let mut entry = None;
         let req = match id {
+            "SliderVideoQuality" => {
+                let p = &mut self.video_prefs;
+                let q = tmf_video::prefs::quality_from_slider(f);
+                if q != p.quality || p.bitrate_mbps > 0.0 {
+                    p.quality = q;
+                    p.bitrate_mbps = 0.0;
+                    p.preset = None;
+                    if let Err(e) = p.save() {
+                        eprintln!("video.cfg: {e}");
+                    }
+                }
+                self.paint_video_dialog();
+                return Vec::new();
+            }
             _ if self.stereo_slot(id).is_some() => {
                 let i = self.stereo_slot(id).unwrap_or(0);
                 self.stereo.sliders[i] = f;
@@ -5317,6 +5417,18 @@ mod tests {
         p.set_entry("EntryResX", 99_999);
         p.set_entry("EntryFps", 1000);
         assert_eq!((p.width, p.fps), (7680, 240));
+    }
+
+    #[test]
+    fn video_extra_rows_follow_the_prefs() {
+        let mut p = tmf_video::VideoPrefs::default();
+        let x = video_extra(&p, false);
+        assert_eq!((x.preset.as_str(), x.format.as_str(), x.quality_text.as_str()), ("YouTube", "MP4 (H.264)", "80"));
+        assert!(!x.ten_bit_possible && x.hardware && x.hdr_blend && !x.ffmpeg_missing);
+        p.apply_preset(tmf_video::UsePreset::Discord);
+        assert_eq!(video_extra(&p, false).quality_text, "8 Mbit/s");
+        let none = video_extra(&p, true);
+        assert!(none.ffmpeg_missing && none.format.starts_with("PNG + WAV"));
     }
 
     #[test]

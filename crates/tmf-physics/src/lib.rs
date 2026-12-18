@@ -581,6 +581,14 @@ impl Simulation for ForeverSimulation {
         Ok(self.snapshot_of(&self.state))
     }
 
+    fn instance_block_names(&self) -> SimResult<Option<Vec<String>>> {
+        let handle = self.sandbox.render_scene()?;
+        (0..handle.counts().instances)
+            .map(|i| handle.instance_provenance(i).map(|(block, _)| block))
+            .collect::<SimResult<Vec<_>>>()
+            .map(Some)
+    }
+
     fn render_scene_extras(&self) -> SimResult<Option<RenderSceneExtras>> {
         let handle = self.sandbox.render_scene()?;
         let counts = handle.counts();

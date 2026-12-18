@@ -71,7 +71,8 @@ pub enum Preset {
 pub enum EncoderChoice {
     /// Software first (x264/x265/SVT-AV1), hardware only if no software encoder exists.
     Auto,
-    /// First hardware encoder that passes a test encode, else software.
+    /// First hardware encoder that passes a test encode, else software (the default: NVENC and the
+    /// others keep up with the GPU export, x264 at 1440p does not).
     PreferHardware,
 }
 
@@ -129,6 +130,8 @@ pub struct ExportSettings {
     pub output: PathBuf,
     /// Frames in flight between renderer and encoder thread.
     pub queue_depth: usize,
+    /// Let a source that can (the renderer) average and convert on the GPU ([`crate::FrameSource::begin_converted`]).
+    pub source_converts: bool,
 }
 
 impl Default for ExportSettings {
@@ -148,13 +151,14 @@ impl Default for ExportSettings {
             bit_depth: BitDepth::Eight,
             rate_control: RateControl::Quality(80),
             preset: Preset::Balanced,
-            encoder_choice: EncoderChoice::Auto,
+            encoder_choice: EncoderChoice::PreferHardware,
             encoder_name: None,
             ffmpeg_path: None,
             ffmpeg_extra: Vec::new(),
             audio_bitrate_kbps: 256,
             output: PathBuf::from("export.mp4"),
             queue_depth: 3,
+            source_converts: true,
         }
     }
 }

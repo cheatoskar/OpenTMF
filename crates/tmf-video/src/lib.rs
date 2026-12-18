@@ -12,6 +12,7 @@ pub mod error;
 pub mod export;
 pub mod ffmpeg;
 pub mod half;
+pub mod prefs;
 pub mod settings;
 pub mod source;
 pub mod timing;
@@ -23,8 +24,9 @@ pub use encoder::{EncodeSummary, PngSequenceEncoder, VideoEncoder, open_encoder,
 pub use error::{Result, VideoError};
 pub use export::{ExportControl, ExportReport, Progress, run_export};
 pub use ffmpeg::{FfmpegEncoder, FfmpegInfo};
+pub use prefs::{UsePreset, VideoPrefs};
 pub use settings::{
     BitDepth, Codec, Container, EncoderChoice, ExportSettings, MotionBlur, Preset, Rational, RateControl, ShutterPhase,
 };
-pub use source::{Encoding, FrameBuffer, FrameFormat, FrameSource, PixelFormat};
+pub use source::{ConvertSpec, Encoding, FrameBuffer, FrameFormat, FrameSource, PixelFormat};
 pub use timing::{FramePlan, SubFrame};

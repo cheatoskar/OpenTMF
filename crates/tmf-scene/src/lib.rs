@@ -199,6 +199,20 @@ pub trait Simulation: Send {
     fn render_scene_extras(&self) -> SimResult<Option<RenderSceneExtras>> {
         Ok(None)
     }
+
+    /// Block info name per render instance (index as in [`RenderScene::instances`], "" for geometry that is
+    /// not from a block); read once. Lets the host put block skins on the right instances. `Ok(None)`: not known.
+    fn instance_block_names(&self) -> SimResult<Option<Vec<String>>> {
+        Ok(None)
+    }
+}
+
+/// Skin picture of a placed block shown on one render instance. `path` as the map stores it
+/// (`Skins\Any\Advertisement\SignUp.bik`); it replaces the material's `Advert` bitmap on that instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceSkin {
+    pub instance: u32,
+    pub path: String,
 }
 
 /// Indices match [`RenderScene`].

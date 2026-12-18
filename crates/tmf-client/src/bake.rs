@@ -14,6 +14,9 @@ use crate::lightmap::TrackLightmap;
 pub struct BakeJob {
     rx: Receiver<Result<(TrackLightmap, String), String>>,
     started: Instant,
+    /// The session already shows the game's atlas: the bake is an upgrade and nobody waits for it.
+    pub upgrade: bool,
+    pub mood: String,
 }
 
 impl BakeJob {
@@ -45,6 +48,8 @@ pub fn start_if_missing(
     scene: &RenderScene,
     extras: Option<&RenderSceneExtras>,
     mood: Option<&tmf_mood::MoodParams>,
+    upgrade: bool,
+    textures: crate::session::SharedTextures,
 ) -> Option<BakeJob> {
     let ident = ident?;
     let extras = extras.filter(|e| !e.corpora.is_empty() && !tmf_lightmap::original_has_no_lightmap(e))?;
@@ -52,6 +57,7 @@ pub fn start_if_missing(
     // One bake per map and mood: a reload of the same track while its bake runs would write the
     // same temporary file.
     let key = format!("{}.{}", ident.uid, ident.decoration);
+    let mood_name = ident.decoration.clone();
     if !in_flight().insert(key.clone()) {
         return None;
     }
@@ -68,11 +74,42 @@ pub fn start_if_missing(
         .name("lightmap-bake".into())
         .spawn(move || {
             let _guard = guard;
+            let mut params = params;
+            if params.uses_lights() {
+                params.lights = block_lights(&scene, &extras, &textures);
+            }
             let r = bake(&scene, &extras, &mood, &ident, &params);
             let _ = tx.send(r);
         })
         .ok()?;
-    Some(BakeJob { rx, started: Instant::now() })
+    Some(BakeJob { rx, started: Instant::now(), upgrade, mood: mood_name })
+}
+
+/// The block lights of the scene for the RGB moods. The solids' lights come from the pak texture source, which
+/// the session opens in parallel; the bake waits for it (a few hundred milliseconds at most).
+fn block_lights(scene: &RenderScene, extras: &RenderSceneExtras, textures: &crate::session::SharedTextures) -> Vec<tmf_lightmap::BakeLight> {
+    let t0 = Instant::now();
+    let src = loop {
+        if let Some(t) = textures.get() {
+            break t.clone();
+        }
+        if t0.elapsed().as_secs() >= 60 {
+            return Vec::new();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let (lights, _) = tmf_render::blocklight::place(scene, extras, &|p| src.solid_lights(p));
+    lights
+        .iter()
+        .map(|l| tmf_lightmap::BakeLight {
+            pos: l.pos.to_array(),
+            dir: l.dir.to_array(),
+            color: l.diffuse,
+            radius: l.radius,
+            cos_inner: l.cos_inner,
+            cos_outer: l.cos_outer,
+        })
+        .collect()
 }
 
 fn in_flight() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {

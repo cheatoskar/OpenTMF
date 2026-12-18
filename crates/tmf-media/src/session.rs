@@ -29,11 +29,20 @@ pub struct Session {
     in_game: TriggerWatcher,
     end_race: TriggerWatcher,
     active: Option<(ClipSource, f32)>,
+    /// [`Context::follow_targets`] for [`Session::frame`].
+    pub follow_targets: bool,
 }
 
 impl Session {
     pub fn new(clips: MediaClips, cell: [f32; 3]) -> Session {
-        Session { clips, cell, in_game: TriggerWatcher::default(), end_race: TriggerWatcher::default(), active: None }
+        Session {
+            clips,
+            cell,
+            in_game: TriggerWatcher::default(),
+            end_race: TriggerWatcher::default(),
+            active: None,
+            follow_targets: false,
+        }
     }
 
     pub fn clip(&self, source: ClipSource) -> Option<&Clip> {
@@ -127,6 +136,6 @@ impl Session {
     /// What the playing clip shows now; `player` is the car for anchors and targets.
     pub fn frame(&self, player: Option<Pose>) -> Option<Frame<'_>> {
         let (source, t) = self.active?;
-        Some(evaluate(self.clip(source)?, t, &Context { player, follow_targets: false }))
+        Some(evaluate(self.clip(source)?, t, &Context { player, follow_targets: self.follow_targets }))
     }
 }

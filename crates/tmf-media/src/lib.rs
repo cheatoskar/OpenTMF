@@ -31,9 +31,11 @@ pub struct Pose {
 pub struct Context {
     /// Car pose for anchor/target 0. Without it, anchored/targeted keys use their stored values as world values.
     pub player: Option<Pose>,
-    /// Aim targeted keys (target 0) at the player. Off by default: reading 0 as "local player" follows the
-    /// anchor field and GBX.NET, but has not been checked against the original on screen yet; most GameData
-    /// intro keys have target 0, and their stored pitch/yaw/roll then is what the editor last showed.
+    /// Aim targeted keys (target 0) at the player. The game resolves Target as a ghost id of the clip player
+    /// (analysis of the original executable) and, when it resolves, ignores the key's angles; their stored
+    /// pitch/yaw/roll is what the editor last showed. Ghost 0 is the replayed run in a replay's clip and in the
+    /// end-race replay (clips built from the ghosts); for the live race's intro and in-game clips the mapping is
+    /// not checked, so it stays off there.
     pub follow_targets: bool,
 }
 
@@ -503,16 +505,21 @@ fn resolve_camera(key: &CameraKey, pos: [f32; 3], pyr: [f32; 3], fov: f32, ctx: 
             position = add(p.position, pos);
         }
     }
+    // As analysis of the original executable: the target point is TargetPosition in the target car's frame
+    // (analysis of the original executable with its analysis of the original executable) and the camera looks at it with world up (the key's angles,
+    // roll included, are not used); eye on the target gives the identity rotation.
     if let (0, Some(p), true) = (key.target, ctx.player, ctx.follow_targets) {
-        let aim = add(p.position, key.target_position);
+        let aim = add(p.position, rotate(p.rotation, key.target_position));
         let d = sub(aim, position);
         let len = dot(d, d).sqrt();
-        if len > 1e-4 {
+        rotation = if len > 1e-4 {
             let d = [d[0] / len, d[1] / len, d[2] / len];
             let pitch = (-d[1]).clamp(-1.0, 1.0).asin();
             let yaw = d[0].atan2(d[2]);
-            rotation = rotation_from_pyr([pitch, yaw, pyr[2]]);
-        }
+            rotation_from_pyr([pitch, yaw, 0.0])
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
     }
     // Spline overshoot next to a 1 degree key would otherwise reach negative angles; the keys never go below 1.
     CameraState { position, rotation, fov: fov.clamp(1.0, 179.0), anchor_visible: key.anchor_vis }

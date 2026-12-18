@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 pub use alloc::{LightmapBlock, Mapping, UvTransform, allocate, allocate_in_grid};
 pub use cache::{CacheInfo, CacheMap};
 pub use corpus::{Corpus, CorpusTable, coverage, coverage_above, instance_rects, original_has_no_lightmap, tile_count_from_uv};
-pub use bake::{BakeOutput, BakeParams, Encoding, bake_scene};
+pub use bake::{BakeLight, BakeOutput, BakeParams, Encoding, bake_scene};
 pub use bakefile::bake_for_map;
 pub use dds::{Format, Texture};
 pub use gbx::{Error, Result};

@@ -105,6 +105,8 @@ pub struct Meta {
     pub present_mode: String,
     pub gpu: String,
     pub settings: String,
+    /// Which lightmap atlas the race shows (source, size, mood).
+    pub lightmap: String,
     /// Local start time as `YYYY-MM-DD HH:MM:SS` and as `YYYYMMDD-HHMMSS` (file name).
     pub started_text: String,
     pub started_file: String,
@@ -123,6 +125,10 @@ impl LiveLog {
     pub fn new(meta: Meta) -> LiveLog {
         // Full size up front: doubling copied up to 8 MB inside a frame; the pages are touched only as frames come.
         LiveLog { meta, recs: Vec::with_capacity(RING_FRAMES), head: 0, total: 0, seg: 0, last_measured: false }
+    }
+
+    pub fn set_lightmap(&mut self, info: String) {
+        self.meta.lightmap = info;
     }
 
     #[cfg(test)]
@@ -294,6 +300,9 @@ fn render_report(meta: &Meta, recs: &[Rec], total: u64, reason: &str) -> String 
     let _ = writeln!(out, "Resolution: {}x{}   Present mode: {}", meta.resolution[0], meta.resolution[1], meta.present_mode);
     let _ = writeln!(out, "GPU: {}", meta.gpu);
     let _ = writeln!(out, "Settings: {}", meta.settings);
+    if !meta.lightmap.is_empty() {
+        let _ = writeln!(out, "{}", meta.lightmap);
+    }
 
     let counted: Vec<&Rec> = recs.iter().filter(|r| r.flags & mark::ASIDE == 0).collect();
     let span_us = recs.last().map_or(0, |r| r.t_us + u64::from(r.total_us)) - recs.first().map_or(0, |r| r.t_us);

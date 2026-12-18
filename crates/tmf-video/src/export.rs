@@ -11,9 +11,13 @@ use crate::audio::AudioTrack;
 use crate::encoder::{VideoEncoder, open_encoder, open_encoder_or_fallback};
 use crate::error::{Result, VideoError};
 use crate::settings::ExportSettings;
-use crate::source::{FrameBuffer, FrameSource};
+use crate::source::{ConvertSpec, FrameBuffer, FrameSource};
 use crate::timing::FramePlan;
 use crate::worker::EncodeWorker;
+
+/// Converted frames a source may have queued on the GPU before the export waits for the oldest: the CPU
+/// records frame n + 1 while the GPU renders frame n and the readback of n - 1 completes.
+const FRAMES_IN_FLIGHT: usize = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Progress {
@@ -83,14 +87,69 @@ fn drive(
     let frame_bytes = out_format.frame_bytes(settings.width, settings.height);
     let mut worker = EncodeWorker::spawn(encoder, frame_bytes, settings.queue_depth);
     let plan = FramePlan::new(settings);
+    let mut converted = false;
     let mut run = || -> Result<u64> {
         source.prepare(settings.width, settings.height)?;
+        let started = Instant::now();
+        let total = plan.frames();
+        let mut report = |done: u64| {
+            if let Some(cb) = ctl.on_progress.as_mut() {
+                let elapsed = started.elapsed();
+                let fps = done as f64 / elapsed.as_secs_f64().max(1e-9);
+                cb(&Progress {
+                    frame: done,
+                    total_frames: total,
+                    elapsed,
+                    frames_per_s: fps,
+                    eta: Duration::from_secs_f64((total - done) as f64 / fps.max(1e-9)),
+                });
+            }
+        };
+        let cancelled = || ctl.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+        let mut sub_total = 0u64;
+        let spec = ConvertSpec {
+            width: settings.width,
+            height: settings.height,
+            format: out_format,
+            dither: settings.dither,
+            average_in_linear: settings.average_in_linear,
+        };
+        if settings.source_converts && source.begin_converted(&spec)? {
+            converted = true;
+            let mut received = 0u64;
+            let mut receive = |source: &mut dyn FrameSource| -> Result<()> {
+                let mut out = worker.acquire()?;
+                let n = source.receive_frame(&mut out)?;
+                if n != received {
+                    return Err(VideoError::Source(format!("frame {n} arrived, {received} expected")));
+                }
+                worker.submit(out)?;
+                received += 1;
+                report(received);
+                Ok(())
+            };
+            let mut subs = Vec::new();
+            for frame in 0..total {
+                if cancelled() {
+                    return Err(VideoError::Cancelled);
+                }
+                subs.clear();
+                subs.extend(plan.sub_frames(frame));
+                source.submit_frame(frame, &subs)?;
+                sub_total += subs.len() as u64;
+                while source.frames_in_flight() > FRAMES_IN_FLIGHT {
+                    receive(source)?;
+                }
+            }
+            while source.frames_in_flight() > 0 {
+                receive(source)?;
+            }
+            return Ok(sub_total);
+        }
         let mut accum = Accumulator::new(settings.width, settings.height, settings.average_in_linear);
         let mut buf = FrameBuffer::new(settings.width, settings.height, format.pixel);
-        let started = Instant::now();
-        let mut sub_total = 0u64;
-        for frame in 0..plan.frames() {
-            if ctl.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        for frame in 0..total {
+            if cancelled() {
                 return Err(VideoError::Cancelled);
             }
             accum.clear();
@@ -102,18 +161,7 @@ fn drive(
             let mut out = worker.acquire()?;
             accum.resolve(out_format, settings.dither, frame, &mut out)?;
             worker.submit(out)?;
-            if let Some(cb) = ctl.on_progress.as_mut() {
-                let elapsed = started.elapsed();
-                let done = frame + 1;
-                let fps = done as f64 / elapsed.as_secs_f64().max(1e-9);
-                cb(&Progress {
-                    frame: done,
-                    total_frames: plan.frames(),
-                    elapsed,
-                    frames_per_s: fps,
-                    eta: Duration::from_secs_f64((plan.frames() - done) as f64 / fps.max(1e-9)),
-                });
-            }
+            report(frame + 1);
         }
         Ok(sub_total)
     };
@@ -123,11 +171,12 @@ fn drive(
     match result {
         Ok(sub_frames) => {
             let s = worker.finish()?;
+            let description = if converted { format!("{}, averaged and converted on the GPU", s.description) } else { s.description };
             Ok(ExportReport {
                 frames: s.frames,
                 sub_frames,
                 output: s.output,
-                description: s.description,
+                description,
                 command: s.command,
                 bytes: s.bytes,
                 elapsed: started.elapsed(),

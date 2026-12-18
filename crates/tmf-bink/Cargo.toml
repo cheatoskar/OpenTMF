@@ -1,0 +1,23 @@
+[package]
+name = "tmf-bink"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bink 1 videos used as textures (block skins, menu background): container header, RGBA frames via external ffmpeg, looping playback clock"
+
+[features]
+default = []
+# Skins of a map file resolved to instances and files (`map::map_skins`).
+map = ["dep:tmf-editor", "dep:zip"]
+
+[dependencies]
+tmf-paths = { path = "../tmf-paths" }
+tmf-scene = { path = "../tmf-scene" }
+tmf-editor = { path = "../tmf-editor", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+png = "0.18"
+
+[[bin]]
+name = "bink-strip"
+path = "src/bin/bink-strip.rs"

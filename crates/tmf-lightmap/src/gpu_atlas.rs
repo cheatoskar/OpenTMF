@@ -98,14 +98,17 @@ fn cs_expand(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
     if (t < ex.x) {
         let ins = insts[find_inst(t, ex.y)];
         let loc = t - ins.ids.z;
-        let ia = idx[ins.mi.y + loc * 3u];
-        let ib = idx[ins.mi.y + loc * 3u + 1u];
-        let ic = idx[ins.mi.y + loc * 3u + 2u];
+        // Past the instance's last triangle: the gap before the sun-only casters.
+        let inside = loc < ins.ids.w;
+        let li3 = select(0u, loc * 3u, inside);
+        let ia = idx[ins.mi.y + li3];
+        let ib = idx[ins.mi.y + li3 + 1u];
+        let ic = idx[ins.mi.y + li3 + 2u];
         var ok = false;
         var pa = vec3<f32>(0.0);
         var pb = vec3<f32>(0.0);
         var pc = vec3<f32>(0.0);
-        if (ia < ins.mi.z && ib < ins.mi.z && ic < ins.mi.z) {
+        if (inside && ia < ins.mi.z && ib < ins.mi.z && ic < ins.mi.z) {
             pa = xf(ins, vpos(ins.mi.x + ia));
             pb = xf(ins, vpos(ins.mi.x + ib));
             pc = xf(ins, vpos(ins.mi.x + ic));
@@ -462,7 +465,8 @@ fn cs_atlas(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndl = dot(n, dir.d.xyz);
     let sky = dir.lo.w > 0.5;
     let w = select(1.0, max(ndl, 0.0), sky);
-    if (ndl <= 0.0) {
+    // slab.z of a sun map: directions below the receiver's horizon count too.
+    if (ndl <= 0.0 && (sky || dir.slab.z < 0.5)) {
         return;
     }
     var dd = dir;
@@ -498,7 +502,7 @@ struct FP {
     a: vec4<u32>,
     // light direction, number of sun passes
     b: vec4<f32>,
-    // sun filter, sky filter, encoding count, 0
+    // sun filter, sky filter, encoding count, block lights baked (1/0)
     c: vec4<u32>,
 };
 @group(0) @binding(0) var<uniform> fp: FP;
@@ -509,6 +513,7 @@ struct FP {
 @group(0) @binding(5) var<storage, read> encs: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> color: array<u32>;
 @group(0) @binding(7) var<storage, read_write> smp: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> lmp: array<vec4<f32>>;
 
 fn sun_of(i: u32) -> f32 {
     return acc[i].x / fp.b.w;
@@ -585,17 +590,177 @@ fn cs_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndl = dot(nk, fp.b.xyz);
     smp[i] = vec4<f32>(sun, ndl, sky, 1.0);
     let m = min(textureLoad(idtex, vec2<i32>(x, y), 0).x, fp.c.z - 1u);
-    let e0 = encs[m * 3u];
-    let e1 = encs[m * 3u + 1u];
-    let e2 = encs[m * 3u + 2u];
+    let e0 = encs[m * 4u];
+    let e1 = encs[m * 4u + 1u];
+    let e2 = encs[m * 4u + 2u];
+    let e3 = encs[m * 4u + 3u];
     var rgb: vec3<f32>;
     if (e0.x < 0.5) {
-        rgb = vec3<f32>(e0.y + e0.z * sky, e0.w + e1.x * sun, 0.0);
+        rgb = vec3<f32>(e0.y + e0.z * pow(max(sky, 1e-6), e1.y), e0.w + e1.x * pow(max(sun, 1e-6), e1.z), 0.0);
     } else {
         let dd = sun * max(ndl, 0.0);
         rgb = e0.yzw + e1.yzw * dd + e2.yzw * sky;
+        if (fp.c.w != 0u) {
+            rgb += e3.yzw * lmp[i].xyz;
+        }
     }
     color[i] = to_u8(rgb.x) | (to_u8(rgb.y) << 8u) | (to_u8(rgb.z) << 16u) | (255u << 24u);
+}
+"#;
+
+/// Block lights per atlas texel with one shadow ray each against a BVH of the occluders (same terms as
+/// `bake::light_term` on the CPU).
+const LIGHTS: &str = r#"
+struct LP {
+    // width, rows, first row of this dispatch, light count
+    a: vec4<u32>,
+    // grid origin, cell size
+    b: vec4<f32>,
+    // grid dims, offset of the cell starts in `lgt`
+    c: vec4<u32>,
+    // offset of the cell items in `lgt`, BVH node count, 0, 0
+    d: vec4<u32>,
+};
+@group(0) @binding(0) var<uniform> lp: LP;
+@group(0) @binding(1) var postex: texture_2d<f32>;
+@group(0) @binding(2) var nrmtex: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read> lgt: array<u32>;
+@group(0) @binding(4) var<storage, read> bvh: array<u32>;
+@group(0) @binding(5) var<storage, read_write> lmp: array<vec4<f32>>;
+
+fn lf(i: u32) -> f32 {
+    return bitcast<f32>(lgt[i]);
+}
+
+fn bv3(i: u32) -> vec3<f32> {
+    return vec3<f32>(bitcast<f32>(bvh[i]), bitcast<f32>(bvh[i + 1u]), bitcast<f32>(bvh[i + 2u]));
+}
+
+fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
+    if (lp.d.y == 0u) {
+        return false;
+    }
+    let inv = 1.0 / select(d, vec3<f32>(1e-30), abs(d) < vec3<f32>(1e-30));
+    let tri0 = lp.d.y * 8u;
+    var stack: array<u32, 64>;
+    var sp = 1u;
+    stack[0] = 0u;
+    while (sp > 0u) {
+        sp -= 1u;
+        let ni = stack[sp];
+        let b = ni * 8u;
+        let t0 = (bv3(b) - o) * inv;
+        let t1 = (bv3(b + 4u) - o) * inv;
+        let lo = min(t0, t1);
+        let hi = max(t0, t1);
+        let enter = max(max(lo.x, lo.y), max(lo.z, 0.0));
+        let leave = min(min(hi.x, hi.y), min(hi.z, t_max));
+        if (enter > leave) {
+            continue;
+        }
+        let index = bvh[b + 3u];
+        let count = bvh[b + 7u];
+        if ((count & 0x80000000u) == 0u) {
+            for (var k = 0u; k < count; k++) {
+                let t = tri0 + (index + k) * 9u;
+                let v0 = bv3(t);
+                let e1 = bv3(t + 3u);
+                let e2 = bv3(t + 6u);
+                let p = cross(d, e2);
+                let det = dot(e1, p);
+                if (abs(det) < 1e-12) {
+                    continue;
+                }
+                let id = 1.0 / det;
+                let s = o - v0;
+                let u = dot(s, p) * id;
+                if (u < 0.0 || u > 1.0) {
+                    continue;
+                }
+                let q = cross(s, e1);
+                let v = dot(d, q) * id;
+                if (v < 0.0 || u + v > 1.0) {
+                    continue;
+                }
+                let tt = dot(e2, q) * id;
+                if (tt > 0.0 && tt < t_max) {
+                    return true;
+                }
+            }
+        } else if (sp + 2u <= 64u) {
+            let axis = count & 3u;
+            var near = ni + 1u;
+            var far = index;
+            if (d[axis] < 0.0) {
+                near = index;
+                far = ni + 1u;
+            }
+            stack[sp] = far;
+            stack[sp + 1u] = near;
+            sp += 2u;
+        }
+    }
+    return false;
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = lp.a.x;
+    let y = gid.y + lp.a.z;
+    if (gid.x >= w || y >= lp.a.y) {
+        return;
+    }
+    let i = y * w + gid.x;
+    let c = vec2<i32>(i32(gid.x), i32(y));
+    let pk = textureLoad(postex, c, 0);
+    if (pk.w < 0.5) {
+        lmp[i] = vec4<f32>(0.0);
+        return;
+    }
+    let pos = pk.xyz;
+    let n = textureLoad(nrmtex, c, 0).xyz;
+    let o = pos + n * 0.03;
+    var sum = vec3<f32>(0.0);
+    let g = floor((pos - lp.b.xyz) / lp.b.w);
+    let dims = vec3<f32>(lp.c.xyz);
+    if (all(g >= vec3<f32>(0.0)) && all(g < dims)) {
+        let cell = (u32(g.z) * lp.c.y + u32(g.y)) * lp.c.x + u32(g.x);
+        let first = lgt[lp.c.w + cell];
+        let last = lgt[lp.c.w + cell + 1u];
+        for (var k = first; k < last; k++) {
+            let li = lgt[lp.d.x + k] * 12u;
+            let lpos = vec3<f32>(lf(li), lf(li + 1u), lf(li + 2u));
+            let r = lf(li + 3u);
+            let ldir = vec3<f32>(lf(li + 4u), lf(li + 5u), lf(li + 6u));
+            let co = lf(li + 7u);
+            let col = vec3<f32>(lf(li + 8u), lf(li + 9u), lf(li + 10u));
+            let ci = lf(li + 11u);
+            let to = lpos - pos;
+            let d2 = dot(to, to);
+            if (d2 >= r * r || d2 < 1e-8) {
+                continue;
+            }
+            let dist = sqrt(d2);
+            let l = to / dist;
+            let ndl = dot(n, l);
+            if (ndl <= 0.0) {
+                continue;
+            }
+            var cone = 1.0;
+            if (co > -1.5) {
+                cone = clamp((-dot(l, ldir) - co) / max(ci - co, 1e-4), 0.0, 1.0);
+            }
+            let a = (1.0 - d2 / (r * r)) * ndl * cone;
+            if (a <= 0.0) {
+                continue;
+            }
+            let dir = (lpos - o) / dist;
+            if (!occluded(o, dir, max(dist - 0.05, 0.0))) {
+                sum += col * a;
+            }
+        }
+    }
+    lmp[i] = vec4<f32>(sum, 1.0);
 }
 "#;
 
@@ -752,6 +917,8 @@ pub(crate) struct AtlasPipes {
     bgl_vis: wgpu::BindGroupLayout,
     finish: wgpu::ComputePipeline,
     bgl_finish: wgpu::BindGroupLayout,
+    lights: wgpu::ComputePipeline,
+    bgl_lights: wgpu::BindGroupLayout,
     dilate: wgpu::ComputePipeline,
     finalize: wgpu::ComputePipeline,
     mip: wgpu::ComputePipeline,
@@ -764,6 +931,8 @@ pub(crate) struct AtlasPipes {
     bgl_cull: wgpu::BindGroupLayout,
     shadow_culled: wgpu::RenderPipeline,
     shadow_culled_far: wgpu::RenderPipeline,
+    shadow_culled_front: wgpu::RenderPipeline,
+    shadow_culled_front_far: wgpu::RenderPipeline,
     bgl_list: wgpu::BindGroupLayout,
 }
 
@@ -922,10 +1091,17 @@ impl AtlasPipes {
                 buf_entry(5, cs, true),
                 buf_entry(6, cs, false),
                 buf_entry(7, cs, false),
+                buf_entry(8, cs, true),
             ],
         );
         let m = module("lm-finish", FINISH.to_string());
         let finish = compute("lm-finish", &m, "cs_finish", &[&bgl_finish]);
+        let bgl_lights = bgl(
+            "lm-lights",
+            &[uni_entry(0, cs), tex_entry(1, FLOAT), tex_entry(2, FLOAT), buf_entry(3, cs, true), buf_entry(4, cs, true), buf_entry(5, cs, false)],
+        );
+        let m = module("lm-lights", LIGHTS.to_string());
+        let lights = compute("lm-lights", &m, "cs_lights", &[&bgl_lights]);
 
         let bgl_dilate = bgl(
             "lm-dilate",
@@ -996,13 +1172,13 @@ impl AtlasPipes {
             bind_group_layouts: &[Some(&g.bgl0), Some(&bgl_list)],
             immediate_size: 0,
         });
-        let culled = |compare| {
+        let culled = |compare, cull| {
             dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("lm-shadow-culled"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &m, entry_point: Some("vs_cull"), compilation_options: Default::default(), buffers: &[] },
                 fragment: None,
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: cull, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: Some(true),
@@ -1015,8 +1191,10 @@ impl AtlasPipes {
                 cache: None,
             })
         };
-        let shadow_culled = culled(wgpu::CompareFunction::Less);
-        let shadow_culled_far = culled(wgpu::CompareFunction::Greater);
+        let shadow_culled = culled(wgpu::CompareFunction::Less, None);
+        let shadow_culled_far = culled(wgpu::CompareFunction::Greater, None);
+        let shadow_culled_front = culled(wgpu::CompareFunction::Less, Some(wgpu::Face::Front));
+        let shadow_culled_front_far = culled(wgpu::CompareFunction::Greater, Some(wgpu::Face::Front));
 
         Ok(AtlasPipes {
             boxes,
@@ -1025,6 +1203,8 @@ impl AtlasPipes {
             bgl_cull,
             shadow_culled,
             shadow_culled_far,
+            shadow_culled_front,
+            shadow_culled_front_far,
             bgl_list,
             expand,
             bgl_expand,
@@ -1037,6 +1217,8 @@ impl AtlasPipes {
             bgl_vis,
             finish,
             bgl_finish,
+            lights,
+            bgl_lights,
             dilate,
             finalize,
             mip,
@@ -1058,6 +1240,8 @@ pub(crate) struct AtlasJob<'a> {
     /// Lightmap UV set per scene mesh (empty for meshes that are no receivers).
     pub mesh_uv: &'a [Vec<[f32; 2]>],
     pub occluders: &'a [usize],
+    /// The first this many occluders also hide sky; the rest cast sun shadows only.
+    pub sky_occluders: usize,
     pub receivers: &'a [Receiver],
     pub size: u32,
     pub grid: (u32, u32),
@@ -1071,10 +1255,14 @@ pub(crate) struct AtlasJob<'a> {
     pub profile: bool,
     /// Texture and buffer memory a strip may use.
     pub budget: u64,
+    /// Block lights (deduplicated) and the BVH of their shadow casters; empty = no light pass.
+    pub lights: &'a [crate::bake::BakeLight],
+    pub light_bvh: Option<&'a crate::bvh::Bvh>,
 }
 
 /// Per-texel terms for the diagnostics of the CLI (`Features`).
 pub(crate) struct AtlasFeatures {
+    pub lights: Vec<[f32; 3]>,
     pub index: Vec<u32>,
     pub samples: Vec<[f32; 3]>,
     pub material: Vec<u32>,
@@ -1146,13 +1334,14 @@ fn dec(u: u32) -> f32 {
     if u & 0x8000_0000 != 0 { f32::from_bits(u & 0x7fff_ffff) } else { f32::from_bits(!u) }
 }
 
-fn pack_encoding(e: &Encoding) -> [[f32; 4]; 3] {
+fn pack_encoding(e: &Encoding) -> [[f32; 4]; 4] {
     match e {
-        Encoding::AmbDirOcc { r, g } => [[0.0, r[0], r[1], g[0]], [g[1], 0.0, 0.0, 0.0], [0.0; 4]],
-        Encoding::Rgb { bias, sun, sky } => [
+        Encoding::AmbDirOcc { r, g } => [[0.0, r[0], r[1], g[0]], [g[1], r[2], g[2], 0.0], [0.0; 4], [0.0; 4]],
+        Encoding::Rgb { bias, sun, sky, light } => [
             [1.0, bias[0], bias[1], bias[2]],
             [0.0, sun[0], sun[1], sun[2]],
             [0.0, sky[0], sky[1], sky[2]],
+            [0.0, light[0], light[1], light[2]],
         ],
     }
 }
@@ -1165,7 +1354,7 @@ fn to_u8(v: f32) -> u32 {
 fn open_colour(e: &Encoding) -> u32 {
     let open = match e {
         Encoding::AmbDirOcc { r, g } => [r[0] + r[1], g[0] + g[1], 0.0],
-        Encoding::Rgb { bias, sun, sky } => [0, 1, 2].map(|c| bias[c] + 0.5 * sun[c] + sky[c]),
+        Encoding::Rgb { bias, sun, sky, .. } => [0, 1, 2].map(|c| bias[c] + 0.5 * sun[c] + sky[c]),
     };
     to_u8(open[0]) | (to_u8(open[1]) << 8) | (to_u8(open[2]) << 16) | (255 << 24)
 }
@@ -1254,7 +1443,13 @@ impl GpuBaker {
 
         let mut occ_data = Vec::with_capacity(job.occluders.len());
         let mut occ_tris = 0u32;
-        for &i in job.occluders {
+        let mut sky_tris = 0u32;
+        for (k, &i) in job.occluders.iter().enumerate() {
+            if k == job.sky_occluders {
+                // Sun-only casters start in a cluster of their own; the gap stays degenerate.
+                occ_tris = occ_tris.next_multiple_of(CLUSTER);
+                sky_tris = occ_tris;
+            }
             let inst = &scene.instances[i];
             let mesh = &scene.meshes[inst.mesh as usize];
             let nt = (mesh.indices.len() / 3) as u32;
@@ -1270,6 +1465,9 @@ impl GpuBaker {
                 ids: [inst.material, inst.mesh, occ_tris, nt],
             });
             occ_tris += nt;
+        }
+        if job.sky_occluders >= job.occluders.len() {
+            sky_tris = occ_tris;
         }
         let s = size as f32;
         let mut rec_data = Vec::with_capacity(job.receivers.len());
@@ -1313,6 +1511,7 @@ impl GpuBaker {
         let occ_buf = init("lm-occ-inst", bytemuck::cast_slice(&occ_data), st);
         let rec_buf = init("lm-rec-inst", bytemuck::cast_slice(&rec_data), st);
         let n_clusters = occ_tris.div_ceil(CLUSTER);
+        let sky_clusters = sky_tris.div_ceil(CLUSTER);
         let tri_bytes = (n_clusters as u64 * CLUSTER as u64 * 36).max(36);
         if tri_bytes > self.max_storage {
             return Err(format!("{occ_tris} triangles do not fit in a storage buffer"));
@@ -1380,12 +1579,36 @@ impl GpuBaker {
         let enc_buf = init("lm-encs", bytemuck::cast_slice(&enc_table), st);
         let n_enc = (job.encodings.len() + 1) as u32;
         let open = open_colour(job.default);
+        let light_data = (!job.lights.is_empty()).then(|| {
+            let grid = crate::bake::LightGrid::new(job.lights);
+            let mut words: Vec<u32> = Vec::new();
+            for l in job.lights {
+                let v = [l.pos[0], l.pos[1], l.pos[2], l.radius, l.dir[0], l.dir[1], l.dir[2], l.cos_outer, l.color[0], l.color[1], l.color[2], l.cos_inner];
+                words.extend(v.map(f32::to_bits));
+            }
+            let starts = words.len() as u32;
+            words.extend(&grid.start);
+            let items = words.len() as u32;
+            words.extend(&grid.items);
+            words.push(0);
+            let (bvh_words, nodes) = job.light_bvh.map(|b| b.flat()).unwrap_or_default();
+            let bvh_words = if bvh_words.is_empty() { vec![0u32; 4] } else { bvh_words };
+            let params = [
+                [0u32, 0, 0, job.lights.len() as u32],
+                [grid.lo[0].to_bits(), grid.lo[1].to_bits(), grid.lo[2].to_bits(), grid.cell.to_bits()],
+                [grid.dims[0] as u32, grid.dims[1] as u32, grid.dims[2] as u32, starts],
+                [items, nodes, 0, 0],
+            ];
+            (init("lm-lights", bytemuck::cast_slice(&words), st), init("lm-light-bvh", bytemuck::cast_slice(&bvh_words), st), params)
+        });
+        let no_lights = init("lm-no-lights", &[0u8; 16], st);
 
         let mut pixels = vec![0u8; size as usize * size as usize * 4];
         let mut mip = vec![0u8; (size as usize / 2) * (size as usize / 2) * 4];
         // Strips without any receiver texel stay "open sky" (filled in below).
         let mut empty_strips: Vec<(u32, u32)> = Vec::new();
         let mut features = job.want_features.then(|| AtlasFeatures {
+            lights: Vec::new(),
             index: vec![u32::MAX; size as usize * size as usize],
             samples: Vec::new(),
             material: Vec::new(),
@@ -1558,6 +1781,9 @@ impl GpuBaker {
                 for &d in dirs {
                     let mut u = dir_uniform(d, kind, res, rec_lo, rec_hi, occ_lo, occ_hi);
                     u.bias = [req.bias_depth, req.bias_normal, 1.0e9, 0.0];
+                    if kind < 0.5 && req.sun_backfacing {
+                        u.slab[2] = 1.0;
+                    }
                     let first = passes.len();
                     if kind > 0.5 {
                         passes.extend(sky_slabs(&u, req.sky_range, rec_lo, rec_hi, occ_lo, occ_hi));
@@ -1694,7 +1920,7 @@ impl GpuBaker {
             let mut cp_bytes = vec![0u8; groups.len() * STRIDE as usize];
             for (gi, g) in groups.iter().enumerate() {
                 let d = passes[g.first].d;
-                let cp: [u32; 8] = [d[0].to_bits(), d[1].to_bits(), d[2].to_bits(), 0, g.first as u32, g.n as u32, region_words as u32, n_clusters];
+                let cp: [u32; 8] = [d[0].to_bits(), d[1].to_bits(), d[2].to_bits(), 0, g.first as u32, g.n as u32, region_words as u32, sky_clusters];
                 cp_bytes[gi * STRIDE as usize..gi * STRIDE as usize + 32].copy_from_slice(bytemuck::cast_slice(&cp));
             }
             let cp_buf = init("lm-cull-params", &cp_bytes, wgpu::BufferUsages::UNIFORM);
@@ -1749,6 +1975,8 @@ impl GpuBaker {
                     let (slab, far) = if g.sky { (c0 + k / 2, k % 2 == 1) } else { (0, false) };
                     let (pipe, clear) = match (g.sky, far) {
                         (false, _) => (&self.shadow_cull_front, 1.0),
+                        (true, false) if req.sky_cull => (&pipes.shadow_culled_front, 1.0),
+                        (true, true) if req.sky_cull => (&pipes.shadow_culled_front_far, 0.0),
                         (true, false) => (&pipes.shadow_culled, 1.0),
                         (true, true) => (&pipes.shadow_culled_far, 0.0),
                     };
@@ -1818,11 +2046,49 @@ impl GpuBaker {
                 usage: st | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
+            let lmp = light_data.as_ref().map(|_| {
+                dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lm-light-terms"),
+                    size: n * 16,
+                    usage: st | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                })
+            });
+            if let (Some((lbuf, bbuf, params)), Some(lmp)) = (&light_data, &lmp) {
+                // Row chunks in separate submissions keep each GPU job short (driver watchdogs).
+                const ROWS: u32 = 128;
+                for r0 in (0..wh).step_by(ROWS as usize) {
+                    let mut p = *params;
+                    p[0] = [size, wh, r0, params[0][3]];
+                    let lpu = uniform(bytemuck::cast_slice(&p));
+                    let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("lm-lights"),
+                        layout: &pipes.bgl_lights,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: lpu.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pos_v) },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&nrm_v) },
+                            wgpu::BindGroupEntry { binding: 3, resource: lbuf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: bbuf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 5, resource: lmp.as_entire_binding() },
+                        ],
+                    });
+                    let mut enc = dev.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&pipes.lights);
+                        pass.set_bind_group(0, &bg, &[]);
+                        pass.dispatch_workgroups(size.div_ceil(8), ROWS.min(wh - r0).div_ceil(8), 1);
+                    }
+                    self.queue.submit(Some(enc.finish()));
+                }
+                stages.mark("Lights");
+            }
             let ld = job.req.light_dir;
             let fp = uniform(bytemuck::bytes_of(&FinishParams {
                 a: [size, wh, win0, size],
                 b: [ld[0], ld[1], ld[2], n_sun],
-                c: [job.filters.0, job.filters.1, n_enc, 0],
+                c: [job.filters.0, job.filters.1, n_enc, u32::from(lmp.is_some())],
             }));
             let fbg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("lm-finish"),
@@ -1836,6 +2102,7 @@ impl GpuBaker {
                     wgpu::BindGroupEntry { binding: 5, resource: enc_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: color_a.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: smp.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: lmp.as_ref().unwrap_or(&no_lights).as_entire_binding() },
                 ],
             });
             let dp = uniform(bytemuck::bytes_of(&DilateParams { a: [size, wh, win0, size], b: [job.grid.0.max(1), open, 0, 0] }));
@@ -1932,7 +2199,12 @@ impl GpuBaker {
                 enc.copy_buffer_to_buffer(&dnrm, s16.0, &st_nrm, 0, s16.1);
                 enc.copy_buffer_to_buffer(&dids, s8.0, &st_ids, 0, s8.1);
                 enc.copy_buffer_to_buffer(&smp, s16.0, &st_smp, 0, s16.1);
-                Some((st_pos, st_nrm, st_ids, st_smp))
+                let st_lmp = lmp.as_ref().map(|l| {
+                    let b = stage(s16.1);
+                    enc.copy_buffer_to_buffer(l, s16.0, &b, 0, s16.1);
+                    b
+                });
+                Some((st_pos, st_nrm, st_ids, st_smp, st_lmp))
             } else {
                 None
             };
@@ -1949,8 +2221,17 @@ impl GpuBaker {
             }
             px_stage.unmap();
             mip_stage.unmap();
-            if let (Some((st_pos, st_nrm, st_ids, st_smp)), Some(f)) = (&feat, features.as_mut()) {
+            if let (Some((st_pos, st_nrm, st_ids, st_smp, st_lmp)), Some(f)) = (&feat, features.as_mut()) {
                 map_all(dev, &[st_pos, st_nrm, st_ids, st_smp])?;
+                let lv = match st_lmp {
+                    Some(b) => {
+                        map_all(dev, &[b])?;
+                        let v: Vec<[f32; 4]> = bytemuck::cast_slice(&b.slice(..).get_mapped_range().map_err(|e| format!("Readback: {e}"))?).to_vec();
+                        b.unmap();
+                        v
+                    }
+                    None => Vec::new(),
+                };
                 let g = |b: &wgpu::Buffer| b.slice(..).get_mapped_range().map_err(|e| format!("Readback: {e}"));
                 let (pp, nn, ii, ss) = (g(st_pos)?, g(st_nrm)?, g(st_ids)?, g(st_smp)?);
                 let pp: &[[f32; 4]] = bytemuck::cast_slice(&pp);
@@ -1967,9 +2248,12 @@ impl GpuBaker {
                     f.material.push(ii[k][0]);
                     f.mesh.push(ii[k][1]);
                     f.points.push(([pp[k][0], pp[k][1], pp[k][2]], [nn[k][0], nn[k][1], nn[k][2]]));
+                    if let Some(l) = lv.get(k) {
+                        f.lights.push([l[0], l[1], l[2]]);
+                    }
                 }
             }
-            if let Some((a, b, c, d)) = &feat {
+            if let Some((a, b, c, d, _)) = &feat {
                 for x in [a, b, c, d] {
                     x.unmap();
                 }

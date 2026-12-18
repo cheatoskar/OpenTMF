@@ -4,11 +4,16 @@
 //! The pixel format follows the renderer's target format: `Rgba8Unorm` (TM's gamma values, the
 //! game look) gives `Rgba8`/`Srgb`, `Rgba16Float` (linear output, see `linear_target`) gives
 //! `Rgba16F`/`Linear`.
+//!
+//! For MP4 the sub-frames are summed and converted on the GPU ([`gpu`]); the per-sub-frame readback below is the
+//! path for PNG sequences and sizes the GPU path does not take.
 
 use glam::{Mat4, Vec3};
-use tmf_video::{Encoding, FrameBuffer, FrameFormat, FrameSource, PixelFormat, SubFrame, VideoError};
+use tmf_video::{ConvertSpec, Encoding, FrameBuffer, FrameFormat, FrameSource, PixelFormat, SubFrame, VideoError};
 
 use crate::renderer::{Camera, DynamicObject, SceneRenderer};
+
+mod gpu;
 
 const RING: usize = 3;
 
@@ -27,12 +32,13 @@ pub struct RendererSource<'a> {
     scene_at: Box<SceneAt<'a>>,
     target: Option<Target>,
     next: usize,
+    gpu: Option<gpu::GpuConvert>,
 }
 
 impl<'a> RendererSource<'a> {
     /// The renderer keeps its scene; its size is set to the export size in `prepare`.
     pub fn new(renderer: &'a mut SceneRenderer, scene_at: Box<SceneAt<'a>>) -> Self {
-        RendererSource { renderer, scene_at, target: None, next: 0 }
+        RendererSource { renderer, scene_at, target: None, next: 0, gpu: None }
     }
 }
 
@@ -72,7 +78,7 @@ impl FrameSource for RendererSource<'_> {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -92,6 +98,50 @@ impl FrameSource for RendererSource<'_> {
         self.renderer.wait_for_textures(std::time::Duration::from_secs(30));
         self.target = Some(Target { tex, view, ring, padded_row });
         Ok(())
+    }
+
+    fn begin_converted(&mut self, spec: &ConvertSpec) -> tmf_video::Result<bool> {
+        let t = self.target.as_ref().ok_or_else(|| VideoError::Settings("prepare was not called".into()))?;
+        let format = self.renderer.format();
+        if let Some(why) = gpu::unsupported(self.renderer.device(), format, spec) {
+            eprintln!("Video: averaging on the CPU ({why})");
+            return Ok(false);
+        }
+        self.gpu = Some(gpu::GpuConvert::new(self.renderer.device(), &t.view, format, spec));
+        Ok(true)
+    }
+
+    // One submit per sub-frame: the renderer writes its uniforms through the queue. Nothing here waits for the GPU.
+    fn submit_frame(&mut self, frame: u64, subs: &[SubFrame]) -> tmf_video::Result<()> {
+        let (Some(t), Some(g)) = (self.target.as_ref(), self.gpu.as_mut()) else {
+            return Err(VideoError::Settings("begin_converted was not called".into()));
+        };
+        let (w, h) = (t.tex.width(), t.tex.height());
+        let device = self.renderer.device().clone();
+        let queue = self.renderer.queue().clone();
+        for (k, sub) in subs.iter().enumerate() {
+            let (mut cam, dynamic) = (self.scene_at)(sub.time_s);
+            cam.proj = jitter_projection(cam.proj, sub.jitter_px, (w, h));
+            self.renderer.set_time(Some(sub.time_s));
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tmf-render-video") });
+            self.renderer.render(&mut enc, &t.view, &cam, &dynamic);
+            g.record(&queue, &mut enc, frame, k, subs.len())?;
+            let index = queue.submit(Some(enc.finish()));
+            if k + 1 == subs.len() {
+                g.submitted(index);
+            }
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
+        Ok(())
+    }
+
+    fn frames_in_flight(&self) -> usize {
+        self.gpu.as_ref().map_or(0, gpu::GpuConvert::in_flight)
+    }
+
+    fn receive_frame(&mut self, out: &mut [u8]) -> tmf_video::Result<u64> {
+        let g = self.gpu.as_mut().ok_or_else(|| VideoError::Settings("begin_converted was not called".into()))?;
+        g.receive(self.renderer.device(), out)
     }
 
     // Sub-frame times are only known one call at a time, so each call waits for its own readback;
@@ -150,6 +200,7 @@ impl FrameSource for RendererSource<'_> {
     }
 
     fn finish(&mut self) {
+        self.gpu = None;
         self.target = None;
     }
 }

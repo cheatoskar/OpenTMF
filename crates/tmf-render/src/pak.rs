@@ -253,7 +253,7 @@ impl Inner {
         if lights.is_empty() && flares.is_empty() {
             return Some(SolidLights::default());
         }
-        let visuals = tmf_gbx::solid::solid_parts(self.packs, solid)
+        let visuals = tmf_gbx::solid::solid_parts_with_mips(self.packs, solid)
             .into_iter()
             .filter_map(|p| {
                 let first = *p.mesh.positions.first()?;
@@ -468,6 +468,12 @@ impl TextureSource for PakTextureSource {
             }
             Err(e) => Err(TextureError::Failed(e.to_string())),
         }
+    }
+
+    fn video(&self, path: &str) -> Option<Vec<u8>> {
+        let mood_path = self.remap.apply(path);
+        let r = self.inner.loader.resolve(mood_path).or_else(|_| self.inner.loader.resolve(path)).ok()?;
+        tmf_bink::is_bink_path(&r.image_plain_path).then(|| self.inner.packs.read_located(&r.image).ok())?
     }
 
     fn for_mood(&self, mood: &MoodParams) -> Option<Arc<dyn TextureSource>> {

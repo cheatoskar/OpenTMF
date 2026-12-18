@@ -138,10 +138,12 @@ pub mod graphics {
         CAR_PARTICLES = "Car particles";
         CAR_PARTICLES_HINT = "Tyre smoke, dust, sparks and water spray";
         LIGHTMAP_QUALITY = "Lightmap quality";
-        LIGHTMAP_QUALITY_HINT = "Own lighting for tracks without a game cache (8k² needs a lot of RAM)";
+        LIGHTMAP_QUALITY_HINT = "2k² uses the game's lighting; 4k²/8k² bake a sharper own one once per track (needs a lot of RAM)";
 
         POST_FX = "FX post-processing (PostFX)";
         POST_FX_HINT = "Post-processing after the world pass (PostFxEnable)";
+        IMPROVED_LOOK = "Improved look";
+        IMPROVED_LOOK_HINT = "Soft shadows, light shafts, glow, night sky; off = original look";
         FORCE_BLOOM = "Force Bloom";
         FORCE_BLOOM_HINT = "Force glow of bright surfaces (ForceFxBloom)";
         DYNAMIC_COLORS = "Force Dynamic Colors";

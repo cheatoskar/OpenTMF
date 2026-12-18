@@ -119,6 +119,10 @@ impl TextureSource for ModTextures {
         self.inner.solid_lights(solid_path)
     }
 
+    fn video(&self, path: &str) -> Option<Vec<u8>> {
+        self.inner.video(path)
+    }
+
     fn clouds(&self, environment: &str) -> Option<tmf_render::clouds::CloudData> {
         self.inner.clouds(environment)
     }

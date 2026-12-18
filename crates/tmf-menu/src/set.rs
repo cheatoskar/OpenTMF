@@ -120,9 +120,10 @@ impl MenuSet {
             }
         }
         let mo = tmf_paths::resolve_ci(game_dir, &format!("GameData/Translations/{lang}/{lang}.mo"));
-        let catalog = mo
+        let mut catalog = mo
             .and_then(|p| Catalog::load(&p))
             .unwrap_or_default();
+        catalog.add_missing(crate::screens::own_texts(lang));
         warnings.extend(tex.errors.iter().cloned());
         let read = (menu.parsed, menu.size);
         Ok(MenuSet {

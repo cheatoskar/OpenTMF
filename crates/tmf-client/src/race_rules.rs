@@ -101,6 +101,25 @@ impl RaceRules {
         });
         changed
     }
+
+    /// Finish times driven outside the race loop (the puzzle editor's race), each scored as one attempt.
+    /// Returns `true` when the record file changed.
+    pub fn submit_finishes(&mut self, finishes: &[u32], live: bool) -> bool {
+        let mut changed = false;
+        for &ms in finishes {
+            let run = RunResult {
+                mode: self.rules.mode,
+                finish_time_ms: Some(ms),
+                respawns: 0,
+                stunts_score: None,
+                laps: Vec::new(),
+                splits: Vec::new(),
+            };
+            self.on_restart();
+            changed |= self.handle_result(Some(&run), live);
+        }
+        changed
+    }
 }
 
 fn read_rules(path: &Path) -> Result<(ChallengeRules, Option<String>), String> {
@@ -286,6 +305,33 @@ mod tests {
         r.handle_result(Some(&run(GameMode::Race, 1_000, 0, None)), true);
         let f = r.finish.unwrap();
         assert_eq!((f.medal, f.next_medal), (tmf_ui::Medal::None, None));
+    }
+
+    #[test]
+    fn puzzle_finishes_are_stored_like_race_records() {
+        let dir = std::env::temp_dir().join(format!("tmf-puzzle-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let medals = MedalTargets::from_header(GameMode::Puzzle, [Some(10_000), Some(8_500), Some(7_500)], Some(7_070), None);
+        let mut r = rules(GameMode::Puzzle, medals);
+        r.store = RecordStore::new(Some(dir.clone()));
+        assert!(r.submit_finishes(&[9_000, 8_000], true), "first finish sets the record");
+        let pb = RecordStore::new(Some(dir.clone())).load("T");
+        assert_eq!(pb.score(), Some(Score::Time { time_ms: 8_000 }));
+        assert_eq!(pb.medal, Medal::Silver);
+        assert!(!r.submit_finishes(&[8_100], true), "slower run keeps the record");
+        assert!(!r.submit_finishes(&[7_000], false), "automated runs write nothing");
+        assert_eq!(RecordStore::new(Some(dir.clone())).load("T").score(), Some(Score::Time { time_ms: 8_000 }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "needs game data"]
+    fn united_puzzle_track_has_puzzle_rules_and_uid() {
+        let p = tmf_paths::campaigns_dir().expect("campaigns folder").join("United/Puzzle/White/PuzzleA1.Challenge.Gbx");
+        let r = RaceRules::load(Some(&p), RecordStore::disabled(), None);
+        assert_eq!(r.rules.mode, GameMode::Puzzle);
+        assert!(r.uid.as_deref().is_some_and(|u| !u.is_empty()));
+        assert_eq!(r.rules.medals.medal(&Score::Time { time_ms: 7_070 }), Medal::Author);
     }
 
     #[test]

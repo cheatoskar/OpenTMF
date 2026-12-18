@@ -102,6 +102,8 @@ pub struct RenderQuality {
     pub high_quality_trees: bool,
     pub water_geometry: bool,
     pub dynamic_colors: bool,
+    /// Strength per effect of the improved look (`set_improved`); no effect while it is off.
+    pub improved: crate::improved::ImprovedStrength,
 }
 
 impl Default for RenderQuality {
@@ -113,6 +115,7 @@ impl Default for RenderQuality {
             high_quality_trees: true,
             water_geometry: true,
             dynamic_colors: true,
+            improved: Default::default(),
         }
     }
 }
@@ -675,6 +678,10 @@ struct Globals {
     // (dir, falloff), (diffuse, k2), (cos inner, cos outer, k1, 1 - (d/r)^2 attenuation)
     blk_n: [f32; 4],
     blk: [[f32; 4]; 4 * BLOCK_LIGHTS_MAX],
+    // improved look (`improved::scene_params`), spot shadow maps: light-space matrices, (position, range), (beam, cos outer)
+    imp: [[f32; 4]; 2],
+    imp_spot_vp: [[[f32; 4]; 4]; crate::improved::SPOT_MAPS],
+    imp_spot: [[f32; 4]; 2 * crate::improved::SPOT_MAPS],
 }
 
 /// Block lights in the shader at a time: the nearest to the camera.
@@ -863,6 +870,7 @@ const SPECIAL_FLAGS: u32 = crate::env::MATERIAL_FLAG_CSPEC
     | crate::env::MATERIAL_FLAG_VLIT
     | crate::env::MATERIAL_FLAG_SOIL
     | crate::env::MATERIAL_FLAG_WINDOWS
+    | crate::env::MATERIAL_FLAG_CAR_GLASS
     | crate::env::MATERIAL_FLAG_TRAFFIC_GLOW;
 
 /// Pipeline key of a material: its shading model, plus `SHADING_FULL` where a lean pipeline would drop a
@@ -919,8 +927,6 @@ struct Slot {
     path: String,
     state: SlotState,
     view: wgpu::TextureView,
-    /// Non-bindless path only.
-    bind: Option<wgpu::BindGroup>,
     /// Materials using this texture as diffuse.
     users: Vec<u32>,
     /// Materials using this texture as specular, occlusion or lighting map.
@@ -1082,6 +1088,9 @@ pub struct SceneRenderer {
     clock: Instant,
     /// Animation time set by the caller (video export); otherwise the time since creation.
     time: Option<f64>,
+    /// Bink videos on materials (`crate::bink`) and the block skins for the next scene load.
+    videos: crate::bink::Videos,
+    pending_skins: Option<Arc<tmf_bink::MapSkins>>,
     start_lights: StartLights,
     env_loaded: bool,
     /// Reflection cube layer of the car paint (`CAR_ENV_CUBE`), `u32::MAX` without one.
@@ -1097,6 +1106,10 @@ pub struct SceneRenderer {
     white_bind: wgpu::BindGroup,
     bind0: wgpu::BindGroup,
     bind_textures: Option<wgpu::BindGroup>,
+    /// Without bindless: the texture bind group of each material (`materials` order), and the bind groups by
+    /// slot set, kept until a texture view changes.
+    mat_binds: Vec<wgpu::BindGroup>,
+    mat_bind_cache: HashMap<[u32; 8], wgpu::BindGroup>,
     /// Bindless: slot views as of the last rebind, and how many array entries the bind group holds (rest
     /// unbound with `PARTIALLY_BOUND_BINDING_ARRAY`; `usize::MAX` before the first rebind).
     bound_views: Vec<wgpu::TextureView>,
@@ -1145,6 +1158,17 @@ pub struct SceneRenderer {
     dyn_materials: Vec<DynamicMaterial>,
     /// Dynamic materials with car paint and their Fresnel table, kept across scene reloads.
     dyn_car_paint: Vec<(u32, Option<String>)>,
+    /// Car glass materials (`SportCarGlassPC3`) and their fresnel table, re-applied like `dyn_car_paint`.
+    dyn_car_glass: Vec<(u32, Option<String>)>,
+    /// Effects of the improved look (`crate::improved`), 0 = the original look.
+    improved: u32,
+    improved_post: Option<crate::improved::ImprovedPost>,
+    /// Floodlights with a shadow map (improved look): light index, light-space matrix; their globals and the pass
+    /// bind groups. The maps hold the static scene and are redrawn when the selection changes.
+    spots: Vec<(usize, Mat4)>,
+    spot_redraw: bool,
+    spot_globals: Vec<wgpu::Buffer>,
+    spot_binds: Vec<wgpu::BindGroup>,
     headlight: Option<Headlight>,
     /// Car matrix of this frame (`set_headlight_pose`); `None`: projector off.
     headlight_pose: Option<Mat4>,
@@ -1567,10 +1591,7 @@ impl SceneRenderer {
         // A device that holds fewer slots (some Android drivers report 21) would show every texture past the
         // last slot white; the non-bindless path draws all of them.
         let slots_cap = settings.texture_slots.max(16);
-        let bindless = features.contains(
-            wgpu::Features::TEXTURE_BINDING_ARRAY
-                | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
-        ) && limits.max_binding_array_elements_per_shader_stage >= slots_cap;
+        let bindless = bindless_support(features, &limits, slots_cap);
         let samples = supported_samples(device, adapter, format, settings.msaa);
         let caps = Caps {
             bindless,
@@ -1672,16 +1693,26 @@ impl SceneRenderer {
                 },
             ],
         });
+        let g1_entries: Vec<wgpu::BindGroupLayoutEntry> = if bindless {
+            vec![tex_entry(0, std::num::NonZeroU32::new(slots_cap))]
+        } else {
+            (0..FB_TEXTURES as u32)
+                .map(|b| tex_entry(b, None))
+                .chain(std::iter::once(wgpu::BindGroupLayoutEntry {
+                    binding: FB_TEXTURES as u32,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }))
+                .collect()
+        };
         let bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tmf-render-g1"),
-            entries: &[tex_entry(
-                0,
-                if bindless {
-                    std::num::NonZeroU32::new(slots_cap)
-                } else {
-                    None
-                },
-            )],
+            entries: &g1_entries,
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tmf-render-layout"),
@@ -1744,19 +1775,19 @@ impl SceneRenderer {
             &[255, 255, 255, 255],
         );
         let white_view = white.create_view(&wgpu::TextureViewDescriptor::default());
-        let white_views = vec![&white_view; if bindless { slots_cap as usize } else { 1 }];
-        let white_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tmf-render-white-bind"),
-            layout: &bgl1,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: if bindless {
-                    wgpu::BindingResource::TextureViewArray(&white_views)
-                } else {
-                    wgpu::BindingResource::TextureView(&white_view)
-                },
-            }],
-        });
+        let white_bind = if bindless {
+            let white_views = vec![&white_view; slots_cap as usize];
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tmf-render-white-bind"),
+                layout: &bgl1,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureViewArray(&white_views),
+                }],
+            })
+        } else {
+            material_bind(device, &bgl1, &[&white_view; FB_TEXTURES], [0; 8])
+        };
         let grey_cube = upload_cube_array(
             device,
             queue,
@@ -1772,7 +1803,7 @@ impl SceneRenderer {
         .expect("1x1 cube")
         .0;
         let env_views = [grey_cube.clone(), grey_cube, white_view.clone()];
-        let shadow = ShadowMap::new(device, shadow_size(RenderQuality::default().shadows));
+        let shadow = ShadowMap::new(device, shadow_size(RenderQuality::default().shadows), 3);
         let globals_far_buf = empty_buffer(
             device,
             "tmf-render-globals-far",
@@ -1801,12 +1832,11 @@ impl SceneRenderer {
         };
         let vertex_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let index_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
-        let (depth_view, msaa_view) = make_targets(device, format, (1, 1), samples);
+        let (depth_view, msaa_view) = make_targets(device, format, (1, 1), samples, false);
         let slot0 = Slot {
             path: String::new(),
             state: SlotState::Loaded,
             view: white_view.clone(),
-            bind: None,
             users: Vec::new(),
             aux_users: Vec::new(),
             error: None,
@@ -1870,6 +1900,8 @@ impl SceneRenderer {
             reflection: None,
             clock: Instant::now(),
             time: None,
+            videos: crate::bink::Videos::new(),
+            pending_skins: None,
             start_lights: StartLights::default(),
             env_loaded: false,
             car_env_layer: u32::MAX,
@@ -1883,6 +1915,8 @@ impl SceneRenderer {
             white_bind: white_bind.clone(),
             bind0,
             bind_textures: bindless.then_some(white_bind),
+            mat_binds: Vec::new(),
+            mat_bind_cache: HashMap::new(),
             bound_views: Vec::new(),
             bound_len: usize::MAX,
             tex_dirty: false,
@@ -1917,6 +1951,13 @@ impl SceneRenderer {
             dyn_idx: Vec::new(),
             dyn_materials: Vec::new(),
             dyn_car_paint: Vec::new(),
+            dyn_car_glass: Vec::new(),
+            improved: 0,
+            improved_post: None,
+            spots: Vec::new(),
+            spot_redraw: false,
+            spot_globals: Vec::new(),
+            spot_binds: Vec::new(),
             headlight: None,
             headlight_pose: None,
             headlight_slot: 0,
@@ -2012,8 +2053,13 @@ impl SceneRenderer {
             if let Some(c) = &self.pipe_cache {
                 c.save();
             }
-            (self.depth_view, self.msaa_view) =
-                make_targets(&self.device, self.format, self.size, self.caps.samples);
+            (self.depth_view, self.msaa_view) = make_targets(
+                &self.device,
+                self.format,
+                self.size,
+                self.caps.samples,
+                crate::improved::needs_depth(self.improved),
+            );
             self.particles.retarget(&self.device, &particle_target(self.format, &self.caps));
             self.sprites.retarget(
                 &self.device,
@@ -2031,13 +2077,158 @@ impl SceneRenderer {
         }
     }
 
+    /// Improved look (graphics option): a mask of `IMPROVED_*` effects, 0 = the original look. Rebuilds the scene
+    /// pipelines when the shader effects change.
+    pub fn set_improved(&mut self, effects: u32) {
+        let effects = effects & crate::improved::IMPROVED_ALL;
+        if effects == self.improved {
+            return;
+        }
+        let shader_changed = crate::improved::shader_effects(effects) != crate::improved::shader_effects(self.improved);
+        let depth_changed = crate::improved::needs_depth(effects) != crate::improved::needs_depth(self.improved);
+        let spots_changed = (effects ^ self.improved) & crate::improved::IMPROVED_SPOT_SHADOWS != 0;
+        self.improved = effects;
+        if depth_changed {
+            (self.depth_view, self.msaa_view) =
+                make_targets(&self.device, self.format, self.size, self.caps.samples, crate::improved::needs_depth(effects));
+        }
+        if spots_changed {
+            self.shadow = ShadowMap::new(&self.device, self.shadow.size, self.shadow_layers());
+            self.static_shadow_key = None;
+            self.spots.clear();
+            self.rebuild_bind0();
+        }
+        if let Some(c) = &mut self.clouds {
+            c.cache = Default::default();
+        }
+        if shader_changed {
+            let src = crate::improved::apply(shader_source(self.caps.bindless, self.caps.texture_slots), effects);
+            self.shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("tmf-render-shader"),
+                source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
+            });
+            self.pipes = make_pipelines(
+                &self.device,
+                &self.shader,
+                &self.layout,
+                self.format,
+                &self.caps,
+                &self.settings,
+                self.pipe_cache.as_ref().map(|c| &c.cache),
+            );
+            self.bundles = None;
+        }
+    }
+
+    pub fn improved(&self) -> u32 {
+        self.improved
+    }
+
+    /// Shadow map layers: both car cascades, the static cascade and, with the improved spot shadows, one per spot.
+    fn shadow_layers(&self) -> u32 {
+        if self.improved & crate::improved::IMPROVED_SPOT_SHADOWS != 0 { 3 + crate::improved::SPOT_MAPS as u32 } else { 3 }
+    }
+
+    /// Picks the floodlights with a shadow map for this frame (improved look, lamps on); marks the maps for
+    /// redrawing when the choice changed.
+    fn update_spots(&mut self, camera: &Camera) {
+        let on = self.improved & crate::improved::IMPROVED_SPOT_SHADOWS != 0
+            && self.quality.improved.spot_shadows > 0
+            && self.shadows_on
+            && self.mood.as_ref().is_some_and(|m| m.is_night);
+        if !on {
+            self.spots.clear();
+            return;
+        }
+        let picked = crate::improved::pick_spots(&self.block_lights, camera.position, true);
+        if picked.iter().map(|p| p.0).ne(self.spots.iter().map(|p| p.0)) {
+            self.spots = picked.into_iter().map(|(k, vp, _)| (k, vp)).collect();
+            self.spot_redraw = !self.spots.is_empty();
+            while self.spot_globals.len() < self.spots.len() {
+                let b = empty_buffer(
+                    &self.device,
+                    "tmf-render-globals-spot",
+                    std::mem::size_of::<Globals>() as u64,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                );
+                self.spot_globals.push(b);
+                self.rebuild_bind0();
+            }
+        }
+    }
+
+    /// The spots' shadow maps from the static scene (cut-outs alpha tested), into layers 3...
+    fn encode_spot_shadows(&self, encoder: &mut wgpu::CommandEncoder, st: &mut FrameStats) {
+        for (k, &(_, vp)) in self.spots.iter().enumerate() {
+            let (Some(view), Some(bind)) = (self.shadow.layers.get(3 + k), self.spot_binds.get(k)) else { continue };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tmf-render-shadow-spot"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let [opaque, cut] = self.static_shadow_lists(vp);
+            self.encode_list_in(&mut pass, bind, MaterialClass::Opaque, &opaque, st, Some(&self.pipes.shadow));
+            self.encode_list_in(&mut pass, bind, MaterialClass::AlphaTest, &cut, st, Some(&self.pipes.shadow_cut));
+        }
+    }
+
+    /// Strengths of the improved look's effects (`RenderQuality::improved`) as scene globals.
+    fn improved_globals(&self) -> ([[f32; 4]; 2], [[[f32; 4]; 4]; crate::improved::SPOT_MAPS], [[f32; 4]; 2 * crate::improved::SPOT_MAPS]) {
+        let night = self.env.light_is_moon || self.mood.as_ref().is_some_and(|m| m.is_night);
+        let mut imp = crate::improved::scene_params(self.improved, &self.quality.improved, self.spots.len(), night);
+        imp[1][1] = 2.0 * STATIC_SHADOW_EYE - 1.0;
+        let mut vps = [[[0.0; 4]; 4]; crate::improved::SPOT_MAPS];
+        let mut sp = [[0.0; 4]; 2 * crate::improved::SPOT_MAPS];
+        for (k, &(l, vp)) in self.spots.iter().enumerate() {
+            let light = &self.block_lights[l];
+            vps[k] = vp.to_cols_array_2d();
+            sp[2 * k] = light.pos.extend(light.radius.min(crate::improved::SPOT_RANGE)).to_array();
+            sp[2 * k + 1] = light.dir.normalize_or_zero().extend(light.cos_outer).to_array();
+        }
+        (imp, vps, sp)
+    }
+
+    fn improved_frame(&self, camera: &Camera) -> crate::improved::Frame {
+        let proj = REVERSE_Z * camera.proj;
+        let d = self.env.sun_dir.normalize_or_zero();
+        let clip = camera.proj * camera.view * (camera.position + d * 1000.0).extend(1.0);
+        let (sun_uv, sun_weight) = if clip.w > 1e-4 {
+            let ndc = clip.truncate().truncate() / clip.w;
+            let off = ndc.x.abs().max(ndc.y.abs());
+            ([ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5], (1.0 - (off - 0.8) / 0.8).clamp(0.0, 1.0))
+        } else {
+            ([0.5, 0.5], 0.0)
+        };
+        crate::improved::Frame {
+            sun_uv,
+            sun_weight,
+            sun_color: self.env.sun_color,
+            sun_dir: d,
+            night: self.env.light_is_moon || self.mood.as_ref().is_some_and(|m| m.is_night),
+            sunset: self.mood.as_ref().is_some_and(|m| m.mood == tmf_mood::Mood::Sunset),
+            fog_color: self.env.fog_color,
+            view_proj: proj * camera.view,
+            proj,
+            cam: camera.position,
+            effects: self.improved,
+            strength: self.quality.improved,
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         let size = (width.max(1), height.max(1));
         if size != self.size {
             self.size = size;
             crate::activity::target();
             (self.depth_view, self.msaa_view) =
-                make_targets(&self.device, self.format, size, self.caps.samples);
+                make_targets(&self.device, self.format, size, self.caps.samples, crate::improved::needs_depth(self.improved));
             self.update_reflection();
         }
     }
@@ -2141,7 +2332,7 @@ impl SceneRenderer {
         self.shadows_on = q.shadows != QualityLevel::Off;
         let size = shadow_size(q.shadows);
         if size != self.shadow.size {
-            self.shadow = ShadowMap::new(&self.device, size);
+            self.shadow = ShadowMap::new(&self.device, size, self.shadow_layers());
             self.static_shadow_key = None;
             self.rebuild_bind0();
         }
@@ -2200,6 +2391,21 @@ impl SceneRenderer {
                 (&self.shadow.dummy, &self.shadow.sampler),
             ));
         }
+        self.spot_binds = self
+            .spot_globals
+            .iter()
+            .map(|globals| {
+                make_bind0(
+                    &self.device,
+                    &self.bgl0,
+                    (globals, &self.material_buf),
+                    [&self.sampler, &self.lm_sampler, &self.lin_sampler],
+                    [&self.lm_view, &self.white_view, &self.white_view],
+                    &self.env_views,
+                    (&self.shadow.dummy, &self.shadow.sampler),
+                )
+            })
+            .collect();
         self.bundles = None;
     }
 
@@ -2282,6 +2488,13 @@ impl SceneRenderer {
         self.time = seconds;
     }
 
+    /// Block skins of the next scene ([`tmf_bink::map::map_skins`] on that scene); consumed by the next
+    /// `load_scene*`. A skin replaces the `Advert` image of the materials of its instances: pictures at once,
+    /// videos once decoded (without ffmpeg never; the still image stays).
+    pub fn set_block_skins(&mut self, skins: Option<Arc<tmf_bink::MapSkins>>) {
+        self.pending_skins = skins;
+    }
+
     /// Which lens of the start lights glows; takes effect with the next frame.
     pub fn set_start_lights(&mut self, lights: StartLights) {
         self.start_lights = lights;
@@ -2298,10 +2511,12 @@ impl SceneRenderer {
         let rgb = (Vec3::from_array(self.env.clouds_min), Vec3::from_array(self.env.clouds_max));
         let cam = crate::clouds::Camera3 { position: camera.position };
         if c.cache.update(&c.data, &cam, t, self.env.cloud_range, self.env.sun_dir, rgb) {
+            // Improved night sky: it brings its own night clouds (TMVS replaces the whole sky), the original's go.
+            let thin = (self.improved & crate::improved::IMPROVED_NIGHT_SKY != 0 && self.env.light_is_moon).then(Vec::new);
             let batch = ParticleBatch {
                 texture: c.tex,
                 blend: crate::particles::ParticleBlend::Alpha,
-                particles: &c.cache.sprites,
+                particles: thin.as_deref().unwrap_or(&c.cache.sprites),
             };
             self.particles.set_clouds(&self.device, &self.queue, &[batch]);
         }
@@ -2375,11 +2590,13 @@ impl SceneRenderer {
             })
         };
         let mut sets: Vec<(ParticleTextureId, Vec<Particle>)> = Vec::new();
-        if let (Some(layer), Some(pose)) = (self.lamps.as_ref(), self.headlight_pose) {
+        // The rear lights carry no NightOnly flag, yet the reference captures of the original show their flares only
+        // when the car lights are on (sunset, night: 000, 001, 007-009, 404, 405 and the night starts) and never by
+        // day or at sunrise (003, 004, 010, 011, 012, IslandA1 start). Mechanism in the exe not read.
+        if let (Some(layer), Some(pose)) = (self.lamps.as_ref().filter(|_| lights_on), self.headlight_pose) {
             let parts: Vec<Particle> = layer
                 .lamps
                 .iter()
-                .filter(|l| lights_on || !l.night_only)
                 .filter_map(|l| {
                     let p = pose.transform_point3(Vec3::from_array(l.position));
                     let dir = pose.transform_vector3(Vec3::from_array(l.dir)).normalize_or_zero();
@@ -2808,6 +3025,9 @@ impl SceneRenderer {
         {
             self.request_slot(slot);
         }
+        if slot != self.headlight_slot && !self.caps.bindless {
+            self.tex_dirty = true;
+        }
         self.headlight_slot = slot;
     }
 
@@ -2865,18 +3085,59 @@ impl SceneRenderer {
             self.slots.truncate(1);
             self.path_to_slot.clear();
         }
+        self.videos.reset(keep_slots);
         self.scene_aux.clear();
         self.source = Some(Arc::clone(&source));
         self.has_lightmap = false;
         self.static_shadow_key = None;
         self.lm_view = self.white_view.clone();
 
-        let mut classes = Vec::with_capacity(scene.materials.len());
-        let mut mat_slots = Vec::with_capacity(scene.materials.len());
-        let mut visible = Vec::with_capacity(scene.materials.len());
+        let skins = self.pending_skins.take();
+        let base_count = scene.materials.len();
+        // Skinned instances draw with a copy of their material (appended after the scene's own), one per
+        // (material, skin); the skin replaces the copy's `Advert` image.
+        let mut skin_mats: Vec<(usize, String)> = Vec::new();
+        let mut skin_of_instance: HashMap<u32, u32> = HashMap::new();
+        if let Some(sk) = skins.as_deref() {
+            let mut advert: HashMap<u32, bool> = HashMap::new();
+            for s in &sk.instances {
+                let Some(inst) = scene.instances.get(s.instance as usize) else { continue };
+                let base = inst.material;
+                let has_advert = *advert.entry(base).or_insert_with(|| {
+                    scene
+                        .materials
+                        .get(base as usize)
+                        .and_then(|m| describe(source.as_ref(), m))
+                        .is_some_and(|d| d.bitmap("Advert").is_some())
+                });
+                if !has_advert {
+                    continue;
+                }
+                let k = match skin_mats.iter().position(|(b, p)| *b == base as usize && *p == s.path) {
+                    Some(k) => k,
+                    None => {
+                        skin_mats.push((base as usize, s.path.clone()));
+                        skin_mats.len() - 1
+                    }
+                };
+                skin_of_instance.insert(s.instance, (base_count + k) as u32);
+            }
+            let mut pictures: Vec<&str> = skin_mats.iter().map(|(_, p)| p.as_str()).collect();
+            pictures.dedup();
+            for p in pictures {
+                if let Some(tmf_bink::SkinFile::Picture(bytes)) = sk.files.get(p) {
+                    self.skin_picture_slot(p, bytes);
+                }
+            }
+        }
+        let mut video_mats: Vec<(String, std::path::PathBuf, u32)> = Vec::new();
+        let total_materials = base_count + skin_mats.len();
+        let mut classes = Vec::with_capacity(total_materials);
+        let mut mat_slots = Vec::with_capacity(total_materials);
+        let mut visible = Vec::with_capacity(total_materials);
         self.materials.clear();
         let t0 = Instant::now();
-        let mut aux_slots = vec![[0u32; 5]; scene.materials.len()];
+        let mut aux_slots = vec![[0u32; 5]; total_materials];
         let mut mat_shading = Vec::with_capacity(scene.materials.len());
         let mut mat_lm_set: Vec<Option<usize>> = Vec::with_capacity(scene.materials.len());
         // Cube paths per array layer; the global fresnel table is the first block material's.
@@ -2893,9 +3154,22 @@ impl SceneRenderer {
                 None => 0,
             }
         };
-        for (mi, m) in scene.materials.iter().enumerate() {
+        for mi in 0..total_materials {
+            let m = &scene.materials[if mi < base_count { mi } else { skin_mats[mi - base_count].0 }];
             let desc = describe(source.as_ref(), m);
-            let (class, diffuse) = setup_from(m, desc.as_ref());
+            let (class, mut diffuse) = setup_from(m, desc.as_ref());
+            if let Some((_, path)) = mi.checked_sub(base_count).map(|k| &skin_mats[k]) {
+                match skins.as_deref().and_then(|s| s.files.get(path)) {
+                    Some(tmf_bink::SkinFile::Picture(_)) => {
+                        let key = format!("skin:{path}");
+                        if self.path_to_slot.contains_key(&key) {
+                            diffuse = Some(key);
+                        }
+                    }
+                    Some(tmf_bink::SkinFile::Video(file)) => video_mats.push((path.clone(), file.clone(), mi as u32)),
+                    None => {}
+                }
+            }
             let shading = match desc.as_ref().map_or(SHADING_LEGACY, shading_of) {
                 SHADING_LEGACY if desc.as_ref().is_some_and(|d| !d.pos_scale.is_empty()) => {
                     SHADING_TERRAIN
@@ -2940,8 +3214,7 @@ impl SceneRenderer {
                 }
                 _ => &[],
             };
-            // Without bindless the shader can only read the diffuse texture of a draw.
-            let aux: Vec<(AuxMap, String)> = match desc.as_ref().filter(|_| self.caps.bindless) {
+            let aux: Vec<(AuxMap, String)> = match desc.as_ref() {
                 Some(d) => roles
                     .iter()
                     .filter_map(|&(k, role)| {
@@ -3098,12 +3371,22 @@ impl SceneRenderer {
             }
             self.scene_aux.push(own_aux);
             classes.push(class);
-            mat_slots.push(slot);
+            // Without bindless a draw binds its material's textures: one group per material.
+            mat_slots.push(if self.caps.bindless { slot } else { mi as u32 });
             mat_shading.push(class_pipeline_shading(class, shading, self.materials[mi].flags));
             mat_lm_set.push(desc.as_ref().and_then(lightmap_uv_set));
         }
         self.material_time = t0.elapsed();
-        self.scene_material_count = scene.materials.len();
+        self.scene_material_count = total_materials;
+        for (path, file, mi) in video_mats {
+            let i = self.videos.request(&format!("skin:{path}"), crate::bink::VideoInput::File(file));
+            let e = &mut self.videos.entries[i];
+            e.materials.push(mi);
+            if e.slot != 0 {
+                self.materials[mi as usize].slot = e.slot;
+                self.materials[mi as usize].color = [1.0; 4];
+            }
+        }
         // Grass blades colour themselves like the ground grass material next to them.
         let ground = self
             .materials
@@ -3217,12 +3500,15 @@ impl SceneRenderer {
             }
         }
         let moved_scene;
-        let scene_groups = if tween_moves.is_empty() {
+        let scene_groups = if tween_moves.is_empty() && skin_of_instance.is_empty() {
             scene
         } else {
             let mut instances = scene.instances.clone();
             for &(si, mesh) in &tween_moves {
                 instances[si].mesh = mesh;
+            }
+            for (&si, &material) in &skin_of_instance {
+                instances[si as usize].material = material;
             }
             moved_scene = RenderScene { instances, ..RenderScene::default() };
             &moved_scene
@@ -3305,6 +3591,7 @@ impl SceneRenderer {
                 }
             }
         }
+        tie_ranks(&mut self.instances, &self.scene_index);
         self.scene_instances = self.instances.len();
         self.scene_triangles = self
             .groups
@@ -3375,6 +3662,9 @@ impl SceneRenderer {
         for (mat, fresnel) in self.dyn_car_paint.clone() {
             self.apply_car_paint(self.scene_material_count + mat as usize, fresnel.as_deref());
         }
+        for (mat, fresnel) in self.dyn_car_glass.clone() {
+            self.apply_car_glass(self.scene_material_count + mat as usize, fresnel.as_deref());
+        }
         self.apply_car_skin();
         if let Some(m) = &self.mood {
                 self.headlight = self.source.as_ref().and_then(|s| s.headlight(&m.environment));
@@ -3443,7 +3733,6 @@ impl SceneRenderer {
             path: path.to_string(),
             state: SlotState::Pending,
             view: self.white_view.clone(),
-            bind: None,
             users: vec![material],
             aux_users: Vec::new(),
             error: None,
@@ -3645,10 +3934,48 @@ impl SceneRenderer {
             let flat: Vec<GpuMaterial> =
                 self.materials.iter().map(|m| GpuMaterial { normal_slot: if m.class == water { 0 } else { m.normal_slot }, ..*m }).collect();
             self.queue.write_buffer(&self.material_buf, 0, bytemuck::cast_slice(&flat));
+            self.bind_materials(&flat);
         } else if !self.materials.is_empty() {
             self.queue
                 .write_buffer(&self.material_buf, 0, bytemuck::cast_slice(&self.materials));
+            let mats = std::mem::take(&mut self.materials);
+            self.bind_materials(&mats);
+            self.materials = mats;
         }
+    }
+
+    /// Without bindless: the texture bind group of every material from its slot fields as uploaded.
+    fn bind_materials(&mut self, mats: &[GpuMaterial]) {
+        if self.caps.bindless {
+            return;
+        }
+        let mut binds = Vec::with_capacity(mats.len());
+        for m in mats {
+            let key = [m.slot, m.spec_slot, m.occ_slot, m.light_slot, m.fresnel_slot, m.normal_slot, self.headlight_slot, 0];
+            let b = match self.mat_bind_cache.get(&key) {
+                Some(b) => b.clone(),
+                None => {
+                    // Fields that hold no slot (terrain scales as f32 bits) bind white.
+                    let views: [&wgpu::TextureView; FB_TEXTURES] = std::array::from_fn(|k| {
+                        self.slots.get(key[k] as usize).map_or(&self.white_view, |s| &s.view)
+                    });
+                    let b = material_bind(&self.device, &self.bgl1, &views, key);
+                    self.mat_bind_cache.insert(key, b.clone());
+                    b
+                }
+            };
+            binds.push(b);
+        }
+        self.mat_binds = binds;
+        self.bundles = None;
+    }
+
+    /// Texture bind group of a draw of material `m` (`None`: white).
+    fn mat_bind(&self, m: Option<u32>) -> &wgpu::BindGroup {
+        if let Some(b) = &self.bind_textures {
+            return b;
+        }
+        m.and_then(|m| self.mat_binds.get(m as usize)).unwrap_or(&self.white_bind)
     }
 
     /// Rects are indexed like `RenderScene::instances`.
@@ -3718,7 +4045,14 @@ impl SceneRenderer {
             self.car_skin_paths.push(path);
             self.apply_car_skin();
         }
-        if !self.caps.bindless || !(stem.contains("CarSkin") || stem.contains("CarDetails")) {
+        if car_glass(desc) {
+            let fresnel = desc.bitmap("Fresnel").map(str::to_string);
+            self.dyn_car_glass.retain(|(m, _)| *m != mat);
+            self.dyn_car_glass.push((mat, fresnel.clone()));
+            self.apply_car_glass(self.scene_material_count + mat as usize, fresnel.as_deref());
+            return;
+        }
+        if !(stem.contains("CarSkin") || stem.contains("CarDetails")) {
             return;
         }
         let fresnel = desc.bitmap("Fresnel").map(str::to_string);
@@ -3782,16 +4116,6 @@ impl SceneRenderer {
         for path in &self.car_skin_paths {
             let Some(&s) = self.path_to_slot.get(path) else { continue };
             let slot = &mut self.slots[s as usize];
-            if !self.caps.bindless {
-                slot.bind = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("tmf-render-car-skin"),
-                    layout: &self.bgl1,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    }],
-                }));
-            }
             slot.view = view.clone();
             slot.state = SlotState::Loaded;
             slot.error = None;
@@ -3806,6 +4130,24 @@ impl SceneRenderer {
     fn apply_car_paint(&mut self, table: usize, fresnel: Option<&str>) {
         let Some(m) = self.materials.get_mut(table) else { return };
         m.shading = SHADING_CAR;
+        if self.car_env_layer != u32::MAX {
+            m.refl_layer = self.car_env_layer;
+        }
+        if let Some(f) = fresnel {
+            let (slot, loaded) = self.aux_slot_for(f, table as u32, AuxMap::Fresnel);
+            if loaded {
+                set_aux(&mut self.materials[table], AuxMap::Fresnel, slot);
+            } else {
+                self.request_if_new_aux(slot);
+            }
+        }
+        self.dyn_dirty = true;
+    }
+
+    /// Car glass (`CarGlassMultiSpecPC3`): see `car_glass` in shader.wgsl.
+    fn apply_car_glass(&mut self, table: usize, fresnel: Option<&str>) {
+        let Some(m) = self.materials.get_mut(table) else { return };
+        m.flags |= crate::env::MATERIAL_FLAG_CAR_GLASS;
         if self.car_env_layer != u32::MAX {
             m.refl_layer = self.car_env_layer;
         }
@@ -3861,6 +4203,7 @@ impl SceneRenderer {
         self.dyn_idx.clear();
         self.dyn_materials.clear();
         self.dyn_car_paint.clear();
+        self.dyn_car_glass.clear();
         self.car_skin_paths.clear();
         self.dyn_scene_mat.clear();
         self.dyn_draws.clear();
@@ -3954,19 +4297,9 @@ impl SceneRenderer {
                 let bytes = up.bytes;
                 let view = up.texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let s = &mut self.slots[r.slot as usize];
-                if !self.caps.bindless {
-                    s.bind = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("tmf-render-tex"),
-                        layout: &self.bgl1,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        }],
-                    }));
-                }
                 s.view = view;
                 s.state = SlotState::Loaded;
-                for &(m, kind) in s.aux_users.iter().filter(|_| self.caps.bindless) {
+                for &(m, kind) in &s.aux_users {
                     if let Some(gm) = self.materials.get_mut(m as usize) {
                         set_aux(gm, kind, r.slot);
                     }
@@ -3986,9 +4319,128 @@ impl SceneRenderer {
                 let s = &mut self.slots[r.slot as usize];
                 s.state = SlotState::Failed;
                 s.error = Some(e.to_string());
+                // The image may be a Bink video (`StadiumScreenArrow2x1`): the decode thread asks the source.
+                if let Some(source) = self.source.clone() {
+                    let path = s.path.clone();
+                    let i = self.videos.request(&format!("tex:{path}"), crate::bink::VideoInput::Texture { source, path });
+                    self.videos.entries[i].replaces = Some(r.slot);
+                }
                 0
             }
         }
+    }
+
+    /// Texture slot of a block skin picture, uploaded at once (small, a few per map); 0 if it cannot be decoded.
+    fn skin_picture_slot(&mut self, path: &str, bytes: &[u8]) -> u32 {
+        let key = format!("skin:{path}");
+        if let Some(&s) = self.path_to_slot.get(&key) {
+            return s;
+        }
+        let s = self.slots.len() as u32;
+        if s >= self.caps.texture_slots {
+            return 0;
+        }
+        #[cfg(feature = "pak")]
+        let prepared = tmf_gbx::image::decode_image(bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|i| prepare_for_gpu(crate::pak::convert(i), self.caps.bc, self.settings.texture_quality));
+        #[cfg(not(feature = "pak"))]
+        let prepared: Result<PreparedTexture, String> = Err(format!("{} bytes, no image decoder without `pak`", bytes.len()));
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Block skin {path}: {e}");
+                return 0;
+            }
+        };
+        let view = upload_texture(&self.device, &self.queue, &prepared, "tmf-render-block-skin").create_view(&Default::default());
+        self.slots.push(Slot { path: key.clone(), state: SlotState::Loaded, view, users: Vec::new(), aux_users: Vec::new(), error: None });
+        self.path_to_slot.insert(key, s);
+        s
+    }
+
+    /// Takes finished video decodes and uploads the frame due now where it changed (12 or 30 times a second per
+    /// video, not per rendered frame). Clock: [`Self::set_time`] if set, else seconds since the scene load.
+    fn update_videos(&mut self) {
+        if self.videos.entries.is_empty() {
+            return;
+        }
+        self.videos.poll();
+        let t = self.time.unwrap_or_else(|| self.videos.t0.elapsed().as_secs_f64());
+        let mut ready = Vec::new();
+        for (i, e) in self.videos.entries.iter_mut().enumerate() {
+            let Some(pb) = e.playback.as_mut() else { continue };
+            let (w, h) = (pb.video.header.width, pb.video.header.height);
+            let Some(frame) = pb.update(t) else { continue };
+            // Mips: the LED raster in the video flickers from afar without them.
+            let mips = crate::texture::build_mips_rgba8(frame.to_vec(), w, h);
+            match &e.texture {
+                Some(tex) => write_rgba_mips(&self.queue, tex, w, h, &mips),
+                None => {
+                    let p = PreparedTexture { format: TexFormat::Rgba8, width: w, height: h, mips };
+                    let tex = upload_texture(&self.device, &self.queue, &p, "tmf-render-bink");
+                    ready.push((i, tex.create_view(&Default::default())));
+                    e.texture = Some(tex);
+                }
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        for (i, view) in ready {
+            self.place_video(i, view);
+        }
+        self.tex_dirty = true;
+        self.rebuild_texture_bindings();
+    }
+
+    /// Shows a video's first uploaded frame: in the slot it replaces, or in an own slot its skin materials switch to.
+    fn place_video(&mut self, i: usize, view: wgpu::TextureView) {
+        let replaces = self.videos.entries[i].replaces;
+        let s = match replaces {
+            Some(s) => s,
+            None => {
+                let s = self.slots.len() as u32;
+                if s >= self.caps.texture_slots {
+                    self.videos.entries[i].playback = None;
+                    return;
+                }
+                self.slots.push(Slot {
+                    path: self.videos.entries[i].key.clone(),
+                    state: SlotState::Pending,
+                    view: view.clone(),
+                    users: Vec::new(),
+                    aux_users: Vec::new(),
+                    error: None,
+                });
+                s
+            }
+        };
+        self.videos.entries[i].slot = s;
+        let slot = &mut self.slots[s as usize];
+        slot.view = view;
+        slot.state = SlotState::Loaded;
+        slot.error = None;
+        let users: Vec<u32> = slot.users.iter().copied().chain(self.videos.entries[i].materials.iter().copied()).collect();
+        for m in users {
+            if (m as usize) < self.scene_material_count
+                && let Some(gm) = self.materials.get_mut(m as usize)
+            {
+                gm.slot = if replaces.is_some() { gm.slot } else { s };
+                gm.color = [1.0; 4];
+            }
+        }
+    }
+
+    /// For screenshots and benchmarks: waits until every requested video is decoded (or known not to be).
+    pub fn wait_for_videos(&mut self, timeout: Duration) -> bool {
+        let t0 = Instant::now();
+        while self.videos.pending() && t0.elapsed() < timeout {
+            self.videos.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.update_videos();
+        !self.videos.pending()
     }
 
     fn pump_textures(&mut self) -> u64 {
@@ -4018,6 +4470,7 @@ impl SceneRenderer {
         crate::activity::bindings();
         self.tex_dirty = false;
         self.last_rebind = Instant::now();
+        self.mat_bind_cache.clear();
         self.upload_materials();
         if self.caps.bindless {
             let cap = self.caps.texture_slots as usize;
@@ -4049,16 +4502,6 @@ impl SceneRenderer {
         }));
         self.bound_len = len;
         self.bundles = None;
-    }
-
-    fn slot_bind(&self, slot: u32) -> &wgpu::BindGroup {
-        if let Some(b) = &self.bind_textures {
-            return b;
-        }
-        self.slots
-            .get(slot as usize)
-            .and_then(|s| s.bind.as_ref())
-            .unwrap_or(&self.white_bind)
     }
 
     fn write_globals(&self, cam: &Camera, reflection: bool) {
@@ -4101,6 +4544,7 @@ impl SceneRenderer {
         let mut water = c(e.water_color);
         water[3] = e.water_alpha;
         let (blk_n, blk) = self.block_light_globals();
+        let (imp, imp_spot_vp, imp_spot) = self.improved_globals();
         let g = Globals {
             view_proj: (proj * cam.view).to_cols_array_2d(),
             sky_view_proj: sky_vp.to_cols_array_2d(),
@@ -4234,6 +4678,9 @@ impl SceneRenderer {
             car_lfm: [self.car_lfm, f32::from(u8::from(self.car_lfm_on())), 0.0, 0.0],
             blk_n,
             blk,
+            imp,
+            imp_spot_vp,
+            imp_spot,
         };
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&g));
@@ -4248,6 +4695,13 @@ impl SceneRenderer {
             st_g.shadow_view_proj = vp.to_cols_array_2d();
             self.queue
                 .write_buffer(&self.globals_static_buf, 0, bytemuck::bytes_of(&st_g));
+        }
+        if self.spot_redraw {
+            for (k, &(_, vp)) in self.spots.iter().enumerate() {
+                let mut sp_g = g;
+                sp_g.shadow_view_proj = vp.to_cols_array_2d();
+                self.queue.write_buffer(&self.spot_globals[k], 0, bytemuck::bytes_of(&sp_g));
+            }
         }
     }
 
@@ -4464,9 +4918,10 @@ impl SceneRenderer {
                 cur_shading = g.shading;
                 st.pipeline_switches += 1;
             }
+            // Without bindless `slot` is the group's material (`build_groups` key).
             let slot = if self.caps.bindless { 0 } else { g.slot };
             if slot != cur_slot {
-                enc.set_bind_group(1, Some(self.slot_bind(slot)), &[]);
+                enc.set_bind_group(1, Some(self.mat_bind(Some(slot))), &[]);
                 cur_slot = slot;
                 st.bind_group_switches += 1;
             }
@@ -4500,7 +4955,9 @@ impl SceneRenderer {
         self.sun_occ.collect(&self.device);
         self.update_sun(camera);
         self.update_lamps(camera);
+        self.update_spots(camera);
         let uploaded = self.pump_textures();
+        self.update_videos();
         if self.caps.bindless && self.bound_len != usize::MAX && self.slots.len() > self.bound_len {
             self.bind_texture_array();
         }
@@ -4746,6 +5203,10 @@ impl SceneRenderer {
             self.encode_static_shadow(encoder, &mut st, runs);
             self.static_shadow_redraw = false;
         }
+        if self.spot_redraw {
+            self.encode_spot_shadows(encoder, &mut st);
+            self.spot_redraw = false;
+        }
         // Reflection: what the main camera sees above the water, mirrored (objects outside the
         // main frustum are missing from it), then the background.
         if reflection && let Some(rf) = &self.reflection {
@@ -4818,7 +5279,8 @@ impl SceneRenderer {
         }
         let debug_none = self.settings.debug_view == DebugView::None;
         let media_post = debug_none && self.media.needs_post();
-        let post = (self.settings.post_fx && debug_none) || self.bloom.backdrop_on() || media_post;
+        let improved_post = debug_none && crate::improved::has_post(self.improved);
+        let post = (self.settings.post_fx && debug_none) || self.bloom.backdrop_on() || media_post || improved_post;
         self.bloom.set_media(
             &self.queue,
             if media_post {
@@ -4830,6 +5292,16 @@ impl SceneRenderer {
         );
         self.bloom.show_overlay = self.debug_features & 1024 != 0;
         let scene_view = post.then(|| self.bloom.scene_view(&self.device, &self.queue, self.size).clone());
+        let keep_depth = improved_post && crate::improved::needs_depth(self.improved);
+        if improved_post {
+            if self.improved_post.as_ref().is_none_or(|ip| ip.samples() != self.caps.samples) {
+                self.improved_post = Some(crate::improved::ImprovedPost::new(&self.device, self.format, self.caps.samples));
+            }
+            let depth = keep_depth.then_some(&self.depth_view);
+            if let Some(ip) = self.improved_post.as_mut() {
+                ip.ensure(&self.device, depth, self.size);
+            }
+        }
         let mut sun_queried = false;
         {
             let main_target = scene_view.as_ref().unwrap_or(target);
@@ -4856,7 +5328,7 @@ impl SceneRenderer {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: if keep_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
                     stencil_ops: None,
                 }),
@@ -4931,7 +5403,7 @@ impl SceneRenderer {
                 self.encode_dynamic(&mut pass, false, &mut st);
                 if !self.sprites.is_empty() {
                     st.draw_calls += self.sprites.encode(&mut pass, &self.bind0, false, |m| {
-                        self.slot_bind(self.materials.get(m as usize).map_or(0, |g| g.slot))
+                        self.mat_bind(Some(m))
                     });
                 }
             }
@@ -4939,7 +5411,7 @@ impl SceneRenderer {
             // sky after opaque: depth 0 (far) with GreaterEqual only touches empty pixels
             pass.set_pipeline(&self.pipes.sky);
             pass.set_bind_group(0, &self.bind0, &[]);
-            pass.set_bind_group(1, self.slot_bind(0), &[]);
+            pass.set_bind_group(1, self.mat_bind(None), &[]);
             pass.draw(0..3, 0..1);
             st.draw_calls += 1;
             if !wire {
@@ -4984,7 +5456,7 @@ impl SceneRenderer {
                 }
                 if !self.sprites.is_empty() && self.debug_features & 262144 == 0 {
                     st.draw_calls += self.sprites.encode(&mut pass, &self.bind0, true, |m| {
-                        self.slot_bind(self.materials.get(m as usize).map_or(0, |g| g.slot))
+                        self.mat_bind(Some(m))
                     });
                 }
                 self.encode_dynamic(&mut pass, true, &mut st);
@@ -4996,7 +5468,14 @@ impl SceneRenderer {
             }
         }
         self.sun_occ.resolve(encoder, sun_queried);
-        if post {
+        if improved_post && let Some(base) = self.improved_post.as_ref().and_then(|ip| ip.base()).cloned() {
+            self.bloom.encode(encoder, &base, None);
+            let frame = self.improved_frame(camera);
+            let writes = self.timing.as_ref().and_then(Timing::post_writes);
+            if let Some(ip) = self.improved_post.as_mut() {
+                ip.encode(&self.queue, encoder, target, &frame, writes);
+            }
+        } else if post {
             self.bloom.encode(encoder, target, self.timing.as_ref().and_then(Timing::post_writes));
         }
         if debug_none && !self.media.overlays.is_empty() {
@@ -5045,7 +5524,7 @@ impl SceneRenderer {
             return;
         }
         pass.set_bind_group(0, &self.bind0, &[]);
-        pass.set_bind_group(1, self.slot_bind(0), &[]);
+        pass.set_bind_group(1, self.mat_bind(None), &[]);
         pass.set_vertex_buffer(0, self.vbuf.slice(..));
         pass.set_vertex_buffer(1, self.inst_buf.slice(..));
         pass.set_vertex_buffer(2, self.light_mask_buf.slice(..));
@@ -5080,7 +5559,7 @@ impl SceneRenderer {
         let reach = if cascade == 0 { SHADOW_EXTENT } else { SHADOW_FAR_EXTENT };
         pass.set_pipeline(&self.pipes.shadow);
         pass.set_bind_group(0, bind, &[]);
-        pass.set_bind_group(1, self.slot_bind(0), &[]);
+        pass.set_bind_group(1, self.mat_bind(None), &[]);
         pass.set_vertex_buffer(0, self.dyn_vbuf.slice(..));
         pass.set_vertex_buffer(1, self.dyn_inst_buf.slice(..));
         pass.set_vertex_buffer(2, self.dyn_mask_buf.slice(..));
@@ -5198,7 +5677,7 @@ impl SceneRenderer {
             let end = self.dyn_draws.get(k + 1).map_or(self.dyn_scratch.len() as u32, |d| d.1);
             let dm = &self.dyn_meshes[mesh as usize];
             let r = dm.range;
-            let slot = if cut && !self.caps.bindless { self.materials[self.scene_material_count + dm.material as usize].slot } else { 0 };
+            let slot = if cut && !self.caps.bindless { (self.scene_material_count + dm.material as usize) as u32 } else { u32::MAX };
             let mut run: Option<u32> = None;
             for i in first..=end {
                 let visible = i < end && self.dyn_roles[i as usize] == ROLE_MAP && {
@@ -5217,7 +5696,7 @@ impl SceneRenderer {
                     (false, Some(s)) => {
                         if cur != Some((cut, slot)) {
                             pass.set_pipeline(if cut { &self.pipes.shadow_cut } else { &self.pipes.shadow });
-                            pass.set_bind_group(1, self.slot_bind(slot), &[]);
+                            pass.set_bind_group(1, self.mat_bind((slot != u32::MAX).then_some(slot)), &[]);
                             cur = Some((cut, slot));
                             st.pipeline_switches += 1;
                         }
@@ -5264,7 +5743,7 @@ impl SceneRenderer {
             return;
         }
         pass.set_bind_group(0, bind0, &[]);
-        pass.set_bind_group(1, self.slot_bind(0), &[]);
+        pass.set_bind_group(1, self.mat_bind(None), &[]);
         pass.set_vertex_buffer(0, self.vbuf.slice(..));
         pass.set_vertex_buffer(1, self.inst_buf.slice(..));
         pass.set_vertex_buffer(2, self.light_mask_buf.slice(..));
@@ -5309,8 +5788,7 @@ impl SceneRenderer {
             } else {
                 self.pipes.for_class(class, class_pipeline_shading(class, gm.shading, gm.flags))
             });
-            let slot = gm.slot;
-            pass.set_bind_group(1, self.slot_bind(slot), &[]);
+            pass.set_bind_group(1, self.mat_bind(Some((self.scene_material_count + dm.material as usize) as u32)), &[]);
             let r = dm.range;
             pass.draw_indexed(
                 r.first_index..r.first_index + r.index_count,
@@ -5440,6 +5918,55 @@ pub(crate) fn linear_target(format: wgpu::TextureFormat) -> bool {
     format != format.remove_srgb_suffix() || format == wgpu::TextureFormat::Rgba16Float
 }
 
+/// Bindless needs binding arrays with non-uniform indexing and `slots` array entries per stage. Without it the
+/// renderer binds the textures per material; `TMF_NO_BINDLESS` forces that path (comparison runs).
+fn bindless_support(features: wgpu::Features, limits: &wgpu::Limits, slots: u32) -> bool {
+    let mut missing = Vec::new();
+    if !features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY) {
+        missing.push("TEXTURE_BINDING_ARRAY".to_string());
+    }
+    if !features.contains(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING) {
+        missing.push("SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING".to_string());
+    }
+    if limits.max_binding_array_elements_per_shader_stage < slots {
+        missing.push(format!(
+            "max_binding_array_elements_per_shader_stage {} < {slots}",
+            limits.max_binding_array_elements_per_shader_stage
+        ));
+    }
+    if std::env::var_os("TMF_NO_BINDLESS").is_some() {
+        missing.push("TMF_NO_BINDLESS set".to_string());
+    }
+    if !missing.is_empty() {
+        eprintln!("Textures per material (no bindless): {}", missing.join(", "));
+    }
+    missing.is_empty()
+}
+
+/// Per-material texture bindings without bindless: diffuse, specular, occlusion, lighting, fresnel and normal
+/// slot of the material, then the headlight mask (see `shader_source`).
+const FB_TEXTURES: usize = 7;
+
+fn material_bind(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    views: &[&wgpu::TextureView; FB_TEXTURES],
+    slots: [u32; 8],
+) -> wgpu::BindGroup {
+    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("tmf-render-material-slots"),
+        contents: bytemuck::cast_slice(&slots),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let mut entries: Vec<wgpu::BindGroupEntry> = views
+        .iter()
+        .enumerate()
+        .map(|(k, v)| wgpu::BindGroupEntry { binding: k as u32, resource: wgpu::BindingResource::TextureView(v) })
+        .collect();
+    entries.push(wgpu::BindGroupEntry { binding: FB_TEXTURES as u32, resource: buf.as_entire_binding() });
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("tmf-render-material-textures"), layout, entries: &entries })
+}
+
 /// WGSL source; the texture binding is either a bindless array or one texture per bind group.
 pub(crate) fn shader_source(bindless: bool, slots: u32) -> String {
     // aux_tex: uv2 maps without anisotropy; tex_level: tables read at mip 0 (any control flow).
@@ -5454,13 +5981,42 @@ pub(crate) fn shader_source(bindless: bool, slots: u32) -> String {
              fn tex_mean(slot: u32) -> vec4<f32> {{ return textureSampleLevel(textures[slot], lm_samp, vec2<f32>(0.5), 16.0); }}"
         )
     } else {
-        "@group(1) @binding(0) var tex: texture_2d<f32>;
-         fn albedo_tex(slot: u32, uv: vec2<f32>) -> vec4<f32> { return textureSample(tex, samp, uv); }
-         fn aux_tex(slot: u32, uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(1.0); }
-         fn aux_grad(slot: u32, uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>) -> vec4<f32> { return vec4<f32>(1.0); }
-         fn tex_level(slot: u32, uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(1.0); }
-         fn tex_mean(slot: u32) -> vec4<f32> { return vec4<f32>(0.5); }"
-            .to_string()
+        // Per material: the texture of each slot field at a fixed binding, `fb_slots` names their slots (same order).
+        // A draw is one material, so the branches are uniform across it.
+        let mut d = String::from(
+            "@group(1) @binding(0) var tex: texture_2d<f32>;
+             @group(1) @binding(1) var tex1: texture_2d<f32>;
+             @group(1) @binding(2) var tex2: texture_2d<f32>;
+             @group(1) @binding(3) var tex3: texture_2d<f32>;
+             @group(1) @binding(4) var tex4: texture_2d<f32>;
+             @group(1) @binding(5) var tex5: texture_2d<f32>;
+             @group(1) @binding(6) var tex6: texture_2d<f32>;
+             @group(1) @binding(7) var<uniform> fb_slots: array<vec4<u32>, 2>;
+             fn fb_index(slot: u32) -> u32 {
+                 for (var k = 0u; k < 7u; k++) { if (fb_slots[k / 4u][k % 4u] == slot) { return k; } }
+                 return 7u;
+             }",
+        );
+        for (name, sig, call, miss) in [
+            ("albedo_tex", "uv: vec2<f32>", "textureSample(T, samp, uv)", "textureSample(tex, samp, uv)"),
+            ("aux_tex", "uv: vec2<f32>", "textureSample(T, lin_samp, uv)", "vec4<f32>(1.0)"),
+            (
+                "aux_grad",
+                "uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>",
+                "textureSampleGrad(T, lin_samp, uv, gx, gy)",
+                "vec4<f32>(1.0)",
+            ),
+            ("tex_level", "uv: vec2<f32>", "textureSampleLevel(T, lm_samp, uv, 0.0)", "vec4<f32>(1.0)"),
+            ("tex_mean", "", "textureSampleLevel(T, lm_samp, vec2<f32>(0.5), 16.0)", "vec4<f32>(0.5)"),
+        ] {
+            let sep = if sig.is_empty() { "" } else { ", " };
+            d.push_str(&format!("\nfn {name}(slot: u32{sep}{sig}) -> vec4<f32> {{\n    switch fb_index(slot) {{\n"));
+            for (k, t) in ["tex", "tex1", "tex2", "tex3", "tex4", "tex5", "tex6"].iter().enumerate() {
+                d.push_str(&format!("        case {k}u: {{ return {}; }}\n", call.replace('T', t)));
+            }
+            d.push_str(&format!("        default: {{ return {miss}; }}\n    }}\n}}\n"));
+        }
+        d
     };
     let body = include_str!("shader.wgsl").replace("//#TEXTURES", &textures_decl);
     if bindless {
@@ -5471,6 +6027,12 @@ pub(crate) fn shader_source(bindless: bool, slots: u32) -> String {
     } else {
         body
     }
+}
+
+/// Car glass with the `car_glass` shading (shader.wgsl). Not the Stadium car: there the reference capture of the
+/// original shows a dark screen, which the old shading matches better than this one (light blue).
+fn car_glass(d: &MaterialDesc) -> bool {
+    d.shader.contains("CarGlass") && d.bitmap("Translucent").is_some_and(|t| !t.contains("StadiumCar"))
 }
 
 /// Class (`None`: not drawn) and diffuse bitmap of a scene material: from the material GBX when
@@ -5526,10 +6088,12 @@ fn setup_from(
         .map(|i| m.bitmap_paths[i].clone())
         .filter(|s| !s.is_empty());
     match desc {
-        Some(d) => (
-            classify_desc(m, d, world),
-            from_list.or_else(|| d.diffuse().map(str::to_string)),
-        ),
+        Some(d) => {
+            // Car glass: the shader's `Diffuse` default is a cube map; the colour map is `Translucent`
+            // (`CarGlassMultiSpecPC3` pass 1).
+            let glass = car_glass(d).then(|| d.bitmap("Translucent")).flatten().map(str::to_string);
+            (classify_desc(m, d, world), glass.or(from_list).or_else(|| d.diffuse().map(str::to_string)))
+        }
         None => (Some(classify(m, world)), from_list),
     }
 }
@@ -5649,9 +6213,10 @@ fn make_bind0(
 /// The sun shadow map, a 1x1 stand-in bound while the map itself is the render target, and the
 /// comparison sampler.
 struct ShadowMap {
-    /// Both car cascades and the static cascade as a 3-layer array (sampled), one view per layer (render targets).
+    /// Both car cascades and the static cascade as a 3-layer array (sampled), one view per layer (render targets);
+    /// with the improved spot shadows one more layer per spot.
     view: wgpu::TextureView,
-    layers: [wgpu::TextureView; 3],
+    layers: Vec<wgpu::TextureView>,
     size: u32,
     dummy: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -5661,11 +6226,11 @@ struct ShadowMap {
 }
 
 impl ShadowMap {
-    fn new(device: &wgpu::Device, size: u32) -> Self {
+    fn new(device: &wgpu::Device, size: u32, count: u32) -> Self {
         let depth = |label, size| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 3 },
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: count },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -5692,7 +6257,7 @@ impl ShadowMap {
         };
         Self {
             view: array(&map),
-            layers: [layer(0), layer(1), layer(2)],
+            layers: (0..count).map(layer).collect(),
             size,
             dummy: array(&depth("tmf-render-shadow-dummy", 1)),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -5783,18 +6348,48 @@ fn static_shadow_view_proj(sun_dir: Vec3, centre: Vec3, size: u32) -> Option<Mat
     Some(fix * proj * view)
 }
 
+/// Rank of each depth-ordered instance among the blocks placed at the same spot (bits 24..26 of `misc[3]`), read
+/// only by the improved look (`IMPROVED_DEPTH_ORDER`): instances sharing an origin are grouped, runs of consecutive
+/// scene indices count as one block, and the later placed block gets the higher rank, so it wins the coplanar
+/// tie (TMVS BlockOrder: the block placed last is pushed towards the camera). Single blocks keep rank 0.
+fn tie_ranks(instances: &mut [crate::scene::GpuInstance], scene_index: &[u32]) {
+    let mut by_origin: HashMap<[i32; 3], Vec<(u32, usize)>> = HashMap::new();
+    for (gi, inst) in instances.iter().enumerate() {
+        if inst.misc[3] & INSTANCE_TIE_ORDER == 0 {
+            continue;
+        }
+        let r = &inst.rows;
+        let key = [(r[0][3] * 20.0).round() as i32, (r[1][3] * 20.0).round() as i32, (r[2][3] * 20.0).round() as i32];
+        by_origin.entry(key).or_default().push((scene_index.get(gi).copied().unwrap_or(gi as u32), gi));
+    }
+    for mut group in by_origin.into_values() {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_unstable();
+        let mut rank = 0u32;
+        for k in 0..group.len() {
+            if k > 0 && group[k].0 > group[k - 1].0 + 1 {
+                rank = (rank + 1).min(7);
+            }
+            instances[group[k].1].misc[3] |= rank << 24;
+        }
+    }
+}
+
 fn make_targets(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     size: (u32, u32),
     samples: u32,
+    sampled_depth: bool,
 ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
     let ext = wgpu::Extent3d {
         width: size.0,
         height: size.1,
         depth_or_array_layers: 1,
     };
-    let mk = |label, format| {
+    let mk = |label, format, usage| {
         device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -5803,15 +6398,20 @@ fn make_targets(
                 sample_count: samples,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             })
             .create_view(&wgpu::TextureViewDescriptor::default())
     };
+    let depth_usage = if sampled_depth {
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+    } else {
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+    };
     (
-        mk("tmf-render-depth", DEPTH_FORMAT),
-        (samples > 1).then(|| mk("tmf-render-msaa", format)),
+        mk("tmf-render-depth", DEPTH_FORMAT, depth_usage),
+        (samples > 1).then(|| mk("tmf-render-msaa", format, wgpu::TextureUsages::RENDER_ATTACHMENT)),
     )
 }
 
@@ -5979,6 +6579,19 @@ fn texture_size(t: &wgpu::Texture) -> u64 {
 }
 
 /// BC levels are rounded up to whole blocks.
+/// Rewrites every level of an `Rgba8` texture of the same size.
+fn write_rgba_mips(queue: &wgpu::Queue, tex: &wgpu::Texture, width: u32, height: u32, mips: &[Vec<u8>]) {
+    for (level, data) in mips.iter().enumerate() {
+        let (w, h) = ((width >> level).max(1), (height >> level).max(1));
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: tex, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+}
+
 pub(crate) fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -6615,6 +7228,104 @@ mod tests {
         // a loader result for the same path (the stock skin) must not undo the replacement
         r.clear_car_skin();
         assert!(r.car_skin_view.is_none());
+    }
+
+    struct ScreenSource;
+
+    impl crate::TextureSource for ScreenSource {
+        fn load(&self, path: &str) -> Result<crate::TextureImage, crate::TextureError> {
+            Err(crate::TextureError::NoImage(path.to_string()))
+        }
+
+        fn describe_material(&self, source_path: &str) -> Option<crate::MaterialDesc> {
+            let role = if source_path == "Screen" { "Advert" } else { "Diffuse" };
+            Some(crate::MaterialDesc {
+                bitmaps: vec![(role.into(), format!("{source_path}.Texture.gbx"))],
+                own_bitmaps: 1,
+                model: String::new(),
+                shader: String::new(),
+                shader_flags: 0,
+                blend: 0,
+                pos_scale: Vec::new(),
+                uv_transforms: Vec::new(),
+                uv_anims: Vec::new(),
+                lightmap_set: None,
+                shader_fresnel: None,
+            })
+        }
+    }
+
+    /// A video skin gets a copy of the instance's material only where the material has an `Advert` image, and the
+    /// copy switches to the video's own slot once a frame is there; the scene's own materials stay as they were.
+    #[test]
+    fn block_skin_copies_advert_materials() {
+        use std::sync::Arc;
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: crate::wanted_features(&adapter),
+            required_limits: crate::wanted_limits(&adapter),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let mut r = super::SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, super::Settings::default(), Some(&adapter));
+        let tri = tmf_scene::Mesh {
+            vertices: vec![tmf_scene::Vertex { position: [0.0; 3], normal: [0.0, 1.0, 0.0], color: [1.0; 4], uv0: [0.0; 2] }; 3],
+            indices: vec![0, 1, 2],
+        };
+        let instance = |material| tmf_scene::Instance {
+            mesh: 0,
+            material,
+            transform: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            layer: tmf_scene::RenderLayer::World,
+            visible: true,
+            lod_level: 0,
+            lod_far_distance: 0.0,
+        };
+        let scene = tmf_scene::RenderScene {
+            meshes: vec![tri],
+            materials: vec![
+                tmf_scene::Material { source_path: "Screen".into(), ..Default::default() },
+                tmf_scene::Material { source_path: "Wall".into(), ..Default::default() },
+            ],
+            instances: vec![instance(0), instance(0), instance(1)],
+            ..Default::default()
+        };
+        let path = r"Skins\Any\Advertisement\SignUp.bik".to_string();
+        let skins = tmf_bink::MapSkins {
+            instances: [0, 2].map(|i| tmf_scene::InstanceSkin { instance: i, path: path.clone() }).to_vec(),
+            files: [(path.clone(), tmf_bink::SkinFile::Video("missing.bik".into()))].into_iter().collect(),
+            missing: Vec::new(),
+        };
+        r.set_block_skins(Some(Arc::new(skins)));
+        r.load_scene(&scene, Arc::new(ScreenSource));
+        assert_eq!(r.scene_material_count, 3, "one copy: the wall has no Advert image");
+        let e = &r.videos.entries[0];
+        assert_eq!((e.key.as_str(), e.materials.as_slice(), e.slot), (format!("skin:{path}").as_str(), &[2u32][..], 0));
+        let screen_slot = r.materials[0].slot;
+        assert_eq!(r.materials[2].slot, screen_slot, "the still image until the video is decoded");
+        let used: Vec<u32> = r.instances.iter().map(|i| i.misc[0]).collect();
+        assert!(used.contains(&2) && used.contains(&0) && used.contains(&1));
+
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 4, height: 2, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        r.place_video(0, tex.create_view(&Default::default()));
+        let s = r.videos.entries[0].slot;
+        assert!(s != 0 && r.slots[s as usize].state == super::SlotState::Loaded);
+        assert_eq!(r.materials[2].slot, s);
+        assert_eq!(r.materials[0].slot, screen_slot);
     }
 
     #[test]

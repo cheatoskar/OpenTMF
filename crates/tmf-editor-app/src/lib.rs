@@ -96,6 +96,10 @@ pub struct Args {
     pub painter_skin: Option<PathBuf>,
     /// The simple editor (`FrameEditorSimple`): nine blocks, no folders, a reduced bar.
     pub simple: bool,
+    /// Opened from Solo > Puzzle (`MenuSolo_OnChallengeCardSelected` sets challenge type 1, whose editor type is
+    /// 3, the puzzle editor): finishes are handed to the caller ([`App::take_finishes`]) and leaving the editor
+    /// asks nothing (analysis of the original executable opens `DialogQuitEditor` only for challenge type 5).
+    pub solo_puzzle: bool,
     pub size: (u32, u32),
     pub msaa: u32,
     /// Anisotropic filtering, as the client's graphics options set it.
@@ -122,6 +126,7 @@ impl Default for Args {
             painter: None,
             painter_skin: None,
             simple: false,
+            solo_puzzle: false,
             size: (1600, 900),
             msaa: 8,
             anisotropy: 16,
@@ -264,6 +269,8 @@ pub struct App {
     pub sim: Option<(u64, Box<dyn tmf_scene::Simulation>)>,
     pub drive: Option<Drive>,
     drive_requested: bool,
+    /// Finish times of ended test drives not yet taken by [`App::take_finishes`] (Solo > Puzzle only).
+    finishes: Vec<u32>,
     /// Running "Compute shadows" bake, and the wish to start it once the simulation of the revision is there.
     shadows: Option<shadows::Job>,
     shadows_wanted: bool,
@@ -403,6 +410,7 @@ impl App {
             sim: None,
             drive: None,
             drive_requested: false,
+            finishes: Vec::new(),
             shadows: None,
             shadows_wanted: false,
             shadow_scene: None,
@@ -717,8 +725,11 @@ impl App {
         if let Some(g) = self.gfx.as_mut() {
             g.overlay.race = Default::default();
         }
-        if let Some(d) = self.drive.take() {
+        if let Some(mut d) = self.drive.take() {
             self.state.status.clear();
+            if self.args.solo_puzzle {
+                self.finishes.extend(d.take_finishes());
+            }
             let (best, sim) = d.finish();
             if let Some(ms) = best.filter(|_| self.drive_record) {
                 self.state.set_author_time(ms);
@@ -729,6 +740,31 @@ impl App {
                 self.sim = Some((self.state.revision, sim));
             }
         }
+    }
+
+    /// Finish times driven since the last call (Solo > Puzzle; empty otherwise). The caller scores them like a
+    /// race of the opened track: `SaveAndDisplayReward` keeps the score per challenge (`GetOrAddScore`), and a
+    /// built puzzle keeps the track's UID.
+    pub fn take_finishes(&mut self) -> Vec<u32> {
+        if self.args.solo_puzzle
+            && let Some(d) = self.drive.as_mut()
+        {
+            self.finishes.extend(d.take_finishes());
+        }
+        std::mem::take(&mut self.finishes)
+    }
+
+    /// The track the editor opened (the puzzle of Solo > Puzzle).
+    pub fn opened_track(&self) -> Option<&std::path::Path> {
+        self.args.open.as_deref()
+    }
+
+    /// Medal times of the test drive's result: the validated track's, and in Solo > Puzzle always the puzzle's own
+    /// (the race from the puzzle editor sets the target times of the challenge, analysis of the original executable).
+    fn drive_medals(&self) -> Option<[i32; 4]> {
+        let p = &self.state.map.challenge.parameters;
+        let own = self.args.solo_puzzle && self.state.puzzle.is_some();
+        ((own || self.state.is_validated()) && p.author_time > 0).then_some([p.author_time, p.gold, p.silver, p.bronze])
     }
 
     /// The scene camera; inside the MediaTracker frame with the 3D view's aspect (the renderer's viewport, see
@@ -1205,7 +1241,7 @@ impl App {
                 Ok(())
             }
             UiAction::Quit => {
-                if st.revision == self.clean_revision {
+                if st.revision == self.clean_revision || self.args.solo_puzzle {
                     self.quit_now = true;
                     return;
                 }
@@ -1896,9 +1932,8 @@ impl App {
         if let Some(e) = &self.sim_error {
             preview += &format!(" | {e}");
         }
+        let medals = self.drive_medals();
         let drive = self.drive.as_ref().map(|d| {
-            let p = &self.state.map.challenge.parameters;
-            let medals = (self.state.is_validated() && p.author_time > 0).then_some([p.author_time, p.gold, p.silver, p.bronze]);
             d.hud(&state::display_name(&self.state.map.challenge.name), medals)
         });
         let hud = HudInfo {

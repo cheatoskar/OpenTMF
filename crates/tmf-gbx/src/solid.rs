@@ -138,7 +138,7 @@ pub fn visual_mesh(v: &NodeDump) -> Option<VisualMesh> {
     (m.indices.len().is_multiple_of(3) && m.indices.iter().all(|&i| (i as usize) < count)).then_some(m)
 }
 
-fn walk(packs: &PackSet, a: &Archive, src: &str, tree: &NodeDump, trees: &mut Vec<TreeNode>, out: &mut Vec<SolidPart>) {
+fn walk(packs: &PackSet, a: &Archive, src: &str, tree: &NodeDump, trees: &mut Vec<TreeNode>, out: &mut Vec<SolidPart>, mips: bool) {
     let location = tree
         .chunk(0x0904_f01a)
         .and_then(|c| c.field("location"))
@@ -159,7 +159,16 @@ fn walk(packs: &PackSet, a: &Archive, src: &str, tree: &NodeDump, trees: &mut Ve
     }
     for ch in tree.chunk(0x0904_f006).and_then(|c| c.field("children")).and_then(Value::as_list).unwrap_or(&[]) {
         if let Some(n) = ch.as_node().and_then(|r| a.nodes.get(&r.index()?)) {
-            walk(packs, a, src, n, trees, out);
+            walk(packs, a, src, n, trees, out, mips);
+        }
+    }
+    // `CPlugTreeVisualMip` keeps its detail levels in chunk 0x09015002, not among the children.
+    if mips {
+        for level in tree.chunk(0x0901_5002).and_then(|c| c.field("levels")).and_then(Value::as_list).unwrap_or(&[]) {
+            let t = level.as_struct().and_then(|f| f.iter().find(|f| f.name == "tree")).and_then(|f| f.value.as_node());
+            if let Some(n) = t.and_then(|r| a.nodes.get(&r.index()?)) {
+                walk(packs, a, src, n, trees, out, mips);
+            }
         }
     }
     trees.pop();
@@ -172,7 +181,19 @@ pub fn solid_parts(packs: &PackSet, path: &str) -> Vec<SolidPart> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    walk(packs, &a, path, tree, &mut Vec::new(), &mut out);
+    walk(packs, &a, path, tree, &mut Vec::new(), &mut out, false);
+    out
+}
+
+/// [`solid_parts`] plus the visuals of every detail level of a `CPlugTreeVisualMip` (the shim places such
+/// solids by one of their levels).
+pub fn solid_parts_with_mips(packs: &PackSet, path: &str) -> Vec<SolidPart> {
+    let Some(a) = read(packs, path) else { return Vec::new() };
+    let Some(tree) = a.root().and_then(|r| node(&a, r.chunk(0x0900_5011).and_then(|c| c.field("tree")))) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    walk(packs, &a, path, tree, &mut Vec::new(), &mut out, true);
     out
 }
 

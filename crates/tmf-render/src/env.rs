@@ -248,6 +248,9 @@ pub const MATERIAL_FLAG_WINDOWS: u32 = 8192;
 /// Cut-out or blended material whose shader is not `IsDoubleSided` (CPlugShader flag 0x400): back faces are
 /// dropped like the original's culling; our cut-out and blend pipelines draw both sides.
 pub const MATERIAL_FLAG_ONE_SIDED: u32 = 16384;
+/// GPU material flag: car glass (`SportCarGlassPC3`): `Translucent` in `slot`, glass fresnel table in `fresnel_slot`,
+/// the car's environment cube in `refl_layer`.
+pub const MATERIAL_FLAG_CAR_GLASS: u32 = 32768;
 // Bits 16..31 hold the half-float mask or stripe scale of terrain and grass materials; flags up there are only
 // valid for other shading models (`hi_flag` in shader.wgsl).
 /// GPU material flag: non-Stadium sky dome (`MaterialDesc::sky_panorama`): Panorama on uv2 over the Clouds ceiling

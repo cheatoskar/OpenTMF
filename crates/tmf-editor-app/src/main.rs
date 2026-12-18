@@ -23,6 +23,7 @@ fn parse_args() -> Result<Args, String> {
                 a.new_env = Some(environment_id(&v).ok_or_else(|| format!("--new: unknown environment {v}"))?);
             }
             "--simple" => a.simple = true,
+            "--solo-puzzle" => a.solo_puzzle = true,
             "--name" => a.name = val()?,
             "--author" => a.author = Some(val()?),
             "--decoration" => {
@@ -50,7 +51,7 @@ fn parse_args() -> Result<Args, String> {
             "--no-vsync" => a.vsync = false,
             "-h" | "--help" => {
                 println!(
-                    "tmf-editor-app [--simple] [--new <environment> [--decoration <mood>] [--mod <Skins\\Env\\Mod\\x.zip>] | --open <map>] [--name <name>] [--replay <file> | --painter <environment> [--painter-skin <zip>]] [--script <file>] [--packs <dir>] [--size WxH] [--msaa N] [--no-vsync]"
+                    "tmf-editor-app [--simple] [--solo-puzzle] [--new <environment> [--decoration <mood>] [--mod <Skins\\Env\\Mod\\x.zip>] | --open <map>] [--name <name>] [--replay <file> | --painter <environment> [--painter-skin <zip>]] [--script <file>] [--packs <dir>] [--size WxH] [--msaa N] [--no-vsync]"
                 );
                 std::process::exit(0);
             }

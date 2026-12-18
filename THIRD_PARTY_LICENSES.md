@@ -12,6 +12,12 @@ them in the Windows package. Full license texts are in [`LICENSES/`](LICENSES/).
   Some Rust files are ports of ForeverValidator code
   (for example the pack key catalog in `crates/tmf-pak/src/keys.rs`); they say so in their header.
 
+## TMVS (night sky of the improved look)
+
+- Source: the TMVS shader `shaders/tmvs.hlsl` (functions `hash13`, `noise3`, `fbm`, `stars`, `galaxy`).
+- License: **MIT**, "Copyright (c) 2026 The TM Vibrant Shaders authors (https://github.com/cheatoskar/TM-Vibrant-Shaders)" - [`LICENSES/TMVS-MIT.txt`](LICENSES/TMVS-MIT.txt).
+- Ported to WGSL in `crates/tmf-render/src/improved.wgsl` (only compiled in when the improved look is on).
+
 ## lzokay (LZO1X codec inside ForeverValidator)
 
 - Upstream: https://github.com/AxioDL/lzokay.

@@ -17,6 +17,102 @@ pub struct AtlasReadResult {
     pub ident: Option<tmf_lightmap::MapIdent>,
     pub lm: Result<tmf_lightmap::Lightmap, tmf_lightmap::prepare::Fallback>,
     pub took: std::time::Duration,
+    /// Atlas edge asked for by the setting (4k/8k) when no atlas of that size exists yet: an own bake follows.
+    pub bake_wanted: Option<u32>,
+}
+
+/// Which atlas the session shows and whether an own bake has to follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub show: Option<Source>,
+    pub bake: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Game,
+    Own,
+}
+
+/// The atlas edge the quality setting asks for when it is above the 2k of the game's caches (`TMF_LIGHTMAP_QUALITY`,
+/// exported from the setting at start); `None` for 2k and Off, which keep the game's atlas first.
+pub fn upgrade_size() -> Option<u32> {
+    let q = std::env::var("TMF_LIGHTMAP_QUALITY").ok().and_then(|v| tmf_lightmap::bake::Quality::parse(&v))?;
+    q.size().filter(|&s| s > tmf_lightmap::bake::ATLAS_SIZE)
+}
+
+/// Whether a 4k/8k setting replaces the game's own atlas by our bake (off until the bake matches the game's look).
+const OWN_BAKE_REPLACES_GAME: bool = false;
+
+/// Atlas selection. Without `wanted` (2k and Off): the game's atlas whenever it exists, regardless of size, so a bake
+/// of ours never replaces it; ours only for tracks without a game cache. For a quality above 2k: the game's atlas
+/// only if it is already that large, else our own atlas of at least that size, else the game's (or a smaller own
+/// one) while the bake of the wanted size runs. `game` and `own` are the largest atlas edges found in the game's
+/// caches and in our bake folder.
+pub fn plan(wanted: Option<u32>, game: Option<u32>, own: Option<u32>) -> Plan {
+    let Some(wanted) = wanted else {
+        let show = if game.is_some() { Some(Source::Game) } else if own.is_some() { Some(Source::Own) } else { None };
+        return Plan { show, bake: show.is_none() };
+    };
+    if game.is_some_and(|g| g >= wanted) {
+        return Plan { show: Some(Source::Game), bake: false };
+    }
+    if own.is_some_and(|o| o >= wanted) {
+        return Plan { show: Some(Source::Own), bake: false };
+    }
+    let show = if game.is_some() { Some(Source::Game) } else if own.is_some() { Some(Source::Own) } else { None };
+    Plan { show, bake: true }
+}
+
+/// Reads per [`plan`]; the second value is the wanted size when a bake has to follow although an atlas is shown.
+fn load_planned(
+    ident: &tmf_lightmap::MapIdent,
+    game_dir: &Path,
+    wanted: Option<u32>,
+) -> (Result<tmf_lightmap::Lightmap, tmf_lightmap::prepare::Fallback>, Option<u32>) {
+    use tmf_lightmap::prepare::Fallback;
+    let find = |dirs: &[std::path::PathBuf]| tmf_lightmap::find_cache_files(dirs, &ident.uid, &ident.decoration);
+    // Largest first: the first hit is the biggest atlas of its location.
+    let game = find(&tmf_lightmap::game_cache_dirs(game_dir));
+    let own = tmf_lightmap::bakefile::bake_dir().map(|d| find(&[d])).unwrap_or_default();
+    // Our baker is still brighter and flatter than the game's atlases (sunset and night measured), so a higher
+    // quality only applies to tracks without a game atlas until the bake matches.
+    let wanted = wanted.filter(|_| OWN_BAKE_REPLACES_GAME || game.is_empty());
+    let p = plan(wanted, game.first().map(|f| f.info.size), own.first().map(|f| f.info.size));
+    let file = match p.show {
+        Some(Source::Game) => game.into_iter().next(),
+        Some(Source::Own) => own.into_iter().next(),
+        None => None,
+    };
+    let lm = match file {
+        Some(f) => tmf_lightmap::load_zip(ident.clone(), &f.path, f.info).map_err(|e| Fallback::NoCache(e.0)),
+        None => Err(Fallback::NoCache(format!("no lightmap for {} ({}, {})", ident.name, ident.uid, ident.decoration))),
+    };
+    let upgrade = if lm.is_ok() && p.bake { wanted } else { None };
+    (lm, upgrade)
+}
+
+/// One log line for the session log: which atlas is shown (source, size, mood) and what the setting asks for.
+pub fn atlas_info(
+    lm: Option<(&tmf_lightmap::Lightmap, &tmf_lightmap::MapIdent)>,
+    wanted: Option<u32>,
+    bake_wanted: Option<u32>,
+) -> String {
+    let mut s = match lm {
+        Some((l, id)) => format!(
+            "Lightmap atlas: source {}, size {}, mood {}",
+            if tmf_lightmap::bake::is_baked(&l.cache) { "own" } else { "game" },
+            l.size(),
+            id.decoration
+        ),
+        None => "Lightmap atlas: none (neutral light)".to_string(),
+    };
+    match (wanted, bake_wanted) {
+        (Some(w), Some(_)) => s.push_str(&format!("; setting {w}: own bake running, swapped in when done")),
+        (Some(w), None) => s.push_str(&format!("; setting {w}")),
+        _ => {}
+    }
+    s
 }
 
 pub type AtlasRead = std::thread::JoinHandle<AtlasReadResult>;
@@ -24,8 +120,10 @@ pub type AtlasRead = std::thread::JoinHandle<AtlasReadResult>;
 pub struct PreparedRead {
     pub lightmap: Option<TrackLightmap>,
     pub note: String,
-    /// Present only when the track had no cached atlas and a background bake may fill it in.
+    /// Present when the track has no atlas of the wanted size and a background bake may provide it.
     pub missing_ident: Option<tmf_lightmap::MapIdent>,
+    /// Log line about the atlas in use, see [`atlas_info`].
+    pub info: String,
 }
 
 pub fn start_read(track: &Path, game_dir: &Path, allow_bake_warmup: bool) -> Option<AtlasRead> {
@@ -34,12 +132,12 @@ pub fn start_read(track: &Path, game_dir: &Path, allow_bake_warmup: bool) -> Opt
         .name("lightmap-read".into())
         .spawn(move || {
             let t = Instant::now();
-            let dirs = tmf_lightmap::default_search_dirs(&game_dir);
+            let mut bake_wanted = None;
             let (ident, lm) = match tmf_lightmap::bakefile::ident_for_file(&track) {
                 Ok(ident) => {
-                    let lm = tmf_lightmap::load_for_ident(&ident, &dirs)
-                        .map_err(|e| tmf_lightmap::prepare::Fallback::NoCache(e.0));
-                    if allow_bake_warmup && lm.is_err() && ident.environment == "Stadium" {
+                    let (lm, bake) = load_planned(&ident, &game_dir, upgrade_size());
+                    bake_wanted = bake;
+                    if allow_bake_warmup && (lm.is_err() || bake_wanted.is_some()) && ident.environment == "Stadium" {
                         crate::bake::warm_up();
                     }
                     (Some(ident), lm)
@@ -54,7 +152,7 @@ pub fn start_read(track: &Path, game_dir: &Path, allow_bake_warmup: bool) -> Opt
                     lm.is_ok(),
                 );
             }
-            AtlasReadResult { ident, lm, took }
+            AtlasReadResult { ident, lm, took, bake_wanted }
         })
         .ok()
 }
@@ -74,14 +172,16 @@ pub fn prepare_read(
             ident: None,
             lm: Err(Fallback::NoCorpusData),
             took: std::time::Duration::ZERO,
+            bake_wanted: None,
         })
     });
     let t_join = t_join0.elapsed();
-    let (ident, lm, took) = match joined {
-        Some(r) if has_corpora => (r.ident, r.lm, r.took),
-        _ => (None, Err(Fallback::NoCorpusData), std::time::Duration::ZERO),
+    let (ident, lm, took, bake_wanted) = match joined {
+        Some(r) if has_corpora => (r.ident, r.lm, r.took, r.bake_wanted),
+        _ => (None, Err(Fallback::NoCorpusData), std::time::Duration::ZERO, None),
     };
-    let missing_ident = if lm.is_err() { ident } else { None };
+    let info = atlas_info(lm.as_ref().ok().zip(ident.as_ref()), upgrade_size(), bake_wanted);
+    let missing_ident = if lm.is_err() || bake_wanted.is_some() { ident } else { None };
     if crate::session::load_timing_enabled() {
         println!(
             "[load-timing] lightmap::prepare_read: join_wait {:.1} ms, read_thread {:.1} ms",
@@ -91,7 +191,7 @@ pub fn prepare_read(
     }
     let t0 = Instant::now().checked_sub(took).unwrap_or_else(Instant::now);
     let (lightmap, note) = convert(lm, t0, scene, extras, mood);
-    PreparedRead { lightmap, note, missing_ident }
+    PreparedRead { lightmap, note, missing_ident, info }
 }
 
 /// The lightmap, or `None` (neutral lighting), plus one log line either way.
@@ -175,6 +275,42 @@ pub fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn higher_quality_prefers_an_own_atlas_of_that_size() {
+        // Game cache 2k only: 8k asks for a bake, the game atlas shows meanwhile.
+        assert_eq!(plan(Some(8192), Some(2048), None), Plan { show: Some(Source::Game), bake: true });
+        // The 8k bake exists: it wins over the game's 2k, no new bake.
+        assert_eq!(plan(Some(8192), Some(2048), Some(8192)), Plan { show: Some(Source::Own), bake: false });
+        // A smaller own atlas does not satisfy 8k, but shows when the game has none.
+        assert_eq!(plan(Some(8192), None, Some(2048)), Plan { show: Some(Source::Own), bake: true });
+        assert_eq!(plan(Some(8192), Some(2048), Some(4096)), Plan { show: Some(Source::Game), bake: true });
+        // 4k setting with an 8k bake on disk: at least the size asked for.
+        assert_eq!(plan(Some(4096), Some(2048), Some(8192)), Plan { show: Some(Source::Own), bake: false });
+        // Nothing at all: bake, neutral light until it is done.
+        assert_eq!(plan(Some(4096), None, None), Plan { show: None, bake: true });
+        // A game cache that is already large enough stays.
+        assert_eq!(plan(Some(4096), Some(4096), Some(8192)), Plan { show: Some(Source::Game), bake: false });
+    }
+
+    #[test]
+    fn default_quality_keeps_the_game_atlas_even_next_to_a_bigger_own_one() {
+        assert_eq!(plan(None, Some(2048), Some(8192)), Plan { show: Some(Source::Game), bake: false });
+        assert_eq!(plan(None, Some(2048), None), Plan { show: Some(Source::Game), bake: false });
+        // No game cache: ours, else a bake as before.
+        assert_eq!(plan(None, None, Some(2048)), Plan { show: Some(Source::Own), bake: false });
+        assert_eq!(plan(None, None, None), Plan { show: None, bake: true });
+    }
+
+    #[test]
+    fn quality_setting_maps_to_the_wanted_edge() {
+        use tmf_lightmap::bake::Quality;
+        let edge = |s: &str| Quality::parse(s).and_then(Quality::size).filter(|&e| e > tmf_lightmap::bake::ATLAS_SIZE);
+        assert_eq!(edge("8k"), Some(8192));
+        assert_eq!(edge("4k"), Some(4096));
+        assert_eq!(edge("2k"), None);
+        assert_eq!(edge("off"), None);
+    }
 
     #[test]
     fn scene_without_corpus_data_gets_neutral_light() {

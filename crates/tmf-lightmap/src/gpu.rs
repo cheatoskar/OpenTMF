@@ -35,6 +35,10 @@ pub struct GpuRequest {
     /// geometry, and a receiver is evaluated in the slab it belongs to.
     pub sky_range: f32,
     pub sky_slab: f32,
+    /// Sky occluders cast only with their back faces towards the sky direction (like the sun maps).
+    pub sky_cull: bool,
+    /// Sun directions below a receiver's horizon are still tested (see `BakeParams::sun_backfacing`).
+    pub sun_backfacing: bool,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -139,7 +143,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Surfaces facing away from the light get nothing; the bias would otherwise let their own
     // shadow-map layer leak (the game multiplies by N.L as well).
     let w = select(1.0, max(ndl, 0.0), sky);
-    if (ndl <= 0.0) {
+    if (ndl <= 0.0 && (sky || dir.slab.z < 0.5)) {
         return;
     }
     if (dir.slab.w > 0.5) {
@@ -367,6 +371,9 @@ impl GpuBaker {
             for &d in dirs {
                 let mut u = dir_uniform(d, kind, res, rec_lo, rec_hi, occ_lo, occ_hi);
                 u.bias = [req.bias_depth, req.bias_normal, 1.0e9, 0.0];
+                if kind < 0.5 && req.sun_backfacing {
+                    u.slab[2] = 1.0;
+                }
                 if kind > 0.5 && req.sky_range > 0.0 {
                     passes.extend(slab_passes(&u, req.sky_range, req.sky_slab.max(1.0), rec_lo, rec_hi).into_iter().map(|u| (u, true)));
                 } else {
@@ -458,7 +465,7 @@ impl GpuBaker {
             let mut enc = dev.create_command_encoder(&Default::default());
             for (k, (_, sky)) in passes.iter().enumerate() {
                 let (view, bg, pipe) = if *sky {
-                    (&sky_view, &bg_sky, &self.shadow_cull_none)
+                    (&sky_view, &bg_sky, if req.sky_cull { &self.shadow_cull_front } else { &self.shadow_cull_none })
                 } else {
                     (&sun_view, &bg_sun, &self.shadow_cull_front)
                 };
@@ -605,12 +612,14 @@ pub fn cone_dirs(l: V3, cone_deg: f32, n: u32) -> Vec<V3> {
     let helper = if l[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     let t = normalize(cross(helper, l));
     let b = cross(l, t);
-    let rad = cone_deg.to_radians().tan();
+    // Evenly over the spherical cap, like the exe's subset of `PointsInSphere` inside the cone.
+    let h = 1.0 - cone_deg.to_radians().cos();
     (0..n)
         .map(|k| {
-            let r = rad * ((k as f32 + 0.5) / n as f32).sqrt();
+            let z = 1.0 - h * (k as f32 + 0.5) / n as f32;
+            let r = (1.0 - z * z).max(0.0).sqrt();
             let a = k as f32 * 2.399_963_2;
-            normalize(add(l, add(scale(t, r * a.cos()), scale(b, r * a.sin()))))
+            normalize(add(scale(l, z), add(scale(t, r * a.cos()), scale(b, r * a.sin()))))
         })
         .collect()
 }
@@ -647,6 +656,8 @@ mod tests {
             bias_normal: 0.75,
             sky_range,
             sky_slab: sky_range * 0.5,
+            sky_cull: false,
+            sun_backfacing: false,
         }
     }
 

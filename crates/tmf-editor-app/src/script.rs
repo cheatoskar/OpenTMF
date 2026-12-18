@@ -7,6 +7,7 @@
 //! camera <yaw> <pitch> <distance>            look-cursor
 //! wait-scene [s]        frames <n>           fps                  shot <png|jpg>
 //! drive [max s]         end-drive            expect-complete      quit
+//! drive-path <x,z> ...  (scripted race steering through cell centres; Solo > Puzzle records it)
 //! drive-live (test drive in real time, accelerator held)   escape (Escape key)   race-click <ControlId>
 //! expect-race menu|result|hud|none
 //! key S (the save key: opens the save dialog)   save-name <text>   expect-saved <name>
@@ -385,6 +386,27 @@ fn run(app: &mut App, line: &str) -> Result<Option<Flow>, String> {
                     t0.elapsed().as_secs_f64() * 1e3
                 ),
                 None => return Err(format!("no finish within {max_s} s, car at {:?}", d.snapshot().car.position)),
+            }
+        }
+        "drive-path" => {
+            // drive-path <x,z> <x,z> ...: scripted race along cell centres (see `Drive::follow_path`).
+            let path = rest
+                .iter()
+                .map(|p| {
+                    let (x, z) = p.split_once(',').ok_or("cells as x,z")?;
+                    let (x, z): (i32, i32) = (x.parse().map_err(|_| "x")?, z.parse().map_err(|_| "z")?);
+                    Ok(crate::cell_center(&app.state, [x, 1, z]))
+                })
+                .collect::<Result<Vec<_>, &str>>()?;
+            wait_sim(app, Duration::from_secs(60))?;
+            app.drive_record = false;
+            if !app.try_start_drive()? {
+                return Err("no simulation for the current map".into());
+            }
+            let d = app.drive.as_mut().ok_or("drive did not start")?;
+            match d.follow_path(&path, 12.0, 90_000)? {
+                Some(t) => println!("  FINISH {t} ms ({})", crate::ui::format_time(u64::from(t))),
+                None => return Err(format!("no finish, car at {:?}", d.snapshot().car.position)),
             }
         }
         "end-drive" => app.end_drive(),

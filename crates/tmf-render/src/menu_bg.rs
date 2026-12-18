@@ -47,8 +47,11 @@ pub struct MenuBackgroundData {
     pub parts: Vec<PlanetPart>,
     pub soil: PlanetTextures,
     pub sea: PlanetTextures,
-    /// `BackGround.dds` (underlay stage "Copy"; also stands in for the sea's video `BgPlanete.bik`).
+    /// `BackGround.dds` (underlay stage "Copy"; also stands in for the sea's video `BgPlanete.bik` until its
+    /// first frame is decoded, and for good without ffmpeg).
     pub background: Option<TextureImage>,
+    /// `BgPlanete.bik`, the video the sea refracts (Bink file bytes).
+    pub video: Option<Vec<u8>>,
     /// `BackgroundLocalDayTime.tga`, 512x1.
     pub daytime: Option<TextureImage>,
     /// Camera location (column vectors, +Z forward, +Y up).
@@ -98,6 +101,8 @@ struct Vertex {
 }
 
 struct GpuPart {
+    /// Sea parts: the textures with the video in place of the background picture.
+    tex_video: Option<wgpu::BindGroup>,
     material: PlanetMaterial,
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
@@ -130,6 +135,71 @@ pub struct MenuBackground {
     surface_srgb: bool,
     depth: Option<(wgpu::TextureView, (u32, u32))>,
     post: Post,
+    video: Option<MenuVideo>,
+}
+
+/// The sea's video, streamed (1745 frames of 720x480, too large to keep decoded) by `tmf_bink` on its own thread.
+struct MenuVideo {
+    rx: std::sync::mpsc::Receiver<tmf_bink::Video>,
+    playback: Option<tmf_bink::Playback>,
+    tex: wgpu::Texture,
+    size: (u32, u32),
+    shown: bool,
+    /// Playback clock; stands still while the menu is not drawn (a race) so the decoder never has to catch up.
+    clock: f64,
+    last: Option<std::time::Instant>,
+}
+
+impl MenuVideo {
+    fn start(device: &wgpu::Device, data: &[u8]) -> Option<MenuVideo> {
+        let header = tmf_bink::check(data).map_err(|e| eprintln!("Menu video: {e}")).ok()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let data: std::sync::Arc<[u8]> = data.into();
+        std::thread::Builder::new()
+            .name("tmf-render-menu-bink".into())
+            .spawn(move || {
+                let Some(ff) = tmf_bink::Ffmpeg::shared() else { return };
+                match tmf_bink::Video::open(data, ff) {
+                    Ok(v) => {
+                        let _ = tx.send(v);
+                    }
+                    Err(e) => eprintln!("Menu video: {e}; the still picture stays"),
+                }
+            })
+            .ok()?;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("menu_bg video"),
+            size: wgpu::Extent3d { width: header.width, height: header.height, depth_or_array_layers: 1 },
+            // Seen magnified through the sea only; no mips, so a frame is one upload.
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        Some(MenuVideo { rx, playback: None, tex, size: (header.width, header.height), shown: false, clock: 0.0, last: None })
+    }
+
+    fn update(&mut self, queue: &wgpu::Queue) {
+        if self.playback.is_none() {
+            self.playback = self.rx.try_recv().ok().map(tmf_bink::Playback::new);
+        }
+        let Some(pb) = self.playback.as_mut() else { return };
+        let now = std::time::Instant::now();
+        self.clock += self.last.map_or(0.0, |l| now.duration_since(l).as_secs_f64().min(0.1));
+        self.last = Some(now);
+        let Some(frame) = pb.update(self.clock) else { return };
+        let (w, h) = self.size;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            frame,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.shown = true;
+    }
 }
 
 /// Offscreen frame, blur and copy onto the surface (`menu_bg_post.wgsl`).
@@ -321,6 +391,8 @@ impl MenuBackground {
         let sea = views(&data.sea, "menu_bg sea");
         let background = upload(device, queue, data.background.as_ref(), "menu_bg background");
         let daytime = upload(device, queue, data.daytime.as_ref(), "menu_bg daytime");
+        let video = data.video.as_deref().and_then(|d| MenuVideo::start(device, d));
+        let video_view = video.as_ref().map(|v| v.tex.create_view(&wgpu::TextureViewDescriptor::default()));
         let new_ubuf = || {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("menu_bg part"),
@@ -343,22 +415,27 @@ impl MenuBackground {
             .map(|p| {
                 let verts: Vec<Vertex> = p.positions.iter().zip(&p.normals).map(|(&pos, &normal)| Vertex { pos, normal }).collect();
                 let t = if p.material == PlanetMaterial::Sea { &sea } else { &soil };
-                let tex = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("menu_bg planet tex"),
-                    layout: &planet_tex_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t[0]) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&t[1]) },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t[2]) },
-                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&t[3]) },
-                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t[4]) },
-                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&background) },
-                        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&wrap) },
-                        wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&lut) },
-                    ],
-                });
+                let bind = |behind: &wgpu::TextureView| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("menu_bg planet tex"),
+                        layout: &planet_tex_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t[0]) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&t[1]) },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t[2]) },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&t[3]) },
+                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t[4]) },
+                            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(behind) },
+                            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&wrap) },
+                            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&lut) },
+                        ],
+                    })
+                };
+                let tex = bind(&background);
+                let tex_video = video_view.as_ref().filter(|_| p.material == PlanetMaterial::Sea).map(bind);
                 let ubuf = new_ubuf();
                 GpuPart {
+                    tex_video,
                     material: p.material,
                     vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("menu_bg vb"),
@@ -411,6 +488,7 @@ impl MenuBackground {
             surface_srgb: surface != surface.remove_srgb_suffix(),
             depth: None,
             post: Post::new(device, surface),
+            video,
         }
     }
 
@@ -473,6 +551,9 @@ impl MenuBackground {
             0.0
         };
         let spin = Mat4::from_mat3(Mat3::from_axis_angle(self.spin_axis, angle));
+        if let Some(v) = self.video.as_mut() {
+            v.update(queue);
+        }
         let srgb = if self.srgb { 1.0 } else { 0.0 };
         let eye_world = self.data_camera.w_axis.truncate();
         let world_to_camera = Mat4::from_mat3(Mat3::from_mat4(view_m));
@@ -537,9 +618,10 @@ impl MenuBackground {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.planet);
+        let video_on = self.video.as_ref().is_some_and(|v| v.shown);
         for p in &self.parts {
             pass.set_bind_group(0, &p.ubind, &[]);
-            pass.set_bind_group(1, &p.tex, &[]);
+            pass.set_bind_group(1, p.tex_video.as_ref().filter(|_| video_on).unwrap_or(&p.tex), &[]);
             pass.set_vertex_buffer(0, p.vb.slice(..));
             pass.set_index_buffer(p.ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..p.count, 0, 0..1);
@@ -770,6 +852,12 @@ mod load {
         Some(t)
     }
 
+    /// Bink file behind a texture (`BgPlanete.Texture.gbx` -> `Image\BgPlanete.bik`, loose under `GameData`).
+    fn video(set: &PackSet, name: &str) -> Option<Vec<u8>> {
+        let r = tmf_gbx::BitmapLoader::new(set).resolve(&format!("{TEX}{name}")).ok()?;
+        tmf_bink::is_bink_path(&r.image_plain_path).then(|| set.read_located(&r.image).ok())?
+    }
+
     /// TGA files store the bottom row first. The planet's look-up tables only match the
     /// references (dark continents, glowing limb) when row 0 of the file is read as v = 0, as the
     /// file stores it; the image decoder turns the picture upright.
@@ -819,6 +907,7 @@ mod load {
                 refract_fog: texture(set, "PlanetSeaRefractFog.Texture.gbx"),
             },
             background: texture(set, "BackGround.Texture.gbx"),
+            video: video(set, "BgPlanete.Texture.gbx"),
             daytime: texture(set, "BackgroundLocalDayTime.Texture.gbx"),
             camera: iso4(&cam.location),
             tan_y: cam.tan_max[1],
@@ -942,8 +1031,12 @@ mod tests {
     fn renders_planet() {
         let dir = tmf_paths::find_packs(None).expect("packs");
         let set = tmf_pak::PackSet::open(dir).expect("open packs");
-        let data = load(&set).expect("menu background data");
+        let mut data = load(&set).expect("menu background data");
         assert_eq!(data.parts.len(), 3);
+        // `TMF_MENU_BG_NO_VIDEO=1`: the still picture in place of `BgPlanete.bik`.
+        if std::env::var_os("TMF_MENU_BG_NO_VIDEO").is_some() {
+            data.video = None;
+        }
         assert!((data.spin_period_s - 60.0).abs() < 1e-3);
         let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Ok(adapter) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
@@ -977,6 +1070,14 @@ mod tests {
             .ok()
             .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
             .unwrap_or_else(|| vec![19.05]);
+        // The sea's video arrives from its decode thread (without ffmpeg never: the still picture stays).
+        let t0 = std::time::Instant::now();
+        while bg.video.as_ref().is_some_and(|v| !v.shown) && t0.elapsed().as_secs() < 10 {
+            let mut enc = device.create_command_encoder(&Default::default());
+            bg.draw(&device, &queue, &mut enc, &view, (w, h), 0.0, 0.8);
+            queue.submit(Some(enc.finish()));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         for hour in hours {
             let mut enc = device.create_command_encoder(&Default::default());
             bg.draw(&device, &queue, &mut enc, &view, (w, h), 0.0, hour / 24.0);

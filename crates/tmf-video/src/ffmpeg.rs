@@ -97,24 +97,53 @@ impl FfmpegInfo {
 
     /// Encodes one tiny frame to prove the encoder starts (hardware encoders are listed without a GPU).
     pub fn encoder_works(&self, name: &str) -> bool {
-        command(&self.path)
+        self.encoder_check(name).is_ok()
+    }
+
+    /// [`FfmpegInfo::encoder_works`] with ffmpeg's first error line (e.g. a driver too old for this ffmpeg's NVENC).
+    pub fn encoder_check(&self, name: &str) -> std::result::Result<(), String> {
+        let out = command(&self.path)
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=0.1", "-frames:v", "1", "-c:v", name])
             .args(["-pix_fmt", "yuv420p", "-f", "null", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&out.stderr);
+        // "[h264_nvenc @ 0x..] Driver does not support ..." -> the message after the context.
+        let first = text.lines().map(|l| l.rsplit_once("] ").map_or(l, |(_, m)| m).trim()).find(|l| !l.is_empty());
+        Err(first.unwrap_or("failed").to_string())
     }
 
     pub fn pick_encoder(&self, codec: Codec, choice: EncoderChoice) -> Option<String> {
+        self.pick_encoder_why(codec, choice).0
+    }
+
+    /// The encoder and, when hardware was preferred but none worked, why (for the export's description).
+    pub fn pick_encoder_why(&self, codec: Codec, choice: EncoderChoice) -> (Option<String>, Option<String>) {
         let soft = candidates_of(&SOFTWARE, codec).into_iter().find(|n| self.has_encoder(n));
-        let hard = || candidates_of(&HARDWARE, codec).into_iter().find(|n| self.has_encoder(n) && self.encoder_works(n));
-        match choice {
-            EncoderChoice::Auto => soft.or_else(hard),
+        let mut why = Vec::new();
+        let mut hard = || {
+            candidates_of(&HARDWARE, codec).into_iter().filter(|n| self.has_encoder(n)).find(|n| match self.encoder_check(n) {
+                Ok(()) => true,
+                Err(e) => {
+                    why.push(format!("{n}: {e}"));
+                    false
+                }
+            })
+        };
+        let pick = match choice {
+            EncoderChoice::Auto => soft.or_else(&mut hard),
             EncoderChoice::PreferHardware => hard().or(soft),
-        }
-        .map(str::to_string)
+        };
+        let hardware = pick.is_some_and(|p| candidates_of(&HARDWARE, codec).contains(&p));
+        let note = (choice == EncoderChoice::PreferHardware && !hardware && !why.is_empty())
+            .then(|| format!("no graphics card encoder ({})", why.join("; ")));
+        (pick.map(str::to_string), note)
     }
 }
 
@@ -241,13 +270,13 @@ pub fn build_plan(s: &ExportSettings, encoder: &str, audio_wav: Option<&Path>) -
             }
         }
         e if e.ends_with("_nvenc") => {
-            a.extend(["-preset".into(), p("p4", "p5", "p7").into()]);
+            a.extend(["-preset".into(), p("p4", "p5", "p7").into(), "-tune".into(), "hq".into(), "-spatial-aq".into(), "1".into()]);
             match quality {
                 Some(q) => {
                     a.extend(["-rc".into(), "vbr".into()]);
                     cq(&mut a, "-cq", nvenc_cq_for(q));
                     let cap = 2 * bitrate_for(q, s.codec, s.width, s.height, fps);
-                    a.extend(["-b:v".into(), "0".into(), "-maxrate".into(), cap.to_string()]);
+                    a.extend(["-b:v".into(), "0".into(), "-maxrate".into(), cap.to_string(), "-bufsize".into(), (2 * cap).to_string()]);
                 }
                 None => rate(&mut a, &s.rate_control, &bitrate_args),
             }
@@ -258,8 +287,10 @@ pub fn build_plan(s: &ExportSettings, encoder: &str, audio_wav: Option<&Path>) -
         },
     }
     let gop = (fps * 2.0).round().max(1.0) as i64;
-    let pix = match (depth, hardware) {
-        (BitDepth::Eight, _) => "yuv420p",
+    // The raw input's own layout where the encoder takes it: no conversion pass inside ffmpeg.
+    let pix = match (depth, hardware || encoder == "libx264") {
+        (BitDepth::Eight, true) => "nv12",
+        (BitDepth::Eight, false) => "yuv420p",
         (BitDepth::Ten, true) => "p010le",
         (BitDepth::Ten, false) => "yuv420p10le",
     };
@@ -306,12 +337,16 @@ pub struct FfmpegEncoder {
 
 impl FfmpegEncoder {
     pub fn open(s: &ExportSettings, info: &FfmpegInfo, audio: Option<AudioTrack>) -> Result<Self> {
-        let encoder = match &s.encoder_name {
-            Some(n) if info.has_encoder(n) => n.clone(),
+        let (encoder, hardware_note) = match &s.encoder_name {
+            Some(n) if info.has_encoder(n) => (n.clone(), None),
             Some(n) => return Err(VideoError::EncoderUnavailable(format!("{n} (ffmpeg {} does not list it)", info.version))),
-            None => info.pick_encoder(s.codec, s.encoder_choice).ok_or_else(|| {
-                VideoError::EncoderUnavailable(format!("no encoder for {:?} in ffmpeg {}", s.codec, info.version))
-            })?,
+            None => {
+                let (pick, note) = info.pick_encoder_why(s.codec, s.encoder_choice);
+                let pick = pick.ok_or_else(|| {
+                    VideoError::EncoderUnavailable(format!("no encoder for {:?} in ffmpeg {}", s.codec, info.version))
+                })?;
+                (pick, note)
+            }
         };
         if let Some(dir) = s.output.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir)?;
@@ -324,7 +359,10 @@ impl FfmpegEncoder {
             }
             None => None,
         };
-        let plan = build_plan(s, &encoder, wav.as_deref());
+        let mut plan = build_plan(s, &encoder, wav.as_deref());
+        if let Some(n) = hardware_note {
+            plan.note = Some(plan.note.map_or(n.clone(), |p| format!("{p}; {n}")));
+        }
         let log = with_suffix(&s.output, ".ffmpeg.log");
         let log_file = File::create(&log)?;
         let command_line = std::iter::once(info.path.display().to_string())
@@ -507,7 +545,7 @@ mod tests {
         assert!(has_pair(&p.args, "-preset", "medium"));
         assert!(has_pair(&p.args, "-g", "120"));
         assert!(has_pair(&p.args, "-c:a", "aac"));
-        assert!(has_pair(&p.args, "-pix_fmt", "yuv420p"));
+        assert!(has_pair(&p.args, "-pix_fmt", "nv12"));
         assert!(has_pair(&p.args, "-framerate", "60/1"));
         assert_eq!(p.args.last().unwrap(), "out dir/x.mp4");
         assert!(p.args.iter().position(|a| a == "-i").unwrap() < p.args.iter().position(|a| a == "-c:v").unwrap());
@@ -549,6 +587,13 @@ mod tests {
         let p = build_plan(&settings(), "h264_nvenc", None);
         assert!(has_pair(&p.args, "-cq", "24.5"));
         assert!(has_pair(&p.args, "-rc", "vbr"));
+        assert!(has_pair(&p.args, "-pix_fmt", "nv12"));
+        let mut s = settings();
+        s.codec = Codec::Hevc;
+        s.bit_depth = BitDepth::Ten;
+        let p = build_plan(&s, "hevc_nvenc", None);
+        assert!(has_pair(&p.args, "-pix_fmt", "p010le"));
+        assert_eq!(p.input, OutputFormat::P010);
     }
 
     #[test]

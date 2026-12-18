@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.3.0 - 2026-12-18
+
+- Improved look (new switch in the graphics settings and the launcher, on by default on PC, off on Android; switch
+  off keeps the original look pixel-identical): soft sun shadows with penumbra, floodlight shadows at night, light
+  shafts, glow of neon borders and lamps, ambient occlusion, subtle grading and haze, the TM Vibrant Shaders night
+  sky (stars, milky way) and a depth order against flickering overlapping blocks. Parts follow TM Vibrant Shaders
+  (MIT).
+- Original look: car windows show glass instead of black in Desert, Bay, Island and Coast; car light glows only with
+  the lights on (sunset and night); block lamps light the car paint; checkpoint lead time in the original blue.
+- Solo > Puzzle opens the puzzle editor: test runs with the puzzle's medal times, records saved per track.
+- Animated LED boards (C12 arrows, arrow boards at dirt transitions) and the animated menu planet from the game's
+  Bink videos, when an ffmpeg is installed.
+- Replay after the finish: the track's end-race cameras follow the car as in the original instead of pointing at
+  the ground; their trigger zones now work in every environment.
+- Video export: frames are accumulated and converted on the GPU (2-8x faster), hardware encoders (NVENC, QSV, AMF,
+  VideoToolbox) with automatic fallback, and the TM Vibrant Shaders settings as extra rows of the game's video
+  dialog: preset, format (H.264/HEVC/AV1), quality, 10 bit, motion blur shutter angle, HDR blending, output folder.
+  The video uses the game's graphics settings.
+- Lightmaps: the own baker for tracks without a game lightmap now matches the game's lightmaps (sun cone, shadow
+  strength, sky light). The game's own lightmap keeps priority where it exists.
+- GPUs without bindless textures (some Android devices, virtual machines) now show every material texture.
+- Linux: the physics library builds with clang where GCC fails, sound falls back to PipeWire/PulseAudio; Linux x64
+  and macOS arm64 packages are built for each release (not yet tested on real hardware).
+- Fixes: shared libraries are found again with Cargo 1.100; Rally cell height in the editor catalogue.
+
 ## v0.2.0 - 2026-12-17
 
 From this version on, OpenTMF updates itself: the launcher (Windows) and the app (Android) check this repository's

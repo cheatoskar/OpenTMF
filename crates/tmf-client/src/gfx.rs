@@ -182,6 +182,21 @@ pub fn render_quality(g: &tmf_ui::settings::Graphics) -> tmf_render::RenderQuali
         high_quality_trees: g.high_quality_trees,
         water_geometry: g.water_geometry,
         dynamic_colors: g.dynamic_colors,
+        improved: improved_strength(&g.improved_strength),
+    }
+}
+
+fn improved_strength(s: &tmf_ui::settings::ImprovedStrength) -> tmf_render::ImprovedStrength {
+    tmf_render::ImprovedStrength {
+        shadows: s.shadows,
+        shafts: s.shafts,
+        water: s.water,
+        glow: s.glow,
+        night_sky: s.night_sky,
+        ao: s.ao,
+        grade: s.grade,
+        haze: s.haze,
+        spot_shadows: s.spot_shadows,
     }
 }
 
@@ -365,7 +380,7 @@ impl Gfx {
         let s = self.scene.settings();
         let q = self.scene.quality();
         format!(
-            "Graphics in effect: MSAA {}x, aniso {}x, shadows {:?}, shader {:?}, details {:?}, textures {:?}, PostFx {}, alpha-to-coverage {}",
+            "Graphics in effect: MSAA {}x, aniso {}x, shadows {:?}, shader {:?}, details {:?}, textures {:?}, PostFx {}, alpha-to-coverage {}, improved look {}",
             self.scene.caps().samples,
             s.anisotropy,
             q.shadows,
@@ -374,6 +389,7 @@ impl Gfx {
             s.texture_quality,
             s.post_fx,
             s.alpha_to_coverage,
+            self.scene.improved(),
         )
     }
 
@@ -413,6 +429,11 @@ impl Gfx {
         s.texture_quality = texture_quality;
         s.post_fx = post_fx;
         self.scene.set_settings(s, Some(&self.adapter));
+    }
+
+    /// Improved look (graphics option): all effects or the original look.
+    pub fn set_improved(&mut self, on: bool) {
+        self.scene.set_improved(if on { tmf_render::IMPROVED_ALL } else { 0 });
     }
 
     /// The window's new size; the frame size follows ([`target_size`]).

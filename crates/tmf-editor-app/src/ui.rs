@@ -839,7 +839,9 @@ fn info_box(ui: &mut egui::Ui, map: &BgMap, lay: Lay, st: &EditorState, icons: &
         name.clone_from(&st.map.challenge.name);
     }
     let p = &st.map.challenge.parameters;
-    let validated = st.is_validated() && p.author_time > 0;
+    // The puzzle editor keeps the puzzle's author time while blocks are placed (reference captures at 14/20 and
+    // 0/20 pieces left still show 0:07.07 on PuzzleA1).
+    let validated = (st.is_validated() || st.puzzle.is_some()) && p.author_time > 0;
     let t = text_rect(r_time);
     let time = if validated { format_time(p.author_time as u64) } else { "???".into() };
     text(ui, &time, t.left_center());

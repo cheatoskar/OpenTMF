@@ -421,7 +421,23 @@ pub(crate) fn output_device(name: Option<&str>) -> Result<cpal::Device, String> 
     {
         return Ok(d);
     }
-    host.default_output_device().ok_or_else(|| "no audio output device".to_string())
+    let default = host.default_output_device();
+    // ALSA without a `default` PCM (no pipewire-alsa / pulse default config, e.g. WSLg) still lists the sound
+    // server's own PCMs; opening `default` would fail with "device no longer available".
+    #[cfg(target_os = "linux")]
+    if default.as_ref().is_none_or(|d| d.default_output_config().is_err())
+        && let Ok(devices) = host.output_devices()
+    {
+        let devices: Vec<cpal::Device> = devices.collect();
+        for server in ["pipewire", "pulse"] {
+            if let Some(d) = devices.iter().find(|d| d.name().is_ok_and(|n| n == server))
+                && d.default_output_config().is_ok()
+            {
+                return Ok(d.clone());
+            }
+        }
+    }
+    default.ok_or_else(|| "no audio output device".to_string())
 }
 
 fn start_stream(
