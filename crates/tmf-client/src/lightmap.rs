@@ -38,6 +38,10 @@ pub enum Source {
 /// exported from the setting at start); `None` for 2k and Off, which keep the game's atlas first.
 pub fn upgrade_size() -> Option<u32> {
     let q = std::env::var("TMF_LIGHTMAP_QUALITY").ok().and_then(|v| tmf_lightmap::bake::Quality::parse(&v))?;
+    // Phones bake 2k only (`bake::start_if_missing`).
+    if cfg!(target_os = "android") {
+        return None;
+    }
     q.size().filter(|&s| s > tmf_lightmap::bake::ATLAS_SIZE)
 }
 

@@ -248,6 +248,7 @@ impl Inner {
                 falloff: spot[3],
                 ball,
                 night_only: l.night_only(),
+                source_size: l.ball[4],
             });
         }
         if lights.is_empty() && flares.is_empty() {

@@ -26,6 +26,9 @@ pub struct SolidLight {
     pub ball: bool,
     /// `CPlugLight` flag bit 0.
     pub night_only: bool,
+    /// Half extent of the square light source in metres (`GxLightBall` +0x80, fifth float of chunk 0x04002006);
+    /// the lightmap pass averages a spot over positions spread over it.
+    pub source_size: f32,
 }
 
 /// Lights and visuals of a solid: the visuals (vertex count, first vertex, tree chain) find the placement of the
@@ -92,6 +95,7 @@ pub struct BlockLight {
     pub cos_outer: f32,
     pub falloff: f32,
     pub night_only: bool,
+    pub source_size: f32,
 }
 
 impl BlockLight {
@@ -150,6 +154,7 @@ pub fn place(
                 cos_outer: half(l.cone_deg[1]),
                 falloff: l.falloff,
                 night_only: l.night_only,
+                source_size: l.source_size,
             });
         }
     }
@@ -262,6 +267,7 @@ mod tests {
             cos_outer: 70f32.to_radians().cos(),
             falloff: 1.0,
             night_only: true,
+            source_size: 0.0,
         }
     }
 
@@ -287,6 +293,7 @@ mod tests {
             cos_outer: -2.0,
             falloff: 0.0,
             night_only: true,
+            source_size: 0.0,
         };
         let p = Vec3::new(-20.0, 0.0, 0.0);
         let d = (400f32 + 16.0).sqrt();

@@ -1,5 +1,5 @@
 //! Frame decoding through an external `ffmpeg` (the one the video export uses; not linked, not shipped).
-//! OpenTMF has no Bink decoder of its own yet for why.
+//! Fallback only: the native decoder (`crate::native`) handles every stock file.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use crate::{Error, Header};
 
 /// Decoded frames the stream reader may run ahead of playback.
-const STREAM_AHEAD: usize = 4;
+pub(crate) const STREAM_AHEAD: usize = 4;
 
 fn command(path: &Path) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -163,11 +163,7 @@ impl Ffmpeg {
             .name("tmf-bink-stream".into())
             .spawn(move || stream_loop(ff, data, gray, first, frame_bytes, &tx, &flag))
             .map_err(|e| Error::Ffmpeg(e.to_string()))?;
-        Ok(FrameStream {
-            rx,
-            stop,
-            thread: Some(thread),
-        })
+        Ok(FrameStream::new(rx, stop, thread))
     }
 }
 
@@ -226,29 +222,34 @@ fn stream_loop(
     }
 }
 
-/// Frames of an endless loop in playback order; dropping it stops ffmpeg.
+/// Frames of an endless loop in playback order, decoded on a worker thread; dropping it stops the worker.
 pub struct FrameStream {
-    rx: Receiver<Vec<u8>>,
+    rx: Option<Receiver<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl FrameStream {
-    /// The next decoded frame, if one is ready.
-    pub fn try_next(&self) -> Option<Vec<u8>> {
-        self.rx.try_recv().ok()
+    pub(crate) fn new(rx: Receiver<Vec<u8>>, stop: Arc<AtomicBool>, thread: JoinHandle<()>) -> FrameStream {
+        FrameStream { rx: Some(rx), stop, thread: Some(thread) }
     }
 
-    /// Waits for the next frame; `None` when the stream ended (ffmpeg failed).
+    /// The next decoded frame, if one is ready.
+    pub fn try_next(&self) -> Option<Vec<u8>> {
+        self.rx.as_ref()?.try_recv().ok()
+    }
+
+    /// Waits for the next frame; `None` when the stream ended (decoder failed).
     pub fn next_blocking(&self) -> Option<Vec<u8>> {
-        self.rx.recv().ok()
+        self.rx.as_ref()?.recv().ok()
     }
 }
 
 impl Drop for FrameStream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        while self.rx.try_recv().is_ok() {}
+        // A worker blocked on a full channel sees the disconnect.
+        drop(self.rx.take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

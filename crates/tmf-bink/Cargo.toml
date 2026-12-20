@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Bink 1 videos used as textures (block skins, menu background): container header, RGBA frames via external ffmpeg, looping playback clock"
+description = "Bink 1 videos used as textures (block skins, menu background): container header, native decoder (port of FFmpeg's Bink 1 video decoder, LGPL-2.1-or-later), external ffmpeg as fallback, looping playback clock"
 
 [features]
 default = []
@@ -21,3 +21,7 @@ png = "0.18"
 [[bin]]
 name = "bink-strip"
 path = "src/bin/bink-strip.rs"
+
+[[bin]]
+name = "bink-compare"
+path = "src/bin/bink-compare.rs"

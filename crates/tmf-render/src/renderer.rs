@@ -2490,7 +2490,7 @@ impl SceneRenderer {
 
     /// Block skins of the next scene ([`tmf_bink::map::map_skins`] on that scene); consumed by the next
     /// `load_scene*`. A skin replaces the `Advert` image of the materials of its instances: pictures at once,
-    /// videos once decoded (without ffmpeg never; the still image stays).
+    /// videos once decoded (never if a video cannot be decoded; the still image stays).
     pub fn set_block_skins(&mut self, skins: Option<Arc<tmf_bink::MapSkins>>) {
         self.pending_skins = skins;
     }

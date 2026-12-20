@@ -39,6 +39,8 @@ pub struct GpuRequest {
     pub sky_cull: bool,
     /// Sun directions below a receiver's horizon are still tested (see `BakeParams::sun_backfacing`).
     pub sun_backfacing: bool,
+    /// Sun term = mean of visibility·max(N·L, 0) over the directions (see `BakeParams::sun_cosine`).
+    pub sun_cosine: bool,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -160,7 +162,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         a.y += w * lit;
         a.z += w;
     } else {
-        a.x += lit;
+        // d.w: the sun term carries N·L of each direction.
+        a.x += lit * select(1.0, max(ndl, 0.0), dir.d.w > 0.5);
     }
     acc[i] = a;
 }
@@ -216,6 +219,8 @@ impl GpuBaker {
         let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lightmap-bake"),
+            // GPU time of each job of the block light pass (`gpu_atlas`), where the adapter has it
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
             required_limits: adapter.limits(),
             ..Default::default()
         }))
@@ -374,6 +379,9 @@ impl GpuBaker {
                 if kind < 0.5 && req.sun_backfacing {
                     u.slab[2] = 1.0;
                 }
+                if kind < 0.5 && req.sun_cosine {
+                    u.d[3] = 1.0;
+                }
                 if kind > 0.5 && req.sky_range > 0.0 {
                     passes.extend(slab_passes(&u, req.sky_range, req.sky_slab.max(1.0), rec_lo, rec_hi).into_iter().map(|u| (u, true)));
                 } else {
@@ -527,7 +535,7 @@ impl GpuBaker {
                 let base = ci * chunk_max;
                 for (k, v) in a.iter().enumerate() {
                     let n = points[base + k].1;
-                    out[base + k] = [v[0] / n_sun, dot(n, req.light_dir), if v[2] > 0.0 { v[1] / v[2] } else { 1.0 }];
+                    out[base + k] = [v[0] / n_sun, if req.sun_cosine { 1.0 } else { dot(n, req.light_dir) }, if v[2] > 0.0 { v[1] / v[2] } else { 1.0 }];
                 }
             }
             staging.unmap();
@@ -658,6 +666,7 @@ mod tests {
             sky_slab: sky_range * 0.5,
             sky_cull: false,
             sun_backfacing: false,
+            sun_cosine: false,
         }
     }
 

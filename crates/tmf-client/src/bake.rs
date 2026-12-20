@@ -68,11 +68,24 @@ pub fn start_if_missing(
     if let Some(q) = std::env::var("TMF_LIGHTMAP_QUALITY").ok().and_then(|v| tmf_lightmap::bake::Quality::parse(&v)) {
         params.size = q.size()?;
     }
+    // Phones: 2k only (a larger atlas costs 4-16x the GPU time and memory) and two CPU threads at background
+    // priority, so the CPU stages leave the cores of the render thread alone.
+    #[cfg(target_os = "android")]
+    {
+        params.size = params.size.min(tmf_lightmap::bake::ATLAS_SIZE);
+        params.threads = Some(2);
+    }
     let (scene, extras, mood) = (scene.clone(), extras.clone(), mood.clone());
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("lightmap-bake".into())
         .spawn(move || {
+            // Nice 10 for this thread and the bake's own pool, which inherits it (Linux: per thread).
+            #[cfg(target_os = "android")]
+            // SAFETY: plain syscall on the calling thread, no pointers.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            }
             let _guard = guard;
             let mut params = params;
             if params.uses_lights() {
@@ -108,6 +121,7 @@ fn block_lights(scene: &RenderScene, extras: &RenderSceneExtras, textures: &crat
             radius: l.radius,
             cos_inner: l.cos_inner,
             cos_outer: l.cos_outer,
+            source_size: l.source_size,
         })
         .collect()
 }

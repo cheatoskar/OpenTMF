@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-android"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "gilrs",
@@ -3061,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "embed-resource",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-launcher"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "egui",
  "embed-resource",

@@ -108,8 +108,8 @@ All images rendered by OpenTMF from a local install. Game content © Nadeo/Ubiso
 
 - **No online play**, no Nadeo login. Saved replays carry no signature of the original executable and are not meant for official leaderboards.
 - Missing pieces of the original: the colour choice of MediaTracker triangles; the puzzle editor does not save your solution yet.
-- Animated LED boards need an installed ffmpeg (on Android they stay static).
 - Outside Stadium the lighting still differs from the original in places (mainly night scenes and some lamp shadows).
+- Tracks the original game never lit (for example downloaded tracks) use OpenTMF's own lightmap; at sunset it is still brighter than the original.
 - Linux and macOS: physics bit-identical to Windows; the client was tested in a Linux and a macOS virtual machine, not yet on real hardware. The Linux package needs glibc 2.39 (Ubuntu 24.04 or newer). Android: tested on one phone.
 
 Each gap is an [issue](https://github.com/cheatoskar/OpenTMF/issues?q=label%3A%22known+gap%22); reports with screenshots are welcome.

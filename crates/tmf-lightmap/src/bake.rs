@@ -18,8 +18,8 @@ use crate::cache::{CacheInfo, CacheMap};
 use crate::{CorpusTable, Format, Texture};
 
 /// Bump when the output of the same input changes; part of the cache key. v10: Night adds the shadowed block
-/// lights.
-pub const BAKER_VERSION: u32 = 10;
+/// lights. v11: soft spot sources, no shell shadows, Night moon cone 40°.
+pub const BAKER_VERSION: u32 = 11;
 pub const ATLAS_SIZE: u32 = 2048;
 /// First quality parameter of our cache files ("KBML"); TM writes small counts there.
 pub const BAKED_MARKER: u32 = 0x4C4D_424B;
@@ -75,11 +75,14 @@ const SHELL: &str = "stadiumwarp";
 /// Stadium sun per mood as the game's lightmap pass uses it: half angle of the sample cone in degrees
 /// (`GxLightDirectional` +0x5c, chunk 0x04007005 of `Stadium\Media\Moods\<mood>\Directional.SceneLight.Gbx`,
 /// read by `ComputeSpherePoints_Dir` 00543500) and sample count (`CHmsPackLightMap` +0x200, stored in the
-/// cache header as the second quality parameter: 64 Day/Sunrise, 25 Sunset/Night).
+/// cache header as the second quality parameter: 64 Day/Sunrise, 25 Sunset/Night). Sunset (4°) keeps the 1° cone
+/// its encodings were fitted with: two refits with the exe's settings matched the atlas as well but the image worse
+///.
 fn stadium_sun(decoration: &str) -> Option<(f32, u32)> {
     match decoration.to_ascii_lowercase().as_str() {
         "day" => Some((40.0, 64)),
         "sunrise" => Some((10.0, 64)),
+        "night" => Some((40.0, 25)),
         _ => None,
     }
 }
@@ -139,11 +142,44 @@ pub struct BakeLight {
     /// Cosines of the half cone angles; both below -1.5 for a ball.
     pub cos_inner: f32,
     pub cos_outer: f32,
+    /// Half extent of the square light source (`GxLightBall` +0x80); above 0.01 a spot is averaged over
+    /// [`SPOT_GRID`]² positions spread over it (soft shadows).
+    pub source_size: f32,
 }
+
+/// Spot positions per side of the source square: analysis of the original executable (00541690) takes
+/// `(round(sqrt(n) + 0.5) / 2) · 2 + 1` with n = 25 spot samples (third sample count of every Sunset/Night cache,
+/// `[1, 25, 25]`; Day/Sunrise `[256, 64, 1]`).
+pub const SPOT_GRID: usize = 7;
 
 impl BakeLight {
     pub fn is_ball(&self) -> bool {
         self.cos_outer < -1.5
+    }
+
+    /// Distance from `pos` within which some source position can light a point.
+    pub(crate) fn reach(&self) -> f32 {
+        self.radius + if self.is_ball() { 0.0 } else { self.source_size * std::f32::consts::SQRT_2 }
+    }
+
+    /// Positions the lightmap pass renders this light from: `RenderLightSpotMulti` (00545a40) moves a spot with a
+    /// source above 0.01 m over a square grid in its own x/y plane, step `2 · size / (n − 1)`.
+    pub fn positions(&self) -> Vec<[f32; 3]> {
+        if self.is_ball() || self.source_size <= 0.01 {
+            return vec![self.pos];
+        }
+        let (t, b) = onb(self.dir);
+        let n = SPOT_GRID;
+        let step = 2.0 * self.source_size / (n - 1) as f32;
+        let h = (n / 2) as f32;
+        let mut v = Vec::with_capacity(n * n);
+        for j in 0..n {
+            for i in 0..n {
+                let (x, y) = ((i as f32 - h) * step, (j as f32 - h) * step);
+                v.push(add(self.pos, add(scale(t, x), scale(b, y))));
+            }
+        }
+        v
     }
 
     /// Light at `p` with normal `n` without shadows, and the distance to the light (0 = no light).
@@ -180,7 +216,8 @@ pub fn unique_lights(lights: &[BakeLight]) -> Vec<BakeLight> {
     lights
         .iter()
         .filter(|l| {
-            let key: Vec<u32> = l.pos.iter().chain(&l.dir).chain(&l.color).chain(&[l.radius, l.cos_inner, l.cos_outer]).map(|v| v.to_bits()).collect();
+            let key: Vec<u32> =
+                l.pos.iter().chain(&l.dir).chain(&l.color).chain(&[l.radius, l.cos_inner, l.cos_outer, l.source_size]).map(|v| v.to_bits()).collect();
             seen.insert(key)
         })
         .copied()
@@ -220,6 +257,8 @@ pub struct BakeParams {
     /// Further substrings that hide no sky but still cast sun shadows (GPU atlas and CPU paths; the
     /// point-list GPU path `gpu_raster = false` ignores them).
     pub sky_skip_occluders: Vec<String>,
+    /// Extra materials (substrings) that cast no shadow from the block lights.
+    pub light_skip_occluders: Vec<String>,
     /// `AmbDirOcc`: receivers whose material path contains one of these substrings get the open-sky R.
     pub open_sky_receivers: Vec<String>,
     /// One-sided sun occluders: 1 = a triangle casts a shadow only if its back faces the sun (like a
@@ -230,6 +269,10 @@ pub struct BakeParams {
     /// Sun samples below the surface's horizon still count when nothing hides them (the game's
     /// `AmbDirOcc` pass tests depth only; N·L is applied when the lightmap is shaded).
     pub sun_backfacing: bool,
+    /// Sun term = mean over the cone directions of visibility·max(N·L, 0) (stored N·L = 1): the RGB pass
+    /// lights each direction with `DoLightDir` (shader `AccumLightDir`), so a wide cone (Night 40°) still
+    /// lights surfaces the cone's axis grazes.
+    pub sun_cosine: bool,
     /// Calibration: estimate the light direction from the reference atlas' G channel and bake with it.
     pub fit_light: bool,
     /// Visibility from shadow maps on the GPU when an adapter exists (`gpu.rs`); else rays.
@@ -260,17 +303,29 @@ pub struct BakeParams {
 }
 
 impl BakeParams {
-    /// The encodings read the block light term (Night; the game's Sunset atlases show none).
+    /// The encodings read the block light term. `LM_BAKE_ALL_LIGHTS` computes it anyway (fitting the tables).
     pub fn uses_lights(&self) -> bool {
         let gain = |e: &Encoding| matches!(e, Encoding::Rgb { light, .. } if light.iter().any(|v| *v != 0.0));
-        gain(&self.encoding) || self.material_table.as_deref().is_some_and(crate::material_encoding::mood_uses_lights)
+        gain(&self.encoding)
+            || self.material_table.as_deref().is_some_and(crate::material_encoding::mood_uses_lights)
+            || std::env::var_os("LM_BAKE_ALL_LIGHTS").is_some()
     }
 
     pub fn new(environment: &str, decoration: &str, light_dir: [f32; 3]) -> Self {
         let mut p = Self::base(environment, decoration, light_dir);
-        if let Some((cone, samples)) = environment.eq_ignore_ascii_case("stadium").then(|| stadium_sun(decoration)).flatten() {
+        // Sunset: see `stadium_sun`.
+        p.sun_cosine = !p.encoding.amb_dir_occ() && !decoration.eq_ignore_ascii_case("sunset");
+        let stadium = environment.eq_ignore_ascii_case("stadium");
+        if stadium {
+            // The shell casts no lamp shadows in the game's atlases: the stand floodlights sit behind it and still
+            // light the field (per-light-group fit to the A03/C12 caches).
+            p.light_skip_occluders = vec![SHELL.into()];
+        }
+        if let Some((cone, samples)) = stadium.then(|| stadium_sun(decoration)).flatten() {
             p.sun_cone_deg = cone;
             p.gpu_sun_passes = samples;
+        }
+        if stadium && p.encoding.amb_dir_occ() {
             p.sun_rays = 16;
             p.sun_backfacing = true;
             // Water and other one-sided surfaces seen from below hide no sky in the game's caches.
@@ -307,11 +362,13 @@ impl BakeParams {
             reference: None,
             skip_occluders: vec!["skydome".into(), "grassfence".into()],
             sky_skip_occluders: Vec::new(),
+            light_skip_occluders: Vec::new(),
             open_sky_receivers: Vec::new(),
             fit_light: false,
             sun_cull: 1,
             sky_cull: 0,
             sun_backfacing: false,
+            sun_cosine: false,
             gpu: cfg!(feature = "gpu"),
             gpu_sun_passes: 8,
             gpu_sky_dirs: 64,
@@ -376,6 +433,8 @@ pub struct BakeStats {
     /// GPU stage times, in order of first use.
     pub stages: Vec<(&'static str, Duration)>,
     pub strips: u32,
+    /// GPU submissions of the block light pass (each waited for).
+    pub light_tiles: u32,
 }
 
 pub struct BakeOutput {
@@ -658,6 +717,7 @@ fn bake_in_pool(
             sky_slab: p.sky_distance * p.gpu_slab,
             sky_cull: p.sky_cull != 0,
             sun_backfacing: p.sun_backfacing,
+            sun_cosine: p.sun_cosine,
         };
         match g.visibility(&gpu_tris, &points, &req) {
             Ok(s) => {
@@ -695,7 +755,13 @@ fn bake_in_pool(
     let lights = if p.lights.is_empty() || !p.uses_lights() {
         Vec::new()
     } else {
-        let bvh: &Bvh = bvh.get_or_insert_with(|| Bvh::build(std::mem::take(&mut gpu_tris)));
+        let own;
+        let bvh: &Bvh = if p.light_skip_occluders.is_empty() {
+            bvh.get_or_insert_with(|| Bvh::build(std::mem::take(&mut gpu_tris)))
+        } else {
+            own = Bvh::build(occluders(scene, &light_skip(p)));
+            &own
+        };
         let lights = unique_lights(&p.lights);
         let grid = LightGrid::new(&lights);
         points.par_iter().map(|&(pos, n)| light_term(bvh, &grid, &lights, pos, n)).collect()
@@ -790,9 +856,10 @@ fn bake_atlas_gpu(
         sky_slab: p.sky_distance * p.gpu_slab,
         sky_cull: p.sky_cull != 0,
         sun_backfacing: p.sun_backfacing,
+        sun_cosine: p.sun_cosine,
     };
     let lights = if p.uses_lights() { unique_lights(&p.lights) } else { Vec::new() };
-    let light_bvh = (!lights.is_empty()).then(|| Bvh::build(occluders(scene, &p.skip_occluders)));
+    let light_bvh = (!lights.is_empty()).then(|| Bvh::build(occluders(scene, &light_skip(p))));
     let job = AtlasJob {
         scene,
         mesh_uv,
@@ -816,6 +883,7 @@ fn bake_atlas_gpu(
     stats.gpu_atlas = true;
     stats.texels = r.texels;
     stats.strips = r.strips;
+    stats.light_tiles = r.light_tiles;
     let t = |names: &[&str]| r.stages.iter().filter(|(n, _)| names.contains(n)).map(|s| s.1).sum::<Duration>();
     stats.t_bvh = t(&["Data", "Upload"]);
     stats.t_raster = t(&["Raster", "Bounds"]);
@@ -902,6 +970,10 @@ fn material_encodings(scene: &RenderScene, p: &BakeParams) -> Vec<Option<Encodin
             .collect(),
         _ => Vec::new(),
     }
+}
+
+fn light_skip(p: &BakeParams) -> Vec<String> {
+    p.skip_occluders.iter().chain(&p.light_skip_occluders).cloned().collect()
 }
 
 fn sky_skip(p: &BakeParams) -> Vec<String> {
@@ -1199,7 +1271,7 @@ fn rnd(seed: &mut u32) -> f32 {
     (*seed >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
-fn onb(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn onb(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let a = if n[0].abs() > 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
     let t = normalize(cross(a, n));
     (t, cross(n, t))
@@ -1218,7 +1290,7 @@ fn shade(bvh: &Bvh, sky_bvh: &Bvh, pos: [f32; 3], n: [f32; 3], k: u32, p: &BakeP
     if (p.sun_cull != 0 || ndl > -0.05) && p.sun_rays > 0 {
         let (t, b) = onb(l);
         let h = 1.0 - p.sun_cone_deg.to_radians().cos();
-        let mut free = 0;
+        let mut free = 0.0;
         for _ in 0..p.sun_rays {
             let (a, z) = (rnd(&mut seed) * std::f32::consts::TAU, 1.0 - h * rnd(&mut seed));
             let d = (1.0 - z * z).max(0.0).sqrt();
@@ -1228,11 +1300,12 @@ fn shade(bvh: &Bvh, sky_bvh: &Bvh, pos: [f32; 3], n: [f32; 3], k: u32, p: &BakeP
                 continue;
             }
             if !bvh.occluded_culled(o, dir, SUN_DISTANCE, p.sun_cull) {
-                free += 1;
+                free += if p.sun_cosine { dot(dir, n).max(0.0) } else { 1.0 };
             }
         }
-        sun = free as f32 / p.sun_rays as f32;
+        sun = free / p.sun_rays as f32;
     }
+    let ndl = if p.sun_cosine { 1.0 } else { ndl };
     let side = (p.sky_rays as f32).sqrt().ceil().max(1.0) as u32;
     let (t, b) = onb(n);
     let (ju, jv) = (rnd(&mut seed), rnd(&mut seed));
@@ -1269,8 +1342,8 @@ impl LightGrid {
         let mut hi = [f32::MIN; 3];
         for l in lights {
             for k in 0..3 {
-                lo[k] = lo[k].min(l.pos[k] - l.radius);
-                hi[k] = hi[k].max(l.pos[k] + l.radius);
+                lo[k] = lo[k].min(l.pos[k] - l.reach());
+                hi[k] = hi[k].max(l.pos[k] + l.reach());
             }
         }
         if lights.is_empty() {
@@ -1281,8 +1354,8 @@ impl LightGrid {
         let n = dims[0] * dims[1] * dims[2];
         let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n];
         for (i, l) in lights.iter().enumerate() {
-            let a = [0, 1, 2].map(|k| (((l.pos[k] - l.radius - lo[k]) / cell).floor().max(0.0) as usize).min(dims[k] - 1));
-            let b = [0, 1, 2].map(|k| (((l.pos[k] + l.radius - lo[k]) / cell).floor().max(0.0) as usize).min(dims[k] - 1));
+            let a = [0, 1, 2].map(|k| (((l.pos[k] - l.reach() - lo[k]) / cell).floor().max(0.0) as usize).min(dims[k] - 1));
+            let b = [0, 1, 2].map(|k| (((l.pos[k] + l.reach() - lo[k]) / cell).floor().max(0.0) as usize).min(dims[k] - 1));
             for z in a[2]..=b[2] {
                 for y in a[1]..=b[1] {
                     for x in a[0]..=b[0] {
@@ -1315,22 +1388,65 @@ impl LightGrid {
     }
 }
 
-/// Sum of the block lights at a texel, each with one shadow ray to the light.
-fn light_term(bvh: &Bvh, grid: &LightGrid, lights: &[BakeLight], pos: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+/// Sum of the block lights at a texel; each light is the mean over its source positions
+/// ([`BakeLight::positions`]) with one shadow ray per position. When the grid's corners and centre agree, the whole
+/// source counts as (un)occluded without further rays.
+pub(crate) fn light_term(bvh: &Bvh, grid: &LightGrid, lights: &[BakeLight], pos: [f32; 3], n: [f32; 3]) -> [f32; 3] {
     let o = add(pos, scale(n, BIAS));
+    let free = |lp: [f32; 3]| {
+        let d = dot(sub(lp, o), sub(lp, o)).sqrt();
+        d > 1e-4 && !bvh.occluded(o, scale(sub(lp, o), 1.0 / d), (d - 0.05).max(0.0))
+    };
     let mut acc = [0.0f32; 3];
     for &i in grid.near(pos) {
         let l = &lights[i as usize];
-        let (c, d) = l.unshadowed(pos, n);
-        if d <= 0.0 {
+        let ps = l.positions();
+        if ps.len() == 1 {
+            let (c, d) = l.unshadowed(pos, n);
+            if d > 0.0 && free(l.pos) {
+                acc = add(acc, c);
+            }
             continue;
         }
-        let dir = scale(sub(l.pos, o), 1.0 / d);
-        if !bvh.occluded(o, dir, (d - 0.05).max(0.0)) {
-            for k in 0..3 {
-                acc[k] += c[k];
+        // Same as the GPU pass (`cs_lights`): shadow rays to a 3x3 subset of the grid (every m-th position), the
+        // other positions mix their four neighbours in it bilinearly; corners and centre first, and when they agree
+        // the whole source counts as (un)occluded.
+        let g = SPOT_GRID;
+        let m = (g - 1) / 2;
+        let mut wq = [[0.0f32; 3]; 9];
+        let mut tot = [0.0f32; 3];
+        for (s, &lp) in ps.iter().enumerate() {
+            let (c, d) = BakeLight { pos: lp, ..*l }.unshadowed(pos, n);
+            if d <= 0.0 {
+                continue;
             }
+            let (fx, fy) = ((s % g) as f32 / m as f32, (s / g) as f32 / m as f32);
+            let (cx, cy) = ((fx as usize).min(1), (fy as usize).min(1));
+            let (ux, uy) = (fx - cx as f32, fy - cy as f32);
+            let k = cy * 3 + cx;
+            for (q, f) in [(k, (1.0 - ux) * (1.0 - uy)), (k + 1, ux * (1.0 - uy)), (k + 3, (1.0 - ux) * uy), (k + 4, ux * uy)] {
+                wq[q] = add(wq[q], scale(c, f));
+            }
+            tot = add(tot, c);
         }
+        if tot == [0.0; 3] {
+            continue;
+        }
+        let probe = |q: usize| free(ps[(q / 3) * m * g + (q % 3) * m]);
+        let first = [0, 2, 6, 8, 4].map(probe);
+        let free_first = first.iter().filter(|&&f| f).count();
+        let lit = if free_first == 0 || free_first == 5 {
+            scale(tot, free_first as f32 / 5.0)
+        } else {
+            let mut lit = [0.0f32; 3];
+            for (q, f) in [0, 2, 6, 8, 4].into_iter().zip(first).chain([1, 3, 5, 7].map(|q| (q, probe(q)))) {
+                if f {
+                    lit = add(lit, wq[q]);
+                }
+            }
+            lit
+        };
+        acc = add(acc, scale(lit, 1.0 / ps.len() as f32));
     }
     acc
 }
@@ -1536,7 +1652,7 @@ mod tests {
 
     fn spot() -> BakeLight {
         let (ci, co) = (30f32.to_radians().cos(), 45f32.to_radians().cos());
-        BakeLight { pos: [0.0, 10.0, 0.0], dir: [0.0, -1.0, 0.0], color: [1.0, 0.5, 0.25], radius: 20.0, cos_inner: ci, cos_outer: co }
+        BakeLight { pos: [0.0, 10.0, 0.0], dir: [0.0, -1.0, 0.0], color: [1.0, 0.5, 0.25], radius: 20.0, cos_inner: ci, cos_outer: co, source_size: 0.0 }
     }
 
     #[test]
@@ -1567,6 +1683,24 @@ mod tests {
             }
         }
         assert_eq!(unique_lights(&[spot(), spot()]).len(), 1);
+    }
+
+    #[test]
+    fn spot_source_spreads_over_a_square_grid() {
+        assert_eq!(spot().positions(), vec![spot().pos]);
+        let l = BakeLight { source_size: 2.0, ..spot() };
+        let ps = l.positions();
+        assert_eq!(ps.len(), SPOT_GRID * SPOT_GRID);
+        for k in 0..3 {
+            let mean = ps.iter().map(|p| p[k]).sum::<f32>() / ps.len() as f32;
+            assert!((mean - l.pos[k]).abs() < 1e-4);
+        }
+        // The grid lies in the plane across the spot direction and spans ±size on both axes.
+        assert!(ps.iter().all(|p| (p[1] - l.pos[1]).abs() < 1e-5));
+        let span = ps.iter().map(|p| (p[0] - l.pos[0]).abs().max((p[2] - l.pos[2]).abs())).fold(0.0f32, f32::max);
+        assert!((span - 2.0).abs() < 1e-4);
+        let ball = BakeLight { cos_inner: -2.0, cos_outer: -2.0, source_size: 2.0, ..spot() };
+        assert_eq!(ball.positions().len(), 1);
     }
 
     const ID: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];

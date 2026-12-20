@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.1 - 2026-12-18
+
+- Animated LED boards and the animated menu planet no longer need ffmpeg: OpenTMF decodes the game's Bink videos
+  itself (a port of FFmpeg's Bink decoder, LGPL-2.1-or-later), so they also play on Android. All 35 videos of the
+  game decode byte-identical to FFmpeg.
+- Own lightmap baker at night (tracks without a game lightmap): soft shadows of block lamps, only the lamps the
+  game uses for lighting, and moonlight on the ground, as in the original. The bake is split into short GPU jobs so
+  weaker graphics chips do not reset; on Android it bakes at 2k only, in the background.
+
 ## v0.3.0 - 2026-12-18
 
 - Improved look (new switch in the graphics settings and the launcher, on by default on PC, off on Android; switch

@@ -1,20 +1,26 @@
 //! Bink 1 videos the game uses as textures: block skins (`Skins\Any\Advertisement\SignUp.bik`, the Stadium
 //! `CircuitScreen` borders, Highlands screens), the default image of `StadiumScreenArrow2x1` and the menu planet.
 //!
-//! [`Header`] is read by our own code. Frames come from an external `ffmpeg` ([`Ffmpeg`]); without one a
-//! caller keeps the material's static image. [`Video`] keeps short clips decoded in memory and streams long
-//! ones; [`Playback`] turns a clock into the frame to upload, looping at the file's frame rate. [`skins`] finds the
-//! render instances of skinned blocks (pictures and videos).
+//! [`Header`] is read by our own code. Frames come from the native decoder ([`native`], a port of FFmpeg's
+//! Bink 1 decoder, bit-identical to `ffmpeg` for every stock file); an external `ffmpeg` ([`Ffmpeg`]) is only
+//! the fallback for files the native decoder rejects (Bink 1 revision `b`). [`Video`] keeps short clips
+//! decoded in memory and streams long ones; [`Playback`] turns a clock into the frame to upload, looping at
+//! the file's frame rate. [`skins`] finds the render instances of skinned blocks (pictures and videos).
 
+mod decode;
 mod ffmpeg;
 mod header;
+pub mod native;
+pub mod yuv;
 #[cfg(feature = "map")]
 pub mod map;
 pub mod skins;
+pub mod verify;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use decode::NativeFrames;
 pub use ffmpeg::{Ffmpeg, FrameStream};
 pub use header::{HEADER_LEN, Header, frame_at};
 pub use skins::{MapSkins, SkinFile};
@@ -31,6 +37,8 @@ pub enum Error {
     Format(String),
     Io(String),
     Ffmpeg(String),
+    /// Broken video data in the native decoder.
+    Decode(String),
 }
 
 impl std::fmt::Display for Error {
@@ -44,6 +52,7 @@ impl std::fmt::Display for Error {
             Error::Format(m) => write!(f, "Bink header: {m}"),
             Error::Io(m) => write!(f, "Bink file: {m}"),
             Error::Ffmpeg(m) => write!(f, "ffmpeg: {m}"),
+            Error::Decode(m) => write!(f, "Bink video: {m}"),
         }
     }
 }
@@ -88,6 +97,35 @@ pub struct Video {
 }
 
 impl Video {
+    /// Native decoder first; ffmpeg ([`Ffmpeg::shared`]) only when the native one rejects the file.
+    pub fn load(data: Arc<[u8]>) -> Result<Video, Error> {
+        match Video::open_native(Arc::clone(&data)) {
+            Ok(v) => Ok(v),
+            Err(native) => {
+                let Some(ff) = Ffmpeg::shared() else { return Err(native) };
+                eprintln!("Bink video: {native}; trying ffmpeg");
+                Video::open(data, ff)
+            }
+        }
+    }
+
+    pub fn load_file(path: &Path) -> Result<Video, Error> {
+        let data = std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        Video::load(data.into())
+    }
+
+    /// Native decoder only; short clips are decoded here, long ones on a worker thread.
+    pub fn open_native(data: Arc<[u8]>) -> Result<Video, Error> {
+        let frames = NativeFrames::new(data)?;
+        let header = frames.header().clone();
+        let frames = if header.rgba_bytes() <= PRELOAD_LIMIT {
+            Frames::Kept(frames.decode_all()?)
+        } else {
+            Frames::Streamed(decode::stream(frames)?)
+        };
+        Ok(Video { header, frames })
+    }
+
     pub fn open_file(path: &Path, ff: &Ffmpeg) -> Result<Video, Error> {
         let data =
             std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
@@ -241,14 +279,14 @@ mod tests {
         ));
     }
 
-    /// Real data (not in the repo): `cargo test -p tmf-bink -- --ignored`, needs ffmpeg and the game.
+    /// Real data (not in the repo): `cargo test -p tmf-bink -- --ignored`, needs the game (and ffmpeg for
+    /// `native_matches_ffmpeg`).
     #[test]
     #[ignore]
     fn decodes_stock_sign_up() {
-        let ff = Ffmpeg::locate(None).expect("ffmpeg with binkvideo");
         let packs = tmf_paths::find_packs(None).expect("packs");
         let path = resolve_skin(&packs, r"Skins\Any\Advertisement\SignUp.bik").expect("SignUp.bik");
-        let v = Video::open_file(&path, &ff).unwrap();
+        let v = Video::open_native(std::fs::read(&path).unwrap().into()).unwrap();
         assert_eq!(
             (
                 v.header.revision,
@@ -268,11 +306,10 @@ mod tests {
     #[test]
     #[ignore]
     fn streams_large_clip_in_order() {
-        let ff = Ffmpeg::locate(None).expect("ffmpeg with binkvideo");
         let packs = tmf_paths::find_packs(None).expect("packs");
         let path = resolve_skin(&packs, r"Skins\Highlands\Screen8x1\Overdrive.bik")
             .expect("Overdrive.bik");
-        let v = Video::open_file(&path, &ff).unwrap();
+        let v = Video::open_native(std::fs::read(&path).unwrap().into()).unwrap();
         assert!(v.is_streamed());
         let n = v.header.frame_bytes();
         let Frames::Streamed(s) = &v.frames else {
@@ -280,6 +317,35 @@ mod tests {
         };
         for _ in 0..v.header.frames + 3 {
             assert_eq!(s.next_blocking().map(|f| f.len()), Some(n));
+        }
+    }
+
+    /// Every frame of every `.bik` under the install's `GameData`, native against ffmpeg, YUV and RGBA.
+    #[test]
+    #[ignore]
+    fn native_matches_ffmpeg() {
+        let ff = Ffmpeg::locate(None).expect("ffmpeg with binkvideo");
+        let packs = tmf_paths::find_packs(None).expect("packs");
+        let game_data = tmf_paths::child_ci(&tmf_paths::game_dir_of(&packs), "GameData");
+        let files = verify::bink_files(&game_data);
+        assert!(!files.is_empty(), "no .bik under {}", game_data.display());
+        for f in &files {
+            let c = verify::compare_with_ffmpeg(&ff, f).unwrap();
+            assert!(c.identical(), "{}: {c:?}", f.display());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn ffmpeg_fallback_still_decodes() {
+        let ff = Ffmpeg::locate(None).expect("ffmpeg with binkvideo");
+        let packs = tmf_paths::find_packs(None).expect("packs");
+        let path = resolve_skin(&packs, r"Skins\Any\Advertisement\SignUp.bik").expect("SignUp.bik");
+        let data: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+        let a = Video::open(Arc::clone(&data), &ff).unwrap();
+        let b = Video::open_native(data).unwrap();
+        for i in 0..a.header.frames {
+            assert_eq!(a.frame(i), b.frame(i), "frame {i}");
         }
     }
 }

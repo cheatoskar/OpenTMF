@@ -48,7 +48,7 @@ pub struct MenuBackgroundData {
     pub soil: PlanetTextures,
     pub sea: PlanetTextures,
     /// `BackGround.dds` (underlay stage "Copy"; also stands in for the sea's video `BgPlanete.bik` until its
-    /// first frame is decoded, and for good without ffmpeg).
+    /// first frame is decoded, and for good if it cannot be decoded).
     pub background: Option<TextureImage>,
     /// `BgPlanete.bik`, the video the sea refracts (Bink file bytes).
     pub video: Option<Vec<u8>>,
@@ -158,8 +158,7 @@ impl MenuVideo {
         std::thread::Builder::new()
             .name("tmf-render-menu-bink".into())
             .spawn(move || {
-                let Some(ff) = tmf_bink::Ffmpeg::shared() else { return };
-                match tmf_bink::Video::open(data, ff) {
+                match tmf_bink::Video::load(data) {
                     Ok(v) => {
                         let _ = tx.send(v);
                     }
@@ -1070,7 +1069,7 @@ mod tests {
             .ok()
             .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
             .unwrap_or_else(|| vec![19.05]);
-        // The sea's video arrives from its decode thread (without ffmpeg never: the still picture stays).
+        // The sea's video arrives from its decode thread (if it cannot be decoded never: the still picture stays).
         let t0 = std::time::Instant::now();
         while bg.video.as_ref().is_some_and(|v| !v.shown) && t0.elapsed().as_secs() < 10 {
             let mut enc = device.create_command_encoder(&Default::default());

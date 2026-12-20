@@ -18,6 +18,16 @@ them in the Windows package. Full license texts are in [`LICENSES/`](LICENSES/).
 - License: **MIT**, "Copyright (c) 2026 The TM Vibrant Shaders authors (https://github.com/cheatoskar/TM-Vibrant-Shaders)" - [`LICENSES/TMVS-MIT.txt`](LICENSES/TMVS-MIT.txt).
 - Ported to WGSL in `crates/tmf-render/src/improved.wgsl` (only compiled in when the improved look is on).
 
+## FFmpeg Bink video decoder (animated screens and menu planet)
+
+- Source: FFmpeg n9.0.2 (commit `946fcce07b6dcd0331c8cc609192aeff5e1924f8`), files `libavcodec/bink.c`,
+  `libavcodec/binkdsp.c` and `libavcodec/binkdata.h`; Copyright (c) 2009 Konstantin Shishkov, Copyright (C) 2011 Peter Ross.
+- License: **LGPL-2.1-or-later** - [`LICENSES/FFmpeg-LGPL-2.1.txt`](LICENSES/FFmpeg-LGPL-2.1.txt).
+- Ported to Rust in `crates/tmf-bink/src/native/` (`mod.rs`, `dsp.rs`, `tables.rs`, Bink 1 revisions d to i, video only).
+  These files keep FFmpeg's copyright and license notice and stay under LGPL-2.1-or-later; they are compiled into the
+  binaries, which as a whole are GPL-3.0-or-later (permitted by LGPL-2.1). The YUV to RGB step
+  (`crates/tmf-bink/src/yuv.rs`) is own code that reproduces libswscale's fixed-point rounding.
+
 ## lzokay (LZO1X codec inside ForeverValidator)
 
 - Upstream: https://github.com/AxioDL/lzokay.
@@ -88,4 +98,5 @@ The license and notice files of every crate are collected verbatim in
 
 ## Tools used at runtime but not shipped
 
-- **ffmpeg / ffprobe** for the video export: started as an external program chosen by the user; not linked or bundled.
+- **ffmpeg / ffprobe** for the video export, and as fallback for Bink videos the built-in decoder rejects (none of the
+  game's own files): started as an external program chosen by the user; not linked or bundled.

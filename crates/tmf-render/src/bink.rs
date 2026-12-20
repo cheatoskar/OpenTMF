@@ -1,7 +1,7 @@
 //! Bink videos as material textures: block skins (`SignUp.bik` on the C12 screens) and videos that are a
 //! material's own image (`StadiumScreenArrow2x1` → `SignRight.bik`). One thread per video decodes it through
-//! `tmf_bink` (external ffmpeg); the render thread uploads a frame only when it changes. Without ffmpeg nothing
-//! is decoded and every screen keeps the material's still image. See.
+//! `tmf_bink` (native decoder, external ffmpeg only as fallback); the render thread uploads a frame only when it
+//! changes. A video that cannot be decoded leaves the material's still image. See.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -68,15 +68,11 @@ impl Videos {
         }
         let (tx, generation, k) = (self.tx.clone(), self.generation, key.to_string());
         let spawned = std::thread::Builder::new().name("tmf-render-bink".into()).spawn(move || {
-            let Some(ff) = tmf_bink::Ffmpeg::shared() else {
-                let _ = tx.send((generation, k, Err(String::new())));
-                return;
-            };
             let data: Result<Arc<[u8]>, String> = match input {
                 VideoInput::File(p) => std::fs::read(&p).map(Into::into).map_err(|e| format!("{}: {e}", p.display())),
                 VideoInput::Texture { source, path } => source.video(&path).map(Into::into).ok_or_else(String::new),
             };
-            let video = data.and_then(|d| tmf_bink::Video::open(d, ff).map_err(|e| e.to_string()));
+            let video = data.and_then(|d| tmf_bink::Video::load(d).map_err(|e| e.to_string()));
             let _ = tx.send((generation, k, video));
         });
         if let Err(e) = spawned {

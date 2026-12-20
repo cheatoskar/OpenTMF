@@ -206,6 +206,9 @@ fn run() -> Result<(), String> {
     if let Ok(v) = std::env::var("LM_BAKE_SKY_SKIP") {
         p.sky_skip_occluders.extend(v.split(',').filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()));
     }
+    if let Ok(v) = std::env::var("LM_BAKE_LIGHT_SKIP") {
+        p.light_skip_occluders = v.split(',').filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()).collect();
+    }
     if let Some(c) = std::env::var("LM_BAKE_SKY_CULL").ok().and_then(|v| v.parse().ok()) {
         p.sky_cull = c;
     }
@@ -245,7 +248,7 @@ fn run() -> Result<(), String> {
 
     if s.gpu_atlas {
         let list: Vec<String> = s.stages.iter().map(|(n, d)| format!("{n} {:.3}", d.as_secs_f64())).collect();
-        println!("  GPU stages ({} strips, seconds): {}", s.strips, list.join(", "));
+        println!("  GPU stages ({} strips, {} light tiles, seconds): {}", s.strips, s.light_tiles, list.join(", "));
     }
     {
         let lm = Lightmap { ident: ident.clone(), cache: out.cache.clone(), atlas: out.atlas.clone(), source: PathBuf::new() };
@@ -385,6 +388,7 @@ fn read_lights(path: &Path) -> Result<Vec<tmf_lightmap::BakeLight>, String> {
                 radius: one(l, "radius: ")?,
                 cos_inner: one(l, "cos_inner: ")?,
                 cos_outer: one(l, "cos_outer: ")?,
+                source_size: one(l, "source_size: ").unwrap_or(0.0),
             })
         })();
         out.push(parsed.ok_or_else(|| format!("unreadable light line: {l}"))?);

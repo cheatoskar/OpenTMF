@@ -18,6 +18,14 @@ use crate::gpu::{DirUniform, GpuBaker, GpuRequest, STRIDE, box_range, dir_unifor
 
 /// Smoothing radius (2) plus the 64 dilation passes, rounded up to an even row count.
 const HALO: u32 = 66;
+/// Wall time one job of the block light pass aims for (driver watchdogs, phones, frames of a running game).
+const LIGHT_JOB_TARGET: Duration = Duration::from_millis(15);
+/// BVH nodes one texel may visit per job of the block light pass (it finishes the ray it is on); a texel with more to
+/// do goes on in a later job. Bounds the time of the slowest thread, which no split by texels can shorten.
+const LIGHT_JOB_VISITS: u32 = 300;
+/// Texels of the first job, and the size below which jobs only shrink while one of this size takes longer than
+/// 3x LIGHT_JOB_TARGET: smaller jobs leave a fast GPU half idle and run several times longer in all.
+const LIGHT_JOB_TEXELS: u32 = 1 << 17;
 const DILATE_PASSES: u32 = 64;
 /// Depth array layers per chunk of sky slabs: two (nearest and farthest hit) for each slab map.
 const SLAB_LAYERS: usize = 16;
@@ -490,7 +498,8 @@ fn cs_atlas(@builtin(global_invocation_id) gid: vec3<u32>) {
         a.y += w * lit;
         a.z += w;
     } else {
-        a.x += lit;
+        // d.w: the sun term carries N·L of each direction.
+        a.x += lit * select(1.0, max(ndl, 0.0), dir.d.w > 0.5);
     }
     acc[i] = a;
 }
@@ -504,6 +513,8 @@ struct FP {
     b: vec4<f32>,
     // sun filter, sky filter, encoding count, block lights baked (1/0)
     c: vec4<u32>,
+    // sun term with N·L per direction (1/0)
+    e: vec4<u32>,
 };
 @group(0) @binding(0) var<uniform> fp: FP;
 @group(0) @binding(1) var postex: texture_2d<f32>;
@@ -587,7 +598,7 @@ fn cs_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (s_n > 0.0) { sun = s_sum / s_n; }
         if (k_n > 0.0) { sky = k_sum / k_n; }
     }
-    let ndl = dot(nk, fp.b.xyz);
+    let ndl = select(dot(nk, fp.b.xyz), 1.0, fp.e.x != 0u);
     smp[i] = vec4<f32>(sun, ndl, sky, 1.0);
     let m = min(textureLoad(idtex, vec2<i32>(x, y), 0).x, fp.c.z - 1u);
     let e0 = encs[m * 4u];
@@ -618,8 +629,11 @@ struct LP {
     b: vec4<f32>,
     // grid dims, offset of the cell starts in `lgt`
     c: vec4<u32>,
-    // offset of the cell items in `lgt`, BVH node count, 0, 0
+    // offset of the cell items in `lgt`, BVH node count, end row of this dispatch, 0
     d: vec4<u32>,
+    // 0: the texels of a tile (columns e.z..e.w), first visit; 1: entries e.z..e.w of `list_in`, go on from the
+    // progress in lmp.w. Ray budget per texel.
+    e: vec4<u32>,
 };
 @group(0) @binding(0) var<uniform> lp: LP;
 @group(0) @binding(1) var postex: texture_2d<f32>;
@@ -627,6 +641,20 @@ struct LP {
 @group(0) @binding(3) var<storage, read> lgt: array<u32>;
 @group(0) @binding(4) var<storage, read> bvh: array<u32>;
 @group(0) @binding(5) var<storage, read_write> lmp: array<vec4<f32>>;
+// entries in `list_out`, rays traced
+@group(0) @binding(6) var<storage, read_write> counters: array<atomic<u32>, 2>;
+// texels that still have lights to go
+@group(0) @binding(7) var<storage, read> list_in: array<u32>;
+@group(0) @binding(8) var<storage, read_write> list_out: array<u32>;
+// BVH nodes visited by this thread in this job
+var<private> rays: u32;
+
+// Stops a texel for this job: its sum and where to go on (list entry, probe of a soft source, free probes so far).
+fn park(i: u32, sum: vec3<f32>, entry: u32, probe: u32, mask: u32) {
+    lmp[i] = vec4<f32>(sum, f32((entry * 16u + probe) * 512u + mask));
+    list_out[atomicAdd(&counters[0], 1u)] = i;
+    atomicAdd(&counters[1], rays);
+}
 
 fn lf(i: u32) -> f32 {
     return bitcast<f32>(lgt[i]);
@@ -647,6 +675,7 @@ fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
     stack[0] = 0u;
     while (sp > 0u) {
         sp -= 1u;
+        rays++;
         let ni = stack[sp];
         let b = ni * 8u;
         let t0 = (bv3(b) - o) * inv;
@@ -703,64 +732,178 @@ fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
     return false;
 }
 
-@compute @workgroup_size(8, 8)
-fn cs_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = lp.a.x;
-    let y = gid.y + lp.a.z;
-    if (gid.x >= w || y >= lp.a.y) {
-        return;
+// Spot or ball light at a point (`DoLightSpot`): falloff 1 - d²/r², N·L, cone; `l` points to the light.
+fn light_at(l: vec3<f32>, d2: f32, r: f32, n: vec3<f32>, ldir: vec3<f32>, co: f32, ci: f32) -> f32 {
+    let ndl = dot(n, l);
+    if (ndl <= 0.0) {
+        return 0.0;
     }
-    let i = y * w + gid.x;
-    let c = vec2<i32>(i32(gid.x), i32(y));
+    var cone = 1.0;
+    if (co > -1.5) {
+        cone = clamp((-dot(l, ldir) - co) / max(ci - co, 1e-4), 0.0, 1.0);
+    }
+    return max((1.0 - d2 / (r * r)) * ndl * cone, 0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_lights(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+    let w = lp.a.x;
+    var x = gid.x + lp.e.z;
+    var y = gid.y + lp.a.z;
+    var i = 0u;
+    // lmp.w of a parked texel: see `park`
+    var sum = vec3<f32>(0.0);
+    var done = 0u;
+    var probe0 = 0u;
+    var mask0 = 0u;
+    if (lp.e.x == 0u) {
+        if (x >= min(w, lp.e.w) || y >= min(lp.a.y, lp.d.z)) {
+            return;
+        }
+        i = y * w + x;
+    } else {
+        let e = lp.e.z + gid.y * ng.x * 8u + gid.x;
+        if (e >= lp.e.w) {
+            return;
+        }
+        i = list_in[e];
+        x = i % w;
+        y = i / w;
+        let prev = lmp[i];
+        sum = prev.xyz;
+        let st = u32(prev.w);
+        done = st / 8192u;
+        probe0 = st / 512u % 16u;
+        mask0 = st % 512u;
+    }
+    let c = vec2<i32>(i32(x), i32(y));
     let pk = textureLoad(postex, c, 0);
     if (pk.w < 0.5) {
         lmp[i] = vec4<f32>(0.0);
         return;
     }
+    rays = 0u;
     let pos = pk.xyz;
     let n = textureLoad(nrmtex, c, 0).xyz;
     let o = pos + n * 0.03;
-    var sum = vec3<f32>(0.0);
     let g = floor((pos - lp.b.xyz) / lp.b.w);
     let dims = vec3<f32>(lp.c.xyz);
     if (all(g >= vec3<f32>(0.0)) && all(g < dims)) {
         let cell = (u32(g.z) * lp.c.y + u32(g.y)) * lp.c.x + u32(g.x);
         let first = lgt[lp.c.w + cell];
         let last = lgt[lp.c.w + cell + 1u];
-        for (var k = first; k < last; k++) {
-            let li = lgt[lp.d.x + k] * 12u;
-            let lpos = vec3<f32>(lf(li), lf(li + 1u), lf(li + 2u));
+        for (var k = first + done; k < last; k++) {
+            // a parked soft source goes on at its probe
+            var probe = 0u;
+            var mask = 0u;
+            if (k == first + done) {
+                probe = probe0;
+                mask = mask0;
+            }
+            let li = lgt[lp.d.x + k] * 16u;
+            let lpos0 = vec3<f32>(lf(li), lf(li + 1u), lf(li + 2u));
             let r = lf(li + 3u);
             let ldir = vec3<f32>(lf(li + 4u), lf(li + 5u), lf(li + 6u));
             let co = lf(li + 7u);
             let col = vec3<f32>(lf(li + 8u), lf(li + 9u), lf(li + 10u));
             let ci = lf(li + 11u);
-            let to = lpos - pos;
-            let d2 = dot(to, to);
-            if (d2 >= r * r || d2 < 1e-8) {
+            // source half extent, tangent; grid of SPOT_GRID² positions (1 without a source)
+            let src = lf(li + 12u);
+            let t = vec3<f32>(lf(li + 13u), lf(li + 14u), lf(li + 15u));
+            let b = cross(ldir, t);
+            if (src <= 0.01 || co <= -1.5) {
+                let to = lpos0 - pos;
+                let d2 = dot(to, to);
+                if (d2 >= r * r || d2 < 1e-8) {
+                    continue;
+                }
+                let dist = sqrt(d2);
+                let l = to / dist;
+                let a = light_at(l, d2, r, n, ldir, co, ci);
+                if (a <= 0.0) {
+                    continue;
+                }
+                if (rays >= lp.e.y) {
+                    park(i, sum, k - first, 0u, 0u);
+                    return;
+                }
+                if (!occluded(o, (lpos0 - o) / dist, max(dist - 0.05, 0.0))) {
+                    sum += col * a;
+                }
                 continue;
             }
-            let dist = sqrt(d2);
-            let l = to / dist;
-            let ndl = dot(n, l);
-            if (ndl <= 0.0) {
+            // Soft source: SPOT_GRID² positions. Shadow rays go to a 3x3 subset of them (corners, edge centres,
+            // centre); every other position takes the bilinear mix of its four neighbours in that subset. So the
+            // light is sum over q of vis[q] * wq[q], wq[q] = sum over positions of light * bilinear weight of q.
+            let ng = SPOT_GRID;
+            let step = 2.0 * src / f32(ng - 1u);
+            let h = f32(ng / 2u);
+            let m = f32(ng - 1u) * 0.5;
+            var wq: array<f32, 9>;
+            var tot = 0.0;
+            for (var s = 0u; s < ng * ng; s++) {
+                let gx = f32(s % ng);
+                let gy = f32(s / ng);
+                let to = lpos0 + t * ((gx - h) * step) + b * ((gy - h) * step) - pos;
+                let d2 = dot(to, to);
+                if (d2 >= r * r || d2 < 1e-8) {
+                    continue;
+                }
+                let a = light_at(to * inverseSqrt(d2), d2, r, n, ldir, co, ci);
+                if (a <= 0.0) {
+                    continue;
+                }
+                let fx = gx / m;
+                let fy = gy / m;
+                let cx = min(u32(fx), 1u);
+                let cy = min(u32(fy), 1u);
+                let ux = fx - f32(cx);
+                let uy = fy - f32(cy);
+                let kq = cy * 3u + cx;
+                wq[kq] += a * (1.0 - ux) * (1.0 - uy);
+                wq[kq + 1u] += a * ux * (1.0 - uy);
+                wq[kq + 3u] += a * (1.0 - ux) * uy;
+                wq[kq + 4u] += a * ux * uy;
+                tot += a;
+            }
+            if (tot <= 0.0) {
                 continue;
             }
-            var cone = 1.0;
-            if (co > -1.5) {
-                cone = clamp((-dot(l, ldir) - co) / max(ci - co, 1e-4), 0.0, 1.0);
+            // Corners and centre first; when they agree the whole source counts as (un)occluded. `mask` holds the
+            // free probes, so a texel parked between two probes goes on where it stopped.
+            var lit = 0.0;
+            for (var j = probe; j <= 9u; j++) {
+                if (j == 5u) {
+                    let free = countOneBits(mask);
+                    if (free == 0u || free == 5u) {
+                        lit = f32(free) / 5.0 * tot;
+                        break;
+                    }
+                }
+                if (j == 9u) {
+                    for (var q = 0u; q < 9u; q++) {
+                        if ((mask & (1u << q)) != 0u) {
+                            lit += wq[q];
+                        }
+                    }
+                    break;
+                }
+                if (rays >= lp.e.y) {
+                    park(i, sum, k - first, j, mask);
+                    return;
+                }
+                let q = (array<u32, 9>(0u, 2u, 6u, 8u, 4u, 1u, 3u, 5u, 7u))[j];
+                let qp = lpos0 + t * ((f32(q % 3u) - 1.0) * m * step) + b * ((f32(q / 3u) - 1.0) * m * step);
+                let qd = length(qp - o);
+                if (qd > 1e-4 && !occluded(o, (qp - o) / qd, max(qd - 0.05, 0.0))) {
+                    mask |= 1u << q;
+                }
             }
-            let a = (1.0 - d2 / (r * r)) * ndl * cone;
-            if (a <= 0.0) {
-                continue;
-            }
-            let dir = (lpos - o) / dist;
-            if (!occluded(o, dir, max(dist - 0.05, 0.0))) {
-                sum += col * a;
-            }
+            sum += col * (lit / f32(ng * ng));
         }
     }
-    lmp[i] = vec4<f32>(sum, 1.0);
+    lmp[i] = vec4<f32>(sum, 0.0);
+    atomicAdd(&counters[1], rays);
 }
 "#;
 
@@ -896,6 +1039,7 @@ struct FinishParams {
     a: [u32; 4],
     b: [f32; 4],
     c: [u32; 4],
+    e: [u32; 4],
 }
 
 #[repr(C)]
@@ -1098,9 +1242,19 @@ impl AtlasPipes {
         let finish = compute("lm-finish", &m, "cs_finish", &[&bgl_finish]);
         let bgl_lights = bgl(
             "lm-lights",
-            &[uni_entry(0, cs), tex_entry(1, FLOAT), tex_entry(2, FLOAT), buf_entry(3, cs, true), buf_entry(4, cs, true), buf_entry(5, cs, false)],
+            &[
+                uni_entry(0, cs),
+                tex_entry(1, FLOAT),
+                tex_entry(2, FLOAT),
+                buf_entry(3, cs, true),
+                buf_entry(4, cs, true),
+                buf_entry(5, cs, false),
+                buf_entry(6, cs, false),
+                buf_entry(7, cs, true),
+                buf_entry(8, cs, false),
+            ],
         );
-        let m = module("lm-lights", LIGHTS.to_string());
+        let m = module("lm-lights", format!("const SPOT_GRID: u32 = {}u;\n{LIGHTS}", crate::bake::SPOT_GRID));
         let lights = compute("lm-lights", &m, "cs_lights", &[&bgl_lights]);
 
         let bgl_dilate = bgl(
@@ -1277,6 +1431,8 @@ pub(crate) struct AtlasResult {
     pub features: Option<AtlasFeatures>,
     pub stages: Vec<(&'static str, Duration)>,
     pub strips: u32,
+    /// GPU submissions of the block light pass.
+    pub light_tiles: u32,
 }
 
 struct Stages<'a> {
@@ -1391,6 +1547,8 @@ impl GpuBaker {
         let dev = &self.device;
         let size = job.size;
         let mut stages = Stages { dev, list: Vec::new(), t: Instant::now(), profile: job.profile };
+        // Longest light tile and the number of tiles.
+        let mut light_tiles = (Duration::ZERO, 0u32);
         let scene = job.scene;
 
         // Scene -> flat buffers: one vertex/index pool for every mesh that is drawn or receives light.
@@ -1583,7 +1741,11 @@ impl GpuBaker {
             let grid = crate::bake::LightGrid::new(job.lights);
             let mut words: Vec<u32> = Vec::new();
             for l in job.lights {
-                let v = [l.pos[0], l.pos[1], l.pos[2], l.radius, l.dir[0], l.dir[1], l.dir[2], l.cos_outer, l.color[0], l.color[1], l.color[2], l.cos_inner];
+                let (t, _) = crate::bake::onb(l.dir);
+                let v = [
+                    l.pos[0], l.pos[1], l.pos[2], l.radius, l.dir[0], l.dir[1], l.dir[2], l.cos_outer, l.color[0], l.color[1], l.color[2], l.cos_inner,
+                    l.source_size, t[0], t[1], t[2],
+                ];
                 words.extend(v.map(f32::to_bits));
             }
             let starts = words.len() as u32;
@@ -1598,6 +1760,7 @@ impl GpuBaker {
                 [grid.lo[0].to_bits(), grid.lo[1].to_bits(), grid.lo[2].to_bits(), grid.cell.to_bits()],
                 [grid.dims[0] as u32, grid.dims[1] as u32, grid.dims[2] as u32, starts],
                 [items, nodes, 0, 0],
+                [0, 0, 0, 0],
             ];
             (init("lm-lights", bytemuck::cast_slice(&words), st), init("lm-light-bvh", bytemuck::cast_slice(&bvh_words), st), params)
         });
@@ -1783,6 +1946,9 @@ impl GpuBaker {
                     u.bias = [req.bias_depth, req.bias_normal, 1.0e9, 0.0];
                     if kind < 0.5 && req.sun_backfacing {
                         u.slab[2] = 1.0;
+                    }
+                    if kind < 0.5 && req.sun_cosine {
+                        u.d[3] = 1.0;
                     }
                     let first = passes.len();
                     if kind > 0.5 {
@@ -2055,11 +2221,48 @@ impl GpuBaker {
                 })
             });
             if let (Some((lbuf, bbuf, params)), Some(lmp)) = (&light_data, &lmp) {
-                // Row chunks in separate submissions keep each GPU job short (driver watchdogs).
-                const ROWS: u32 = 128;
-                for r0 in (0..wh).step_by(ROWS as usize) {
+                // The pass runs as many short GPU jobs (driver watchdogs, phones, frames of a running game). In a
+                // job each texel visits at most about LIGHT_JOB_VISITS BVH nodes, then keeps its progress and appends
+                // itself to a list. Tiles of the strip come first, then rounds over the list until it is empty, each
+                // cut into jobs whose size follows the measured time of the previous job towards LIGHT_JOB_TARGET.
+                let counters = dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lm-light-counters"),
+                    size: 8,
+                    usage: st | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                // Job time on the GPU from timestamps where the device has them (the wall time also holds waiting for
+                // the CPU, which other programs can delay), else the wall time.
+                let stamps = dev.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
+                    let set = dev.create_query_set(&wgpu::QuerySetDescriptor { label: Some("lm-light-time"), ty: wgpu::QueryType::Timestamp, count: 2 });
+                    let resolve = dev.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("lm-light-time"),
+                        size: 16,
+                        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    });
+                    (set, resolve)
+                });
+                let tick = f64::from(self.queue.get_timestamp_period()) * 1e-9;
+                let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+                let staging = dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lm-light-counters-read"),
+                    size: 24,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let list = |label| {
+                    dev.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: n * 4, usage: st, mapped_at_creation: false })
+                };
+                let mut lists = (list("lm-light-list-a"), list("lm-light-list-b"));
+                let log = std::env::var_os("LM_LIGHT_LOG").is_some();
+                let target = LIGHT_JOB_TARGET.as_secs_f64();
+                // One job over columns or list entries a..b (rows y0..y1 for tiles); returns the list length.
+                let mut run = |list_mode: bool, a: u32, b: u32, y0: u32, y1: u32, lists: &(wgpu::Buffer, wgpu::Buffer), restart: bool, texels: &mut u32| -> Result<u32, String> {
                     let mut p = *params;
-                    p[0] = [size, wh, r0, params[0][3]];
+                    p[0] = [size, wh, y0, params[0][3]];
+                    p[3][2] = y1;
+                    p[4] = [u32::from(list_mode), LIGHT_JOB_VISITS, a, b];
                     let lpu = uniform(bytemuck::cast_slice(&p));
                     let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("lm-lights"),
@@ -2071,16 +2274,98 @@ impl GpuBaker {
                             wgpu::BindGroupEntry { binding: 3, resource: lbuf.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 4, resource: bbuf.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 5, resource: lmp.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 6, resource: counters.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 7, resource: lists.0.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 8, resource: lists.1.as_entire_binding() },
                         ],
                     });
                     let mut enc = dev.create_command_encoder(&Default::default());
+                    // the list length only when a new list starts, the visit count every job
+                    enc.clear_buffer(&counters, if restart { 0 } else { 4 }, None);
                     {
-                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("lm-lights"),
+                            timestamp_writes: stamps.as_ref().map(|(set, _)| wgpu::ComputePassTimestampWrites {
+                                query_set: set,
+                                beginning_of_pass_write_index: Some(0),
+                                end_of_pass_write_index: Some(1),
+                            }),
+                        });
                         pass.set_pipeline(&pipes.lights);
                         pass.set_bind_group(0, &bg, &[]);
-                        pass.dispatch_workgroups(size.div_ceil(8), ROWS.min(wh - r0).div_ceil(8), 1);
+                        if list_mode {
+                            let groups = (b - a).div_ceil(64);
+                            let gx = groups.min(4096);
+                            pass.dispatch_workgroups(gx, groups.div_ceil(gx), 1);
+                        } else {
+                            pass.dispatch_workgroups((b - a).div_ceil(8), (y1 - y0).div_ceil(8), 1);
+                        }
                     }
+                    enc.copy_buffer_to_buffer(&counters, 0, &staging, 0, 8);
+                    if let Some((set, resolve)) = &stamps {
+                        enc.resolve_query_set(set, 0..2, resolve, 0);
+                        enc.copy_buffer_to_buffer(resolve, 0, &staging, 8, 16);
+                    }
+                    let t = Instant::now();
                     self.queue.submit(Some(enc.finish()));
+                    map_all(dev, &[&staging])?;
+                    let (c, ts): ([u32; 2], [u64; 2]) = {
+                        let v = staging.slice(..).get_mapped_range().map_err(|e| format!("Readback: {e}"))?;
+                        (bytemuck::pod_read_unaligned(&v[..8]), bytemuck::pod_read_unaligned(&v[8..24]))
+                    };
+                    staging.unmap();
+                    let wall = t.elapsed().as_secs_f64();
+                    let took = if stamps.is_some() && ts[1] > ts[0] { (ts[1] - ts[0]) as f64 * tick } else { wall };
+                    light_tiles.0 = light_tiles.0.max(Duration::from_secs_f64(took));
+                    light_tiles.1 += 1;
+                    if log {
+                        eprintln!("LJOB {} {a} {b} {y0} {y1} {} {} {:.2} {:.2}", u32::from(list_mode), c[0], c[1], took * 1e3, wall * 1e3);
+                    }
+                    // Scale by the visits the job really made (at least a quarter of its budget: the time also holds
+                    // fixed costs); jobs cut short at the end of a round say nothing.
+                    let job_texels = if list_mode { b - a } else { (b - a) * (y1 - y0) };
+                    if job_texels * 2 >= *texels {
+                        let fill = (c[1] as f64 / (job_texels as f64 * LIGHT_JOB_VISITS as f64)).clamp(0.25, 1.0);
+                        let next = (*texels as f64 * (target * fill / took.max(1e-5)).clamp(0.5, 1.5)) as u32;
+                        let floor = if took < 3.0 * target { LIGHT_JOB_TEXELS.min(*texels) } else { 4096 };
+                        *texels = next.clamp(floor, 1 << 22);
+                    }
+                    Ok(c[0])
+                };
+                // Tiles: whole rows while they fit, else row pieces; the list runs on over all tiles. Every round
+                // starts again at the first texels of the strip, about which the cheap end of the previous round
+                // says nothing: it starts with the size measured after the previous round's first job.
+                let mut texels = LIGHT_JOB_TEXELS;
+                let (mut y0, mut x0) = (0u32, 0u32);
+                let mut pending = 0u32;
+                let mut round_start = texels;
+                while y0 < wh {
+                    let (y1, x1) = if texels >= size { ((y0 + texels / size).min(wh), size) } else { (y0 + 1, (x0 + texels.next_multiple_of(64)).min(size)) };
+                    let restart = y0 == 0 && x0 == 0;
+                    pending = run(false, x0, x1, y0, y1, &lists, restart, &mut texels)?;
+                    if restart {
+                        round_start = texels;
+                    }
+                    if x1 >= size {
+                        (y0, x0) = (y1, 0);
+                    } else {
+                        x0 = x1;
+                    }
+                }
+                while pending > 0 {
+                    // The list written so far becomes the input; the other one collects the next round.
+                    lists = (lists.1, lists.0);
+                    let count = pending;
+                    let mut a = 0;
+                    texels = texels.min(round_start);
+                    while a < count {
+                        let b = (a + texels).min(count);
+                        pending = run(true, a, b, 0, wh, &lists, a == 0, &mut texels)?;
+                        if a == 0 {
+                            round_start = texels;
+                        }
+                        a = b;
+                    }
                 }
                 stages.mark("Lights");
             }
@@ -2089,6 +2374,7 @@ impl GpuBaker {
                 a: [size, wh, win0, size],
                 b: [ld[0], ld[1], ld[2], n_sun],
                 c: [job.filters.0, job.filters.1, n_enc, u32::from(lmp.is_some())],
+                e: [u32::from(job.req.sun_cosine), 0, 0, 0],
             }));
             let fbg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("lm-finish"),
@@ -2266,7 +2552,11 @@ impl GpuBaker {
             let (a, b) = (c0 as usize / 2 * (size as usize / 2) * 4, c1 as usize / 2 * (size as usize / 2) * 4);
             mip[a..b].as_chunks_mut::<4>().0.iter_mut().for_each(|c| *c = open.to_le_bytes());
         }
-        Ok(AtlasResult { pixels, mip, texels, features, stages: stages.list, strips: cores.len() as u32 })
+        let mut stages = stages.list;
+        if light_tiles.0 > Duration::ZERO {
+            stages.push(("Lights longest tile", light_tiles.0));
+        }
+        Ok(AtlasResult { pixels, mip, texels, features, stages, strips: cores.len() as u32, light_tiles: light_tiles.1 })
     }
 }
 

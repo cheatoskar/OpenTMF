@@ -1,11 +1,11 @@
 //! `bink-strip <out-dir> <file.bik>...`: header line per file and a PNG contact sheet of the decoded frames
 //! (`<stem>-strip.png`, frame 0 top left, row-major, at most 48 frames), plus `<stem>-f00.png`. Streamed clips: the first 48 frames.
-//! Writes nothing into the game folder; `TMF_FFMPEG` picks the ffmpeg.
+//! Writes nothing into the game folder. Native decoder; ffmpeg (`TMF_FFMPEG`) only as its fallback.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use tmf_bink::{Ffmpeg, Video};
+use tmf_bink::Video;
 
 const MAX_FRAMES: u32 = 48;
 
@@ -62,10 +62,6 @@ fn main() -> ExitCode {
         eprintln!("Usage: bink-strip <out-dir> <file.bik>...");
         return ExitCode::from(2);
     }
-    let Some(ff) = Ffmpeg::locate(None) else {
-        eprintln!("No ffmpeg with the binkvideo decoder (set TMF_FFMPEG)");
-        return ExitCode::FAILURE;
-    };
     let out = &args[0];
     if let Err(e) = std::fs::create_dir_all(out) {
         eprintln!("{}: {e}", out.display());
@@ -85,7 +81,7 @@ fn main() -> ExitCode {
             .unwrap_or_default();
         let stem = format!("{parent}-{name}").replace(' ', "_");
         let t0 = std::time::Instant::now();
-        match Video::open_file(file, &ff) {
+        match Video::load_file(file) {
             Ok(v) => {
                 let h = &v.header;
                 print!(
