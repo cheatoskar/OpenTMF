@@ -155,7 +155,7 @@ pub struct Loaded {
     pub car: Option<CarModel>,
     /// Car of each medal ghost slot (0 author .. 3 bronze) with its skin ([`crate::skin::ghost_cars`]); `textures`
     /// answers their materials.
-    pub ghost_cars: [Option<CarModel>; crate::skin::CAR_SLOTS],
+    pub ghost_cars: [Option<CarModel>; crate::skin_files::CAR_SLOTS],
     pub fx: Option<crate::fx::ClientFx>,
     pub ghost: Option<Ghost>,
     pub audio: Option<AudioEngine>,
@@ -673,7 +673,7 @@ fn garage_skin(
     }
     let bytes = std::fs::read(track).ok()?;
     let env = tmf_mood::ident::ident_of_file(&bytes).ok()?.environment;
-    let folder = crate::skin::vehicle_folder(&env)?;
+    let folder = crate::skin_files::vehicle_folder(&env)?;
     let rel = crate::profiles::skin_rel(folder, chosen.get(folder)?);
     let mut roots: Vec<PathBuf> = vec![tmf_paths::child_ci(game_dir, "GameData")];
     roots.extend(user_dirs.iter().cloned());

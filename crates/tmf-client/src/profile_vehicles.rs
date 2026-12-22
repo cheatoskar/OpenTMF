@@ -12,7 +12,7 @@ const ENVIRONMENTS: [&str; 7] = ["speed", "alpine", "rally", "island", "coast", 
 fn pick_skins(list: impl Fn(&str) -> Vec<PathBuf>, mut below: impl FnMut(usize) -> usize) -> BTreeMap<String, String> {
     ENVIRONMENTS
         .iter()
-        .filter_map(|e| crate::skin::vehicle_folder(e))
+        .filter_map(|e| crate::skin_files::vehicle_folder(e))
         .filter_map(|folder| {
             let zips = list(folder);
             let zip = zips.get(if zips.is_empty() { 0 } else { below(zips.len()) })?;
@@ -35,7 +35,7 @@ pub fn random_skins(packs: Option<&Path>, user_skins: bool) -> BTreeMap<String, 
     let Some(packs) = packs else { return BTreeMap::new() };
     let game = tmf_paths::game_dir_of(packs);
     let user = if user_skins { tmf_paths::user_dirs_for(Some(packs)).into_iter().next() } else { None };
-    pick_skins(|folder| crate::skin::ghost_skin_list(folder, user.as_deref(), &game), random_below)
+    pick_skins(|folder| crate::skin_files::ghost_skin_list(folder, user.as_deref(), &game), random_below)
 }
 
 #[cfg(test)]

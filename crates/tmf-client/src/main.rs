@@ -80,12 +80,12 @@ mod playlists;
 mod shader_packs;
 #[cfg(feature = "fv")]
 mod modpack;
-#[cfg(feature = "fv")]
 mod resource_packs;
 #[cfg(feature = "fv")]
 mod garage;
 #[cfg(feature = "fv")]
 mod skin;
+mod skin_files;
 mod sound;
 mod stats;
 mod timing;
@@ -387,7 +387,7 @@ struct Race {
     horns: Vec<i64>,
     horn_checked_ms: i64,
     /// Medal ghost cars with their skins, uploaded into `gpu.ghost_cars` when a medal ghost is drawn.
-    ghost_models: [Option<tmf_scene::CarModel>; skin::CAR_SLOTS],
+    ghost_models: [Option<tmf_scene::CarModel>; skin_files::CAR_SLOTS],
     /// Set while pictures still arrive after the GPU upload; the loading screen stays up.
     settle: Option<Settle>,
     /// Which lightmap atlas is shown (for the session performance log).

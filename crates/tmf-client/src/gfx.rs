@@ -52,7 +52,7 @@ pub struct TrackGpu {
     pub car: Option<CarHandle>,
     pub sphere: DynamicMeshId,
     /// Cars of the medal ghost slots, uploaded on first use (`crate::skin::ghost_cars`).
-    pub ghost_cars: [Option<CarHandle>; crate::skin::CAR_SLOTS],
+    pub ghost_cars: [Option<CarHandle>; crate::skin_files::CAR_SLOTS],
 }
 
 /// What to draw below the UI: a loaded track seen from a camera, or the plain menu background.
