@@ -106,7 +106,7 @@ impl Garage {
         if self.skin.as_deref() != zip {
             self.skin = zip.map(Path::to_path_buf);
             let body = zip.filter(|z| custom_models && tmf_skin::body::has_geometry(z)).and_then(|z| {
-                tmf_skin::body::read(z).map_err(|e| eprintln!("Garage: Skin-Karosserie {}: {e}", z.display())).ok().flatten()
+                tmf_skin::body::read(z).map_err(|e| eprintln!("Garage: skin body {}: {e}", z.display())).ok().flatten()
             });
             let base = self.models.get(&vehicle).cloned().flatten();
             let model = match (base, &body) {
@@ -365,6 +365,6 @@ mod tests {
         let packs = tmf_paths::find_packs(None).expect("Packs");
         let s = load_scene(&packs).expect("Garage.Solid");
         assert!(!s.instances.is_empty());
-        println!("{} Instanzen, {} Materialien", s.instances.len(), s.materials.len());
+        println!("{} instances, {} materials", s.instances.len(), s.materials.len());
     }
 }

@@ -155,7 +155,7 @@ fn bake(
     let how = match stats {
         Some(s) if s.gpu => "GPU",
         Some(_) => "CPU",
-        None => "aus dem eigenen Cache",
+        None => "from the own cache",
     };
     Ok((lm, format!("{line}; own bake {bake_s:.1} s ({how})")))
 }

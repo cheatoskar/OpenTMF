@@ -1,18 +1,18 @@
 # OpenTMF
 
-**TrackMania Nations Forever and United Forever, rebuilt from the engine up: the original physics, your own game files, eight times the frame rate. On Windows and on your phone.**
+**A Rust-powered, highly moddable, open-source client for TrackMania Nations & United Forever. Original bit-exact physics, multithreaded rendering at 8–10× the FPS, native mods, and split-screen mode across Windows, Android, Linux, and macOS.**
 
 [![Latest release](https://img.shields.io/github/v/release/cheatoskar/OpenTMF?label=download)](https://github.com/cheatoskar/OpenTMF/releases/latest)
 ![Game](https://img.shields.io/badge/game-TMNF%20%7C%20TMUF-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20%7C%20Android%209%2B-blue)
-![Linux](https://img.shields.io/badge/Linux%20%7C%20macOS-builds%2C%20untested-lightgrey)
+![Linux](https://img.shields.io/badge/Linux%20%7C%20macOS-experimental-lightgrey)
 [![License](https://img.shields.io/badge/license-GPLv3-green)](LICENSE)
 
 ![C15-Speed at sunset: the car in the air over the stadium, rendered by OpenTMF](docs/images/race-stadium.jpg)
 
-OpenTMF is a new client for TrackMania Nations/United Forever, written in Rust. The physics is the original one, bit for bit, through [ForeverValidator](https://github.com/Skycrafter-dev/ForeverValidator); tracks, cars, menus, fonts and sounds are read from the game you have installed. What is new is everything around it: a modern instanced renderer on Vulkan, Direct3D 12 or Metal, a physics thread that ticks at a fixed 100 Hz whatever the frame rate, and a port that runs the whole game on an Android phone.
+OpenTMF is a new client for TrackMania Nations/United Forever, written in Rust. The physics is the original one, bit for bit, through [ForeverValidator](https://github.com/Skycrafter-dev/ForeverValidator); tracks, cars, menus, fonts and sounds are read from the game you have installed. Everything around it is new and open: the renderer, the threading, the platforms it runs on, and a mod interface that was not possible in the original.
 
-**[Download the latest release](https://github.com/cheatoskar/OpenTMF/releases/latest)** · [Install](#install-windows) · [Android](#install-android) · [Features](#features) · [Compared with the original](#compared-with-the-original) · [Known gaps](#known-gaps) · [Build](#build-from-source)
+**[Download the latest release](https://github.com/cheatoskar/OpenTMF/releases/latest)** · [Install](#install-windows) · [Android](#install-android) · [Mods](#mods) · [Make a mod](CONTRIBUTING.md#make-a-mod) · [Features](#features) · [Compared with the original](#compared-with-the-original) · [Ideas](#ideas-wanted) · [Known gaps](#known-gaps) · [Build](#build-from-source)
 
 > [!IMPORTANT]
 > **No game data included.** You need your own install of TrackMania Nations Forever (free) or United Forever.
@@ -24,14 +24,40 @@ OpenTMF is a new client for TrackMania Nations/United Forever, written in Rust. 
 
 | | |
 |---|---|
-| **~8x the frame rate** | ~750 FPS at 1440p and over 1000 at 1080p on C15-Speed at full settings, where the original manages 81–97 FPS on the same PC (Ryzen 7 5700X, GTX 1080 Ti). |
-| **Bit-exact physics** | 133 of 133 test replays finish on their original time to the millisecond. The replays OpenTMF saves are in the original format. |
-| **The original game, not a remake** | Menus, HUD, tracks, cars, skins and translations come from your install. Nothing is redrawn or reinterpreted. |
-| **In your pocket** | The full game on Android: touch controls, gamepads over USB or Bluetooth, tracks, replays and TMX links open straight from other apps. ~100 FPS on C15-Speed on a Snapdragon 8 Gen 3. |
+| **Moddable** | Native plugins (C++ or any language with a C ABI), scripts and shader packs, each with declared rights. The launcher installs and updates plugins and shader packs; a script is a folder you drop in. The interface headers are MIT, so your mod keeps its own license. |
+| **Split-screen** | 2 to 4 players on one PC, each with a keyboard or gamepad: Time Attack, Laps and Rounds with the original rules. |
+| **8 to 10 times the frame rate** | ~750 FPS at 1440p on C15-Speed at full settings, over 1000 at 1080p, where the original manages 81 to 97 on the same PC ([details](#compared-with-the-original)). |
+| **Multithreaded** | The original engine runs its main loop on one CPU thread. Here physics runs on its own thread at a fixed 100 Hz whatever the frame rate; track loading, sound and lightmaps have theirs. |
+| **Light and quick to start** | No installer, about 40 MB to download, main menu in about two seconds (measured on a Ryzen 7 5700X; the very first start prepares shaders and takes longer). |
+| **On your phone** | The full game on Android: touch controls, gamepads over USB or Bluetooth, tracks, replays and TMX links open straight from other apps. ~100 FPS on C15-Speed on a Snapdragon 8 Gen 3. |
+| **Windows, Android, Linux, macOS** | One code base on Vulkan, Direct3D 12 and Metal. Windows and Android have ready packages. Linux and macOS build in CI and ran in virtual machines; [testers with real hardware are wanted](https://github.com/cheatoskar/OpenTMF/issues/7). |
+| **Bit-exact physics** | 208 of the 212 official Nations Forever and StarTrack campaign replays, in all seven environments, finish on their original time to the millisecond. The other four are [replays OpenTMF cannot read or follow yet](https://github.com/cheatoskar/OpenTMF/issues/20). The replays OpenTMF saves are in the original format. |
+| **The original game, not a remake** | Menus, HUD, tracks, cars, skins and translations come from your install. Nothing is redrawn. |
+
+![Four players on C15-Speed in split-screen, each with an own car, time and speed](docs/images/split-screen.jpg)
 
 ![The original main menu with the 3D globe, loaded from the game's own menu files](docs/images/menu-main.jpg)
 
 ![C15-Speed: the last jump over the stadium, flags and evening sky behind it](docs/images/stadium-jump.jpg)
+
+---
+
+## Mods
+
+![C15-Speed with TM Vibrant Shaders, look Golden Hour](docs/images/tmvs-golden-hour.jpg)
+
+The launcher's *Mods* page installs mods from the [TM Horizon](https://github.com/cheatoskar/horizon-client) Hub or from a ZIP file. New mods start switched off and list the rights they ask for. In the game, **Insert** opens the plugin menu. The TM Horizon family already runs on OpenTMF:
+
+| Mod | What it does |
+|---|---|
+| TM Vibrant Shaders | Looks, weather, night sky, photo mode and video export with the chosen look |
+| WR Hunter | Splits against your best and the TMX record, record ghosts to race against |
+| Legacy Randomizer | Random TMX tracks against the clock |
+| TMX Browser | Search TMX and play tracks without leaving the game |
+| Input Display | Steering, gas and brake on screen |
+| Horizon Scripts | Runs small AngelScript mods from a folder |
+
+**Write your own:** a script mod is two text files in a folder. [CONTRIBUTING.md](CONTRIBUTING.md#make-a-mod) shows how to make, test and share one.
 
 ---
 
@@ -63,7 +89,10 @@ Android 9 or newer, Vulkan or OpenGL ES 3. Other ways to copy, the controls and 
 |---|---|
 | **Environments** | All seven: Stadium, Island, Desert, Rally, Coast, Bay, Snow. The original lightmaps, sky domes and clouds, water, particles, sun shadows, bloom, day, sunset and night moods. |
 | **Menus** | The original menus, read from the game's menu files: profiles with statistics, campaigns with medals, race, platform, stunts and puzzle modes, hot seat, options. In the language of your install (`Language=` in `Nadeo.ini`, 16 languages from the game's own translations), English otherwise. |
+| **Split-screen** | 2 to 4 players on one PC: Time Attack, Laps and Rounds with the original rules, keyboard or gamepad per player. |
+| **Mods** | Native plugins, scripts and shader packs, see [Mods](#mods). Interface: [docs/plugin-api](docs/plugin-api). |
 | **Racing** | Original HUD, ghosts, medals and records, keyboard and gamepad with rebindable keys, the original cameras. |
+| **Lists** | Search and sorting in the track and replay lists. |
 | **Replays** | Viewer and saving in the original `.Replay.Gbx` format, MediaTracker editor with time line, camera and effect blocks. |
 | **Video** | MP4 export from the replay menu with the options of the original dialog: size, frame rate, Video HQ sample grid, motion blur, and the replay's engine sound and music mixed in. |
 | **Editors** | Track editor (simple and advanced), car painter, track mod packs. |
@@ -104,12 +133,29 @@ All images rendered by OpenTMF from a local install. Game content © Nadeo/Ubiso
 
 ---
 
+## Ideas wanted
+
+With the whole client open, things become possible that the original never allowed. **None of the following exists yet**; it is where help and ideas are most welcome:
+
+- **Fire and water co-op** in split-screen: each car may only touch its own surfaces, and both have to reach the finish.
+- **Car collisions** as a switch for split-screen: bump each other off the line, or get a boost by driving into or onto another car.
+- **Item races** in kart style: boosts, traps and shields picked up along the track.
+- **New kinds of tracks:** circuits and free-form tracks from 3D models, beyond the original blocks. Only models you made yourself or that are freely licensed.
+
+The first step for all of them is a game-mode interface, because today's mods can draw, read the race and load tracks, but not change the rules or push a car. One thing stays fixed: normal races always run on the untouched original physics, and times from other modes never count as normal records.
+
+Want to build one of these, or have a better idea? [Open an issue](https://github.com/cheatoskar/OpenTMF/issues/new/choose).
+
+---
+
 ## Known gaps
 
 - **No online play**, no Nadeo login. Saved replays carry no signature of the original executable and are not meant for official leaderboards.
 - Missing pieces of the original: the colour choice of MediaTracker triangles; the puzzle editor does not save your solution yet.
 - Outside Stadium the lighting still differs from the original in places (mainly night scenes and some lamp shadows).
 - Tracks the original game never lit (for example downloaded tracks) use OpenTMF's own lightmap; at sunset it is still brighter than the original.
+- Some tracks made with TMUnlimiter do not load.
+- 112 of the official United race replays, recorded with game version 0.1.9, do not open yet.
 - Linux and macOS: physics bit-identical to Windows; the client was tested in a Linux and a macOS virtual machine, not yet on real hardware. The Linux package needs glibc 2.39 (Ubuntu 24.04 or newer). Android: tested on one phone.
 
 Each gap is an [issue](https://github.com/cheatoskar/OpenTMF/issues?q=label%3A%22known+gap%22); reports with screenshots are welcome.
@@ -118,7 +164,7 @@ Each gap is an [issue](https://github.com/cheatoskar/OpenTMF/issues?q=label%3A%2
 
 ## Privacy
 
-No account, no telemetry, no Nadeo servers. OpenTMF only goes online when you ask it to: TMX downloads (`tmnf.exchange`, `tmuf.exchange`) and the mod pack a track asks for. Settings, replays and videos stay in its own data folder.
+No account, no telemetry, no Nadeo servers. OpenTMF goes online for TMX downloads (`tmnf.exchange`, `tmuf.exchange`), the mod pack a track asks for, and the update check on `github.com` when it starts (can be turned off). The Mods page reads the plugin list from `hub.tm-horizon.com`; with a mod switched on, the launcher also checks it for mod updates (can be turned off). A mod with the network right contacts the addresses listed in its rights. Settings, replays and videos stay in its own data folder.
 
 ---
 
@@ -167,6 +213,8 @@ Order: command line, environment variables, `paths.toml` in the data folder, pla
 | `cpp/fv_shim`, `crates/tmf-physics*` | C ABI around ForeverValidator, safe Rust wrapper |
 | `crates/tmf-editor*`, `crates/tmf-media` | Track editor, MediaTracker |
 | `crates/tmf-video` | Video export |
+| `crates/tmf-plugins`, `cpp/otmf_host`, `docs/plugin-api` | Plugin host and its interface |
+| `crates/tmf-shaderpack` | Shader packs |
 | `crates/tmf-android`, `third_party/cpal` | Android port, `cpal` with low-latency audio |
 | `crates/replay-check`, `crates/corpus-check` | Physics verification |
 
@@ -174,7 +222,7 @@ Order: command line, environment variables, `paths.toml` in the data folder, pla
 
 ## Contributing
 
-Bug reports, comparisons with the original and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).
+Contributions are more than welcome: mods, code, bug reports, comparisons with the original, and tests on Linux, macOS and other phones. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to start. Security issues: [SECURITY.md](SECURITY.md).
 
 ## Acknowledgements
 

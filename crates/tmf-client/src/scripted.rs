@@ -1,5 +1,6 @@
 //! Test hook `TMF_DRIVE=<replay>`: a live simulation that is fed the inputs of a replay, so automated runs
-//! can drive a track to the finish (result screen, replay controls) without a keyboard.
+//! can drive a track to the finish (result screen, replay controls) without a keyboard. `<a>;<b>;...`: each run
+//! after the first takes the next replay, the last one for good.
 
 use tmf_physics::ForeverSimulation;
 use tmf_scene::{
@@ -9,6 +10,8 @@ use tmf_scene::{
 
 pub struct ScriptedSim {
     inner: Box<dyn Simulation>,
+    /// Inputs of the runs to come.
+    later: std::collections::VecDeque<(Vec<Input>, Vec<i64>)>,
     events: Vec<Input>,
     times: Vec<i64>,
     next: usize,
@@ -16,7 +19,13 @@ pub struct ScriptedSim {
 }
 
 impl ScriptedSim {
-    pub fn new(inner: Box<dyn Simulation>, replay: &ForeverSimulation) -> SimResult<ScriptedSim> {
+    pub fn new(inner: Box<dyn Simulation>, replays: &[ForeverSimulation]) -> SimResult<ScriptedSim> {
+        let mut later = replays.iter().map(Self::inputs_of).collect::<SimResult<std::collections::VecDeque<_>>>()?;
+        let (events, times) = later.pop_front().unwrap_or_default();
+        Ok(ScriptedSim { inner, later, events, times, next: 0, race_time_ms: 0 })
+    }
+
+    fn inputs_of(replay: &ForeverSimulation) -> SimResult<(Vec<Input>, Vec<i64>)> {
         let mut events = Vec::new();
         let mut times = Vec::new();
         for e in replay.inputs()? {
@@ -33,7 +42,7 @@ impl ScriptedSim {
             events.push(input);
             times.push(i64::from(e.time_ms));
         }
-        Ok(ScriptedSim { inner, events, times, next: 0, race_time_ms: 0 })
+        Ok((events, times))
     }
 
     fn feed_due(&mut self) -> SimResult<()> {
@@ -66,6 +75,9 @@ impl Simulation for ScriptedSim {
         self.inner.push_input(input)
     }
     fn restart(&mut self) -> SimResult<SimSnapshot> {
+        if self.race_time_ms > 0 && let Some(run) = self.later.pop_front() {
+            (self.events, self.times) = run;
+        }
         self.next = 0;
         self.race_time_ms = 0;
         self.inner.restart()

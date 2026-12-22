@@ -205,6 +205,13 @@ impl MaterialDesc {
         self.shader.to_ascii_lowercase().contains("2sided")
     }
 
+    /// The horizon painted on a ring around the map (`IslandSkyPC1`, `Techno\...\SkyPC0`); not the generic dome
+    /// `Sky\...\SkyDay` (TMVS engine.cpp:1848 `isPaintedHorizon`).
+    pub fn painted_horizon(&self) -> bool {
+        let file = self.shader.rsplit(['\\', '/']).next().unwrap_or("");
+        file.contains("SkyPC") && !self.shader.contains("\\Sky\\") && !self.shader.contains("\\Menu")
+    }
+
     /// `SoilGen21`, `SoilFix`, `SoilFixToGen21` (Stadium dirt hills and roads).
     pub fn soil(&self) -> bool {
         self.shader_stem_starts("soil")
@@ -793,6 +800,16 @@ mod tests {
         let helpers = desc("X", 0, 1, &[("Normal", "n"), ("Fresnel", "f"), ("Other", "o")], 3);
         assert_eq!(helpers.diffuse(), Some("o"));
         assert_eq!(helpers.bitmap("normal"), Some("n"));
+    }
+
+    #[test]
+    fn painted_horizon_is_not_the_generic_dome() {
+        let d = |s: &str| MaterialDesc { shader: s.to_string(), ..Default::default() }.painted_horizon();
+        assert!(d(r"Island\Media\Shader\IslandSkyPC1.Shader.Gbx"));
+        assert!(d(r"Techno\Media\Shader\SkyPC0.Shader.Gbx"));
+        assert!(!d(r"Techno\Media\Sky\SkyPC0.Shader.Gbx"));
+        assert!(!d(r"Sky\Media\Shader\SkyDayPC2.Shader.Gbx"));
+        assert!(!d(r"Techno\Media\MenuSky\SkyPC0.Shader.Gbx"));
     }
 
     #[test]

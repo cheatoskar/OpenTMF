@@ -1,0 +1,15 @@
+{
+  "_note": "Planned: script packages for the Mods page. Not loaded yet; today a script is a folder in <data>/scripts, see script-hello.",
+  "id": "clock",
+  "name": "Clock",
+  "version": "0.4.0",
+  "kind": "script",
+  "abi": 1,
+  "games": ["opentmf", "tmnf", "tmuf", "eswc", "sunrise", "original"],
+  "online": "online-ok",
+  "description": "Real time and session time in a corner of the screen.",
+  "author": "TM Horizon authors",
+  "license": "MIT",
+  "permissions": ["ui", "settings"],
+  "script": { "manifest": "info.toml" }
+}

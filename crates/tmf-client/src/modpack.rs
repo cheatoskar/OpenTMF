@@ -7,14 +7,17 @@
 //!
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tmf_render::{TextureError, TextureImage, TextureSource};
 use tmf_tmx::{Dirs, ModPack, UreqHttp};
 
-/// Wraps `textures` with the track's mod pack, if it has one and it can be found or downloaded. `TMF_MODPACK=0`
-/// switches the whole thing off (including the download).
+use crate::resource_packs::{self, Answer, Choices};
+
+/// Wraps `textures` with the track's mod pack, if it has one and it can be found or downloaded, or with the resource
+/// pack chosen for its environment ([`crate::resource_packs`]). `TMF_MODPACK=0` switches the whole thing off
+/// (including the download).
 pub fn wrap(textures: Arc<dyn TextureSource>, track: &Path, packs: &Path, warnings: &mut Vec<String>) -> Arc<dyn TextureSource> {
     if std::env::var("TMF_MODPACK").is_ok_and(|v| v == "0") {
         return textures;
@@ -22,7 +25,17 @@ pub fn wrap(textures: Arc<dyn TextureSource>, track: &Path, packs: &Path, warnin
     let Ok(bytes) = std::fs::read(track) else { return textures };
     let Some(dirs) = Dirs::system() else { return textures };
     let http = tmf_tmx::http::Polite::new(UreqHttp::default());
-    let prepared = tmf_tmx::prepare(&http, &dirs, &tmf_paths::user_dirs_for(Some(packs)), &bytes, true);
+    let roots = tmf_paths::user_dirs_for(Some(packs));
+    let chosen = crate::resource_packs::Choices::current().and_then(|c| chosen_pack(&c, &dirs, &roots, &bytes, warnings));
+    if let Some(pack) = chosen {
+        // The track's custom music is still wanted.
+        warnings.extend(tmf_tmx::prepare_music(&http, &dirs, &roots, &bytes, true).notes);
+        return match pack {
+            Some(p) => Arc::new(ModTextures::new(textures, Arc::new(p), None)),
+            None => textures,
+        };
+    }
+    let prepared = tmf_tmx::prepare(&http, &dirs, &roots, &bytes, true);
     warnings.extend(prepared.notes);
     match prepared.mod_pack {
         Some(pack) => {
@@ -30,6 +43,41 @@ pub fn wrap(textures: Arc<dyn TextureSource>, track: &Path, packs: &Path, warnin
             Arc::new(ModTextures::new(textures, Arc::new(pack), None))
         }
         None => textures,
+    }
+}
+
+/// The answer of the resource packs for a track: `None` = the map's own mod, `Some(None)` = the game's textures.
+fn chosen_pack(choices: &Choices, dirs: &Dirs, roots: &[PathBuf], track: &[u8], warnings: &mut Vec<String>) -> Option<Option<ModPack>> {
+    let ident = tmf_mood::ident::ident_of_file(track).ok()?;
+    let map_mod = |b: &[u8]| tmf_tmx::mod_pack_ref(b).ok().flatten().is_some();
+    let has_mod = map_mod(track) || tmf_mood::ident::challenge_from_replay(track).is_ok_and(|c| map_mod(&c));
+    let (answer, note) = choices.answer(&ident.environment, &ident.decoration, has_mod);
+    let note = if note.is_empty() { note } else { format!("; {note}") };
+    let instead = if has_mod { " (instead of the map's)" } else { " (the map has none)" };
+    match answer {
+        Answer::MapsOwn => {
+            println!("Resource pack: {}: map's own{note}", ident.environment);
+            None
+        }
+        Answer::None => {
+            println!("Resource pack: {}: none{instead}{note}", ident.environment);
+            Some(None)
+        }
+        Answer::Pack(file) => {
+            let pack = resource_packs::find(&resource_packs::roots(roots, dirs), &ident.environment, &file)
+                .ok_or_else(|| "not found".to_string())
+                .and_then(|zip| ModPack::from_zip_file(dirs, &zip).map_err(|e| e.to_string()));
+            match pack {
+                Ok(p) => {
+                    println!("Resource pack: {}: {file}{instead}{note} ({} files)", ident.environment, p.files.len());
+                    Some(Some(p))
+                }
+                Err(e) => {
+                    warnings.push(format!("Resource pack {file}: {e}, map's own mod"));
+                    None
+                }
+            }
+        }
     }
 }
 

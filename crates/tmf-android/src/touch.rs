@@ -2,6 +2,10 @@
 //! left, right, respawn, restart and pause. Placement and size are edited on the pause screen (move by dragging,
 //! size by the handle) and kept in `<data>/touch.txt`.
 //!
+//! With plugins installed a further button opens the plugin menu (docs/PLUGIN-API.md OFFEN-1, the phone's Insert
+//! key): placeable while driving, and beside the edit switch on the pause screen. Its icon is Lucide's "puzzle",
+//! the icon of horizon-ui-core's Mods tab (`HZ_ICON_PUZZLE`).
+//!
 //! In the track editor a column of buttons stands for editor keys a phone lacks:
 //! rotate, delete, undo, test drive.
 
@@ -16,9 +20,12 @@ pub enum Btn {
     Respawn,
     Restart,
     Pause,
+    /// Opens the plugin menu; never held. Shown only while [`Touch::plugins`] is set.
+    Plugins,
 }
 
-pub const ALL: [Btn; 7] = [Btn::Gas, Btn::Brake, Btn::Left, Btn::Right, Btn::Respawn, Btn::Restart, Btn::Pause];
+pub const ALL: [Btn; 8] =
+    [Btn::Gas, Btn::Brake, Btn::Left, Btn::Right, Btn::Respawn, Btn::Restart, Btn::Pause, Btn::Plugins];
 
 impl Btn {
     fn index(self) -> usize {
@@ -34,12 +41,16 @@ impl Btn {
             Btn::Respawn => "respawn",
             Btn::Restart => "restart",
             Btn::Pause => "pause",
+            Btn::Plugins => "plugins",
         }
     }
 
     /// Icon number in the overlay shader.
     pub fn icon(self) -> u32 {
-        self.index() as u32
+        match self {
+            Btn::Plugins => ICON_PLUGINS,
+            _ => self.index() as u32,
+        }
     }
 }
 
@@ -59,6 +70,8 @@ pub const ICON_FPS_120: u32 = 23;
 pub const ICON_FPS_MAX: u32 = 24;
 pub const ICON_FPS_40: u32 = 25;
 pub const ICON_FPS_90: u32 = 26;
+/// Plugin menu (Lucide "puzzle").
+pub const ICON_PLUGINS: u32 = 27;
 /// Frame rate limits of the edit screen (0: none); a lower limit saves battery and heat.
 pub const FPS_CHOICES: [u32; 6] = [30, 40, 60, 90, 120, 0];
 pub const DEFAULT_FPS: u32 = 60;
@@ -198,7 +211,7 @@ impl Seam {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
-    pub places: [Place; 7],
+    pub places: [Place; 8],
     pub seam: Seam,
     /// Frame rate limit, one of [`FPS_CHOICES`].
     pub fps: u32,
@@ -207,7 +220,7 @@ pub struct Layout {
 impl Default for Layout {
     /// Thumbs: steering bottom left, gas/brake bottom right, respawn/restart above them, pause top centre (the
     /// HUD has boxes top left and top right); kept clear of the outer 5 % where a landscape navigation bar sits.
-    /// The edit controls take the top row (y 0.08), so the pause button sits below it.
+    /// The edit controls take the top row (y 0.08), so the pause button sits below it; the plugin button beside it.
     fn default() -> Layout {
         let p = |x, y, size| Place { x, y, size };
         Layout {
@@ -219,6 +232,7 @@ impl Default for Layout {
                 p(0.86, 0.40, 0.15),
                 p(0.75, 0.50, 0.12),
                 p(0.50, 0.22, 0.11),
+                p(0.60, 0.22, 0.09),
             ],
             seam: Seam::Narrow,
             fps: DEFAULT_FPS,
@@ -286,7 +300,7 @@ pub enum Mode {
     /// Menus, replays, loading: touches go to the menu as a mouse.
     Hidden,
     Drive,
-    /// Pause screen: only the edit switch is shown; other touches go to the menu.
+    /// Pause screen: only the edit switch (and the plugin button) is shown; other touches go to the menu.
     Paused,
     Edit,
     /// Track editor (building): the editor buttons; other touches go to the editor's gestures.
@@ -329,6 +343,8 @@ pub struct Outcome {
     pub edit_done: bool,
     /// Editor buttons pressed by this touch.
     pub editor: Vec<EdBtn>,
+    /// The plugin button was pressed: open the plugin menu.
+    pub plugin_menu: bool,
 }
 
 pub struct Touch {
@@ -343,6 +359,8 @@ pub struct Touch {
     pub pad_drives: bool,
     /// Respawn exists only while racing: not after the finish.
     respawn_off: bool,
+    /// The plugin menu can be opened (plugin host running): the plugin button is shown.
+    pub plugins: bool,
 }
 
 /// Hit radius relative to the drawn radius (thumbs miss small targets).
@@ -384,6 +402,7 @@ impl Touch {
             pad_active: false,
             pad_drives: true,
             respawn_off: false,
+            plugins: false,
         }
     }
 
@@ -414,6 +433,8 @@ impl Touch {
             ICON_RESET => ([w * 0.5 + r * 1.5, h * 0.08], r),
             ICON_SEAM_OFF..=ICON_SEAM_WIDE => ([w * 0.5 + r * 4.5, h * 0.08], r),
             ICON_FPS_30..=ICON_FPS_MAX => ([w * 0.5 - r * 4.5, h * 0.08], r),
+            // Pause screen only, where the edit switch is the row's single other control.
+            ICON_PLUGINS => ([w * 0.5 + r * 3.0, h * 0.08], r),
             _ => ([w * 0.5, h * 0.08], r),
         }
     }
@@ -485,7 +506,11 @@ impl Touch {
     }
 
     fn shown(&self, b: Btn) -> bool {
-        !(b == Btn::Respawn && self.respawn_off && self.mode == Mode::Drive)
+        match b {
+            Btn::Respawn => !(self.respawn_off && self.mode == Mode::Drive),
+            Btn::Plugins => self.plugins,
+            _ => true,
+        }
     }
 
     fn inside(c: [f32; 2], r: f32, p: [f32; 2]) -> bool {
@@ -579,7 +604,7 @@ impl Touch {
                     Grab::Press(_) | Grab::Seam => {
                         let was_seam = self.fingers[i].1 == Grab::Seam;
                         match self.target(p) {
-                            Some(Target::One(Btn::Pause)) => {}
+                            Some(Target::One(Btn::Pause | Btn::Plugins)) => {}
                             Some(Target::One(b)) => self.fingers[i].1 = Grab::Press(b),
                             Some(Target::Seam) => self.fingers[i].1 = Grab::Seam,
                             // Out of the seam into empty space: keep the nearer of the two.
@@ -632,6 +657,10 @@ impl Touch {
                 Some(Grab::Eaten)
             }
             Mode::Drive => self.target(p).map(|t| match t {
+                Target::One(Btn::Plugins) => {
+                    out.plugin_menu = true;
+                    Grab::Eaten
+                }
                 Target::One(b) => Grab::Press(b),
                 Target::Seam => Grab::Seam,
             }),
@@ -640,6 +669,11 @@ impl Touch {
                 Grab::Ed(b)
             }),
             Mode::Paused => {
+                let (c, r) = self.control(ICON_PLUGINS);
+                if self.plugins && Self::inside(c, r * HIT_SLACK, p) {
+                    out.plugin_menu = true;
+                    return Some(Grab::Eaten);
+                }
                 let (c, r) = self.control(ICON_EDIT);
                 Self::inside(c, r * HIT_SLACK, p).then(|| {
                     self.mode = Mode::Edit;
@@ -672,7 +706,7 @@ impl Touch {
                     self.save();
                     return Some(Grab::Eaten);
                 }
-                for b in ALL.iter().rev().copied() {
+                for b in ALL.iter().rev().copied().filter(|b| self.shown(*b)) {
                     let (c, r) = self.handle(b);
                     if Self::inside(c, r * HIT_SLACK, p) {
                         return Some(Grab::Resize(b));
@@ -697,6 +731,15 @@ impl Touch {
         }
     }
 
+    /// Bounding squares (x0, y0, x1, y1) of the buttons on screen now, for plugins (`get_hud_rects`).
+    pub fn rects(&self) -> Vec<[f32; 4]> {
+        self.shapes()
+            .into_iter()
+            .filter(|(_, r, icon, _)| *r > 0.0 && !matches!(*icon, ICON_DIM | ICON_SEAM_HINT))
+            .map(|(c, r, ..)| [c[0] - r, c[1] - r, c[0] + r, c[1] + r])
+            .collect()
+    }
+
     /// Circles to draw: centre, radius, icon, flags (bit 0 held, bit 1 edit).
     pub fn shapes(&self) -> Vec<([f32; 2], f32, u32, u32)> {
         let mut v = Vec::new();
@@ -719,6 +762,10 @@ impl Touch {
             Mode::Paused => {
                 let (c, r) = self.control(ICON_EDIT);
                 v.push((c, r, ICON_EDIT, 0));
+                if self.plugins {
+                    let (c, r) = self.control(ICON_PLUGINS);
+                    v.push((c, r, ICON_PLUGINS, 0));
+                }
             }
             Mode::Edit => {
                 v.push(([0.0, 0.0], 0.0, ICON_DIM, 0));
@@ -730,7 +777,7 @@ impl Touch {
                     let flags = (angle << 8) | (q(z.half_len / radius) << 16) | (q(z.half_width / radius) << 24);
                     v.push((z.centre, radius, ICON_SEAM_HINT, flags));
                 }
-                for b in ALL {
+                for b in ALL.into_iter().filter(|b| self.shown(*b)) {
                     let (c, r) = self.circle(b);
                     v.push((c, r, b.icon(), 2));
                     let (c, r) = self.handle(b);
@@ -750,6 +797,9 @@ impl Touch {
 mod tests {
     use super::*;
 
+    /// Driving buttons shown without plugins (the plugin button is hidden).
+    const DRIVING: usize = ALL.len() - 1;
+
     fn touch() -> Touch {
         let mut t = Touch::new(None);
         t.set_screen(2000.0, 1000.0);
@@ -764,6 +814,19 @@ mod tests {
         let p = Layout::parse("gas 2 -1 9\nunknown 1 1 1\nbrake 0.1 x\n");
         assert_eq!(p.places[0], Place { x: 1.0, y: 0.0, size: MAX_SIZE });
         assert_eq!(p.places[1], Layout::default().places[1]);
+    }
+
+    #[test]
+    fn rects_are_the_buttons_on_screen() {
+        let mut t = touch();
+        assert!(t.rects().is_empty(), "hidden layer");
+        t.set_mode(Mode::Drive);
+        let rects = t.rects();
+        assert_eq!(rects.len(), DRIVING);
+        let (c, r) = t.circle(Btn::Gas);
+        assert!(rects.contains(&[c[0] - r, c[1] - r, c[0] + r, c[1] + r]));
+        t.set_mode(Mode::Paused);
+        assert_eq!(t.rects().len(), 1, "the edit switch");
     }
 
     #[test]
@@ -843,12 +906,12 @@ mod tests {
         let o = t.on_touch(2, Phase::Down, gas);
         assert!(o.consumed && o.changed.is_empty());
         t.on_touch(2, Phase::Up, gas);
-        assert_eq!(t.shapes().len(), ALL.len());
+        assert_eq!(t.shapes().len(), DRIVING);
         assert_eq!(t.on_touch(3, Phase::Down, gas).changed, vec![(Btn::Gas, true)]);
         t.on_touch(3, Phase::Up, gas);
         t.pad_used();
         t.pad_gone();
-        assert_eq!(t.shapes().len(), ALL.len());
+        assert_eq!(t.shapes().len(), DRIVING);
     }
 
     #[test]
@@ -857,7 +920,7 @@ mod tests {
         t.set_mode(Mode::Drive);
         t.pad_drives = false;
         t.pad_used();
-        assert_eq!(t.shapes().len(), ALL.len());
+        assert_eq!(t.shapes().len(), DRIVING);
         t.pad_drives = true;
         assert!(t.shapes().is_empty());
     }
@@ -869,7 +932,7 @@ mod tests {
         let (c, _) = t.circle(Btn::Respawn);
         t.on_touch(1, Phase::Down, c);
         assert_eq!(t.set_respawn(false).changed, vec![(Btn::Respawn, false)]);
-        assert_eq!(t.shapes().len(), ALL.len() - 1);
+        assert_eq!(t.shapes().len(), DRIVING - 1);
         assert!(!t.on_touch(2, Phase::Down, c).changed.contains(&(Btn::Respawn, true)));
         assert!(t.set_respawn(false).changed.is_empty());
         t.set_respawn(true);

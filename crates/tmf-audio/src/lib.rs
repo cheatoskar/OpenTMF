@@ -16,6 +16,7 @@ pub mod skin;
 pub mod sync;
 pub mod tracker;
 pub mod ui;
+pub mod weather;
 
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::Ordering;
@@ -34,6 +35,7 @@ pub use tracker::{Controls, Event};
 pub use music::{MusicSource, MusicTrack};
 pub use ui::{ResultMedal, UiSound, UiSounds};
 
+pub use mixer::MAX_VEHICLES;
 use mixer::{Mixer, Music, Shared};
 use sync::{Mailbox, Producer, spsc};
 use tracker::Tracker;
@@ -77,7 +79,8 @@ pub struct AudioControl {
     shared: Arc<Shared>,
     events: Producer<Event>,
     music: Arc<Mailbox<Music>>,
-    tracker: Tracker,
+    /// One per car (`MAX_VEHICLES`); only car 0's events reach the mixer.
+    trackers: Vec<Tracker>,
     scratch: Vec<Event>,
     auto_events: bool,
     media: media::MediaPlayer,
@@ -89,7 +92,7 @@ impl AudioControl {
             shared,
             events,
             music,
-            tracker: Tracker::new(),
+            trackers: (0..MAX_VEHICLES).map(|_| Tracker::new()).collect(),
             scratch: Vec::with_capacity(8),
             auto_events: true,
             media: media::MediaPlayer::default(),
@@ -104,16 +107,41 @@ impl AudioControl {
 
     /// Like `update`, with the real pedal state when the caller knows it (live driving).
     pub fn update_with_controls(&mut self, snapshot: &SimSnapshot, controls: Option<Controls>) {
+        self.update_car(0, snapshot, controls);
+    }
+
+    /// Cars whose loops sound (1 ..= `MAX_VEHICLES`): car 0 is the player's, the others are split-screen players.
+    /// Cars 1.. play their engine, wind, brake and tyre loops only; every event sound belongs to car 0.
+    pub fn set_cars(&mut self, n: usize) {
+        let n = n.clamp(1, MAX_VEHICLES);
+        if n != self.shared.vehicles.load(Ordering::Relaxed) as usize {
+            for t in &mut self.trackers[n..] {
+                t.reset();
+            }
+            self.shared.vehicles.store(n as u32, Ordering::Relaxed);
+        }
+    }
+
+    /// Loudness and stereo position (-1 left .. 1 right) of car `k`'s loops; car 0 starts at 1 and centred.
+    pub fn set_car_mix(&mut self, k: usize, gain: f32, pan: f32) {
+        if let Some(c) = self.shared.car.get(k) {
+            c.gain.set(gain.max(0.0));
+            c.pan.set(pan.clamp(-1.0, 1.0));
+        }
+    }
+
+    /// [`AudioControl::update_with_controls`] for car `k`.
+    pub fn update_car(&mut self, k: usize, snapshot: &SimSnapshot, controls: Option<Controls>) {
+        let (Some(s), Some(tracker)) = (self.shared.car.get(k), self.trackers.get_mut(k)) else { return };
         self.scratch.clear();
-        let i = self.tracker.step(snapshot, controls, &mut self.scratch);
-        let s = &self.shared;
+        let i = tracker.step(snapshot, controls, &mut self.scratch);
         s.rpm.set(i.rpm);
         s.load.set(i.load);
         s.speed_ms.set(i.speed_ms);
         s.lateral_ms.set(i.lateral_ms);
         s.contact.set(i.contact);
         s.brake.set(i.brake);
-        if self.auto_events {
+        if self.auto_events && k == 0 {
             for k in 0..self.scratch.len() {
                 let e = self.scratch[k];
                 self.events.push(e);
@@ -127,7 +155,13 @@ impl AudioControl {
 
     /// `EPlugSurfaceMaterialId` of the ground under the car (the snapshot does not carry it).
     pub fn set_surface(&mut self, id: u8) {
-        self.shared.surface.store(u32::from(id), Ordering::Relaxed);
+        self.set_car_surface(0, id);
+    }
+
+    pub fn set_car_surface(&mut self, k: usize, id: u8) {
+        if let Some(c) = self.shared.car.get(k) {
+            c.surface.store(u32::from(id), Ordering::Relaxed);
+        }
     }
 
     /// Per wheel (FL, FR, RR, RL, the order of `tmf_scene::WHEEL_NAMES`): the ground material and the
@@ -135,7 +169,11 @@ impl AudioControl {
     /// With it the skid loops follow the game's own per-wheel slip decision instead of the sideways-speed
     /// estimate; call it once per frame before `update`.
     pub fn set_wheels(&mut self, ground: &[(u16, bool); 4], contact: &[bool; 4]) {
-        let s = &self.shared;
+        self.set_car_wheels(0, ground, contact);
+    }
+
+    pub fn set_car_wheels(&mut self, k: usize, ground: &[(u16, bool); 4], contact: &[bool; 4]) {
+        let Some(s) = self.shared.car.get(k) else { return };
         let mut bits = 0u32;
         for i in 0..4 {
             let touching = contact[i] && ground[i].0 != u16::MAX;
@@ -148,20 +186,36 @@ impl AudioControl {
 
     /// Back to the sideways-speed estimate (no physics wheel data).
     pub fn clear_wheels(&mut self) {
-        self.shared.wheels_known.store(false, Ordering::Relaxed);
-        self.shared.slip_known.store(false, Ordering::Relaxed);
+        self.clear_car_wheels(0);
+    }
+
+    pub fn clear_car_wheels(&mut self, k: usize) {
+        if let Some(c) = self.shared.car.get(k) {
+            c.wheels_known.store(false, Ordering::Relaxed);
+            c.slip_known.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Per wheel slip of the physics (`Simulation::wheel_slip`, same order as `set_wheels`). With it a
     /// wheel's skid fades in with the slip ratio past the grip limit and its loudness follows the sideways
     /// speed of the contact patch, instead of switching with the flag. Call together with `set_wheels`.
     pub fn set_wheel_slip(&mut self, slip: &[tmf_scene::WheelSlip; 4]) {
-        let s = &self.shared;
-        for (i, w) in slip.iter().enumerate() {
-            s.wheel_ratio[i].set(w.ratio);
-            s.wheel_speed[i].set(w.speed);
+        self.set_car_wheel_slip(0, Some(slip));
+    }
+
+    /// [`AudioControl::set_wheel_slip`] for car `k`; `None` clears it as [`AudioControl::clear_wheel_slip`] does.
+    pub fn set_car_wheel_slip(&mut self, k: usize, slip: Option<&[tmf_scene::WheelSlip; 4]>) {
+        let Some(s) = self.shared.car.get(k) else { return };
+        match slip {
+            Some(slip) => {
+                for (i, w) in slip.iter().enumerate() {
+                    s.wheel_ratio[i].set(w.ratio);
+                    s.wheel_speed[i].set(w.speed);
+                }
+                s.slip_known.store(true, Ordering::Relaxed);
+            }
+            None => s.slip_known.store(false, Ordering::Relaxed),
         }
-        s.slip_known.store(true, Ordering::Relaxed);
     }
 
     /// Reader for the files of MediaTracker sound blocks (path as stored in the clip). Without one, media sounds are skipped.
@@ -186,9 +240,27 @@ impl AudioControl {
         self.media.stop(&self.shared.media);
     }
 
+    pub(crate) fn weather_shared(&self) -> &weather::WeatherShared {
+        &self.shared.weather
+    }
+
+    /// Decodes the weather recordings on a worker thread and hands them to the mixer when ready.
+    pub(crate) fn request_weather(&mut self) {
+        let shared = self.shared.clone();
+        std::thread::spawn(move || match weather::WeatherBank::shared() {
+            Ok(b) => shared.weather.bank.post(b),
+            Err(e) => eprintln!("Weather sound: {e}"),
+        });
+    }
+
+    pub(crate) fn load_weather(&mut self) -> Result<(), String> {
+        self.shared.weather.bank.post(weather::WeatherBank::shared()?);
+        Ok(())
+    }
+
     /// Without slip data a flagged wheel is fully audible again (`set_wheels` alone).
     pub fn clear_wheel_slip(&mut self) {
-        self.shared.slip_known.store(false, Ordering::Relaxed);
+        self.set_car_wheel_slip(0, None);
     }
 
     /// Which checkpoint sound the next checkpoint plays, see [`Standing`]. Stays set until changed.
@@ -546,6 +618,13 @@ impl OfflineEngine {
         self.mixer.sample_rate()
     }
 
+    /// Weather sound in an export, before the first `render` (see [`weather::Director::begin_export`]).
+    pub fn begin_weather(&mut self, director: &mut weather::Director, values: &tmf_shaderpack::TmvsValues) -> Result<(), String> {
+        director.begin_export(&mut self.control, values)?;
+        self.mixer.start_weather_at_volume();
+        Ok(())
+    }
+
     /// Appends `frames` interleaved stereo frames to `out`.
     pub fn render(&mut self, frames: usize, out: &mut Vec<f32>) {
         let start = out.len();
@@ -663,6 +742,25 @@ mod tests {
         let (lb, fb) = run(1.0 / 60.0);
         assert_eq!(la, lb);
         assert!((fa as i64 - 12000).abs() <= 2 && (fb as i64 - 12000).abs() <= 800, "{fa} {fb}");
+    }
+
+    #[test]
+    fn only_the_first_car_plays_event_sounds() {
+        let run = |car: usize| {
+            let mut e = engine();
+            e.set_volumes(Volumes { master: 1.0, engine: 0.0, effects: 1.0, music: 0.0 });
+            e.set_cars(2);
+            let mut s = SimSnapshot::default();
+            e.update_car(car, &s, None);
+            s.tick = 1;
+            s.checkpoints_collected = 1;
+            e.update_car(car, &s, None);
+            let mut out = Vec::new();
+            e.render(4800, &mut out);
+            out.iter().any(|v| v.abs() > 0.01)
+        };
+        assert!(run(0));
+        assert!(!run(1));
     }
 
     #[test]

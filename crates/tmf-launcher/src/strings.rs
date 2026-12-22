@@ -36,6 +36,7 @@ pub mod nav {
         AUDIO = "Sound";
         CONTROLS = "Inputs";
         PATHS = "Paths";
+        MODS = "Mods";
         INFO = "Info";
 
         PLAY_SUB = "Start the game, check the status and open recent replays or tracks";
@@ -43,6 +44,7 @@ pub mod nav {
         AUDIO_SUB = "Output device, volumes and background behaviour";
         CONTROLS_SUB = "Input devices, gamepad response, key bindings and camera";
         PATHS_SUB = "Game data, physics library, cache and own data folders";
+        MODS_SUB = "Plugins, shader packs and scripts: switch them on and off, install and update";
         INFO_SUB = "Build version, system detection, notes and keyboard shortcuts";
     }
 }
@@ -445,8 +447,8 @@ pub mod info {
         SCOPE_4 = "• All game data and Documents\\TrackMania stay unchanged (read access only).";
         SCOPE_5 = "• Standalone build: if tmf-client is missing next to the launcher, build it with: cargo build --release -p tmf-client --features fv";
 
-        SHORTCUT_1_KEYS = "Alt + 1 to 6";
-        SHORTCUT_1_TEXT = "Switch between Play, Graphics, Sound, Inputs, Paths and Info";
+        SHORTCUT_1_KEYS = "Alt + 1 to 7";
+        SHORTCUT_1_TEXT = "Switch between Play, Graphics, Sound, Inputs, Paths, Mods and Info";
         SHORTCUT_2_KEYS = "Tab / Shift + Tab";
         SHORTCUT_2_TEXT = "Move the focus between controls";
         SHORTCUT_3_KEYS = "Enter / Space";
@@ -468,5 +470,118 @@ pub mod info {
             (SHORTCUT_5_KEYS(), SHORTCUT_5_TEXT()),
             (SHORTCUT_6_KEYS(), SHORTCUT_6_TEXT()),
         ]
+    }
+}
+
+pub mod mods {
+    text! {
+        SEC_INSTALLED = "INSTALLED MODS";
+        SEC_AVAILABLE = "AVAILABLE IN THE INDEX";
+        SEC_SOURCES = "INDEX SOURCES";
+        SEC_ZIP = "INSTALL FROM A ZIP FILE";
+
+        NO_DATA_DIR = "The data folder could not be found, so there are no mods to show.";
+        EMPTY = "No mods installed. Mods are folders with a plugin.json below the plugins folder of the data folder.";
+        GAME_RUNNING = "The game is running. Switches take effect at the next start; install, update and remove are only possible with the game closed.";
+        SAFE_MODE_ON = "Safe mode is on: the game starts without any mod, whatever the switches below say.";
+        PROFILE_ERR = "profile.json could not be read and was left untouched";
+        BTN_CLOSE = "Close";
+
+        SAFE_MODE = "Start without mods (safe mode)";
+        SAFE_MODE_HINT = "Writes safe_mode to profile.json; the game then loads no mod until you switch it off again";
+        AUTO_UPDATE = "Auto-update mods";
+        AUTO_UPDATE_HINT = "Plugins and shader packs that are on, at start, from the index sources below.";
+        AUTO_UPDATE_HORIZON = "TM Horizon updates the mods of this install.";
+
+        BADGE_ON = "On";
+        BADGE_OFF = "Off";
+        BADGE_FAILED = "Failed";
+        BADGE_RESTART = "Needs restart";
+        RESTART_HINT = "Takes effect at the next start of the game.";
+
+        KIND_NATIVE = "Native plugin";
+        KIND_SCRIPT = "Script";
+        KIND_SHADER = "Shader pack";
+        BY = "by";
+        RIGHTS = "Rights it asks for:";
+        NET_HOSTS = "Connects to:";
+        NET_WHY = "Why:";
+        NO_RIGHTS = "No special rights.";
+
+        PERM_UI = "Draws its own windows and overlays in the game";
+        PERM_SETTINGS = "Keeps its own settings";
+        PERM_READ_GAME = "Reads what happens in the game (race, times, cars)";
+        PERM_GAME_CONTROL = "Steers the game (starts tracks, replays and similar)";
+        PERM_NETWORK = "Connects to the internet, only to the hosts listed below";
+        PERM_SHADER = "Changes the picture with shader passes";
+        PERM_MENU = "Adds menu entries (reserved, no effect yet)";
+
+        ENABLED = "On";
+        DISABLED = "Off";
+        NETWORK = "Network access";
+        BTN_UPDATE = "Update to";
+        BTN_REMOVE = "Remove";
+        BTN_INSTALL = "Install";
+        BTN_REFRESH = "Refresh list";
+        BTN_ADD = "Add";
+        BTN_REMOVE_SOURCE = "Remove";
+        BTN_TURN_ON = "Turn on";
+        BTN_ALLOW = "Allow and update";
+        BTN_KEEP = "Keep the installed version";
+        BTN_SHOW = "Show";
+        BTN_CANCEL = "Cancel";
+        BTN_REMOVE_CONFIRM = "Remove it";
+        NEEDS_HOST = "Needs OpenTMF";
+        NEEDS_HOST_SUFFIX = "or newer";
+        ONLY_GAME_CLOSED = "Only with the game closed";
+
+        CONFIRM_ENABLE = "Turn this mod on? It runs inside the game with these rights:";
+        CONFIRM_ENABLE_NATIVE = "A native plugin is program code from its author and runs with the rights of the game. Rights are a promise of the plugin, not a lock.";
+        ASK_RIGHTS = "This update asks for rights the installed version does not have. Update to";
+        ASK_BANNER = "An update of a mod asks for new rights.";
+        PERM_HOST = "Connects to";
+        CONFIRM_REMOVE = "Remove this mod? Its folder is deleted. The previous version, if any, stays in a hidden folder.";
+        ALSO_DELETE_DATA = "Also delete its settings and data";
+
+        NOTHING_AVAILABLE = "Nothing new in the index.";
+        NO_SOURCE_YET = "The TM Horizon hub is switched off and no other index is set up. Switch it on below to see mods you can install.";
+        INDEX_NOT_LOADED = "Press \"Refresh list\" to read the index sources. Otherwise only \"Auto-update mods\" reads them, once at start.";
+        INDEX_LOADING = "Reading the index…";
+        INSTALL_NOTE = "A mod you install starts switched off; you see its rights before you turn it on.";
+        WORKING = "Working on";
+
+        SOURCES_HINT = "The TM Horizon hub is built in. Extra index URLs (https:// or file://) are not signed: only add indexes you trust, their mods run inside the game.";
+        SOURCES_EMPTY = "No extra index source.";
+        HUB_NAME = "TM Horizon hub";
+        HUB_NOTE = "Signed index of hub.tm-horizon.com; the packages come from the GitHub releases of their authors.";
+        SOURCE_PLACEHOLDER = "https://…/index.json";
+
+        ZIP_WARNING = "Warning: a native plugin from a ZIP is foreign program code that runs with the rights of the game. Only install ZIPs from people you trust.";
+        ZIP_PLACEHOLDER = "Path of the ZIP file, e.g. C:\\Downloads\\my-mod.zip";
+        ZIP_HINT = "Same checks as for the index (no .., no links, plugin.json at the root), but there is no checksum to compare.";
+        BTN_ZIP = "Install ZIP…";
+        BTN_ZIP_CONFIRM = "I trust it, install";
+    }
+
+    pub fn perm(p: &str) -> Option<&'static str> {
+        Some(match p {
+            "ui" => PERM_UI(),
+            "settings" => PERM_SETTINGS(),
+            "read-game" => PERM_READ_GAME(),
+            "game-control" => PERM_GAME_CONTROL(),
+            "network" => PERM_NETWORK(),
+            "shader" => PERM_SHADER(),
+            "menu" => PERM_MENU(),
+            _ => return None,
+        })
+    }
+
+    pub fn kind(k: &str) -> &str {
+        match k {
+            "native" => KIND_NATIVE(),
+            "script" => KIND_SCRIPT(),
+            "shader" => KIND_SHADER(),
+            other => other,
+        }
     }
 }

@@ -24,7 +24,7 @@ pub use encoder::{EncodeSummary, PngSequenceEncoder, VideoEncoder, open_encoder,
 pub use error::{Result, VideoError};
 pub use export::{ExportControl, ExportReport, Progress, run_export};
 pub use ffmpeg::{FfmpegEncoder, FfmpegInfo};
-pub use prefs::{UsePreset, VideoPrefs};
+pub use prefs::{PackVideo, UsePreset, VideoPrefs};
 pub use settings::{
     BitDepth, Codec, Container, EncoderChoice, ExportSettings, MotionBlur, Preset, Rational, RateControl, ShutterPhase,
 };

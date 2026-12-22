@@ -14,6 +14,7 @@
 #[path = "../../tmf-android/src/app.rs"]
 mod android;
 mod args;
+mod browser_search;
 mod camera;
 mod catalog;
 #[cfg(not(target_os = "android"))]
@@ -23,6 +24,7 @@ mod gfx;
 mod fx;
 mod ghost;
 mod hotseat;
+mod hotseat_race;
 mod input;
 mod interp;
 mod livelog;
@@ -34,19 +36,24 @@ mod mock;
 mod opponents;
 mod original_options;
 mod vehicle_icon;
+mod name_tag;
 mod progress;
 #[cfg(all(test, feature = "fv"))]
 mod motion_probe;
 mod bake;
 mod lightmap;
+mod match_rules;
 mod mood;
 mod packs;
 mod palette;
+mod photo;
+mod photo_labels;
 mod platform;
 mod race_hud;
 mod race_rules;
 mod play_stats;
 mod profiles;
+mod profile_vehicles;
 #[cfg(feature = "fv")]
 mod player;
 #[cfg(feature = "fv")]
@@ -60,8 +67,21 @@ mod scripted;
 mod session;
 mod sim_factory;
 mod sim_thread;
+mod split;
+mod laps;
+mod split_mode;
+mod plugin_gfx;
+mod plugin_card;
+mod plugin_host;
+mod plugin_times;
+mod plugin_view;
+mod plugin_script;
+mod playlists;
+mod shader_packs;
 #[cfg(feature = "fv")]
 mod modpack;
+#[cfg(feature = "fv")]
+mod resource_packs;
 #[cfg(feature = "fv")]
 mod garage;
 #[cfg(feature = "fv")]
@@ -155,6 +175,10 @@ fn horn_bytes(game: &Path, rel: &str) -> Option<Vec<u8>> {
     std::fs::read(horn_path(game, rel)?).ok()
 }
 
+fn blends_sub_frames(p: &menu::VideoParams) -> bool {
+    p.hq && p.motion_blur && p.samples > 2
+}
+
 /// `render-bench` arguments for the values of the video dialog (`FrameDialogShootVideo`). The motion blur check only
 /// exists with Video HQ and a sample size above 2 (`VideoHqSetVisible`); its n x n time steps replace the sub-pixel
 /// samples, in the order of the game. `prefs` are the rows added from TMVS (format, quality, encoder, shutter).
@@ -170,7 +194,7 @@ fn video_args(p: &menu::VideoParams, prefs: &tmf_video::VideoPrefs, secs: f32) -
         "--video-ss".into(),
         samples.to_string(),
     ];
-    if p.hq && p.motion_blur && samples > 2 {
+    if blends_sub_frames(p) {
         a.extend(["--video-mb".into(), (samples * samples).to_string()]);
         a.extend(["--video-shutter".into(), prefs.shutter_deg.to_string()]);
     }
@@ -191,6 +215,12 @@ fn video_args(p: &menu::VideoParams, prefs: &tmf_video::VideoPrefs, secs: f32) -
         a.push("--video-linear".into());
     }
     a
+}
+
+/// The export settings of a running shader pack that brings TMVS' video page (`tmvs.VideoCodec`), in place of `video.cfg`.
+fn pack_video() -> Option<tmf_video::PackVideo> {
+    let v = tmf_plugins::shader::tmvs_values()?;
+    v.has("VideoCodec").then(|| tmf_video::PackVideo::from_keys(|k| v.get(k)))
 }
 
 /// A partial export: the MP4, or the PNG folder written without ffmpeg.
@@ -344,6 +374,7 @@ struct Race {
     bake: Option<Box<PendingBake>>,
     /// Statistics of the current run: track name, driven ms, already counted.
     stat_track: String,
+    track_info: match_rules::TrackInfo,
     stat_ms: u64,
     stat_done: bool,
     /// Track file, the medal on it when the race loaded, and the run whose rewards were already shown.
@@ -356,11 +387,13 @@ struct Race {
     horns: Vec<i64>,
     horn_checked_ms: i64,
     /// Medal ghost cars with their skins, uploaded into `gpu.ghost_cars` when a medal ghost is drawn.
-    ghost_models: [Option<tmf_scene::CarModel>; 4],
+    ghost_models: [Option<tmf_scene::CarModel>; skin::CAR_SLOTS],
     /// Set while pictures still arrive after the GPU upload; the loading screen stays up.
     settle: Option<Settle>,
     /// Which lightmap atlas is shown (for the session performance log).
     lightmap_info: String,
+    /// Local split screen: players 2..N and the views; `None` with one player.
+    split: Option<Box<split::Match>>,
 }
 
 /// Wait between "track handed to the GPU" and the countdown: textures stream in on loader threads
@@ -464,9 +497,11 @@ struct App {
     interp: InterpolatedCar,
     dynamic: Vec<DynamicObject>,
     /// Opponents drawn this frame that carry a name tag: tag anchor (car lifted by 1 m) and the name or medal msgid.
-    tag_sources: Vec<(Vec3, String, bool)>,
+    tag_sources: Vec<name_tag::Source>,
     /// Entries of `dynamic` that form the own best-run ghost (`SceneRenderer::set_ghost_glass`).
     ghost_glass: std::ops::Range<usize>,
+    /// Entries of `dynamic` that belong to any ghost car (`SceneRenderer::set_ghost_cars`).
+    ghost_cars: std::ops::Range<usize>,
     cmd_scratch: Vec<tmf_scene::Input>,
     title_last: (String, Instant),
     shot_request: Option<PathBuf>,
@@ -558,6 +593,17 @@ struct App {
     last_tail: u32,
     /// Take the swapchain image before sampling the frame's state (`TMF_ACQUIRE=late` restores the old order).
     early_acquire: bool,
+    /// Split screen for the next load (`--split`, the split screen setup page) and for the race being loaded/driven.
+    split_next: Option<split::Setup>,
+    split_setup: Option<split::Setup>,
+    /// Lap count set by the split screen's game mode for the race being loaded.
+    split_laps: Option<u32>,
+    /// Native plugins (`plugin_host.rs`); inert without installed packages.
+    plugins: plugin_host::PluginHost,
+    plugin_script: Option<plugin_script::PluginScript>,
+    photo: photo::Photo,
+    /// Files handed over by later `/singleinst` starts.
+    instance: Option<tmf_shell::instance::Listener>,
 }
 
 impl App {
@@ -572,11 +618,14 @@ impl App {
         ui.screen = menu_screen(args.menu.as_deref());
         // Automated runs never touch the user's records (as with the settings).
         let mut profiles = profiles::OfflineProfiles::open(
-            tmf_paths::data_dir().filter(|_| !args.automated()).map(|d| d.join("profiles")),
+            tmf_paths::data_dir().filter(|_| !args.automated() || profiles::scratch_profiles()).map(|d| d.join("profiles")),
             tmf_paths::data_dir(),
             &tmf_ui::colorcode::strip(&ui.settings.profile.nickname),
         );
         if !args.automated() && profiles.load(&profiles.active()).is_none() {
+            if profiles.is_fresh() && ui.settings.profile.skins.is_empty() {
+                ui.settings.profile.skins = profile_vehicles::random_skins(packs.as_deref(), true);
+            }
             let _ = profiles.save(&profiles.active(), &ui.settings.profile);
         }
         let records = RecordStore::new(profiles.records_dir(&profiles.active()));
@@ -650,6 +699,7 @@ impl App {
             dynamic: Vec::new(),
             tag_sources: Vec::new(),
             ghost_glass: 0..0,
+            ghost_cars: 0..0,
             cmd_scratch: Vec::new(),
             title_last: (String::new(), Instant::now()),
             shot_request: None,
@@ -709,6 +759,13 @@ impl App {
             live_menu_state: 0,
             last_tail: 0,
             early_acquire: !std::env::var("TMF_ACQUIRE").is_ok_and(|v| v == "late"),
+            split_next: None,
+            split_setup: None,
+            split_laps: None,
+            plugins: plugin_host::PluginHost::default(),
+            plugin_script: None,
+            photo: photo::Photo::default(),
+            instance: None,
             args,
         };
         if session::load_timing_enabled() {
@@ -729,7 +786,7 @@ impl App {
         self.race_ghosts.extend(self.pending_ghosts.iter().cloned());
     }
 
-    fn start_load(&mut self, track: TrackRequest, ghost: Option<GhostSource>, from_menu: bool) {
+    fn start_load(&mut self, mut track: TrackRequest, ghost: Option<GhostSource>, from_menu: bool) {
         self.leave_race();
         self.pending_ghosts.clear();
         self.race_ghosts = ghost.iter().cloned().collect();
@@ -757,15 +814,47 @@ impl App {
         self.race_track = path.clone();
         self.race_music = None;
         let sound_device = self.ui.settings.audio.device.clone();
-        let skins = chosen_skins(&self.ui.settings.profile, self.profiles.load(&self.profiles.active()));
-        let custom_car_models = self.ui.settings.profile.custom_car_models;
+        let mut skins = chosen_skins(&self.ui.settings.profile, self.profiles.load(&self.profiles.active()));
+        let mut custom_car_models = self.ui.settings.profile.custom_car_models;
         let fx_quality = (!self.args.mock).then(|| match self.ui.settings.graphics.car_particles {
             tmf_ui::settings::Quality::Off => None,
             tmf_ui::settings::Quality::Low => Some(tmf_fx::Quality::Low),
             tmf_ui::settings::Quality::Medium => Some(tmf_fx::Quality::Medium),
             tmf_ui::settings::Quality::High => Some(tmf_fx::Quality::High),
         }).flatten();
+        self.split_setup = self.split_next.take().filter(|_| sim_factory::effective_mode(&track) == Mode::Live);
+        let extra_players = self.split_setup.as_ref().map_or(0, |s| s.players() - 1);
+        // Split screen: every player drives the car choice of their seat's profile, player 1 included.
+        let automated = self.args.automated();
+        let mut split_cars = self.split_setup.as_ref().map(|s| split::match_cars(&s.names, self.profiles.as_ref(), &self.ui.settings.profile, automated)).unwrap_or_default();
+        // Hot seat: the original changes to the profile of the player whose turn it is (references `nacht-2212/hs-16a`).
+        if let Some(h) = self.hotseat.as_ref().filter(|_| extra_players == 0) {
+            split_cars = split::match_cars(&h.players, self.profiles.as_ref(), &self.ui.settings.profile, automated);
+        }
+        if !split_cars.is_empty() {
+            let p1 = split_cars.remove(0);
+            (skins, custom_car_models) = (p1.skins, p1.custom_car_models);
+        }
+        // A game mode may set another lap count than the track's: the simulations open a copy of the file with it.
+        self.split_laps = None;
+        let mut physics_file = None;
+        if let (Some(s), Some(p)) = (&self.split_setup, track.path.as_deref())
+            && let Some(n) = race_rules::track_info(p).and_then(|t| s.mode.forced_laps(&t))
+        {
+            match laps::track_with_laps(p, n) {
+                Ok(f) => {
+                    self.split_laps = Some(n);
+                    physics_file = Some(f);
+                    // Another race than the track's: no autosave.
+                    track.record = false;
+                }
+                Err(e) => eprintln!("Split screen: the track keeps its own lap count: {e}"),
+            }
+        }
         let loader = Loader::spawn(LoadRequest {
+            extra_players,
+            physics_file,
+            split_cars,
             track,
             ghost,
             sound_env,
@@ -859,6 +948,8 @@ impl App {
 
     fn begin_race(&mut self, loaded: Loaded, from_menu: bool, track_path: Option<PathBuf>) {
         let t_begin0 = Instant::now();
+        let extra_sims = loaded.extra_sims;
+        let split_on = self.split_setup.is_some() && !extra_sims.is_empty();
         self.live_marks |= livelog::mark::LOADING;
         let Some(gfx) = self.gfx.as_mut() else { return };
         for w in &loaded.warnings {
@@ -916,14 +1007,18 @@ impl App {
         } else {
             SimConfig { countdown: self.args.countdown_duration(), wait_for_begin: true, loop_at_ms: None }
         };
-        let rules = RaceRules::load(track_path.as_deref(), self.records.clone(), best_before);
+        let mut rules = RaceRules::load(track_path.as_deref(), self.records.clone(), best_before);
+        let track_info = rules.track_info();
+        if let Some(n) = self.split_laps.take() {
+            rules.force_laps(n);
+        }
         let medal_start = tmf_ui::Medal::from(rules.best().1) as u8;
         // Clips change what automated runs show: they play there only on request (`TMF_MEDIA`).
         let media_on = if self.args.automated() { std::env::var_os("TMF_MEDIA").is_some() } else { std::env::var_os("TMF_NO_MEDIA").is_none() };
         let t_media0 = Instant::now();
         let media = track_path
             .as_deref()
-            .filter(|_| media_on && !self.args.mock && self.hotseat.is_none())
+            .filter(|_| media_on && !self.args.mock && self.hotseat.is_none() && !split_on)
             .and_then(|p| media::MediaRun::load(p, mode == Mode::Replay));
         let media = media.map(|mut m| {
             m.start();
@@ -1018,6 +1113,7 @@ impl App {
             paused: false,
             from_menu,
             stat_track: tmf_ui::colorcode::strip(&map_name),
+            track_info,
             stat_ms: 0,
             stat_done: mode != Mode::Live,
             medal_start,
@@ -1031,7 +1127,18 @@ impl App {
                 .is_none_or(|v| v != "0")
                 .then(|| Settle { started: Instant::now(), frames: 0, quiet: 0, pending_max: 0, map_name: map_name.clone() }),
             lightmap_info: loaded.lightmap_info,
+            split: None,
         }));
+        if self.hotseat.is_some()
+            && let (Phase::Race(race), Some(gfx)) = (&mut self.phase, self.gfx.as_mut())
+        {
+            for (slot, m) in race.ghost_models.iter().enumerate() {
+                race.gpu.ghost_cars[slot] = m.as_ref().filter(|m| split::has_body(m)).map(|m| gfx.scene.add_car_model(m)).filter(|h| h.part_count() > 0);
+            }
+        }
+        if split_on && let Some(setup) = self.split_setup.clone() {
+            self.start_split(setup, extra_sims, cfg);
+        }
         if mode == Mode::Live {
             self.play_stats.race_started();
         }
@@ -1049,7 +1156,7 @@ impl App {
         // The intro clip of the track replaces the default drive; replays and automated runs show neither.
         let track_intro = matches!(&self.phase, Phase::Race(r) if r.media.as_ref().is_some_and(media::MediaRun::intro_active));
         let intro_on = if self.args.automated() { std::env::var_os("TMF_INTRO").is_some() } else { std::env::var_os("TMF_NO_INTRO").is_none() };
-        if mode == Mode::Live && intro_on && !track_intro && self.hotseat.is_none() && !self.args.mock {
+        if mode == Mode::Live && intro_on && !track_intro && self.hotseat.is_none() && !split_on && !self.args.mock {
             self.camera.arm_default_intro();
         } else {
             self.camera.cancel_default_intro();
@@ -1074,9 +1181,180 @@ impl App {
         self.intro_shot_next = 0;
     }
 
+    /// Players 2..N of a split-screen race: their simulations start with player 1's countdown (`Cmd::Begin`).
+    fn start_split(&mut self, setup: split::Setup, sims: Vec<Box<dyn tmf_scene::Simulation>>, cfg: SimConfig) {
+        let (Phase::Race(race), Some(gfx)) = (&mut self.phase, self.gfx.as_mut()) else { return };
+        if !gfx.enable_split() {
+            eprintln!("Split screen: the window surface cannot take copies here; one player only");
+            return;
+        }
+        let preferred = if self.preferred_cam == CamMode::Free { CamMode::Chase } else { self.preferred_cam };
+        let mut riders = Vec::new();
+        for (k, sim) in sims.into_iter().enumerate() {
+            let device = setup.devices.get(k + 1).copied().unwrap_or(split::Device::Keyboard);
+            // Each further player drives their profile's skin in a ghost slot (`skin::player_cars`; automated runs: the
+            // track's ghost skins, `skin::ghost_cars`); a car without a body (wheel-only mods) leaves player 1's car.
+            let model = race.ghost_models.get(k).and_then(Option::as_ref).filter(|m| split::has_body(m));
+            let car = model.map(|m| gfx.scene.add_car_model(m)).filter(|h| h.part_count() > 0);
+            let fx = race.fx.as_ref().map(|f| f.sibling(0x7f4a_7c15 ^ (k as u64 + 1), model.filter(|_| car.is_some())));
+            match SimThread::spawn_with_rules(sim, cfg, race.rules.rules.clone()) {
+                Ok(st) => riders.push(split::Rider::new(device, st, car, preferred, fx)),
+                Err(e) => eprintln!("Split screen player {}: {e}", k + 2),
+            }
+        }
+        let pads = self.pad.device_ids();
+        println!(
+            "Split screen: {} players, {:?}, input {}",
+            riders.len() + 1,
+            setup.layout,
+            setup.devices.iter().map(|d| d.label(&pads)).collect::<Vec<_>>().join(", ")
+        );
+        race.split = Some(Box::new(split::Match::new(setup, riders, race.track_info)));
+    }
+
+    fn split_active(&self) -> bool {
+        matches!(&self.phase, Phase::Race(r) if r.split.is_some())
+    }
+
+    /// The free camera of a split-screen race while it is on screen.
+    fn split_spectator(&mut self) -> Option<&mut Camera> {
+        match &mut self.phase {
+            Phase::Race(r) => r.split.as_mut().filter(|m| m.spectator_shown()).map(|m| &mut m.spectator),
+            _ => None,
+        }
+    }
+
+    /// The free camera the mouse turns and zooms.
+    fn flown_camera(&mut self) -> Option<&mut Camera> {
+        if self.camera.mode == CamMode::Free { Some(&mut self.camera) } else { self.split_spectator() }
+    }
+
+    /// Split screen: sends players 2..N their inputs and returns player 1's (controls, give-up press, camera press).
+    fn split_inputs(&mut self) -> Option<(input::Controls, bool, bool)> {
+        let blocked = self.ui.screen != Screen::Race || self.race_menu_active();
+        let Phase::Race(race) = &mut self.phase else { return None };
+        let m = race.split.as_mut()?;
+        let live = race.mode == Mode::Live && !race.watching;
+        for k in 1..=m.riders.len() {
+            let (give_up, cam) = split::pad_edges(m.riders[k - 1].device, &mut self.pad);
+            if give_up && !blocked {
+                m.give_up(k);
+            }
+            let out = m.mode.out(k);
+            let r = &mut m.riders[k - 1];
+            if cam && !blocked && !std::mem::take(&mut m.spectator_full) {
+                r.camera_next();
+            }
+            let c = if blocked || out { input::Controls::default() } else { split::controls(r.device, &self.keys, &mut self.pad, m.spectator_full) };
+            if r.send_controls(c, live) {
+                m.give_up(k);
+            }
+        }
+        let d = m.setup.devices.first().copied().unwrap_or(split::Device::Keyboard);
+        let (give_up, cam) = split::pad_edges(d, &mut self.pad);
+        let give_up = give_up && !blocked && m.give_up(0);
+        let cam = cam && !blocked && !std::mem::take(&mut m.spectator_full);
+        let c = if blocked || m.mode.out(0) { input::Controls::default() } else { split::controls(d, &self.keys, &mut self.pad, m.spectator_full) };
+        Some((c, give_up, cam))
+    }
+
+    /// Split screen: a key of a keyboard player acts for that player only; `false` without split screen.
+    fn split_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
+        let Phase::Race(race) = &mut self.phase else { return false };
+        let Some(m) = race.split.as_mut() else { return false };
+        let devices = m.setup.devices.clone();
+        let mut restart_p1 = false;
+        let mut cam_p1: Option<Option<CamMode>> = None;
+        // Camera 7 fills the frame with the free camera; any other camera key brings the players' views back.
+        let view = |a| match a {
+            Action::Camera(n) => camera::view_for_key(n),
+            Action::FreeCamera => Some(CamMode::Free),
+            _ => None,
+        };
+        let view = self.keys.map().actions(code).find_map(view).filter(|_| !split::half_key(&devices, code));
+        let next = devices.iter().any(|d| split::key_role(*d, code) == Some(split::KeyRole::Camera))
+            || devices.contains(&split::Device::Keyboard) && self.keys.map().actions(code).any(|a| a == Action::CameraNext);
+        let leaves = m.spectator_full && (next || view.is_some_and(|v| v != CamMode::Free));
+        if pressed && !repeat && (leaves || view == Some(CamMode::Free)) {
+            m.spectator_full = !leaves;
+        } else if pressed && !repeat {
+            let full = devices.iter().position(|d| *d == split::Device::Keyboard).filter(|_| !split::half_key(&devices, code));
+            for (k, d) in devices.iter().enumerate() {
+                let role = split::key_role(*d, code).or_else(|| {
+                    (full == Some(k))
+                        .then(|| {
+                            self.keys.map().actions(code).find_map(|a| match a {
+                                Action::GiveUp => Some(split::KeyRole::GiveUp),
+                                Action::CameraNext => Some(split::KeyRole::Camera),
+                                _ => None,
+                            })
+                        })
+                        .flatten()
+                });
+                let numbered = (full == Some(k))
+                    .then(|| self.keys.map().actions(code).find_map(|a| if let Action::Camera(n) = a { camera::view_for_key(n) } else { None }))
+                    .flatten()
+                    .filter(|v| *v != CamMode::Free);
+                match (k, role) {
+                    (0, Some(split::KeyRole::GiveUp)) => restart_p1 = m.give_up(0),
+                    (0, Some(split::KeyRole::Camera)) => cam_p1 = Some(None),
+                    (0, _) if numbered.is_some() => cam_p1 = Some(numbered),
+                    (_, Some(split::KeyRole::GiveUp)) => {
+                        m.give_up(k);
+                    }
+                    (_, Some(split::KeyRole::Camera)) => m.riders[k - 1].camera_next(),
+                    (_, _) => {
+                        if let Some(v) = numbered {
+                            m.riders[k - 1].set_cam(v);
+                        }
+                    }
+                }
+            }
+            if !split::half_key(&devices, code) {
+                for a in self.keys.map().actions(code).collect::<Vec<_>>() {
+                    match a {
+                        Action::SwitchInterface => self.hud_hidden = !self.hud_hidden,
+                        Action::ToggleVsync => {
+                            let mut st = self.ui.settings.clone();
+                            st.graphics.vsync = !st.graphics.vsync;
+                            self.ui.settings = st;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if restart_p1 {
+            self.restart_race();
+        }
+        match cam_p1 {
+            Some(Some(v)) => self.set_cam_mode(v),
+            Some(None) => {
+                let next = camera::next_view(self.camera.mode, |c| self.race_cam_available(c));
+                self.set_cam_mode(next);
+            }
+            None => {}
+        }
+        self.send_inputs();
+        true
+    }
+
+    /// Split screen: all players start again together (pause menu "Restart", scoreboard "Revenge").
+    fn restart_split(&mut self) {
+        if let Phase::Race(race) = &mut self.phase
+            && let Some(m) = race.split.as_mut()
+        {
+            m.restart_all();
+            race.finished_at = None;
+        }
+    }
+
     fn leave_race(&mut self) {
         let old = std::mem::replace(&mut self.phase, Phase::Menu);
         if let Phase::Race(mut race) = old {
+            if let Some(m) = race.split.as_mut() {
+                m.stop();
+            }
             if !race.stat_done {
                 self.play_stats.run_ended(&race.stat_track, race.stat_ms, false);
             }
@@ -1145,6 +1423,9 @@ impl App {
 
     fn on_race_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
         self.keys.set(code, pressed);
+        if self.split_key(code, pressed, repeat) {
+            return;
+        }
         if !pressed && self.keys.map().actions(code).any(|a| a == Action::Horn) {
             sim_factory::HORN_HELD.store(false, Ordering::Release);
         }
@@ -1223,6 +1504,7 @@ impl App {
     fn play_run_again(&mut self) {
         let Phase::Race(race) = &mut self.phase else { return };
         race.watching = true;
+        plugin_host::remember_run_replay(race.run_outcome.as_ref().map(|o| o.replay.as_slice()));
         sim_factory::RECORDING_MUTED.store(true, Ordering::Release);
         race.paused = false;
         race.sim.send(Cmd::PlayRun);
@@ -1233,7 +1515,14 @@ impl App {
         self.camera.snap_chase();
     }
 
+    /// The player's restart (key, menu, plugin).
     fn restart_race(&mut self) {
+        if self.hotseat_allows_restart() {
+            self.restart_run();
+        }
+    }
+
+    fn restart_run(&mut self) {
         let Phase::Race(race) = &mut self.phase else { return };
         race.watching = false;
         sim_factory::RECORDING_MUTED.store(false, Ordering::Release);
@@ -1251,8 +1540,17 @@ impl App {
     /// Sends only changes (no key repeat); `true` if anything was sent.
     fn send_inputs(&mut self) -> bool {
         self.pad.poll();
+        // Split screen: each player only from its own device; the merged pad's presses are dropped.
+        let split = self.split_inputs();
+        let (give_up, camera_press) = match split {
+            Some((_, g, c)) => {
+                let _ = (self.pad.take_give_up(), self.pad.take_camera(), self.pad.take_horn());
+                (g, c)
+            }
+            None => (self.pad.take_give_up(), self.pad.take_camera()),
+        };
         // A dialog over the race (result, medals) takes the inputs: the original passes on no restart.
-        if self.pad.take_give_up() && self.ui.screen == Screen::Race && !self.race_menu_active() {
+        if give_up && self.ui.screen == Screen::Race && !self.race_menu_active() {
             self.restart_race();
         }
         if self.pad.take_horn() {
@@ -1260,7 +1558,7 @@ impl App {
             // Pad buttons only report the press: the release is recorded one tick later.
             sim_factory::HORN_HELD.store(false, Ordering::Release);
         }
-        if self.pad.take_camera() && self.ui.screen == Screen::Race && matches!(self.phase, Phase::Race(_)) {
+        if camera_press && self.ui.screen == Screen::Race && matches!(self.phase, Phase::Race(_)) {
             self.camera_next();
         }
         let Phase::Race(race) = &self.phase else { return false };
@@ -1268,6 +1566,8 @@ impl App {
         // After the finish the car rolls on without input, as in the original.
         let mut controls = if race.mode == Mode::Live && race.view.curr.snap.race_completed {
             input::Controls::default()
+        } else if let Some((c, _, _)) = split {
+            c
         } else {
             self.keys.controls(free, &self.pad.state)
         };
@@ -1281,7 +1581,14 @@ impl App {
             && race.view.race.hud.respawn_restarts()
         {
             self.respawn_latched = true;
-            self.restart_race();
+            // In a split-screen mode with a single run the player is out instead.
+            let again = match &mut self.phase {
+                Phase::Race(r) => r.split.as_mut().is_none_or(|m| m.give_up(0)),
+                _ => true,
+            };
+            if again {
+                self.restart_race();
+            }
             return true;
         }
         self.cmd_scratch.clear();
@@ -1314,6 +1621,7 @@ impl App {
                         autopilot: false,
                         // Automated runs write no autosaves (like records and settings).
                         record: !self.args.mock && !self.args.automated(),
+                        match_run: false,
                     };
                     self.start_with_ghosts(req, ghosts);
                 }
@@ -1326,6 +1634,7 @@ impl App {
                         mock: self.args.mock,
                         autopilot: self.args.mock,
                         record: false,
+                        match_run: false,
                     };
                     self.start_load(req, None, true);
                 }
@@ -1343,10 +1652,14 @@ impl App {
                     self.apply_controls();
                 }
                 UiAction::SaveSettings => self.save_settings(),
+                UiAction::OpenPause if self.photo_leave() => {}
                 UiAction::OpenPause => {
                     if let Phase::Race(race) = &mut self.phase {
                         race.sim.send(Cmd::Pause(true));
                         race.paused = true;
+                        if let Some(m) = &race.split {
+                            m.send_all(|| Cmd::Pause(true));
+                        }
                     }
                     self.release_driving();
                     self.set_grab(false);
@@ -1363,11 +1676,15 @@ impl App {
                     if let Phase::Race(race) = &mut self.phase {
                         race.sim.send(Cmd::Pause(false));
                         race.paused = false;
+                        if let Some(m) = &race.split {
+                            m.send_all(|| Cmd::Pause(false));
+                        }
                     }
                     self.ui.screen = Screen::Race;
                 }
                 UiAction::Restart => {
                     self.restart_race();
+                    self.restart_split();
                     self.ui.screen = Screen::Race;
                 }
                 UiAction::LeaveTrack => {
@@ -1483,11 +1800,25 @@ impl App {
     /// Loads the menus in the background, runs the script, hands egui back to the original menus.
     fn poll_menu(&mut self, el: &ActiveEventLoop) {
         let mut pad = self.pad.take_nav();
+        if self.photo.hides_hud() {
+            pad.clear();
+        }
         let raw = self.pad.take_raw();
         let pad_present = self.pad.present();
+        // Split screen setup: connected gamepads appear on the seats, a press on one without a seat joins it.
+        let pads = self.pad.device_ids();
         let Some(m) = self.menu.as_mut() else { return };
+        m.split_sync_pads(&pads, &self.catalog);
+        let setup_open = m.split_setup_open();
+        for id in pads {
+            let pressed = self.pad.device(id).is_some_and(input::DevicePad::take_any);
+            if pressed && setup_open && m.split_join(id, &self.catalog) {
+                pad.clear();
+            }
+        }
         m.set_settings(&self.ui.settings);
         m.set_pad_present(pad_present);
+        m.set_plugin_card(self.plugins.can_open_menu(), &self.catalog);
         if m.capturing_input() {
             pad.clear();
             for (input, axis) in raw {
@@ -1607,7 +1938,11 @@ impl App {
             // The folder chosen in the save dialog, never outside our replay folder.
             Some((dir, n)) => {
                 let dir = if dir.starts_with(store.root()) { dir } else { store.root() };
-                tmf_replay::ReplayStore::new(dir.to_path_buf()).save(n, &bytes).ok()
+                let saved = tmf_replay::ReplayStore::new(dir.to_path_buf()).save(n, &bytes).ok();
+                if let Some(p) = &saved {
+                    plugin_host::replay_saved(p);
+                }
+                saved
             }
             None => {
                 let path = store.root().join("Temp").join("last-run.Replay.Gbx");
@@ -1667,6 +2002,7 @@ impl App {
                         mock: self.args.mock,
                         autopilot: false,
                         record: !self.args.mock && !self.args.automated(),
+                        match_run: false,
                     };
                     self.start_with_ghosts(req, ghosts);
                 }
@@ -1680,6 +2016,7 @@ impl App {
                 }
                 menu::Request::Editor(start) => self.start_editor(&start),
                 menu::Request::Quit => self.finish(el),
+                menu::Request::PluginMenu => self.plugins.open_menu(),
                 #[cfg(target_os = "android")]
                 menu::Request::UpdateNow => self.android_update_now(),
                 menu::Request::UpdateLater(version) => {
@@ -1716,7 +2053,24 @@ impl App {
                         race.sim.send(Cmd::Pause(race.paused));
                     }
                 }
-                menu::Request::HotSeat { path, players, tries } => {
+                menu::Request::HotSeat { tracks, players, setup } => {
+                    let first = tracks.first().cloned();
+                    let mut h = hotseat::HotSeat::new(players, setup);
+                    h.series = playlists::Series::new(tracks);
+                    self.hotseat = Some(h);
+                    self.hotseat_load(first);
+                }
+                menu::Request::HotSeatNext => {
+                    let next = self.hotseat.as_mut().and_then(|h| h.series.advance().cloned());
+                    if next.is_some() {
+                        self.hotseat_revenge();
+                        self.hotseat_load(next);
+                    } else {
+                        self.handle_actions(el, vec![UiAction::LeaveTrack]);
+                    }
+                }
+                menu::Request::SplitScreen { path, setup } => {
+                    self.hotseat = None;
                     let req = TrackRequest {
                         path: Some(path),
                         mode: Some(Mode::Live),
@@ -1724,31 +2078,35 @@ impl App {
                         mock: self.args.mock,
                         autopilot: false,
                         record: false,
+                        match_run: false,
                     };
+                    self.split_next = Some(setup);
                     self.start_load(req, None, true);
-                    self.hotseat = Some(hotseat::HotSeat::new(players, tries));
+                }
+                // Leaving the race returns to the track list the race was started from; "Back to menu" goes on to
+                // the party play page.
+                menu::Request::SplitChangeTrack | menu::Request::SplitBackToMenu => {
+                    self.handle_actions(el, vec![UiAction::LeaveTrack]);
+                    if r == menu::Request::SplitBackToMenu
+                        && let Some(m) = self.menu.as_mut()
+                    {
+                        m.back_to_frame("FrameMultiLocal", &self.catalog);
+                    }
                 }
                 menu::Request::HotSeatGiveUp => {
                     if let Some(h) = self.hotseat.as_mut() {
-                        h.record(None);
-                        self.ui.screen = Screen::Race;
-                        if let Some(m) = self.menu.as_mut() {
-                            m.open_hotseat_result(&h.ranking(), h.up_next());
-                        }
+                        h.give_up();
                     }
+                    self.handle_actions(el, vec![UiAction::Resume]);
                 }
-                menu::Request::HotSeatNext | menu::Request::HotSeatRevenge => {
-                    let Some(h) = self.hotseat.as_mut() else { continue };
-                    if r == menu::Request::HotSeatRevenge {
-                        h.reset();
-                    } else if !h.next() {
-                        continue;
-                    }
-                    if let Phase::Race(race) = &mut self.phase {
-                        h.turn_started(race.view.run_id);
-                        race.finished_at = None;
-                    }
+                menu::Request::HotSeatConfirm => self.hotseat_confirm(),
+                menu::Request::HotSeatRevenge if self.split_active() => {
                     self.restart_race();
+                    self.restart_split();
+                    self.ui.screen = Screen::Race;
+                }
+                menu::Request::HotSeatRevenge => {
+                    self.hotseat_revenge();
                     self.ui.screen = Screen::Race;
                 }
                 menu::Request::ReplayCamera => {
@@ -1772,6 +2130,7 @@ impl App {
                         mock: self.args.mock,
                         autopilot: false,
                         record: !self.args.mock && !self.args.automated(),
+                        match_run: false,
                     };
                     self.start_load(req, Some(path.into()), true);
                 }
@@ -1787,7 +2146,8 @@ impl App {
                 }
                 menu::Request::CreateProfile(name) => match self.profiles.create(&name) {
                     Ok(info) => {
-                        let fresh = tmf_ui::settings::Profile { nickname: info.name.clone(), ..Default::default() };
+                        let skins = profile_vehicles::random_skins(self.packs.as_deref(), !self.args.automated());
+                        let fresh = tmf_ui::settings::Profile { nickname: info.name.clone(), skins, ..Default::default() };
                         if let Err(e) = self.profiles.save(&info.id, &fresh) {
                             eprintln!("Profile not saved: {e}");
                         }
@@ -1797,7 +2157,8 @@ impl App {
                 },
                 menu::Request::AddProfile(name) => match self.profiles.create(&name) {
                     Ok(info) => {
-                        let fresh = tmf_ui::settings::Profile { nickname: info.name.clone(), ..Default::default() };
+                        let skins = profile_vehicles::random_skins(self.packs.as_deref(), !self.args.automated());
+                        let fresh = tmf_ui::settings::Profile { nickname: info.name.clone(), skins, ..Default::default() };
                         if let Err(e) = self.profiles.save(&info.id, &fresh) {
                             eprintln!("Profile not saved: {e}");
                         }
@@ -1920,7 +2281,11 @@ impl App {
         // Offscreen render without the benchmark run that precedes the video by default.
         cmd.arg("--frames").arg("10").arg("--warmup").arg("0");
         cmd.arg("--fv").arg("--replay").arg(replay).arg("--video").arg(&out);
-        cmd.args(video_args(&p, prefs, secs));
+        let pack = pack_video();
+        match &pack {
+            Some(pack) => cmd.args(video_args(&p, &pack.prefs, secs)).args(pack.args()),
+            None => cmd.args(video_args(&p, prefs, secs)),
+        };
         let g = self.applied.clone().unwrap_or_else(|| self.ui.settings.graphics.clone());
         cmd.args(graphics_args(&g));
         if p.audio {
@@ -1929,6 +2294,17 @@ impl App {
             let horn = self.ui.settings.profile.horn.clone();
             if let Some(f) = Some(&horn).filter(|h| !h.is_empty()).and_then(|h| horn_path(&tmf_paths::game_dir_of(&packs), h)) {
                 cmd.arg("--video-horn").arg(f);
+            }
+        }
+        let samples = if p.hq { p.samples } else { 1 };
+        let values = pack.map(|v| v.tmvs_overrides(samples > 1, blends_sub_frames(&p))).unwrap_or_default();
+        if let Some(profile) = tmf_plugins::shader::export_profile(&values) {
+            let file = std::env::temp_dir().join(format!("opentmf-video-packs-{}.json", std::process::id()));
+            match std::fs::write(&file, profile) {
+                Ok(()) => {
+                    cmd.arg("--shader-packs").arg(&file);
+                }
+                Err(e) => eprintln!("Video export without shader packs: {}: {e}", file.display()),
             }
         }
         cmd.arg("--video-stdin-cancel");
@@ -2152,14 +2528,27 @@ impl App {
     fn redraw_editor(&mut self) {
         let t_start = Instant::now();
         self.last_frame = t_start;
-        let (Phase::Editor(ed), Some(gfx)) = (&mut self.phase, self.gfx.as_mut()) else { return };
+        let (Phase::Editor(ed), Some(_)) = (&mut self.phase, &self.gfx) else { return };
         if ed.frame() == tmf_editor_app::Status::Exit {
             self.leave_editor();
             return;
         }
         let finishes = ed.take_finishes();
+        self.plugin_frame(t_start);
+        let (Phase::Editor(ed), Some(gfx)) = (&mut self.phase, self.gfx.as_mut()) else { return };
+        let want_cursor = !(self.plugins.own_cursor() && self.focused);
+        if self.cursor_visible != Some(want_cursor) {
+            gfx.window.set_cursor_visible(want_cursor);
+            self.cursor_visible = Some(want_cursor);
+        }
         if gfx.render_editor(ed) == FrameResult::Presented {
             self.frames += 1;
+        }
+        let shot = self.shot_request.take().map(|p| (p, gfx.capture_editor(ed)));
+        match shot {
+            Some((path, Ok(img))) => self.queue_shot(path, img),
+            Some((_, Err(e))) => eprintln!("Screenshot not possible: {e}"),
+            None => {}
         }
         self.score_finishes(&finishes);
         self.apply_graphics();
@@ -2348,6 +2737,8 @@ impl App {
                 PhysicalKey::Code(KeyCode::ArrowRight) => Input::Key(Key::Right),
                 PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) if !event.repeat => Input::Key(Key::Activate),
                 PhysicalKey::Code(KeyCode::Escape | KeyCode::Backspace) if !event.repeat => Input::Key(Key::Back),
+                // '/' (any key that types it) puts the cursor into a list's search field.
+                _ if !event.repeat && event.text.as_deref() == Some("/") && m.search_slash() => return true,
                 _ => return false,
             },
             _ => return false,
@@ -2482,6 +2873,43 @@ impl App {
         }
     }
 
+    /// Split screen: the match clock and scoring of the game mode, the restarts after a finish and the scoreboard.
+    fn update_split_mode(&mut self, now: Instant) {
+        let open = self.ui.screen == Screen::Race && !self.start_held() && !self.race_menu_active();
+        let Phase::Race(race) = &mut self.phase else { return };
+        let Some(sm) = race.split.as_mut() else { return };
+        let live = open && !race.paused;
+        let event = sm.update_mode(&race.view, race.sim.shared.start_phase(now), now, live);
+        if event == split_mode::Event::RoundOver && self.args.automated() {
+            println!("Split screen round: {:?}", sm.mode.ranking());
+        }
+        if event == split_mode::Event::NextRound {
+            sm.restart_riders();
+            self.restart_race();
+            return;
+        }
+        if event == split_mode::Event::MatchOver && !sm.result_shown {
+            sm.result_shown = true;
+            let ranking = sm.standings(|t| self.menu.as_ref().map_or_else(|| t.to_string(), |m| m.translate(t)));
+            println!(
+                "Split screen result ({}): {}",
+                sm.setup.mode.mode.title(),
+                ranking.iter().map(|(n, t)| format!("{n} {}", t.as_deref().unwrap_or("--"))).collect::<Vec<_>>().join(", ")
+            );
+            if let Some(m) = self.menu.as_mut().filter(|m| m.error.is_none() && m.ready()) {
+                m.open_split_result(&ranking, sm.mode.draw());
+            }
+            return;
+        }
+        let again = if live { sm.mode.restarts(now, race_hud::RESULT_DELAY) } else { Vec::new() };
+        for k in again.iter().filter(|k| **k > 0) {
+            sm.riders[k - 1].restart();
+        }
+        if again.contains(&0) {
+            self.restart_race();
+        }
+    }
+
     fn update_hud(&mut self, now: Instant, alpha: f32) {
         if std::mem::take(&mut self.replay_after_finish) {
             self.play_run_again();
@@ -2533,7 +2961,7 @@ impl App {
             // The lap line resets the count; after the finish the full lap is shown.
             checkpoint: u16::try_from(if rh.finished { rh.checkpoints_per_lap } else { rh.checkpoints_in_lap }).unwrap_or(u16::MAX),
             checkpoints_total: u16::try_from(rh.checkpoints_per_lap).unwrap_or(u16::MAX),
-            split: race.ghost.as_ref().and_then(Ghost::last_split),
+            split: race.split.as_ref().and_then(|m| m.p1_split).or_else(|| race.ghost.as_ref().and_then(Ghost::last_split)),
             best_time_ms: race.best_before,
             mode: race.rules.rules.mode,
             lap: rh.lap,
@@ -2548,7 +2976,9 @@ impl App {
         // Original HUD over the scene while driving (not under the race menu or egui pages). The intro shows no HUD:
         // a video of the original (StadiumA1) has none until the countdown "3" after the camera drive.
         let intro = self.camera.intro_active() || race.media.as_ref().is_some_and(media::MediaRun::intro_active);
-        let want = self.ui.screen == Screen::Race && !self.hud_hidden && !held && !intro;
+        // The hot seat menu lies over the HUD.
+        let on_screen = self.ui.screen == Screen::Race || self.hotseat.is_some() && self.ui.screen == Screen::Pause;
+        let want = on_screen && !self.hud_hidden && !held && !intro;
         let name = tmf_ui::colorcode::strip(&self.ui.current_track_name);
         // Automated runs never show player names.
         // The chosen opponents get a card each (medal ghosts with their medal); the own best run is the player's card.
@@ -2572,18 +3002,45 @@ impl App {
             self.ui.settings.profile.nickname.clone()
         };
         let tracker = race_hud::Tracker {
-            race_time_ms: rh.race_time_ms,
+            split_ms: rh.split_ms,
             lap: rh.lap,
             checkpoints_in_lap: rh.checkpoints_in_lap,
             run_id: race.run_id,
             cards: race_hud::ranking_cards(&race.rules.rules, race.rules.best(), &player_name, &ghosts),
         };
-        // Hot seat: the HUD names the player whose turn it is instead of the author.
-        let author = self.hotseat.as_ref().map_or_else(|| race.author.clone(), |h| h.current().to_string());
+        // Split screen: the HUD names each view's player instead of the author.
+        let player_word = self.menu.as_ref().map_or_else(|| "Player".to_string(), |m| m.translate("Player"));
+        let author = match &race.split {
+            Some(m) => m.setup.name(&player_word, 0),
+            None => race.author.clone(),
+        };
         race.hud_feed.waiting = start == StartPhase::Waiting;
-        let values = race.hud_feed.values(&self.ui.race, &tracker, speed, (&name, &author), now);
+        let mut values = race.hud_feed.values(&self.ui.race, &tracker, speed, (&name, &author), now);
+        if let Some(h) = &self.hotseat {
+            values.positions.clear();
+            (values.best, values.previous) = (None, None);
+            values.hotseat = hotseat_race::cards(h);
+        }
         // Replays show the replay controls instead of the HUD.
         let replay = race.mode == Mode::Replay;
+        if let Some(m) = race.split.as_mut() {
+            let show = want && !replay;
+            m.hud[0] = show.then(|| split::view_values(values.clone(), &m.setup.name(&player_word, 0)));
+            for (j, r) in m.riders.iter_mut().enumerate() {
+                let tracker = split::tracker_of(&r.view, r.run_id);
+                r.hud_feed.waiting = r.sim.shared.start_phase(now) == StartPhase::Waiting;
+                let player = m.setup.name(&player_word, j + 1);
+                let v = r.hud_feed.values(&r.hud, &tracker, r.hud.speed_kmh / 3.6, (&name, ""), now);
+                m.hud[j + 1] = show.then(|| split::view_values(v, &player));
+            }
+            let names: Vec<String> = (0..m.hud.len()).map(|k| m.setup.name(&player_word, k)).collect();
+            for (k, v) in m.hud.iter_mut().enumerate() {
+                if let Some(v) = v {
+                    split::mode_values(v, &m.mode, &names, k);
+                }
+            }
+            m.title = (name.clone(), race.author.clone());
+        }
         self.ui.original_hud = match self.menu.as_mut().filter(|m| m.error.is_none()) {
             Some(m) => m.set_hud((want && !replay).then_some(&values)),
             None => false,
@@ -2602,14 +3059,30 @@ impl App {
         }
         if let Some(m) = self.menu.as_mut().filter(|m| m.error.is_none() && m.ready()) {
             let due = want && race.finished_at.is_some_and(|t| now >= t + race_hud::RESULT_DELAY) && self.camera.finish_clip_done();
-            match (finish, m.finish_open()) {
-                // Hot seat: the run counts for the player whose turn it is, then the scoreboard.
-                (Some(f), _) if self.hotseat.as_ref().is_some_and(|h| !h.recorded()) => {
-                    if due && let Some(h) = self.hotseat.as_mut() {
-                        h.record(Some(f.time_ms));
-                        m.open_hotseat_result(&h.ranking(), h.up_next());
+            if race.split.as_ref().is_some_and(|sm| sm.setup.mode.mode != split_mode::Mode::Race) {
+                // `update_split_mode` ends the match.
+            } else if let Some(sm) = race.split.as_mut() {
+                // Split screen: the hot seat scoreboard once every player has finished and the last finish camera had its time.
+                let mut times = vec![finish.map(|f| f.time_ms)];
+                times.extend(sm.riders.iter().map(split::Rider::finish_ms));
+                let ends: Option<Vec<Instant>> = sm.riders.iter().map(|r| r.finished_at).chain([race.finished_at]).collect();
+                match ends.and_then(|v| v.into_iter().max()) {
+                    Some(t) if want && !sm.result_shown && now >= t + race_hud::RESULT_DELAY => {
+                        sm.result_shown = true;
+                        let ranking = split::ranking(&sm.setup, &player_word, &times);
+                        println!(
+                            "Split screen result: {}",
+                            ranking.iter().map(|(n, t)| format!("{n} {}", t.map_or_else(|| "--".into(), |t| t.to_string()))).collect::<Vec<_>>().join(", ")
+                        );
+                        let ranking: Vec<_> = ranking.into_iter().map(|(n, t)| (n, t.map(tmf_menu::screens::race_clock))).collect();
+                        m.open_split_result(&ranking, false);
                     }
+                    None => sm.result_shown = false,
+                    _ => {}
                 }
+            } else {
+            match (finish, m.finish_open()) {
+                // `hotseat_frame` decides what follows.
                 _ if self.hotseat.is_some() => {}
                 (Some(f), false) if due => {
                     let mut v = race_hud::result_values(&f, race.rules.best(), (&name, &race.author));
@@ -2644,6 +3117,7 @@ impl App {
                 }
                 (None, true) if !race.watching => m.close_race_menu(),
                 _ => {}
+            }
             }
             if replay {
                 let v = tmf_menu::screens::ReplayViewValues {
@@ -2685,14 +3159,15 @@ impl App {
 
     // ------------------------------------------------------------------ frame
 
-    fn finish(&mut self, el: &ActiveEventLoop) {
+    pub(crate) fn finish(&mut self, el: &ActiveEventLoop) {
+        tmf_plugins::shutdown();
         self.play_stats.save();
         self.live_close("Programmende");
         self.report();
         el.exit();
     }
 
-    fn queue_shot(&mut self, path: PathBuf, shot: gfx::Screenshot) {
+    pub(crate) fn queue_shot(&mut self, path: PathBuf, shot: gfx::Screenshot) {
         println!("Screenshot {}x{} -> {}", shot.width, shot.height, path.display());
         self.shot_jobs.push(screenshot::save_async(path, shot));
     }
@@ -2925,7 +3400,7 @@ impl App {
             }
         }
         // Hot seat runs are the players' match, not the profile's records and medals.
-        let live = race.mode == Mode::Live && self.hotseat.is_none() && !race.watching;
+        let live = race.mode == Mode::Live && self.hotseat.is_none() && race.split.is_none() && !race.watching;
         if race.rules.handle_result(race.view.race.result.as_deref(), live) {
             self.catalog.refresh_records();
             self.ui.tracks = self.catalog.tracks.clone();
@@ -2948,7 +3423,7 @@ impl App {
             measurable.then(|| ((race.view.prev.snap.tick as f64 + f64::from(shown)) * (timing::TICK_NS as f64 / 1000.0)) as i64);
         interp::interpolate(&race.view.prev, &race.view.curr, shown, &mut self.interp);
         if let Some(g) = race.ghost.as_mut()
-            && let Some(split) = g.observe(&race.view.curr.snap)
+            && let Some(split) = g.observe(&race.view.race.hud)
             && let Some(s) = race.sound.as_mut()
         {
             // Set before this frame's sound update, which plays the checkpoint tone.
@@ -2985,12 +3460,23 @@ impl App {
         if let Some(snd) = race.sound.as_mut().filter(|_| race.settle.is_none()) {
             snd.set_volumes(sound::effective_volumes(&self.ui.settings.audio, race.paused, audible));
             let controls = (race.mode == Mode::Live).then(|| {
-                let c = self.keys.controls(self.camera.mode == CamMode::Free, &self.pad.state);
+                // Split screen: player 1's pedals come from its own device only.
+                let c = match race.split.as_deref().and_then(|m| m.setup.devices.first()) {
+                    Some(&d) => split::controls(d, &self.keys, &mut self.pad, race.split.as_deref().is_some_and(|m| m.spectator_full)),
+                    None => self.keys.controls(self.camera.mode == CamMode::Free, &self.pad.state),
+                };
                 tmf_audio::Controls { throttle: f32::from(u8::from(c.gas)), brake: f32::from(u8::from(c.brake)) }
             });
-            snd.set_wheel_slip(race.view.curr.slip.as_ref());
+            // Split screen drives without the recording wrapper, which hides the slip data: skids follow the wheels'
+            // slipping flags as in a recorded solo run (`split::feed_sound` too).
+            snd.set_wheel_slip(race.view.curr.slip.as_ref().filter(|_| race.split.is_none()));
             snd.set_turbo(race.view.curr.turbo, race.view.curr.snap.tick);
             snd.update(&race.view.curr.snap, race.view.curr.ground.as_ref(), controls, start, self.args.countdown_duration());
+            if let Some(m) = race.split.as_deref() {
+                split::feed_sound(snd, m);
+            }
+            let sounding = audible || !self.ui.settings.audio.mute_in_background;
+            snd.weather(self.gfx.as_ref().and_then(|g| g.scene.tmvs_weather()), dt, sounding);
             if race.mode == Mode::Replay {
                 let t = race.view.curr.snap.race_time_ms as i64;
                 if t > race.horn_checked_ms && race.horns.iter().any(|&h| h > race.horn_checked_ms && h <= t) {
@@ -3099,9 +3585,11 @@ impl App {
         self.dynamic.clear();
         self.tag_sources.clear();
         self.ghost_glass = 0..0;
+        self.ghost_cars = 0..0;
         // The game hides the own car in the internal view (capture 406 shows no body or wheels).
-        let hide_car = self.camera.mode == CamMode::Race(camera::CAM3_INTERNAL);
-        match &race.gpu.car {
+        let hide_car = self.camera.mode == CamMode::Race(camera::CAM3_INTERNAL) || self.photo.hides_cars();
+        let own_car = self.hotseat.as_ref().and_then(|h| race.gpu.ghost_cars[..].get(h.driving().checked_sub(1)?)?.as_ref());
+        match own_car.or(race.gpu.car.as_ref()) {
             _ if hide_car => {}
             Some(car) => car.objects_tilted(&self.interp.car, self.interp.wheels, self.interp.tilt.filter(|_| body_tilt_enabled()), [1.0; 4], &mut self.dynamic),
             None => {
@@ -3134,7 +3622,7 @@ impl App {
         let started = race.sim.shared.start_phase(now) == StartPhase::Running;
         if started && let Some(gfx) = self.gfx.as_mut() {
             for g in race.ghost.iter().chain(&race.extra_ghosts).filter(|g| !g.own) {
-                let Some(slot) = g.medal.map(ghost::ghost_slot) else { continue };
+                let Some(slot) = g.car_slot else { continue };
                 if race.gpu.ghost_cars[slot].is_none()
                     && let Some(m) = race.ghost_models[slot].as_ref()
                 {
@@ -3142,19 +3630,17 @@ impl App {
                 }
             }
         }
-        if let Some(car) = race.gpu.car.as_ref().filter(|_| started) {
+        if let Some(car) = race.gpu.car.as_ref().filter(|_| started && !self.photo.hides_cars()) {
             let (show_first, game) = (self.ui.settings.profile.show_ghosts, &self.ui.settings.game);
             let mut opponent_no = 0;
+            let first_ghost = self.dynamic.len();
             for g in race.ghost.iter().chain(&race.extra_ghosts) {
                 opponent_no += usize::from(!g.own);
                 if !ghost::is_drawn_ghost(g.own, opponent_no, show_first, game.opponents, game.max_opponents) {
                     continue;
                 }
                 // Medal ghosts drive with the track's skins of `Ghosts_SetRandomGhostSkin` (`skin::ghost_cars`).
-                let car = match g.medal.filter(|_| !g.own) {
-                    Some(m) => race.gpu.ghost_cars[ghost::ghost_slot(m)].as_ref().unwrap_or(car),
-                    None => car,
-                };
+                let car = g.car_slot.and_then(|s| race.gpu.ghost_cars[s].as_ref()).unwrap_or(car);
                 if let Some((pos, rot)) = g.pose_at(f64::from(race_ms)) {
                     let pose = tmf_scene::CarState { position: pos.to_array(), rotation: rot.to_array(), ..Default::default() };
                     let own_distance = pos.distance(Vec3::from_array(self.interp.car.position));
@@ -3166,13 +3652,57 @@ impl App {
                     }
                     // Only opponents carry a name (`Ghosts_ResetGhost` creates the best-run ghost without one).
                     if !g.own {
-                        let (name, msgid) = match g.medal {
-                            Some(m) => (ghost::MEDAL_NAMES[usize::from(m.clamp(1, 4)) - 1].to_string(), true),
+                        use name_tag::Avatar;
+                        let (name, msgid, avatar) = match g.medal {
+                            Some(m) => (ghost::MEDAL_NAMES[usize::from(m.clamp(1, 4)) - 1].to_string(), true, Avatar::None),
+                            None if self.hotseat.is_some() => (tmf_ui::colorcode::strip(&g.player), false, Avatar::Profile(g.player.clone())),
                             // Automated runs never show player names.
-                            None if self.args.automated() => ("Ghost".to_string(), false),
-                            None => (tmf_ui::colorcode::strip(&g.player), false),
+                            None if self.args.automated() => ("Ghost".to_string(), false, Avatar::File(g.avatar().to_string())),
+                            None => (tmf_ui::colorcode::strip(&g.player), false, Avatar::File(g.avatar().to_string())),
                         };
-                        self.tag_sources.push((pos + Vec3::Y, name, msgid));
+                        self.tag_sources.push(name_tag::Source { pos: pos + Vec3::Y, name, msgid, avatar });
+                    }
+                }
+            }
+            self.ghost_cars = first_ghost..self.dynamic.len();
+        }
+        if let Some(m) = race.split.as_mut() {
+            let countdown = self.args.countdown_duration();
+            let mode = race.rules.rules.mode;
+            for r in &mut m.riders {
+                r.update(now, dt, countdown, mode, race.paused);
+            }
+            if m.spectator_shown() {
+                m.spectator.update_free(dt, split::spectator_move(&m.setup.devices, &self.keys, m.spectator_full));
+            }
+            if race.view.run_id != m.p1_run {
+                m.p1_run = race.view.run_id;
+                m.p1_split = None;
+            }
+            let h = &race.view.race.hud;
+            if let Some(sp) = m.board.observe(0, race.view.run_id, split::passed(h), h.split_ms) {
+                m.p1_split = Some(sp);
+            }
+            for (j, r) in m.riders.iter_mut().enumerate() {
+                let h = &r.view.race.hud;
+                if let Some(sp) = m.board.observe(j + 1, r.view.run_id, split::passed(h), h.split_ms) {
+                    r.split = Some(sp);
+                }
+            }
+            let tilt = body_tilt_enabled();
+            for v in &mut m.views {
+                v.clear();
+            }
+            m.views[0].extend_from_slice(&self.dynamic);
+            for k in 1..m.views.len() {
+                split::push_car(race.gpu.car.as_ref(), &self.interp, tilt, &mut m.views[k]);
+            }
+            for (j, r) in m.riders.iter().enumerate() {
+                let car = r.car.as_ref().or(race.gpu.car.as_ref());
+                let inside = r.camera.mode == CamMode::Race(camera::CAM3_INTERNAL);
+                for (k, v) in m.views.iter_mut().enumerate() {
+                    if !(k == j + 1 && inside) {
+                        split::push_car(car, &r.interp, tilt, v);
                     }
                 }
             }
@@ -3269,6 +3799,7 @@ impl App {
         self.poll_bake();
         self.update_settle();
         self.update_load_bar(dt);
+        self.photo_frame(now);
         let race_ms = self.update_race(now, dt, &mut sample);
         sample.race_ms = race_ms.map_or(0, |ms| ms as i32);
         let alpha = match &self.phase {
@@ -3278,7 +3809,9 @@ impl App {
         let t_refresh = Instant::now();
         sample.refresh = us(t_refresh - t_input);
 
+        self.update_split_mode(now);
         self.update_hud(now, alpha);
+        self.hotseat_frame(now, dt);
         self.ui.fps = self.title_stats.0 as f32;
         self.ui.frame_ms = self.title_stats.1 as f32;
         #[cfg(not(target_os = "android"))]
@@ -3308,7 +3841,12 @@ impl App {
             self.grab_retry = Some(Instant::now());
             self.apply_grab();
         }
-        let blur = race_menu && !self.start_held() && self.menu.as_ref().is_some_and(|m| m.backdrop_wanted() || m.windows_blur_wanted());
+        let any_blur = race_menu
+            && !self.start_held()
+            && self.menu.as_ref().is_some_and(|m| m.backdrop_wanted() || m.windows_blur_wanted());
+        // Split screen: the renderer's own copy would hold only the last view, so the composed frame makes one of all views.
+        let split_blur = any_blur && self.split_active();
+        let blur = any_blur && !split_blur;
         let loading_menu = self.update_loading_menu();
         let letterbox = self.menu.as_ref().is_some_and(|m| m.letterbox());
         let original_menu = self.original_menu_active();
@@ -3318,6 +3856,8 @@ impl App {
             self.live_menu_state = menu_state;
             self.live_marks |= livelog::mark::MENU;
         }
+        self.plugin_frame(now);
+        self.shader_pack_frame();
         let Some(gfx) = self.gfx.as_mut() else { return };
         if gfx.menu_bg.is_none()
             && let Some(m) = self.menu.as_mut()
@@ -3334,17 +3874,21 @@ impl App {
         let planet = self.menu.as_ref().is_some_and(|m| m.planet_page()) && original_menu && !race_menu && !loading_menu;
         gfx.menu_bg_on = planet;
         gfx.scene.set_backdrop_blur(if blur { BACKDROP_BLUR } else { 0.0 });
+        gfx.split_blur = split_blur;
         static BLUR_TEST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("TMF_MENU_BLUR_TEST").is_some());
         if !*BLUR_TEST {
             // Menu windows (Bgs1) show the blurred scene: the race's, or the planet's behind the pages.
             let backdrop = if blur {
                 gfx.scene.backdrop_blur_view()
+            } else if split_blur {
+                Some(gfx.scene.split_backdrop_view())
             } else if planet {
                 gfx.menu_bg.as_ref().and_then(|b| b.blur_view())
             } else {
                 None
             };
             gfx.menu.set_backdrop(backdrop);
+            gfx.menu.set_backdrop_linear(any_blur && gfx.srgb_surface());
         }
         // The result screen frames the scene between two bars (reference 140339).
         let size = gfx.size();
@@ -3401,15 +3945,72 @@ impl App {
             || hud_on
             || loading_menu
             || (self.menu.is_some() && !self.menu_fallback && matches!(self.phase, Phase::Menu) && self.ui.screen == Screen::MainMenu);
-        gfx.menu.visible = show_menu;
+        // Horizon's plugin menu lies on a blurred copy of the game (`plugin_view.rs`), our menus included. With Blur off
+        // its translucent tint would let our menu entries show through sharply, so they are hidden under it.
+        let plugin_menu_over_menu = self.plugins.menu_open() && !tmf_plugins::gfx::menu_blur_on() && matches!(self.phase, Phase::Menu);
+        if plugin_menu_over_menu {
+            draw_ui = false;
+        }
+        gfx.menu.visible = show_menu && !plugin_menu_over_menu && !self.photo.hides_hud();
+        draw_ui &= !self.photo.hides_hud();
         if let Some(m) = self.menu.as_mut().filter(|_| show_menu) {
             let (w, h) = gfx.size();
             m.resize(w, h);
             let t_hud = Instant::now();
-            let tags = if hud_on && m.shows_opponent_names() {
+            // Split screen: the original HUD once per view, laid out for the view's size (name tags: the other players).
+            let split_hud = match &self.phase {
+                Phase::Race(r) if hud_on && !race_menu => r.split.as_ref().map(|sm| {
+                    let cells = if sm.spectator_full { Vec::new() } else { split::cells(sm.players(), sm.setup.layout, (w, h)) };
+                    let cars: Vec<Vec3> = std::iter::once(Vec3::from_array(self.interp.car.position))
+                        .chain(sm.riders.iter().map(|r| Vec3::from_array(r.interp.car.position)))
+                        .collect();
+                    let word = m.translate("Player");
+                    let names = m.shows_opponent_names();
+                    cells
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, rect)| {
+                            let v = sm.hud.get(k).cloned().flatten()?;
+                            let cam = if k == 0 { &self.camera } else { &sm.riders[k - 1].camera };
+                            let tags = if names {
+                                let src: Vec<name_tag::Source> = cars
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(j, _)| *j != k)
+                                    .map(|(j, p)| name_tag::Source {
+                                        pos: *p + Vec3::Y,
+                                        name: sm.setup.name(&word, j),
+                                        msgid: false,
+                                        avatar: name_tag::Avatar::Profile(sm.setup.names.get(j).cloned().unwrap_or_default()),
+                                    })
+                                    .collect();
+                                let aspect = rect[2] as f32 / rect[3].max(1) as f32;
+                                name_tag::tags(&src, &cam.proj(aspect), &cam.view(), cam.pos, (rect[2] as f32, rect[3] as f32), m)
+                            } else {
+                                Vec::new()
+                            };
+                            Some((v, tags, *rect))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+                _ => None,
+            };
+            if let Some(views) = split_hud {
+                let title = match &self.phase {
+                    Phase::Race(r) => r.split.as_ref().map(|sm| sm.title.clone()).unwrap_or_default(),
+                    _ => Default::default(),
+                };
+                if let Some((list, textures)) = m.draw_split_hud(&views, (&title.0, &title.1), (w, h)) {
+                    sample.hud_draw = us(t_hud.elapsed());
+                    let t_set = Instant::now();
+                    gfx.menu.set_list(&list, textures);
+                    sample.hud_set = us(t_set.elapsed());
+                }
+            } else {
+            // The hot seat slot of `ForceDisplayNames` starts on, unlike solo's (references `nacht-2212/hs-13`, `hs-16a`).
+            let tags = if hud_on && (m.shows_opponent_names() || self.hotseat.is_some()) {
                 let aspect = gfx.scene.scene_aspect();
-                let clip = self.camera.proj(aspect) * self.camera.view();
-                name_tags(&self.tag_sources, clip, self.camera.pos, (w as f32, h as f32), |id| m.translate(id))
+                name_tag::tags(&self.tag_sources, &self.camera.proj(aspect), &self.camera.view(), self.camera.pos, (w as f32, h as f32), m)
             } else {
                 Vec::new()
             };
@@ -3420,13 +4021,16 @@ impl App {
                 gfx.menu.set_list(&list, textures);
                 sample.hud_set = us(t_set.elapsed());
             }
+            }
         }
         // Without focus the pointer belongs to the other window, also while it passes over ours.
         let hud_cursor = self.menu.as_mut().is_some_and(|m| {
             m.hud_tick();
             m.hud_cursor()
         });
-        let want_cursor = race_menu || hud_cursor || gfx.ui.wants_cursor() || !matches!(self.phase, Phase::Race(_)) || !self.focused;
+        // ImGui draws its own pointer while the plugin menu, bar or a free plugin window is open (spec 5.2).
+        let want_cursor = (race_menu || hud_cursor || gfx.ui.wants_cursor() || !matches!(self.phase, Phase::Race(_)) || !self.focused)
+            && !(self.plugins.own_cursor() && self.focused);
         if !self.grabbed && self.cursor_visible != Some(want_cursor) {
             gfx.window.set_cursor_visible(want_cursor);
             self.cursor_visible = Some(want_cursor);
@@ -3464,7 +4068,7 @@ impl App {
 
         let t_fx = Instant::now();
         let aspect = gfx.scene.scene_aspect();
-        let mut cam = tmf_render::Camera { view: self.camera.view(), proj: self.camera.proj(aspect), position: self.camera.pos };
+        let mut cam = tmf_render::Camera { view: self.camera.view(), proj: self.photo.project(self.camera.proj(aspect)), position: self.camera.pos };
         if let Phase::Race(r) = &self.phase
             && let Some((offset, angles)) = r.media.as_ref().and_then(media::MediaRun::shake)
         {
@@ -3478,9 +4082,9 @@ impl App {
         let blank = matches!(&self.phase, Phase::Race(r) if r.settle.is_none()) && self.menu.as_ref().is_some_and(menu::MenuFront::holds_start);
         gfx.blank = blank;
         let scene = if in_race && !blank {
-            Some(SceneView { camera: cam, dynamic: &self.dynamic, ghost_glass: self.ghost_glass.clone() })
+            Some(SceneView { camera: cam, dynamic: &self.dynamic, ghost_glass: self.ghost_glass.clone(), ghost_cars: self.ghost_cars.clone() })
         } else {
-            garage_view.as_ref().map(|(c, d)| SceneView { camera: *c, dynamic: d, ghost_glass: 0..0 })
+            garage_view.as_ref().map(|(c, d)| SceneView { camera: *c, dynamic: d, ghost_glass: 0..0, ghost_cars: 0..0 })
         };
         if let Phase::Race(r) = &mut self.phase {
             gfx.scene.set_start_lights(r.sim.shared.start_phase(now).lights());
@@ -3488,14 +4092,65 @@ impl App {
             // The player's car projects the headlight; the renderer gates it on night/sunset itself.
             let lit = r.gpu.car.is_some();
             gfx.scene.set_headlight_pose(lit.then(|| tmf_render::CarHandle::car_matrix(&self.interp.car)));
+            gfx.scene.set_trail_run(r.view.run_id, r.view.curr.snap.respawn_count);
         }
         if let Phase::Race(r) = &mut self.phase
             && let Some(f) = r.fx.as_mut()
         {
             f.draw(&mut gfx.scene, &cam, r.view.alpha(now));
         }
+        // Split screen: one scene render per player into its rectangle; particles, start lights and the headlight follow
+        // each view's camera and car.
+        let split_on = in_race && !blank && matches!(&self.phase, Phase::Race(r) if r.split.is_some());
+        // Every player's particles and skid marks, drawn in every view: (player, effects, alpha of its simulation view).
+        let mut split_fx: Vec<(usize, fx::ClientFx, f32)> = match &mut self.phase {
+            Phase::Race(r) if split_on => {
+                let p1 = r.fx.take().map(|f| (0, f, r.view.alpha(now)));
+                let riders = r.split.as_deref_mut().into_iter().flat_map(|m| m.riders.iter_mut().enumerate());
+                p1.into_iter().chain(riders.filter_map(|(j, rd)| Some((j + 1, rd.fx.take()?, rd.view.alpha(now))))).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut split_extra: Vec<(tmf_render::Camera, Option<Mat4>, tmf_render::StartLights, (u64, u32))> = Vec::new();
+        let split_views: Vec<gfx::SplitView> = match &self.phase {
+            Phase::Race(r) if split_on => {
+                let sm = r.split.as_deref().expect("split_on");
+                let lit = r.gpu.car.is_some();
+                sm.shown(gfx.size())
+                    .into_iter()
+                    .map(|(k, rect)| {
+                        let aspect = rect[2] as f32 / rect[3].max(1) as f32;
+                        let p1 = |cam| (cam, &self.interp.car, r.sim.shared.start_phase(now), &r.view);
+                        let (cam, car, phase, view) = match (k, sm.riders.get(k.wrapping_sub(1))) {
+                            (0, _) => p1(&self.camera),
+                            (_, Some(rd)) => (&rd.camera, &rd.interp.car, rd.sim.shared.start_phase(now), &rd.view),
+                            (_, None) => p1(&sm.spectator),
+                        };
+                        let c = tmf_render::Camera { view: cam.view(), proj: cam.proj(aspect), position: cam.pos };
+                        split_extra.push((c, lit.then(|| tmf_render::CarHandle::car_matrix(car)), phase.lights(), (view.run_id, view.curr.snap.respawn_count)));
+                        gfx::SplitView { scene: SceneView { camera: c, dynamic: &sm.views[k], ghost_glass: 0..0, ghost_cars: 0..0 }, rect }
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut before = |sc: &mut tmf_render::SceneRenderer, k: usize| {
+            if let Some((c, head, lights, (run, respawns))) = split_extra.get(k) {
+                sc.set_start_lights(*lights);
+                sc.set_headlight_pose(*head);
+                sc.set_trail_run(*run, *respawns);
+                if !split_fx.is_empty() {
+                    let mut cars: Vec<(&mut fx::ClientFx, f32)> = split_fx.iter_mut().map(|(_, f, a)| (f, *a)).collect();
+                    fx::ClientFx::draw_all(&mut cars, sc, c);
+                }
+            }
+        };
         sample.fx = us(t_fx.elapsed());
-        let res = gfx.render(scene.as_ref(), draw_ui);
+        let res = if split_views.is_empty() {
+            gfx.render(scene.as_ref(), draw_ui)
+        } else {
+            gfx.render_split(&split_views, draw_ui, &mut before)
+        };
         let t_after = Instant::now();
         self.live_marks |= livelog::marks_of(&tmf_render::activity::take());
         if shot_path.is_some() {
@@ -3512,9 +4167,29 @@ impl App {
             sample.gpu = (g.total_ms * 1000.0) as u32;
         }
         let shot = match (&shot_path, &res) {
+            (Some(_), FrameResult::Presented) if !split_views.is_empty() => Some(gfx.capture_split(&split_views, draw_ui, &mut before)),
             (Some(_), FrameResult::Presented) => Some(gfx.capture(scene.as_ref(), draw_ui)),
             _ => None,
         };
+        let photo = match (&scene, &res) {
+            (Some(s), FrameResult::Presented) if split_views.is_empty() => self.photo.after_render(gfx, s),
+            _ => None,
+        };
+        drop(split_views);
+        if let Phase::Race(r) = &mut self.phase
+            && split_on
+        {
+            for (k, f, _) in split_fx.drain(..) {
+                match k {
+                    0 => r.fx = Some(f),
+                    _ => {
+                        if let Some(rd) = r.split.as_deref_mut().and_then(|m| m.riders.get_mut(k - 1)) {
+                            rd.fx = Some(f);
+                        }
+                    }
+                }
+            }
+        }
         if shot_path.is_some() && res != FrameResult::Presented {
             self.shot_request = shot_path.clone();
         }
@@ -3532,6 +4207,9 @@ impl App {
             }
         }
 
+        if let Some(img) = photo {
+            self.save_photo(img);
+        }
         if res == FrameResult::Presented {
             self.frames += 1;
             if self.menu.as_ref().is_some_and(|m| m.ready() && m.script_done()) {
@@ -3566,9 +4244,13 @@ impl App {
                         && !r.media.as_ref().is_some_and(media::MediaRun::intro_active)
                         && !self.camera.intro_active()
                         && !self.menu.as_ref().is_some_and(menu::MenuFront::holds_start)
+                        && self.hotseat.as_ref().is_none_or(|h| h.message().is_none())
                     {
                         r.begin_sent = true;
                         r.sim.send(Cmd::Begin);
+                        if let Some(m) = r.split.as_mut() {
+                            m.begin(Instant::now());
+                        }
                         if let Some(t) = self.load_started.take() {
                             println!("Loading until the countdown: {:.2} s", t.elapsed().as_secs_f64());
                         }
@@ -3654,6 +4336,8 @@ impl App {
     /// Frames that count for `--frames`: with a track on the command line only race frames.
     fn counted_frames(&self) -> u64 {
         match (&self.phase, self.args.direct()) {
+            // A script on a direct race runs to its end first.
+            (Phase::Race(_), true) if self.args.menu_script.is_some() && !self.menu.as_ref().is_none_or(|m| m.script_done()) => 0,
             (Phase::Race(r), true) => r.frames,
             (_, true) => 0,
             (_, false) if self.menu.is_some() && self.args.menu_script.is_some() => self.menu_frames,
@@ -3809,8 +4493,38 @@ impl ApplicationHandler for App {
                 return;
             }
         }
+        if let Some(n) = self.args.split {
+            let layout = self.args.split_layout.as_deref().and_then(split::Layout::from_name).unwrap_or_default();
+            let pads = self.pad.device_ids();
+            let devices = match split::default_devices(n, &pads) {
+                Err(_) if self.args.automated() => Ok(vec![split::Device::Scripted; n]),
+                r => r,
+            };
+            match devices {
+                Ok(devices) => {
+                    // Automated runs drive every player with `TMF_DRIVE`, each later than the one before.
+                    let stagger_ms = if self.args.automated() {
+                        std::env::var("TMF_SPLIT_STAGGER_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500)
+                    } else {
+                        0
+                    };
+                    let names = split::automated_names(devices.len());
+                    let mode = split_mode::automated();
+                    self.split_next = Some(split::Setup { layout, devices, names, mode, stagger_ms });
+                }
+                Err(e) => {
+                    eprintln!("Split screen: {e}");
+                    self.failed = true;
+                    el.exit();
+                    return;
+                }
+            }
+        }
+        // Before a direct load: its loader thread asks the plugins' settings for the resource pack.
+        self.plugins = plugin_host::PluginHost::start(self.packs.as_deref(), self.args.safe_mode, self.args.automated());
         if self.args.direct() {
             let req = TrackRequest::from_args(&self.args, self.packs.clone());
+            self.hotseat = hotseat_race::forced(self.args.automated());
             // Driving live on a replay's track: the replay itself is the ghost.
             let ghost = req
                 .path
@@ -3820,6 +4534,9 @@ impl ApplicationHandler for App {
             self.start_load(req, ghost, false);
         }
         self.apply_graphics();
+        shader_packs::force(self.args.shader_pack.as_deref());
+        self.plugin_script = plugin_script::PluginScript::from_env(self.args.automated());
+        self.instance = plugin_host::listen(&self.args);
         self.last_frame = Instant::now();
         self.last_end = self.last_frame;
         window.request_redraw();
@@ -3840,7 +4557,7 @@ impl ApplicationHandler for App {
                     {
                         g.resize(size.width, size.height);
                     }
-                    if ed.on_window_event(&event) == tmf_editor_app::Status::Exit {
+                    if !self.plugins.window_event(&event) && ed.on_window_event(&event) == tmf_editor_app::Status::Exit {
                         self.leave_editor();
                     }
                 }
@@ -3861,16 +4578,22 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => self.ctrl_held = false,
             _ => {}
         }
+        self.photo.observe(&event);
+        if self.plugins.window_event(&event) || self.photo_event(&event) {
+            return;
+        }
         if self.load_ready && is_any_key_press(&event) {
             self.load_ack = true;
             return;
         }
         let menu_on = self.original_menu_active() || self.race_menu_active();
-        if menu_on && self.menu.as_ref().is_some_and(|m| m.ready()) && self.menu_window_event(el, &event) {
+        // What photo mode hides takes no input.
+        let hidden = self.photo.hides_hud();
+        if menu_on && !hidden && self.menu.as_ref().is_some_and(|m| m.ready()) && self.menu_window_event(el, &event) {
             return;
         }
         // The system overlay over the race HUD follows the pointer (events stay with the race as well).
-        if !menu_on && matches!(self.phase, Phase::Race(_)) && self.menu.as_ref().is_some_and(|m| m.ready()) {
+        if !menu_on && !hidden && matches!(self.phase, Phase::Race(_)) && self.menu.as_ref().is_some_and(|m| m.ready()) {
             use tmf_menu::interact::Input;
             let input = match &event {
                 WindowEvent::CursorMoved { position, .. } => {
@@ -3890,12 +4613,20 @@ impl ApplicationHandler for App {
         match &event {
             WindowEvent::MouseInput { state, button: winit::event::MouseButton::Right, .. } => {
                 self.free_look = *state == ElementState::Pressed;
+                if self.split_spectator().is_some() {
+                    self.want_grab(self.free_look && !menu_on);
+                }
             }
-            WindowEvent::Focused(false) => self.free_look = false,
+            WindowEvent::Focused(false) => {
+                self.free_look = false;
+                if self.split_spectator().is_some() {
+                    self.want_grab(false);
+                }
+            }
             _ => {}
         }
         let consumed = match self.gfx.as_mut() {
-            Some(_) if menu_on => false,
+            Some(_) if menu_on || hidden => false,
             Some(g) => {
                 let w = g.window.clone();
                 g.ui.on_window_event(&w, &event)
@@ -3922,12 +4653,14 @@ impl ApplicationHandler for App {
                 self.apply_background_volumes();
             }
             WindowEvent::Occluded(_) => self.apply_background_volumes(),
-            WindowEvent::MouseWheel { delta, .. } if !consumed && !menu_on && self.camera.mode == CamMode::Free && self.focused => {
+            WindowEvent::MouseWheel { delta, .. } if !consumed && !menu_on && self.focused => {
                 let y = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
-                self.camera.wheel_fov(y);
+                if let Some(c) = self.flown_camera() {
+                    c.wheel_fov(y);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } if !consumed => {
                 if let PhysicalKey::Code(code) = event.physical_key {
@@ -3953,7 +4686,6 @@ impl ApplicationHandler for App {
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event
-            && self.camera.mode == CamMode::Free
             && self.free_look
             && self.grabbed
             && self.focused
@@ -3961,7 +4693,9 @@ impl ApplicationHandler for App {
         {
             let height = self.gfx.as_ref().map_or(1080.0, |g| g.window.inner_size().height as f32);
             let roll = self.keys.is_held(KeyCode::ControlLeft) || self.keys.is_held(KeyCode::ControlRight);
-            self.camera.mouse_look(delta.0 as f32, delta.1 as f32, height, roll);
+            if let Some(c) = self.flown_camera() {
+                c.mouse_look(delta.0 as f32, delta.1 as f32, height, roll);
+            }
         }
     }
 
@@ -3972,6 +4706,9 @@ impl ApplicationHandler for App {
             return;
         }
         self.poll_video();
+        self.poll_hand_over();
+        self.poll_plugin_controls(el);
+        self.run_plugin_script(el);
         if self.poll_editor() {
             el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250)));
             return;
@@ -4048,6 +4785,10 @@ fn main() -> ExitCode {
     if let Some(code) = einbindung::run(&mut args) {
         return code;
     }
+    if plugin_host::hand_over(&args) {
+        return ExitCode::SUCCESS;
+    }
+    plugin_host::write_install_json(&args);
     // Automated runs never write the user's settings and use the defaults; `TMF_SETTINGS=<file>` reads a settings
     // file instead (measurements with the player's real graphics options).
     let (settings, settings_path) = if args.automated() {
@@ -4224,29 +4965,4 @@ mod tests {
         // The egui settings page is gone from the game (settings live in the launcher).
         assert_eq!(menu_screen(Some("settings")), Screen::MainMenu);
     }
-}
-
-/// Screen tags of the opponents in `sources` (see `App::tag_sources`) for a window of `size` pixels; behind the camera
-/// none.
-fn name_tags(
-    sources: &[(Vec3, String, bool)],
-    clip: Mat4,
-    eye: Vec3,
-    size: (f32, f32),
-    tr: impl Fn(&str) -> String,
-) -> Vec<tmf_menu::scene::NameTag> {
-    sources
-        .iter()
-        .filter_map(|(p, name, msgid)| {
-            let c = clip * p.extend(1.0);
-            if c.w <= 1e-3 {
-                return None;
-            }
-            let alpha = tmf_menu::scene::name_tag_alpha(p.distance(eye));
-            let ndc = [c.x / c.w, c.y / c.w];
-            let anchor = [(ndc[0] + 1.0) * 0.5 * size.0, (1.0 - ndc[1]) * 0.5 * size.1];
-            let text = if *msgid { tr(name) } else { name.clone() };
-            (alpha > 0.0).then_some(tmf_menu::scene::NameTag { anchor, alpha, text })
-        })
-        .collect()
 }

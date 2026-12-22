@@ -476,6 +476,7 @@ impl RunRecorder {
             checkpoints_total: last.map_or(0, |l| l.checkpoints_total),
             map_uid: self.map.uid().to_string(),
             player: self.player.nickname.clone(),
+            avatar: self.player.avatar.clone(),
         }
     }
 

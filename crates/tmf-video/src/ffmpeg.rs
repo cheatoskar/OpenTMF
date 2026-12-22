@@ -102,9 +102,18 @@ impl FfmpegInfo {
 
     /// [`FfmpegInfo::encoder_works`] with ffmpeg's first error line (e.g. a driver too old for this ffmpeg's NVENC).
     pub fn encoder_check(&self, name: &str) -> std::result::Result<(), String> {
+        self.check_depth(name, BitDepth::Eight)
+    }
+
+    fn check_depth(&self, name: &str, depth: BitDepth) -> std::result::Result<(), String> {
+        let format = match depth {
+            BitDepth::Eight => "yuv420p",
+            BitDepth::Ten if name.starts_with("lib") => "yuv420p10le",
+            BitDepth::Ten => "p010le",
+        };
         let out = command(&self.path)
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=0.1", "-frames:v", "1", "-c:v", name])
-            .args(["-pix_fmt", "yuv420p", "-f", "null", "-"])
+            .args(["-pix_fmt", format, "-f", "null", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -125,10 +134,17 @@ impl FfmpegInfo {
 
     /// The encoder and, when hardware was preferred but none worked, why (for the export's description).
     pub fn pick_encoder_why(&self, codec: Codec, choice: EncoderChoice) -> (Option<String>, Option<String>) {
-        let soft = candidates_of(&SOFTWARE, codec).into_iter().find(|n| self.has_encoder(n));
+        self.pick_depth(codec, choice, BitDepth::Eight)
+    }
+
+    /// With 10 bit every encoder has to prove it can (a libx265 may be built without).
+    fn pick_depth(&self, codec: Codec, choice: EncoderChoice, depth: BitDepth) -> (Option<String>, Option<String>) {
+        let soft = candidates_of(&SOFTWARE, codec)
+            .into_iter()
+            .find(|n| self.has_encoder(n) && (depth == BitDepth::Eight || self.check_depth(n, depth).is_ok()));
         let mut why = Vec::new();
         let mut hard = || {
-            candidates_of(&HARDWARE, codec).into_iter().filter(|n| self.has_encoder(n)).find(|n| match self.encoder_check(n) {
+            candidates_of(&HARDWARE, codec).into_iter().filter(|n| self.has_encoder(n)).find(|n| match self.check_depth(n, depth) {
                 Ok(()) => true,
                 Err(e) => {
                     why.push(format!("{n}: {e}"));
@@ -145,6 +161,17 @@ impl FfmpegInfo {
             .then(|| format!("no graphics card encoder ({})", why.join("; ")));
         (pick.map(str::to_string), note)
     }
+}
+
+/// What to try for `codec`, best first (TMVS videoencoder.cpp:722-733): 10 bit is kept over the codec, H.264 has 8 only.
+fn fallback_chain(codec: Codec, depth: BitDepth) -> Vec<(Codec, BitDepth)> {
+    let codecs: &[Codec] = match codec {
+        Codec::Av1 => &[Codec::Av1, Codec::Hevc],
+        Codec::Hevc => &[Codec::Hevc],
+        Codec::H264 => &[],
+    };
+    let ten = codecs.iter().filter(|_| depth == BitDepth::Ten).map(|&c| (c, BitDepth::Ten));
+    ten.chain(codecs.iter().map(|&c| (c, BitDepth::Eight))).chain([(Codec::H264, BitDepth::Eight)]).collect()
 }
 
 fn parse_encoders(text: &str) -> Vec<String> {
@@ -226,7 +253,9 @@ pub fn build_plan(s: &ExportSettings, encoder: &str, audio_wav: Option<&Path>) -
     } else {
         add(&mut a, &["-map", "0:v:0", "-an"]);
     }
-    add(&mut a, &["-vf", BT709_TAGS, "-c:v", encoder]);
+    let height = s.output_height();
+    let filter = if height == s.height { BT709_TAGS.to_string() } else { format!("crop={}:{height}:0:{},{BT709_TAGS}", s.width, (s.height - height) / 2) };
+    add(&mut a, &["-vf", &filter, "-c:v", encoder]);
     let p = |fast: &'static str, balanced: &'static str, best: &'static str| match s.preset {
         Preset::Fast => fast,
         Preset::Balanced => balanced,
@@ -275,14 +304,14 @@ pub fn build_plan(s: &ExportSettings, encoder: &str, audio_wav: Option<&Path>) -
                 Some(q) => {
                     a.extend(["-rc".into(), "vbr".into()]);
                     cq(&mut a, "-cq", nvenc_cq_for(q));
-                    let cap = 2 * bitrate_for(q, s.codec, s.width, s.height, fps);
+                    let cap = 2 * bitrate_for(q, s.codec, s.width, height, fps);
                     a.extend(["-b:v".into(), "0".into(), "-maxrate".into(), cap.to_string(), "-bufsize".into(), (2 * cap).to_string()]);
                 }
                 None => rate(&mut a, &s.rate_control, &bitrate_args),
             }
         }
         _ => match s.rate_control {
-            RateControl::Quality(q) => bitrate_args(&mut a, bitrate_for(q, s.codec, s.width, s.height, fps)),
+            RateControl::Quality(q) => bitrate_args(&mut a, bitrate_for(q, s.codec, s.width, height, fps)),
             RateControl::Bitrate(b) => bitrate_args(&mut a, b),
         },
     }
@@ -337,11 +366,30 @@ pub struct FfmpegEncoder {
 
 impl FfmpegEncoder {
     pub fn open(s: &ExportSettings, info: &FfmpegInfo, audio: Option<AudioTrack>) -> Result<Self> {
+        let mut fallback = None;
+        let mut s = s;
         let (encoder, hardware_note) = match &s.encoder_name {
             Some(n) if info.has_encoder(n) => (n.clone(), None),
             Some(n) => return Err(VideoError::EncoderUnavailable(format!("{n} (ffmpeg {} does not list it)", info.version))),
             None => {
-                let (pick, note) = info.pick_encoder_why(s.codec, s.encoder_choice);
+                let (mut pick, mut note) = (None, None);
+                if s.codec_fallback && s.codec != Codec::H264 {
+                    for (codec, depth) in fallback_chain(s.codec, s.bit_depth) {
+                        (pick, note) = info.pick_depth(codec, s.encoder_choice, depth);
+                        if pick.is_none() {
+                            continue;
+                        }
+                        if (codec, depth) != (s.codec, s.bit_depth) {
+                            let bits = |d| if d == BitDepth::Ten { "10 bit" } else { "8 bit" };
+                            let changed = format!("no encoder for {:?} {}: {codec:?} {}", s.codec, bits(s.bit_depth), bits(depth));
+                            note = Some(note.map_or(changed.clone(), |n| format!("{changed}; {n}")));
+                            s = fallback.insert(ExportSettings { codec, bit_depth: depth, ..s.clone() });
+                        }
+                        break;
+                    }
+                } else {
+                    (pick, note) = info.pick_encoder_why(s.codec, s.encoder_choice);
+                }
                 let pick = pick.ok_or_else(|| {
                     VideoError::EncoderUnavailable(format!("no encoder for {:?} in ffmpeg {}", s.codec, info.version))
                 })?;
@@ -386,7 +434,7 @@ impl FfmpegEncoder {
             plan.encoder,
             if plan.depth == BitDepth::Ten { "10 bit" } else { "8 bit" },
             s.width,
-            s.height,
+            s.output_height(),
             s.fps.as_f64(),
             quality,
             if wav.is_some() { format!(", AAC {} kbit/s", s.audio_bitrate_kbps) } else { ", no audio".into() },
@@ -594,6 +642,53 @@ mod tests {
         let p = build_plan(&s, "hevc_nvenc", None);
         assert!(has_pair(&p.args, "-pix_fmt", "p010le"));
         assert_eq!(p.input, OutputFormat::P010);
+    }
+
+    #[test]
+    fn aspect_crops_before_the_tags() {
+        let vf = |s: &ExportSettings| {
+            let a = build_plan(s, "libx264", None).args;
+            a[a.iter().position(|x| x == "-vf").unwrap() + 1].clone()
+        };
+        let mut s = settings();
+        assert_eq!(vf(&s), BT709_TAGS);
+        s.aspect = 2;
+        assert_eq!(vf(&s), format!("crop=1280:536:0:92,{BT709_TAGS}"));
+        s.height = 536;
+        assert_eq!(vf(&s), BT709_TAGS);
+    }
+
+    #[test]
+    fn fallback_keeps_ten_bit_over_the_codec() {
+        use BitDepth::{Eight, Ten};
+        use Codec::{Av1, H264, Hevc};
+        assert_eq!(fallback_chain(Av1, Ten), [(Av1, Ten), (Hevc, Ten), (Av1, Eight), (Hevc, Eight), (H264, Eight)]);
+        assert_eq!(fallback_chain(Av1, Eight), [(Av1, Eight), (Hevc, Eight), (H264, Eight)]);
+        assert_eq!(fallback_chain(Hevc, Ten), [(Hevc, Ten), (Hevc, Eight), (H264, Eight)]);
+        assert_eq!(fallback_chain(H264, Ten), [(H264, Eight)]);
+    }
+
+    /// Needs the ffmpeg of this machine: encoder lists without the codec, only when asked for.
+    #[test]
+    #[ignore]
+    fn missing_codec_falls_back() {
+        let mut info = FfmpegInfo::locate(None).unwrap();
+        info.encoders = vec!["libx264".into()];
+        let out = std::env::temp_dir().join(format!("tmf-video-fallback-{}.mp4", std::process::id()));
+        let mut s = ExportSettings { width: 64, height: 48, codec: Codec::Hevc, bit_depth: BitDepth::Ten, aspect: 1, output: out, ..Default::default() };
+        assert!(matches!(FfmpegEncoder::open(&s, &info, None), Err(VideoError::EncoderUnavailable(_))));
+        s.codec_fallback = true;
+        let mut e = Box::new(FfmpegEncoder::open(&s, &info, None).unwrap());
+        assert_eq!(e.input_format(), OutputFormat::Nv12);
+        e.write_frame(&vec![128; 64 * 48 * 3 / 2]).unwrap();
+        let sum = e.finish().unwrap();
+        assert!(sum.description.contains("libx264 (8 bit), 64x32") && sum.description.contains("no encoder for Hevc 10 bit: H264 8 bit"), "{}", sum.description);
+        info.encoders.push("libx265".into());
+        s.codec = Codec::Av1;
+        let e = Box::new(FfmpegEncoder::open(&s, &info, None).unwrap());
+        assert!(e.description().contains("libx265 (10 bit)") && e.description().contains("no encoder for Av1 10 bit: Hevc 10 bit"), "{}", e.description());
+        e.abort();
+        let _ = fs::remove_file(sum.output);
     }
 
     #[test]

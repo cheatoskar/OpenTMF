@@ -36,6 +36,10 @@ pub struct RaceHud {
     /// Stunts: time limit minus race time; negative once exceeded.
     pub stunts_time_left_ms: Option<i64>,
     pub finished: bool,
+    /// Checkpoints, lap lines and finish passed so far, and the exact time of the newest: the reader may see the
+    /// attempt some ticks later.
+    pub splits: u32,
+    pub split_ms: u32,
 }
 
 impl RaceHud {
@@ -219,6 +223,8 @@ impl RaceTracker {
                 .flatten()
                 .map(|l| i64::from(l) - i64::from(time)),
             finished,
+            splits: self.splits.len() as u32,
+            split_ms: self.splits.last().map_or(0, |s| s.race_time_ms),
         }
     }
 }

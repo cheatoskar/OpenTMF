@@ -1,0 +1,22 @@
+{
+  "_note": "Written by OpenTMF (tmf-paths::install_file(): <data>/install.json, Windows <localappdata>\\tmnf-rust\\install.json, Linux $XDG_DATA_HOME/tmnf-rust/install.json, honours TMF_DATA_DIR). Written atomically (temp + rename) by the launcher at every start when a value differs, and by the updater after an update. Read-only for everyone else. Unknown keys must be ignored. Fields up to installed_at are the TM Horizon proposal; the rest are additions. plugins points to the data folder, not into the install folder. updates: \"self\" = OpenTMF's own updater runs; \"tm-horizon\" = the install folder holds the marker file .tm-horizon-managed (or OpenTMF was started with --managed-by tm-horizon): OpenTMF then never updates itself, only shows that an update exists. One updater per install (OFFEN-15). update_lock: while this file exists an update runs; launchers wait and do not start or replace files.",
+  "format": 1,
+  "version": "0.5.0",
+  "path": "<localappdata>\\Programs\\OpenTMF",
+  "exe": "<localappdata>\\Programs\\OpenTMF\\OpenTMF.exe",
+  "plugins": "<localappdata>\\tmnf-rust\\plugins",
+  "abi": 1,
+  "installed_at": "2026-12-20T10:00:00Z",
+  "client_exe": "<localappdata>\\Programs\\OpenTMF\\tmf-client.exe",
+  "abi_minor": 0,
+  "script_abi": 1,
+  "shader_abi": 1,
+  "platform": "windows-x64",
+  "data_dir": "<localappdata>\\tmnf-rust",
+  "packs": "C:\\Program Files (x86)\\TmUnitedForever\\Packs",
+  "updated_by": "opentmf",
+  "updates": "self",
+  "written_at": "2026-12-20T10:05:00Z",
+  "managed_marker": ".tm-horizon-managed",
+  "update_lock": "<localappdata>\\Programs\\OpenTMF\\.opentmf-update.lock"
+}

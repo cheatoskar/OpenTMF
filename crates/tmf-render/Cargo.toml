@@ -26,6 +26,7 @@ path = "src/bin/render-bench.rs"
 
 [dependencies]
 tmf-scene = { path = "../tmf-scene" }
+tmf-shaderpack = { path = "../tmf-shaderpack" }
 tmf-devwin = { path = "../tmf-devwin" }
 tmf-paths = { path = "../tmf-paths" }
 tmf-skin = { path = "../tmf-skin" }

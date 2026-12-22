@@ -1,0 +1,573 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/cheatoskar/OpenTMF/docs/plugin-api/plugin.schema.json",
+  "title": "OpenTMF plugin.json",
+  "description": "One per package folder <data>/plugins/<id>/plugin.json. Superset of Horizon's plugin.json (HC/docs/plugin-abi.md): every Horizon field keeps its meaning; new fields: kind, binaries, permissions, network, min_host, script, shader, settings. Unknown keys are ignored (forward compatible).",
+  "type": "object",
+  "required": [
+    "id",
+    "name",
+    "version",
+    "kind",
+    "abi"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]{1,64}$",
+      "description": "Must equal the folder name and, for native plugins, OtmfPluginInfo.id."
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "version": {
+      "type": "string",
+      "description": "semver, e.g. 0.2.3; must equal the index version and OtmfPluginInfo.version."
+    },
+    "kind": {
+      "enum": [
+        "native",
+        "script",
+        "shader"
+      ],
+      "description": "native may also carry a shader section (hybrid package, e.g. a TMVS companion: native UI + shader pack, one id, one version, one toggle). script and shader stay single-kind."
+    },
+    "abi": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "native: OTMF_ABI the library was built against. script: script API major (1 = Horizon Scripts API as of HC 0.4.4). shader: shader pack format major (1)."
+    },
+    "abi_minor": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional, informational; the library's OtmfPluginInfo.abi_minor wins."
+    },
+    "min_host": {
+      "type": "string",
+      "description": "Lowest OpenTMF version (semver) the package needs. The Mods page hides newer packages on older hosts."
+    },
+    "games": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Must contain \"opentmf\" (otherwise the package is listed as \"other game\" and not loaded). Horizon's family \"forever\" does NOT include OpenTMF; \"all\" does."
+    },
+    "description": {
+      "type": "string"
+    },
+    "author": {
+      "type": "string"
+    },
+    "homepage": {
+      "type": "string",
+      "format": "uri"
+    },
+    "license": {
+      "type": "string",
+      "description": "SPDX id, shown on the Mods page."
+    },
+    "icon": {
+      "type": "string",
+      "description": "PNG file name in the package root, square 64-256 px."
+    },
+    "online": {
+      "enum": [
+        "solo-only",
+        "online-ok"
+      ],
+      "default": "solo-only"
+    },
+    "enabled_by_default": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "const": "paired"
+        }
+      ],
+      "default": true,
+      "description": "As in Horizon. \"paired\" counts as false on OpenTMF (no pairing in ABI 1; Horizon side, answer to OFFEN-8)."
+    },
+    "startup_only": {
+      "type": "boolean",
+      "default": false
+    },
+    "ui": {
+      "type": "object",
+      "properties": {
+        "min_w": {
+          "type": "number"
+        },
+        "min_h": {
+          "type": "number"
+        },
+        "pref_w": {
+          "type": "number"
+        },
+        "pref_h": {
+          "type": "number"
+        }
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "ui",
+          "settings",
+          "read-game",
+          "game-control",
+          "network",
+          "shader",
+          "menu"
+        ]
+      },
+      "description": "Shown to the player before enabling. The host grants API calls only for listed permissions. ui, read-game, game-control, network are Horizon Scripts' names. settings is only checked for scripts (natives always have their settings, data folder and log). menu is reserved (add_menu_entry is NOT_SUPPORTED in ABI 1.0)."
+    },
+    "network": {
+      "type": "object",
+      "required": [
+        "hosts"
+      ],
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9.-]+$"
+          },
+          "description": "Exact host names, https only, no wildcards. Redirects are followed only to listed hosts; downloads from GitHub release assets need both github.com and release-assets.githubusercontent.com (objects.githubusercontent.com for older links)."
+        },
+        "why": {
+          "type": "string",
+          "description": "One line shown to the player."
+        },
+        "media": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional URL path prefixes that may use the media lane (OTMF_HTTP_LANE_MEDIA), e.g. \"tmnf.exchange/trackshow/\". The host has a fixed budget per lane and host (spec 6.9); a plugin cannot raise it."
+        }
+      }
+    },
+    "binaries": {
+      "type": "object",
+      "description": "kind native: library file per platform, file name only (no / \\ : ..). A platform missing here = not available there.",
+      "propertyNames": {
+        "enum": [
+          "windows-x64",
+          "linux-x64",
+          "android-arm64",
+          "macos-arm64"
+        ]
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[^/\\\\:]+\\.(dll|so|dylib)$"
+      }
+    },
+    "dll": {
+      "type": "string",
+      "description": "Horizon field, accepted as binaries.windows-x64 when binaries is missing."
+    },
+    "script": {
+      "type": "object",
+      "description": "kind script: the package root is a Horizon Scripts folder (info.toml + .as files). info.toml stays the script runtime's manifest; plugin.json is for the launcher and the index.",
+      "properties": {
+        "manifest": {
+          "type": "string",
+          "default": "info.toml"
+        }
+      }
+    },
+    "shader": {
+      "$ref": "#/$defs/shader"
+    },
+    "settings": {
+      "type": "array",
+      "description": "Optional: settings the host draws on the package's page (needed for shader packs, optional for natives that draw their own page). Stored like host settings of the plugin (get_int/get_float/get_string keys).",
+      "items": {
+        "$ref": "#/$defs/param"
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "native"
+          }
+        }
+      },
+      "then": {
+        "anyOf": [
+          {
+            "required": [
+              "binaries"
+            ]
+          },
+          {
+            "required": [
+              "dll"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "shader"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "shader"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "script"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "shader"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "shader"
+        ]
+      },
+      "then": {
+        "properties": {
+          "permissions": {
+            "contains": {
+              "const": "shader"
+            }
+          }
+        },
+        "required": [
+          "permissions"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "param": {
+      "type": "object",
+      "required": [
+        "name",
+        "type",
+        "default"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$",
+          "description": "Key in settings and in looks/*.ini (TMVS keys stay as they are, e.g. Bloom, Vignette)."
+        },
+        "label": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string",
+          "description": "Panel on the settings page (TMVS Studio groups: Lighting, Sky, Haze and light shafts, Bloom and lens, Colour, ...)."
+        },
+        "type": {
+          "enum": [
+            "bool",
+            "int",
+            "float",
+            "color",
+            "vec4",
+            "enum",
+            "lut"
+          ]
+        },
+        "default": {},
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "type enum: labels, value = index."
+        },
+        "host": {
+          "type": "string",
+          "description": "Optional binding to a host effect parameter instead of (or as well as) a uniform, e.g. improved.shafts. List of host names: spec, Shader-Pakete."
+        }
+      }
+    },
+    "shader": {
+      "type": "object",
+      "required": [
+        "passes"
+      ],
+      "properties": {
+        "slot": {
+          "enum": [
+            "after-scene",
+            "hdr"
+          ],
+          "default": "after-scene",
+          "description": "after-scene: after the original/improved look and its tonemap, before MediaTracker overlays, menus and UI; the scene is display-referred 0..1 (linear light in an Rgba16Float/sRGB view). hdr: before the improved look's tone curve, scene-referred linear light in Rgba16Float, values above 1 kept; only on hosts that report the HDR slot (OpenTMF >= the release that ships it; spec 8.3). A pack may have passes in both slots (pass.slot)."
+        },
+        "order": {
+          "type": "integer",
+          "default": 100,
+          "description": "Several active packs run in ascending order, then by id."
+        },
+        "needs": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "depth",
+              "history"
+            ]
+          },
+          "description": "depth: a single-sample R32Float copy of the reversed-Z depth (as depth, never as matrices; the prelude offers linear_depth()). history: the VISIBLE final image of the previous frame (after every pack and the host's own post, before UI). Packs keep no other state between frames."
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "format": {
+                "enum": [
+                  "rgba8unorm",
+                  "rgba16float",
+                  "r16float",
+                  "r32float",
+                  "rg16float"
+                ],
+                "default": "rgba16float"
+              },
+              "scale": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1,
+                "default": 1
+              },
+              "persistent": {
+                "type": "boolean",
+                "default": false,
+                "description": "Keeps its contents across frames and may be read before it is written. Only r32float, and the host makes it 1x1 (exposure meter, tmvs-needs H5)."
+              }
+            }
+          },
+          "description": "Transient: created per frame, contents undefined at the start of a frame (the host may clear them). Nothing a pack draws survives a frame unless it is visible (history), except a persistent 1x1 r32float target."
+        },
+        "textures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "file"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "file": {
+                "type": "string",
+                "description": "PNG in the package. sRGB unless srgb=false."
+              },
+              "srgb": {
+                "type": "boolean",
+                "default": true
+              },
+              "filter": {
+                "enum": [
+                  "linear",
+                  "nearest"
+                ],
+                "default": "linear"
+              },
+              "wrap": {
+                "enum": [
+                  "clamp",
+                  "repeat",
+                  "mirror"
+                ],
+                "default": "clamp"
+              }
+            }
+          }
+        },
+        "luts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "file"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "file": {
+                "type": "string",
+                "description": "Adobe/Resolve .cube, LUT_3D_SIZE 2..64, DOMAIN 0..1 (same rule as TMVS lut.h); the host builds a 3D texture."
+              }
+            }
+          }
+        },
+        "passes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "shader",
+              "output"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "shader": {
+                "type": "string",
+                "description": "WGSL file in the package with the fragment entry. The host prepends the shared prelude (struct Frame, struct Params, bindings; spec section Shader-Pakete) and validates with naga before use."
+              },
+              "entry": {
+                "type": "string",
+                "default": "fs_main"
+              },
+              "inputs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "scene, depth, history, bloom (hdr slot only: the host's bloom/glow pyramid), materials (hdr slot only: the TMVS material mask as TMVS binds it to PS_Final s13, rgba8unorm full size, point sampled; r lamp, g car 1 / glass 0.5 / grass 0.25 / dirt 0.3 / neon 0 / else 0.11, b water, a added light 1 / booster pad 0.5 / both 0.75; black while the host's TMVS chain does not run or tmvs.GameMaterials is 0), lamps (hdr slot only: the TMVS lamp pyramid's top Up level as TMVS binds it to PS_Final s10, rgba16float at an eighth of the frame, linear sampled; rgb lamp glare, a lamp haze, at Floodlights 1 before lampScale; black while the host's TMVS chain does not run it), a target name written earlier in the same frame (or a persistent one), texture:<name>, lut:<name>, lut:@<param> (the LUT a lut-type param selects; -1 = neutral). Bound in this order at group(1) binding 0.. with one shared linear-clamp sampler."
+              },
+              "output": {
+                "type": "string",
+                "description": "A target name, or \"scene\" (the colour the next pack / the rest of the frame sees)."
+              },
+              "enabled_by": {
+                "type": "string",
+                "description": "A bool param that switches the pass."
+              },
+              "blend": {
+                "enum": [
+                  "replace",
+                  "add",
+                  "alpha"
+                ],
+                "default": "replace"
+              },
+              "slot": {
+                "enum": [
+                  "after-scene",
+                  "hdr"
+                ],
+                "description": "Defaults to shader.slot."
+              }
+            }
+          }
+        },
+        "looks": {
+          "type": "object",
+          "description": "Presets: looks/<name>.ini with Key=Value lines of the params (TMVS preset format, [Info] Description= kept).",
+          "properties": {
+            "folder": {
+              "type": "string",
+              "default": "looks"
+            },
+            "default": {
+              "type": "string"
+            },
+            "per_mood": {
+              "type": "object",
+              "propertyNames": {
+                "enum": [
+                  "Sunrise",
+                  "Day",
+                  "Sunset",
+                  "Night"
+                ]
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "levels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Intensity levels: with a level chosen, the host loads looks/<name>-<level>.ini when it exists (tmvs-needs H6)."
+            },
+            "user_folder": {
+              "type": "boolean",
+              "default": true,
+              "description": "Also list the player's own looks in <data>/plugins/data/<id>/looks/."
+            }
+          }
+        },
+        "params": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/param"
+          },
+          "description": "The host generates `struct Params` (group(0) binding 1) from this list: one field per param in list order (bool/int as i32, float as f32, color/vec4 as vec4<f32>, enum as i32, lut as i32 index), WGSL uniform layout rules, and prepends it to every pass. A param with `host` set also drives that host effect. Values come from the settings page, looks and, in a hybrid package, the native part (shader_set_*); index rule: a native may only forward values the player chose (UI, presets, map comments), never game data."
+        }
+      }
+    },
+    "frame_values": {
+      "description": "Documentation only: what the prelude's struct Frame offers (no matrices).",
+      "enum": [
+        "size",
+        "texel",
+        "time",
+        "frame_index",
+        "near",
+        "far",
+        "sun_uv",
+        "sun_visible",
+        "sun_color",
+        "mood",
+        "environment",
+        "night",
+        "exposure",
+        "linear_depth()"
+      ]
+    }
+  }
+}

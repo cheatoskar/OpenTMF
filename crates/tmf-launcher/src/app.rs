@@ -11,7 +11,7 @@ use tmf_ui::settings::{BindDevice, Graphics, Settings};
 use crate::bindings::{self, BindRow};
 use crate::branding::{self, APP_NAME, CLIENT_EXE};
 use crate::pages::{self, Filter};
-use crate::strings::{app as SA, nav as SN, paths as SP_TXT, play as SP, update as SU};
+use crate::strings::{app as SA, mods as SM, nav as SN, paths as SP_TXT, play as SP, update as SU};
 use crate::system::{self, GamepadProbe, MonitorInfo, PathsDraft, ShimStatus};
 use crate::theme::{
     ACCENT, ACCENT_LIGHT, BAD, BORDER, CARD_GAP, H_REGULAR, H_SMALL, R_CARD, R_CONTROL, R_ROW, ROW_PAD,
@@ -27,16 +27,18 @@ pub enum Page {
     Audio,
     Controls,
     Paths,
+    Mods,
     Info,
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 7] = [
         Page::Play,
         Page::Graphics,
         Page::Audio,
         Page::Controls,
         Page::Paths,
+        Page::Mods,
         Page::Info,
     ];
 
@@ -47,6 +49,7 @@ impl Page {
             Page::Audio => SN::AUDIO(),
             Page::Controls => SN::CONTROLS(),
             Page::Paths => SN::PATHS(),
+            Page::Mods => SN::MODS(),
             Page::Info => SN::INFO(),
         }
     }
@@ -58,6 +61,7 @@ impl Page {
             Page::Audio => SN::AUDIO_SUB(),
             Page::Controls => SN::CONTROLS_SUB(),
             Page::Paths => SN::PATHS_SUB(),
+            Page::Mods => SN::MODS_SUB(),
             Page::Info => SN::INFO_SUB(),
         }
     }
@@ -69,6 +73,7 @@ impl Page {
             Page::Audio => Icon::Audio,
             Page::Controls => Icon::Controls,
             Page::Paths => Icon::Paths,
+            Page::Mods => Icon::Mods,
             Page::Info => Icon::Info,
         }
     }
@@ -80,7 +85,8 @@ impl Page {
             Page::Audio => "Alt+3",
             Page::Controls => "Alt+4",
             Page::Paths => "Alt+5",
-            Page::Info => "Alt+6",
+            Page::Mods => "Alt+6",
+            Page::Info => "Alt+7",
         }
     }
 
@@ -217,6 +223,9 @@ pub struct LauncherState {
     pub shot_scroll: Option<f32>,
     pub camera_keys_y: Option<f32>,
     pub updater: Updater,
+    pub mods: crate::mods::ModsState,
+    /// `install.json` `updates` at start: `"self"` lets this launcher update the mods (`mods/auto.rs`).
+    pub install_updates: Option<String>,
     restarted: bool,
 }
 
@@ -303,6 +312,8 @@ impl LauncherState {
             shot_scroll: None,
             camera_keys_y: None,
             updater: Updater::new(shot),
+            mods: crate::mods::ModsState::new(shot),
+            install_updates: if shot { None } else { tmf_paths::install_file().and_then(|f| crate::mods::auto::updates_value(&f)) },
             restarted: false,
         }
     }
@@ -349,7 +360,8 @@ impl LauncherState {
     }
 
     pub fn launch(&mut self, target: Option<&Path>) {
-        if self.updater.busy() {
+        // A mod being swapped in while the game loads it would be half old, half new.
+        if self.updater.busy() || self.mods.job.is_some() {
             self.launch_status = Some((false, SU::BLOCKED_BY_UPDATE().into()));
             return;
         }
@@ -429,7 +441,7 @@ impl LauncherState {
                 self.settings.profile.solo_opponents = d.profile.solo_opponents;
                 self.settings.profile.display_race_help = d.profile.display_race_help;
             }
-            Page::Play | Page::Paths | Page::Info => return,
+            Page::Play | Page::Paths | Page::Mods | Page::Info => return,
         }
         self.dirty = true;
     }
@@ -461,6 +473,11 @@ impl LauncherState {
             self.child = None;
         }
         self.updater.poll();
+        if self.mods.auto != crate::mods::AutoState::Done {
+            self.mods.tick(self.child.is_some());
+        }
+        self.mods.auto_update(self.updater.prefs.mods_auto_update, self.install_updates.as_deref());
+        self.mods.poll();
         if let InstallState::Restart(exe) = &self.updater.install
             && !self.restarted
         {
@@ -559,6 +576,34 @@ impl LauncherState {
             Some(BannerAction::Close) => self.updater.close_error(),
             None => {}
         }
+    }
+
+    /// An automatic mod update waits for an answer (Mods page), shown on the other pages.
+    fn draw_rights_banner(&mut self, ui: &mut Ui) {
+        if self.mods.asks.is_empty() || self.page == Page::Mods {
+            return;
+        }
+        let inner = ui.available_width() - SCROLL_GUTTER - (ROW_PAD.leftf() + ROW_PAD.rightf()) - 2.0;
+        egui::Frame::new()
+            .fill(alpha(WARN, 22))
+            .stroke(Stroke::new(1.0, alpha(WARN, 95)))
+            .corner_radius(r(R_ROW))
+            .inner_margin(ROW_PAD)
+            .show(ui, |ui| {
+                ui.set_width(inner);
+                ui.horizontal(|ui| {
+                    let text_w = (inner - button_width(ui, SM::BTN_SHOW(), BtnSize::Small) - 8.0).max(160.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui_with_layout(vec2(text_w, H_SMALL), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_width(text_w);
+                        ui.add(egui::Label::new(egui::RichText::new(SM::ASK_BANNER()).font(font(ty::CONTROL)).color(TEXT)).wrap());
+                    });
+                    if button(ui, SM::BTN_SHOW(), BtnSize::Small, true, true) {
+                        self.page = Page::Mods;
+                    }
+                });
+            });
+        ui.add_space(CARD_GAP);
     }
 
     fn save(&mut self) {
@@ -744,6 +789,7 @@ impl LauncherState {
                 widgets::banner(ui, WARN, WARN, &msg);
             }
             self.draw_update_banner(ui);
+            self.draw_rights_banner(ui);
 
             if !q.is_empty() {
                 egui::ScrollArea::vertical()
@@ -790,6 +836,7 @@ impl LauncherState {
                         Page::Audio => pages::audio::show(ui, self, &mut f),
                         Page::Controls => pages::controls::show(ui, self, &mut f),
                         Page::Paths => pages::paths::show(ui, self, &mut f),
+                        Page::Mods => pages::mods::show(ui, self),
                         Page::Info => pages::info::show(ui, self),
                     }
                     if f.changed {
@@ -822,8 +869,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn six_pages_and_screenshot_state_are_clean() {
-        assert_eq!(Page::ALL.len(), 6);
+    fn seven_pages_and_screenshot_state_are_clean() {
+        assert_eq!(Page::ALL.len(), 7);
         let mut st = LauncherState::new(true);
         assert!(st.shot);
         assert_eq!(st.page, Page::Play);

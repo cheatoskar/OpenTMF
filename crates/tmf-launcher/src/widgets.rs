@@ -90,6 +90,7 @@ pub enum Icon {
     Audio,
     Controls,
     Paths,
+    Mods,
     Info,
     Power,
     Search,
@@ -139,6 +140,12 @@ pub fn icon(p: &Painter, kind: Icon, c: Pos2, s: f32, color: Color32) {
                 vec![pt(-0.9, 0.7), pt(-0.9, -0.65), pt(-0.2, -0.65), pt(0.05, -0.35), pt(0.9, -0.35), pt(0.9, 0.7), pt(-0.9, 0.7)],
                 st,
             ));
+        }
+        Icon::Mods => {
+            for (x, y) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5)] {
+                p.rect_stroke(Rect::from_center_size(pt(x, y), vec2(s * 0.8, s * 0.8)), r(2), st, StrokeKind::Inside);
+            }
+            p.circle_filled(pt(0.5, 0.5), s * 0.34, color);
         }
         Icon::Info => {
             p.circle_stroke(c, s * 0.9, st);

@@ -2,7 +2,7 @@
 //! billboards and ribbons to the scene renderer.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tmf_fx::{
     Blend, EmitterTable, FxCamera, FxModels, FxTexture, Quality, VehicleFx, VehicleInput, VehicleStruct, WheelInput,
@@ -40,6 +40,8 @@ pub struct ClientFx {
     pub lights_on: bool,
     /// Whether the emitter table came from the game file (else the built-in copy).
     pub from_file: bool,
+    /// What [`ClientFx::sibling`] builds further cars' effects from without reading the packs again.
+    source: Arc<(FxModels, EmitterTable, Quality)>,
 }
 
 impl ClientFx {
@@ -62,7 +64,7 @@ impl ClientFx {
         let fx = VehicleFx::new(&models, &table, quality, 0x7f4a_7c15);
         let mut out = ClientFx {
             fx,
-            light_names: table.lights,
+            light_names: table.lights.clone(),
             wheels: FALLBACK_WHEELS,
             last_tick: None,
             respawns: 0,
@@ -72,11 +74,36 @@ impl ClientFx {
             preloaded: false,
             lights_on: false,
             from_file: table.from_file,
+            source: Arc::new((models, table, quality)),
         };
         if let Some(car) = car {
             out.set_car(car);
         }
         Ok(out)
+    }
+
+    /// The same effects for another car (split screen): own particles and state, shared models and textures.
+    pub fn sibling(&self, seed: u64, car: Option<&CarModel>) -> ClientFx {
+        let (models, table, quality) = &*self.source;
+        let mut out = ClientFx {
+            fx: VehicleFx::new(models, table, *quality, seed),
+            light_names: self.light_names.clone(),
+            wheels: self.wheels,
+            last_tick: None,
+            respawns: 0,
+            prev_ms: 0.0,
+            curr_ms: 0.0,
+            textures: self.textures.clone(),
+            preloaded: self.preloaded,
+            lights_on: self.lights_on,
+            from_file: self.from_file,
+            source: self.source.clone(),
+        };
+        out.fx.light_positions.clone_from(&self.fx.light_positions);
+        if let Some(car) = car {
+            out.set_car(car);
+        }
+        out
     }
 
     pub fn set_car(&mut self, car: &CarModel) {
@@ -160,28 +187,37 @@ impl ClientFx {
 
     /// Hands this frame's particles to the renderer; `alpha` is `SimView::alpha`.
     pub fn draw(&mut self, renderer: &mut SceneRenderer, camera: &Camera, alpha: f32) {
-        if !self.preloaded {
-            self.preload(renderer);
-        }
-        let time = self.prev_ms + f64::from(alpha.clamp(0.0, 1.0)) * (self.curr_ms - self.prev_ms);
+        ClientFx::draw_all(&mut [(self, alpha)], renderer, camera);
+    }
+
+    /// [`ClientFx::draw`] for several cars at once (split screen: every player's effects in every view), each with
+    /// the `alpha` of its own simulation view. The renderer takes one list per frame, so they are handed over together.
+    pub fn draw_all(cars: &mut [(&mut ClientFx, f32)], renderer: &mut SceneRenderer, camera: &Camera) {
         let inv = camera.view.inverse();
         let forward = (-inv.z_axis.truncate()).normalize_or_zero();
-        let frame = self.fx.frame(time, &FxCamera::looking(camera.position.to_array(), forward.to_array()));
-        let mut ids = Vec::with_capacity(frame.ribbons.len() + frame.billboards.len());
-        for t in frame.ribbons.iter().map(|r| &r.texture).chain(frame.billboards.iter().map(|b| &b.texture)) {
-            ids.push(self.texture(renderer, t));
+        let fx_cam = FxCamera::looking(camera.position.to_array(), forward.to_array());
+        let mut frames = Vec::with_capacity(cars.len());
+        let (mut rib_ids, mut bb_ids) = (Vec::new(), Vec::new());
+        for (car, alpha) in cars.iter_mut() {
+            if !car.preloaded {
+                car.preload(renderer);
+            }
+            let time = car.prev_ms + f64::from(alpha.clamp(0.0, 1.0)) * (car.curr_ms - car.prev_ms);
+            let frame = car.fx.frame(time, &fx_cam);
+            rib_ids.extend(frame.ribbons.iter().map(|r| car.texture(renderer, &r.texture)));
+            bb_ids.extend(frame.billboards.iter().map(|b| car.texture(renderer, &b.texture)));
+            frames.push(frame);
         }
-        let (rib_ids, bb_ids) = ids.split_at(frame.ribbons.len());
-        let ribbons: Vec<RibbonBatch> = frame
-            .ribbons
+        let ribbons: Vec<RibbonBatch> = frames
             .iter()
-            .zip(rib_ids)
+            .flat_map(|f| &f.ribbons)
+            .zip(&rib_ids)
             .map(|(r, &texture)| RibbonBatch { texture, blend: blend(r.blend), vertices: bytemuck::cast_slice(&r.vertices) })
             .collect();
-        let billboards: Vec<ParticleBatch> = frame
-            .billboards
+        let billboards: Vec<ParticleBatch> = frames
             .iter()
-            .zip(bb_ids)
+            .flat_map(|f| &f.billboards)
+            .zip(&bb_ids)
             .map(|(b, &texture)| ParticleBatch {
                 texture,
                 blend: blend(b.blend),
@@ -191,7 +227,9 @@ impl ClientFx {
         renderer.set_ribbons(&ribbons);
         renderer.set_particles(&billboards);
         drop((ribbons, billboards));
-        self.fx.recycle(frame);
+        for ((car, _), frame) in cars.iter().zip(frames) {
+            car.fx.recycle(frame);
+        }
     }
 
     /// Clears what the renderer holds (menu, pause screens without a race).

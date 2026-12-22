@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use tmf_render::{
     Camera, DebugView, DrawMode, DynamicMaterial, DynamicMeshId, DynamicObject, MaterialClass,
     NoTextures, SceneRenderer, Settings, TextureQuality, TextureSource,
@@ -26,6 +26,8 @@ struct Args {
     backend: wgpu::Backends,
     window: bool,
     screenshot: Option<PathBuf>,
+    /// `--dump-hdr`: the screenshot frame's float game image as TMVS's capture format (`TMH1`).
+    dump_hdr: Option<PathBuf>,
     shot_at: f32,
     debug: DebugView,
     textures: bool,
@@ -50,6 +52,11 @@ struct Args {
     lightmap_force: bool,
     mood: Option<String>,
     tmcap: Option<PathBuf>,
+    tmcap_input: bool,
+    /// With `--tmcap-input`: the car's position and forward, as `tmvs_preview --carpose` places it.
+    tmcap_car: Option<[[f32; 3]; 2]>,
+    /// The car drives during the frames: metres a frame straight to `tmcap_car`, or the replay's last seconds.
+    car_drive: Option<f32>,
     frame_log: Option<PathBuf>,
     /// Screenshot camera: eye and look-at point.
     shot_cam: Option<(Vec3, Vec3)>,
@@ -59,14 +66,18 @@ struct Args {
     cam_far: Option<f32>,
     /// Fixed animation time (flags, water) in seconds.
     anim_time: Option<f64>,
+    /// `--anim-fps`: rate of the clock that leads up to the fixed time (0: the time stands still).
+    anim_fps: f64,
     start_lights: tmf_render::StartLights,
     particles: bool,
     shot_time: Option<f32>,
     car_time: Option<f32>,
     ghost_time: Option<f32>,
+    opponent_time: Option<f32>,
     car_spawn_rest: bool,
     no_headlight: bool,
     no_car: bool,
+    water_splash_test: u8,
     letterbox: Option<(f32, f32)>,
     car_skin: Option<PathBuf>,
     car_skin_api: Option<PathBuf>,
@@ -94,6 +105,17 @@ struct Args {
     ab_improved: bool,
     /// `--improved <mask>`: effects of the improved look (31 = all).
     improved: u32,
+    /// `--shader-pack <dir>` (docs/PLUGIN-API.md 8), its look, level, frame mode and single values.
+    shader_pack: Option<PathBuf>,
+    /// `--shader-packs <file>`: the client's running packs with their values (`tmf_shaderpack::write_packs`).
+    shader_packs: Option<PathBuf>,
+    shader_look: Option<String>,
+    shader_level: Option<String>,
+    shader_mode: u32,
+    shader_set: Vec<(String, String)>,
+    shader_set_shot: Vec<(String, String)>,
+    /// `--tmvs-timing`: GPU time per pass of the TMVS chain.
+    tmvs_timing: bool,
     /// Part of the drive (`--ab-range a,b`, 0..1) the `--ab` blocks run over.
     ab_range: (f32, f32),
     features: u32,
@@ -114,6 +136,7 @@ impl Default for Args {
             backend: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
             window: false,
             screenshot: None,
+            dump_hdr: None,
             shot_at: 0.3,
             debug: DebugView::None,
             textures: true,
@@ -138,6 +161,9 @@ impl Default for Args {
             lightmap_force: false,
             mood: None,
             tmcap: None,
+            tmcap_input: false,
+            tmcap_car: None,
+            car_drive: None,
             frame_log: None,
             shot_cam: None,
             cam_shift: Vec3::ZERO,
@@ -145,14 +171,17 @@ impl Default for Args {
             block_flares: true,
             cam_far: None,
             anim_time: None,
+            anim_fps: 60.0,
             start_lights: tmf_render::StartLights::default(),
             particles: false,
             shot_time: None,
             car_time: None,
             ghost_time: None,
+            opponent_time: None,
             car_spawn_rest: false,
             no_headlight: false,
             no_car: false,
+            water_splash_test: 0,
             letterbox: None,
             car_skin: None,
             car_skin_api: None,
@@ -174,6 +203,14 @@ impl Default for Args {
             ab: Vec::new(),
             ab_improved: false,
             improved: 0,
+            shader_pack: None,
+            shader_packs: None,
+            shader_look: None,
+            shader_level: None,
+            shader_mode: 0,
+            shader_set: Vec::new(),
+            shader_set_shot: Vec::new(),
+            tmvs_timing: false,
             ab_range: (0.0, 1.0),
             features: 0,
             shader: tmf_render::QualityLevel::High,
@@ -186,6 +223,7 @@ const HELP: &str = "render-bench [options]
   --size WxH            Resolution (1920x1080)     --msaa 1|2|4|8 (4)   --aniso 1..16 (16)
   --mode direct|indirect|bundles                   --backend dx12|vulkan|metal|auto
   --window              own window instead of offscreen
+  --dump-hdr <file>     with --screenshot: the float game image (TMVS GameHdr) as TMH1 (w, h u32, RGBA half)
   --screenshot <png>    save an image of the own rendering; --shot-at 0..1 (position along the drive)
   --debug albedo|light|class|wire                  --no-textures  --no-fog  --postfx  --backdrop-blur S  --no-cull
   --lightmap            synthetic test lightmap  --tex-delay ms (artificial load time per texture)
@@ -201,17 +239,26 @@ const HELP: &str = "render-bench [options]
   --mood sunrise|day|sunset|night  force the mood (otherwise from the replay, feature pak)
   --cam-shift x,y,z     shift the camera by metres (world); --cam-far <m>: projection with near 0.2 and this far plane
   --frame-log <csv>     frame time per frame (index, path position 0..1, ms) of the measurement
-  --tmcap <file>        camera and projection of the screenshot from a TMVS capture (header TMC2)
+  --tmcap <file>        camera and projection of the screenshot from a TMVS capture (header TMC2); its time
+                        is the animation time unless --anim-time is given; its sun is printed beside ours
+  --tmcap-input         the TMVS chain reads the capture itself instead of our frame: its .hdr16, .add16, depth,
+                        .mat, sun and light colour (as TMVS's tmvs_preview; --size must be the capture's)
+  --tmcap-car x,y,z:x,y,z  with --tmcap-input: position and forward of the car (as tmvs_preview --carpose; for
+                        CarHeadlights; default: no car)
+  --car-drive <v>       the car drives during the frames (NeonTrail): v metres a frame to --tmcap-car, else the
+                        replay up to --car-time at v frames a second (with --anim-fps v)
   --shot-cam x,y,z:x,y,z  camera of the screenshot: eye and target point
   --shot-fov <deg>      vertical field of view of --shot-cam (70)
   --no-block-flares     without the lens flares of the block lights (on as in the client)
-  --anim-time <s>       fix the animation time (flags, water) to these seconds
+  --anim-time <s>       animation time (flags, water, TMVS) of the screenshot; the frames before it run on a clock
+                        of --anim-fps N frames per second (60; 0: the time stands still)
   --start-lights off|red|yellow|green  lit lens of the start lights (default green)
                         (.Challenge.Gbx instead of replay: car stands at the start, 3 s drive without input)
   --particles           smoke and spark probe at the target point in the screenshot (particle API)
   --shot-time <s>       position along the drive in seconds instead of --shot-at
   --car-time <s>        car pose in the screenshot from this second of the drive (comparison with captures)
   --ghost-time <s>      also the car at this second of the drive as the player's own best-run ghost (glass look)
+  --opponent-time <s>   also the car at this second of the drive as an opponent (solid)
   --letterbox T,B       scene only between the bars (fractions of the image height top/bottom), rest black
   --no-headlight        headlight projector off (comparison only)
   --no-car              do not draw the car, headlight stays (cockpit view like the client: CAM3_INTERNAL)
@@ -229,8 +276,15 @@ const HELP: &str = "render-bench [options]
                         --video-effort fast|balanced|best --video-10bit --video-shutter deg (360)
                         --video-encoder hw|sw|<ffmpeg name> --video-ffmpeg <exe> --video-linear (8-bit samples
                         averaged in light) --video-cpu (average and convert on the CPU) --video-no-dither
+                        --video-aspect 1|2 (crop to 2:1 or 2.39:1) --video-codec-fallback (HEVC, then H.264 if the codec has no encoder)
   --features N          shader switches (bits) for all frames (profiling/experiments)
   --ab a,b,...          alternate shader switches (bits) block-wise, GPU time per switch (profiling)
+  --shader-pack <dir>   shader pack (plugin.json with a shader section): --shader-look <name> --shader-level <level>
+                        --shader-mode N (frame.mode.x: 0 race, 1 replay, 3 video) --shader-set Key=Value,...
+                        --shader-packs <file> the client's running packs with their values
+                        --shader-set-shot Key=Value,... from the screenshot on, the loaded pack stays
+                        --water-splash-test N (TMVS splash test on the water ahead: 1 splash, 2 wake, 3 drips)
+  --tmvs-timing         GPU time per pass of the TMVS chain (TIMESTAMP_QUERY; reports unsupported otherwise)
   --ab-range a,b        run the --ab blocks over this part of the drive only (0..1, e.g. 0.75,0.9 the StadiumA1 hall)";
 
 fn parse_args() -> Result<Args, String> {
@@ -267,6 +321,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--window" => a.window = true,
             "--screenshot" => a.screenshot = Some(val()?.into()),
+            "--dump-hdr" => a.dump_hdr = Some(val()?.into()),
             "--shot-at" => a.shot_at = val()?.parse().map_err(|e| format!("{e}"))?,
             "--debug" => {
                 a.debug = match val()?.as_str() {
@@ -312,8 +367,17 @@ fn parse_args() -> Result<Args, String> {
             "--lightmap-force" => a.lightmap_force = true,
             "--mood" => a.mood = Some(val()?),
             "--tmcap" => a.tmcap = Some(val()?.into()),
+            "--tmcap-input" => a.tmcap_input = true,
+            "--car-drive" => a.car_drive = Some(val()?.parse().map_err(|e| format!("--car-drive: {e}"))?),
+            "--tmcap-car" => {
+                let v = val()?;
+                let n: Vec<f32> = v.split([',', ':']).map(|x| x.parse().map_err(|e| format!("--tmcap-car {v}: {e}"))).collect::<Result<_, _>>()?;
+                let [px, py, pz, fx, fy, fz] = n[..] else { return Err(format!("--tmcap-car {v}: x,y,z:fx,fy,fz")) };
+                a.tmcap_car = Some([[px, py, pz], [fx, fy, fz]]);
+            }
             "--frame-log" => a.frame_log = Some(val()?.into()),
             "--anim-time" => a.anim_time = Some(val()?.parse().map_err(|e| format!("--anim-time: {e}"))?),
+            "--anim-fps" => a.anim_fps = val()?.parse::<f64>().map_err(|e| format!("--anim-fps: {e}"))?.max(0.0),
             "--start-lights" => {
                 a.start_lights = match val()?.as_str() {
                     "off" => tmf_render::StartLights::Off,
@@ -349,9 +413,11 @@ fn parse_args() -> Result<Args, String> {
             "--shot-time" => a.shot_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
             "--car-time" => a.car_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
             "--ghost-time" => a.ghost_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
+            "--opponent-time" => a.opponent_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
             "--car-spawn-rest" => a.car_spawn_rest = true,
             "--no-headlight" => a.no_headlight = true,
             "--no-car" => a.no_car = true,
+            "--water-splash-test" => a.water_splash_test = val()?.parse().map_err(|e| format!("--water-splash-test: {e}"))?,
             "--letterbox" => {
                 let v = val()?;
                 let (t, b) = v.split_once(',').ok_or("--letterbox top,bottom")?;
@@ -398,7 +464,21 @@ fn parse_args() -> Result<Args, String> {
                 a.ab_range = (x.parse().map_err(|e| format!("--ab-range: {e}"))?, y.parse().map_err(|e| format!("--ab-range: {e}"))?);
             }
             "--improved" => a.improved = val()?.parse().map_err(|e| format!("{e}"))?,
+            "--shader-pack" => a.shader_pack = Some(val()?.into()),
+            "--shader-packs" => a.shader_packs = Some(val()?.into()),
+            "--shader-look" => a.shader_look = Some(val()?),
+            "--shader-level" => a.shader_level = Some(val()?),
+            "--shader-mode" => a.shader_mode = val()?.parse().map_err(|e| format!("--shader-mode: {e}"))?,
+            "--shader-set" | "--shader-set-shot" => {
+                let first = k == "--shader-set";
+                for kv in val()?.split(',') {
+                    let (k, v) = kv.split_once('=').ok_or("--shader-set Key=Value,...")?;
+                    let list = if first { &mut a.shader_set } else { &mut a.shader_set_shot };
+                    list.push((k.trim().to_string(), v.trim().to_string()));
+                }
+            }
             "--ab-improved" => a.ab_improved = true,
+            "--tmvs-timing" => a.tmvs_timing = true,
             "--ab" => {
                 a.ab = val()?.split(',').map(|v| v.parse::<u32>().map_err(|e| format!("--ab: {e}"))).collect::<Result<_, _>>()?
             }
@@ -407,6 +487,46 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(a)
+}
+
+/// `--shader-pack`: loads the pack with its look and single values and makes it active.
+fn apply_shader_pack(r: &mut SceneRenderer, a: &Args) -> Result<Option<tmf_render::ActivePack>, String> {
+    if let Some(file) = &a.shader_packs {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let list = tmf_render::shaderpack::read_packs(&text).map_err(|e| format!("shader packs: {e}"))?;
+        for (p, _) in &list {
+            println!("Shader pack {} {}", p.id, p.version);
+        }
+        let failed = r.set_shader_packs(list.into_iter().map(|(p, state)| tmf_render::ActivePack { pack: Arc::new(p), state }).collect());
+        return match failed.first() {
+            Some((id, e)) => Err(format!("shader pack {id}: {e}")),
+            None => Ok(None),
+        };
+    }
+    let Some(dir) = &a.shader_pack else { return Ok(None) };
+    let pack = tmf_render::shaderpack::Pack::load(dir, None).map_err(|e| format!("shader pack: {e}"))?;
+    for w in &pack.warnings {
+        println!("shader pack: {w}");
+    }
+    let mut st = pack.default_state();
+    if let Some(look) = a.shader_look.clone().or_else(|| pack.looks.default.clone()) {
+        let path = pack.look_path(&look, a.shader_level.as_deref()).ok_or_else(|| format!("shader look {look} not found"))?;
+        let unknown = pack.load_look(&mut st, &path)?;
+        println!("Shader look {} ({} keys not in the pack)", path.display(), unknown.len());
+    }
+    let set = tmf_render::shaderpack::Look { entries: a.shader_set.clone(), ..Default::default() };
+    for k in pack.apply_look(&mut st, &set) {
+        println!("--shader-set: {k} not in the pack");
+    }
+    r.set_shader_frame_mode(a.shader_mode);
+    r.set_tmvs_timing(a.tmvs_timing);
+    r.set_water_splash_test(a.water_splash_test);
+    let pack = tmf_render::ActivePack { pack: Arc::new(pack), state: st };
+    let failed = r.set_shader_packs(vec![pack.clone()]);
+    match failed.first() {
+        Some((id, e)) => Err(format!("shader pack {id}: {e}")),
+        None => Ok(Some(pack)),
+    }
 }
 
 /// Pose index (50 Hz) at which the replay car has settled on the start block.
@@ -695,6 +815,32 @@ fn load_mood(_: &Args, _: Option<&std::path::Path>) -> Option<tmf_mood::MoodPara
 /// Camera of a TMVS capture: "TMC2", u16 width, u16 height, u32, then the D3D view matrix
 /// (row-major, row vectors) and projection. TM's projection mirrors x, which matches our
 /// right-handed look-at with the same forward and up.
+/// What a TMVS capture holds besides its camera (src/framecap.cpp, tools/opentmf/tmcap.py): towards the sun (w > 0.5:
+/// known), the frame's time in seconds, the sun colour (w > 0.5: known).
+struct TmcapLight {
+    size: (u32, u32),
+    sun: [f32; 4],
+    time: f32,
+    sun_color: [f32; 4],
+}
+
+fn tmcap_light(path: &std::path::Path) -> Result<TmcapLight, String> {
+    use std::io::Read;
+    let mut b = [0u8; 176];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).map_err(|e| format!("{}: {e}", path.display()))?;
+    if &b[..4] != b"TMC2" {
+        return Err(format!("{}: no TMC2 header", path.display()));
+    }
+    let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    Ok(TmcapLight {
+        size: (u(4), u(8)),
+        sun: [f(140), f(144), f(148), f(152)],
+        time: f(156),
+        sun_color: [f(160), f(164), f(168), f(172)],
+    })
+}
+
 fn tmcap_camera(path: &std::path::Path, aspect: f32) -> Result<Camera, String> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if b.len() < 12 + 32 * 4 || &b[..4] != b"TMC2" {
@@ -1444,6 +1590,16 @@ fn print_report(label: &str, r: &Report, renderer: &mut SceneRenderer, a: &Args)
             t.total_ms, t.frames, t.opaque_ms, t.dynamic_ms, t.sky_ms, t.transparent_ms, t.resolve_ms, t.post_ms
         );
     }
+    if a.tmvs_timing {
+        match renderer.take_tmvs_timings().filter(|v| !v.is_empty()) {
+            Some(v) => {
+                for p in v {
+                    println!("TMVS {:<18} {:7.3} ms (p10 {:.3}, {} frames)", p.label, p.ms, p.p10_ms, p.frames);
+                }
+            }
+            None => println!("TMVS timing unsupported (no TIMESTAMP_QUERY) or the chain did not run"),
+        }
+    }
 }
 
 fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
@@ -1467,7 +1623,36 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
     let t0 = Instant::now();
     let mut r = SceneRenderer::new(&device, &queue, format, settings(a), Some(&adapter));
     r.set_backdrop_blur(a.backdrop_blur);
-    r.set_time(a.anim_time);
+    // A capture's own clock animates sky and water as in it, unless --anim-time says otherwise.
+    let cap = a.tmcap.as_deref().map(tmcap_light).transpose()?;
+    if let Some(c) = &cap {
+        println!(
+            "TMVS capture: {}x{}, time {:.3} s, sun {:?}{}, sun colour {:?}{}",
+            c.size.0,
+            c.size.1,
+            c.time,
+            &c.sun[..3],
+            if c.sun[3] > 0.5 { "" } else { " (unknown)" },
+            &c.sun_color[..3],
+            if c.sun_color[3] > 0.5 { "" } else { " (unknown)" }
+        );
+    }
+    let fixed_time = a.anim_time.or(cap.as_ref().map(|c| f64::from(c.time)));
+    r.set_time(fixed_time);
+    if a.tmcap_input {
+        let path = a.tmcap.as_deref().ok_or("--tmcap-input needs --tmcap")?;
+        let c = tmf_render::TmvsCapture::load(path)?;
+        if c.size != (a.width, a.height) {
+            return Err(format!("--tmcap-input: the capture is {}x{}, --size {}x{}", c.size.0, c.size.1, a.width, a.height).into());
+        }
+        println!(
+            "TMVS capture as the chain's input: added light {}, materials {}{}",
+            if c.added.is_some() { "yes" } else { "no" },
+            if c.materials.is_some() { "yes" } else { "no" },
+            if c.neon_materials { " (neon strips by their material)" } else { "" }
+        );
+        r.set_tmvs_capture(Some(std::sync::Arc::new(c)));
+    }
     r.set_start_lights(a.start_lights);
     println!(
         "Pipelines precompiled in {:.0} ms; {:?}",
@@ -1477,6 +1662,7 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
     r.resize(a.width, a.height);
     r.set_debug_features(a.features);
     r.set_improved(a.improved);
+    let shader_pack = apply_shader_pack(&mut r, a)?;
     r.set_quality(tmf_render::RenderQuality { shader_quality: a.shader, ..r.quality() });
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench-target"),
@@ -1517,13 +1703,16 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
         loaded.scene.materials.len()
     );
 
-    // render until all textures arrived to measure streaming hitches
+    // render until all textures arrived to measure streaming hitches. Not for screenshots: how many frames that
+    // takes depends on the machine's load, and those frames move the temporal state (histories, frame index, the
+    // height map's and caster maps' regions along the path), so the image would differ from run to run.
+    let shoot = a.screenshot.is_some();
     let ts = Instant::now();
     let mut worst = 0f64;
     let mut frames = 0usize;
     let mut uploaded = 0u64;
     let mut inflight = std::collections::VecDeque::new();
-    while r.textures_pending() > 0 && ts.elapsed() < Duration::from_secs(120) {
+    while !shoot && r.textures_pending() > 0 && ts.elapsed() < Duration::from_secs(120) {
         let f0 = Instant::now();
         let t = (frames % 2000) as f32 / 2000.0;
         let cam = loaded.path.camera(t, aspect);
@@ -1553,7 +1742,7 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
         worst = worst.max(ms);
         frames += 1;
     }
-    r.wait_for_textures(Duration::from_secs(5));
+    r.wait_for_textures(Duration::from_secs(if shoot { 120 } else { 5 }));
     r.wait_for_videos(Duration::from_secs(20));
     device
         .poll(wgpu::PollType::wait_indefinitely())
@@ -1652,16 +1841,44 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
     let mut cpu: Vec<[f64; 3]> = Vec::with_capacity(a.frames);
     inflight.clear();
     let total_frames = a.warmup + a.frames;
+    // A fixed time runs like a video clock (time-weighted histories such as TMVS' sky average need a frame
+    // delta), timed so that the screenshot's last frame is at that time.
+    if let Some(t) = fixed_time.filter(|_| a.anim_fps > 0.0) {
+        let frames = total_frames + if a.screenshot.is_some() { r.capture_frames() } else { 0 };
+        r.set_time(Some(t - frames.saturating_sub(1) as f64 / a.anim_fps));
+        r.set_time_step(Some(1.0 / a.anim_fps));
+    }
+    // --tmcap-input: every frame from the capture's camera (the chain's histories as in tmvs_preview).
+    let fixed_cam = match (&a.tmcap, a.tmcap_input) {
+        (Some(p), true) => Some(tmcap_camera(p, aspect)?),
+        _ => None,
+    };
+    let capture_car = |back: f32| {
+        a.tmcap_car.map(|[p, f]| {
+            let f = Vec3::from_array(f);
+            Mat4::from_translation(Vec3::from_array(p) - f * back) * Mat4::from_cols(Vec3::Y.cross(f).extend(0.0), Vec4::Y, f.extend(0.0), Vec4::W)
+        })
+    };
     let mut last = Instant::now();
     let mut start = last;
     for i in 0..total_frames {
+        if let Some(v) = a.car_drive {
+            let back = (total_frames - 1 - i) as f32;
+            r.set_headlight_pose(if a.tmcap_input {
+                capture_car(back * v)
+            } else {
+                let end = a.car_time.ok_or("--car-drive needs --car-time")?;
+                loaded.path.car_pose(loaded.path.at_seconds((end - back / v).max(0.0))).map(|p| tmf_render::CarHandle::car_matrix(&p.car))
+            });
+        }
         if i == a.warmup {
             start = Instant::now();
             last = start;
             let _ = r.take_gpu_timings();
+            let _ = r.take_tmvs_timings();
         }
         let t = i as f32 / total_frames as f32;
-        let cam = loaded.path.camera(t, aspect);
+        let cam = fixed_cam.clone().unwrap_or_else(|| loaded.path.camera(t, aspect));
         let dynamic = loaded.path.dynamic(t, &dynset);
         let t0 = Instant::now();
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1719,6 +1936,13 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
     print_report(&loaded.label, &Report { times, total }, &mut r, a);
 
     if let Some(path) = &a.screenshot {
+        if let Some(mut p) = shader_pack.filter(|_| !a.shader_set_shot.is_empty()) {
+            let set = tmf_render::shaderpack::Look { entries: a.shader_set_shot.clone(), ..Default::default() };
+            for k in p.pack.apply_look(&mut p.state, &set) {
+                println!("--shader-set-shot: {k} not in the pack");
+            }
+            r.set_shader_packs(vec![p]);
+        }
         if let Some(spec) = &a.media {
             r.set_media_fx(Some(media_probe(spec)));
         }
@@ -1726,7 +1950,11 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
         let aspect = r.scene_aspect();
         let at = a.shot_time.map_or(a.shot_at, |s| loaded.path.at_seconds(s));
         let mut cam = match (&a.tmcap, a.shot_cam) {
-            (Some(p), _) => tmcap_camera(p, aspect)?,
+            (Some(p), _) => {
+                // Same map and mood as the capture: the two suns agree (else pick the mood with --mood).
+                println!("Sun of the scene (towards it): {:?}", r.env.sun_dir.normalize_or_zero().to_array());
+                tmcap_camera(p, aspect)?
+            }
             (None, Some((eye, look))) => Camera::look_at(eye, look, a.shot_fov.to_radians(), aspect, 0.3, SHOT_FAR),
             (None, None) => loaded.path.camera(at, aspect),
         };
@@ -1750,6 +1978,12 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
             Some(rest) => Path::pose_objects(rest, &dynset),
             None => loaded.path.dynamic(car_at, &dynset),
         };
+        let first_ghost = dynamic.len();
+        if let (Some(s), Some(car)) = (a.opponent_time, &dynset.car)
+            && let Some(pose) = loaded.path.car_pose(loaded.path.at_seconds(s))
+        {
+            car.objects(&pose.car, pose.wheels, [1.0; 4], &mut dynamic);
+        }
         if let (Some(s), Some(car)) = (a.ghost_time, &dynset.car)
             && let Some(pose) = loaded.path.car_pose(loaded.path.at_seconds(s))
         {
@@ -1758,7 +1992,10 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
             car.objects(&pose.car, pose.wheels, [1.0, 1.0, 1.0, 0.4], &mut dynamic);
             r.set_ghost_glass(first..dynamic.len());
         }
-        if dynset.car.is_some() && !a.no_headlight {
+        r.set_ghost_cars(first_ghost..dynamic.len());
+        if a.tmcap_input {
+            r.set_headlight_pose(capture_car(0.0));
+        } else if dynset.car.is_some() && !a.no_headlight {
             let pose = rest.as_ref().or_else(|| loaded.path.car_pose(car_at));
             r.set_headlight_pose(pose.map(|p| tmf_render::CarHandle::car_matrix(&p.car)));
         }
@@ -1773,8 +2010,22 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
         image::save_buffer(path, &rgba, w, h, image::ExtendedColorType::Rgba8)
             .map_err(|e| format!("PNG: {e}"))?;
         println!("Screenshot (own rendering only): {}", path.display());
+        if let Some(out) = &a.dump_hdr {
+            match r.read_game_hdr()? {
+                Some((w, h, half)) => {
+                    let mut f = b"TMH1".to_vec();
+                    f.extend_from_slice(&w.to_le_bytes());
+                    f.extend_from_slice(&h.to_le_bytes());
+                    f.extend_from_slice(&half);
+                    std::fs::write(out, f).map_err(|e| format!("--dump-hdr: {e}"))?;
+                    println!("Float game image: {}", out.display());
+                }
+                None => println!("Float game image: none (the TMVS chain does not run with GameHdr)"),
+            }
+        }
     }
     if let Some(out) = &a.video {
+        r.set_time_step(None);
         export_video(a, out, &mut r, &loaded, &dynset)?;
     }
     Ok(())
@@ -1796,6 +2047,8 @@ struct VideoEnc {
     linear: bool,
     cpu: bool,
     no_dither: bool,
+    aspect: u8,
+    codec_fallback: bool,
 }
 
 #[cfg(feature = "video")]
@@ -1827,6 +2080,8 @@ impl VideoEnc {
             "--video-linear" => self.linear = true,
             "--video-cpu" => self.cpu = true,
             "--video-no-dither" => self.no_dither = true,
+            "--video-aspect" => self.aspect = num(val()?)?.clamp(0.0, 2.0) as u8,
+            "--video-codec-fallback" => self.codec_fallback = true,
             _ => return Err(format!("unknown: {k}\n{HELP}")),
         }
         Ok(())
@@ -1862,6 +2117,8 @@ impl VideoEnc {
         s.average_in_linear = self.linear;
         s.source_converts = !self.cpu;
         s.dither = !self.no_dither;
+        s.aspect = self.aspect;
+        s.codec_fallback = self.codec_fallback;
     }
 }
 
@@ -1901,7 +2158,7 @@ fn export_video(a: &Args, out: &std::path::Path, r: &mut SceneRenderer, loaded: 
             flag.store(true, Ordering::Relaxed);
         });
     }
-    let audio = if a.video_audio { Some(video_audio(a, &s, loaded)?) } else { None };
+    let audio = if a.video_audio { Some(video_audio(a, &s, loaded, r.tmvs_weather().map(|w| w.0))?) } else { None };
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
@@ -1916,7 +2173,11 @@ fn export_video(a: &Args, out: &std::path::Path, r: &mut SceneRenderer, loaded: 
             (path.camera(at, aspect), path.dynamic(at, dynset))
         }
     };
-    let mut src = tmf_render::video::RendererSource::new(r, Box::new(scene_at));
+    let car_at = move |t: f64| match path {
+        Path::Car { .. } if !a.no_headlight => Some(tmf_render::CarHandle::car_matrix(&path.blended(t).car)),
+        _ => None,
+    };
+    let mut src = tmf_render::video::RendererSource::new(r, Box::new(scene_at)).with_car(Box::new(car_at));
     let ctl = ExportControl {
         cancel: Some(cancel.clone()),
         on_progress: Some(Box::new(|p: &tmf_video::Progress| {
@@ -1946,7 +2207,7 @@ fn export_video(a: &Args, out: &std::path::Path, r: &mut SceneRenderer, loaded: 
 
 /// The replay's sound for the video range, mixed offline (`tmf-audio`), never played back.
 #[cfg(all(feature = "video", feature = "fv"))]
-fn video_audio(a: &Args, s: &tmf_video::ExportSettings, loaded: &Loaded) -> Result<tmf_video::AudioTrack, String> {
+fn video_audio(a: &Args, s: &tmf_video::ExportSettings, loaded: &Loaded, weather: Option<tmf_render::shaderpack::TmvsValues>) -> Result<tmf_video::AudioTrack, String> {
     let packs = a.packs.as_deref().ok_or("--video-audio needs --packs")?;
     let replay = a.replay.as_deref().ok_or("--video-audio needs --replay")?;
     if loaded.audio_ticks.is_empty() {
@@ -1968,6 +2229,7 @@ fn video_audio(a: &Args, s: &tmf_video::ExportSettings, loaded: &Loaded) -> Resu
         horn,
         volumes: tmf_audio::Volumes { master, engine, effects, music },
         music: true,
+        weather,
     };
     let t0 = Instant::now();
     let secs = s.frame_count() as f64 * f64::from(s.fps.den) / f64::from(s.fps.num);
@@ -1977,7 +2239,7 @@ fn video_audio(a: &Args, s: &tmf_video::ExportSettings, loaded: &Loaded) -> Resu
 }
 
 #[cfg(all(feature = "video", not(feature = "fv")))]
-fn video_audio(_: &Args, _: &tmf_video::ExportSettings, _: &Loaded) -> Result<tmf_video::AudioTrack, String> {
+fn video_audio(_: &Args, _: &tmf_video::ExportSettings, _: &Loaded, _: Option<tmf_render::shaderpack::TmvsValues>) -> Result<tmf_video::AudioTrack, String> {
     Err("--video-audio needs the feature fv".into())
 }
 
@@ -2067,8 +2329,10 @@ mod window {
             let mut r = SceneRenderer::new(&device, &queue, format, settings(a), Some(&adapter));
             r.set_backdrop_blur(a.backdrop_blur);
             r.set_time(a.anim_time);
+            r.set_time_step(a.anim_time.filter(|_| a.anim_fps > 0.0).map(|_| 1.0 / a.anim_fps));
             r.set_start_lights(a.start_lights);
             r.resize(config.width, config.height);
+            apply_shader_pack(&mut r, a)?;
             let loaded = self.loaded.take().ok_or("scene missing")?;
             upload_scene(&mut r, &loaded, a)?;
             let dynset = register_dynamic(&mut r, loaded.car.as_ref());

@@ -296,3 +296,109 @@ fn pad_use_lets_go_of_a_seam_finger() {
     assert_eq!(o.changed, vec![(Btn::Gas, false), (Btn::Brake, false)]);
     assert!(t.held().is_empty());
 }
+
+#[test]
+fn plugin_button_only_with_plugins() {
+    let mut t = drive();
+    let (c, _) = t.circle(Btn::Plugins);
+    assert!(!t.shapes().iter().any(|s| s.2 == ICON_PLUGINS), "hidden without plugins");
+    let o = t.on_touch(1, Phase::Down, c);
+    assert!(!o.plugin_menu && !o.consumed, "a hidden button takes no touch");
+    t.on_touch(1, Phase::Up, c);
+
+    t.plugins = true;
+    assert!(t.shapes().iter().any(|s| s.2 == ICON_PLUGINS && s.0 == c));
+    let o = t.on_touch(2, Phase::Down, c);
+    assert!(o.consumed && o.plugin_menu);
+    assert!(o.changed.is_empty() && t.held().is_empty(), "it opens the menu, it is never held");
+    assert!(!t.on_touch(2, Phase::Up, c).plugin_menu, "once per press");
+}
+
+#[test]
+fn sliding_onto_the_plugin_button_does_not_open_the_menu() {
+    let mut t = drive();
+    t.plugins = true;
+    let (c, _) = t.circle(Btn::Plugins);
+    t.layout.places[Btn::Restart as usize] = Place { x: 0.62, y: 0.40, size: 0.12 };
+    let (restart, _) = t.circle(Btn::Restart);
+    t.on_touch(1, Phase::Down, restart);
+    let o = t.on_touch(1, Phase::Move, c);
+    assert!(!o.plugin_menu);
+    assert_eq!(t.held(), vec![Btn::Restart]);
+}
+
+#[test]
+fn plugin_button_on_the_pause_screen_beside_the_edit_switch() {
+    let mut t = Touch::new(None);
+    t.set_screen(2000.0, 1000.0);
+    t.set_mode(Mode::Paused);
+    assert_eq!(t.shapes().len(), 1, "only the edit switch without plugins");
+    t.plugins = true;
+    let (c, r) = t.control(ICON_PLUGINS);
+    let (e, er) = t.control(ICON_EDIT);
+    assert!((c[0] - e[0]).hypot(c[1] - e[1]) > (r + er) * 1.15, "apart from the edit switch");
+    assert!(t.shapes().iter().any(|s| s.2 == ICON_PLUGINS && s.0 == c));
+    let o = t.on_touch(1, Phase::Down, c);
+    assert!(o.consumed && o.plugin_menu);
+    assert_eq!(t.mode, Mode::Paused, "the edit mode is not entered");
+}
+
+#[test]
+fn plugin_button_is_placed_like_the_others_and_saved() {
+    let path = temp_file("plugins");
+    let mut t = Touch::new(Some(path.clone()));
+    t.set_screen(2000.0, 1000.0);
+    t.plugins = true;
+    t.set_mode(Mode::Paused);
+    let (sw, _) = t.control(ICON_EDIT);
+    t.on_touch(1, Phase::Down, sw);
+    t.on_touch(1, Phase::Up, sw);
+    assert_eq!(t.mode, Mode::Edit);
+    assert!(t.shapes().iter().any(|s| s.2 == ICON_PLUGINS && s.3 == 2), "drawn as a placeable button");
+    let (c, _) = t.circle(Btn::Plugins);
+    let o = t.on_touch(2, Phase::Down, c);
+    assert!(!o.plugin_menu, "edit mode moves it instead");
+    t.on_touch(2, Phase::Move, [1400.0, 300.0]);
+    t.on_touch(2, Phase::Up, [1400.0, 300.0]);
+    let saved = Layout::load(&path);
+    let p = saved.places[Btn::Plugins as usize];
+    assert!((p.x - 0.7).abs() < 1e-3 && (p.y - 0.3).abs() < 1e-3, "{p:?}");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("plugins 0.7000 0.3000"));
+
+    // Without plugins the edit screen neither shows nor moves it.
+    t.plugins = false;
+    assert!(!t.shapes().iter().any(|s| s.2 == ICON_PLUGINS));
+    let (c, _) = t.circle(Btn::Plugins);
+    t.on_touch(3, Phase::Down, c);
+    t.on_touch(3, Phase::Move, [200.0, 200.0]);
+    t.on_touch(3, Phase::Up, [200.0, 200.0]);
+    assert_eq!(t.layout.places[Btn::Plugins as usize], p);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn old_layout_files_get_the_default_plugin_place() {
+    let l = Layout::parse("gas 0.5000 0.5000 0.2000\npause 0.0700 0.1000 0.1100\nseam narrow\n");
+    assert_eq!(l.places[Btn::Plugins as usize], Layout::default().places[Btn::Plugins as usize]);
+}
+
+#[test]
+fn default_plugin_button_clears_the_hud_pause_and_the_edit_controls() {
+    let mut t = Touch::new(None);
+    t.plugins = true;
+    for (w, h) in [(2000.0, 1000.0), (2400.0, 1080.0), (3120.0, 1440.0), (1600.0, 1000.0)] {
+        t.set_screen(w, h);
+        let (c, r) = t.circle(Btn::Plugins);
+        let r = r * 1.15;
+        assert!(c[0] - r > w * 0.30 && c[0] + r < w * 0.70, "{w}x{h}");
+        assert!(c[1] - r > 0.0 && c[1] + r < h * 0.40, "{w}x{h}");
+        for b in ALL.into_iter().filter(|b| *b != Btn::Plugins) {
+            let (bc, br) = t.circle(b);
+            assert!((c[0] - bc[0]).hypot(c[1] - bc[1]) > r + br * 1.15, "{w}x{h} {b:?}");
+        }
+        for icon in [ICON_EDIT, ICON_DONE, ICON_RESET, ICON_SEAM_NARROW, ICON_FPS_60] {
+            let (cc, cr) = t.control(icon);
+            assert!((c[0] - cc[0]).hypot(c[1] - cc[1]) > r + cr * 1.15, "{w}x{h} icon {icon}");
+        }
+    }
+}

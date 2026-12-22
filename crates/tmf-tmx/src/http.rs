@@ -1,7 +1,10 @@
-//! HTTP access behind a small trait (tests use canned answers), with a pause between requests and retries.
+//! HTTP access behind a small trait (tests use canned answers), on the request budget per host that OpenTMF's
+//! plugins share (`tmf-net`, docs/PLUGIN-API.md 6.9: TMX one request at a time, one start per second), with retries.
 
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tmf_net::{Budget, Lane};
+
+pub use tmf_net::url::is_public_http_url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpError(pub String);
@@ -72,36 +75,26 @@ impl Http for UreqHttp {
     }
 }
 
-/// Keeps at least `gap` between two requests of the same client and retries 429/5xx and network errors with
-/// growing pauses (`backoff` is the first pause, doubled each time, at most `attempts` tries).
+/// Waits for the shared budget of the URL's host before each request (process-wide, so the plugins' TMX requests
+/// count too) and retries 429/5xx and network errors with growing pauses (`backoff` is the first pause, doubled each
+/// time, at most `attempts` tries). `Retry-After` pauses the host's lane for everybody.
 pub struct Polite<H> {
     pub inner: H,
-    pub gap: Duration,
+    /// `None`: no waiting (tests).
+    pub budget: Option<&'static Budget>,
     pub backoff: Duration,
     pub attempts: u32,
-    last: Mutex<Option<Instant>>,
 }
 
 impl<H: Http> Polite<H> {
     pub fn new(inner: H) -> Self {
-        Polite { inner, gap: Duration::from_millis(250), backoff: Duration::from_secs(1), attempts: 3, last: Mutex::new(None) }
+        Polite { inner, budget: Some(Budget::global()), backoff: Duration::from_secs(1), attempts: 3 }
     }
 
     pub fn without_pauses(mut self) -> Self {
-        self.gap = Duration::ZERO;
+        self.budget = None;
         self.backoff = Duration::ZERO;
         self
-    }
-
-    fn wait_turn(&self) {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = *last {
-            let since = t.elapsed();
-            if since < self.gap {
-                std::thread::sleep(self.gap - since);
-            }
-        }
-        *last = Some(Instant::now());
     }
 }
 
@@ -109,10 +102,18 @@ impl<H: Http> Http for Polite<H> {
     fn get(&self, url: &str, max_bytes: usize) -> Result<Response, HttpError> {
         let mut pause = self.backoff;
         let mut last_err = HttpError(format!("{url}: no attempt"));
+        let host = tmf_net::url::Url::parse(url).map(|u| u.host).unwrap_or_default();
         for attempt in 0..self.attempts.max(1) {
-            self.wait_turn();
-            match self.inner.get(url, max_bytes) {
-                Ok(r) if r.status == 429 || r.status >= 500 => last_err = HttpError(format!("{url}: HTTP {}", r.status)),
+            let permit = self.budget.and_then(|b| b.acquire(&host, Lane::Api, None, &|| false));
+            let r = self.inner.get(url, max_bytes);
+            drop(permit);
+            match r {
+                Ok(r) if r.status == 429 || r.status >= 500 => {
+                    if let (Some(b), Some(ra), true) = (self.budget, r.header("retry-after"), r.status == 429 || r.status == 503) {
+                        b.pause(&host, Lane::Api, tmf_net::budget::retry_after(ra));
+                    }
+                    last_err = HttpError(format!("{url}: HTTP {}", r.status));
+                }
                 Ok(r) => return Ok(r),
                 Err(e) => last_err = e,
             }
@@ -123,34 +124,6 @@ impl<H: Http> Http for Polite<H> {
         }
         Err(last_err)
     }
-}
-
-/// Whether a URL taken from a downloaded track (mod pack, music) may be fetched: `http`/`https` only, and no
-/// host that is local or a private/loopback address literal.
-pub fn is_public_http_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return false;
-    }
-    let host = if let Some(h) = authority.strip_prefix('[') {
-        h.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    let host = host.to_ascii_lowercase();
-    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
-        return false;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v) => {
-                !(v.is_loopback() || v.is_private() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.octets()[0] == 0)
-            }
-            std::net::IpAddr::V6(v) => !(v.is_loopback() || v.is_unspecified() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80),
-        };
-    }
-    true
 }
 
 #[cfg(test)]

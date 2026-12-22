@@ -1,0 +1,124 @@
+{
+  "_note": "Hybrid package (M6): kind native with a shader section. One id, one version, one toggle. The native part draws the TMVS companion UI (Studio pages, preset browser, per-map looks from map comments) with horizon-ui-core and drives the pack's params with shader_set_*; the shader part is the same as a kind shader package. Index rule: the native may only forward values the player chose (UI, presets, map comments), never game data such as times or checkpoint counts.",
+  "id": "tmvs",
+  "name": "TM Vibrant Shaders",
+  "version": "2.4.0",
+  "kind": "native",
+  "abi": 1,
+  "min_host": "0.7.0",
+  "games": [
+    "opentmf"
+  ],
+  "binaries": {
+    "windows-x64": "tmvs_opentmf.dll",
+    "linux-x64": "libtmvs_opentmf.so",
+    "android-arm64": "libtmvs_opentmf.so"
+  },
+  "online": "online-ok",
+  "description": "TMVS looks, presets and Studio for OpenTMF.",
+  "author": "TM Horizon authors",
+  "license": "MIT",
+  "icon": "icon.png",
+  "enabled_by_default": false,
+  "permissions": [
+    "ui",
+    "read-game",
+    "shader"
+  ],
+  "shader": {
+    "slot": "hdr",
+    "order": 50,
+    "needs": [
+      "depth",
+      "history"
+    ],
+    "targets": [
+      {
+        "name": "half",
+        "format": "rgba16float",
+        "scale": 0.5
+      }
+    ],
+    "passes": [
+      {
+        "name": "light",
+        "shader": "passes/light.wgsl",
+        "slot": "hdr",
+        "inputs": [
+          "scene",
+          "depth",
+          "bloom"
+        ],
+        "output": "scene"
+      },
+      {
+        "name": "haze",
+        "shader": "passes/haze.wgsl",
+        "slot": "hdr",
+        "inputs": [
+          "scene",
+          "depth"
+        ],
+        "output": "half"
+      },
+      {
+        "name": "compose",
+        "shader": "passes/compose.wgsl",
+        "slot": "hdr",
+        "inputs": [
+          "scene",
+          "half"
+        ],
+        "output": "scene"
+      },
+      {
+        "name": "grade",
+        "shader": "passes/grade.wgsl",
+        "slot": "after-scene",
+        "inputs": [
+          "scene",
+          "lut:look"
+        ],
+        "output": "scene"
+      },
+      {
+        "name": "taa",
+        "shader": "passes/taa.wgsl",
+        "slot": "after-scene",
+        "inputs": [
+          "scene",
+          "history"
+        ],
+        "output": "scene",
+        "enabled_by": "Taa"
+      }
+    ],
+    "luts": [
+      {
+        "name": "look",
+        "file": "luts/neutral.cube"
+      }
+    ],
+    "params": [
+      {
+        "name": "Exposure",
+        "type": "float",
+        "default": 0.0,
+        "min": -2,
+        "max": 2,
+        "group": "Colour"
+      },
+      {
+        "name": "Taa",
+        "type": "bool",
+        "default": false,
+        "group": "Quality"
+      }
+    ],
+    "looks": {
+      "folder": "looks",
+      "default": "vibrant",
+      "user_folder": true
+    }
+  }
+}

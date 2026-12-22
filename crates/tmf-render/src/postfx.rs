@@ -53,8 +53,21 @@ struct Targets {
     ov_scene: wgpu::BindGroup,
 }
 
+/// The chain's last passes for a float scene (`Bloom::set_hdr_source`): composite and overlay view into
+/// `crate::renderer::GAME_HDR_FORMAT`, the binds of `Targets` with that scene.
+struct HdrPost {
+    composite: wgpu::RenderPipeline,
+    ov_show: wgpu::RenderPipeline,
+    key: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    binds: Option<([wgpu::BindGroup; 4], wgpu::BindGroup)>,
+}
+
 pub(crate) struct Bloom {
     layout: wgpu::BindGroupLayout,
+    pipe_layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    hdr: Option<HdrPost>,
+    hdr_on: bool,
     high: wgpu::RenderPipeline,
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
@@ -195,6 +208,8 @@ impl Bloom {
         };
         let ov_binds = [ov_bind(&ov_a), ov_bind(&ov_b)];
         Bloom {
+            hdr: None,
+            hdr_on: false,
             high: pipe("tmf-render-bloom-high", "fs_high", GLOW_FORMAT),
             blur_h: pipe("tmf-render-bloom-blur-h", "fs_blur_h", GLOW_FORMAT),
             blur_v: pipe("tmf-render-bloom-blur-v", "fs_blur_v", GLOW_FORMAT),
@@ -216,6 +231,8 @@ impl Bloom {
             targets: None,
             media: MediaParams::default(),
             bloom_off: false,
+            pipe_layout: pl,
+            shader,
         }
     }
 
@@ -231,6 +248,66 @@ impl Bloom {
             self.targets = Some(self.make_targets(device, queue));
         }
         &self.targets.as_ref().expect("just made").scene
+    }
+
+    /// Reads the scene from `src` (float, `GAME_HDR_FORMAT`) and writes the composite in that format; `None`: the own
+    /// scene target as before. Call after `scene_view`.
+    pub(crate) fn set_hdr_source(&mut self, device: &wgpu::Device, src: Option<&wgpu::TextureView>) {
+        self.hdr_on = src.is_some();
+        let (Some(src), Some(t)) = (src, self.targets.as_ref()) else { return };
+        let h = self.hdr.get_or_insert_with(|| {
+            let pipe = |label, fs| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.pipe_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some("vs_full"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some(fs),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: crate::renderer::GAME_HDR_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            HdrPost {
+                composite: pipe("tmf-render-bloom-composite-hdr", "fs_composite"),
+                ov_show: pipe("tmf-render-backdrop-show-hdr", "fs_ov_show"),
+                key: None,
+                binds: None,
+            }
+        });
+        let key = (src.clone(), t.glow_a.clone());
+        if h.key.as_ref() != Some(&key) {
+            let bind = |src: &wgpu::TextureView, glow: &wgpu::TextureView| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tmf-render-postfx-hdr"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(glow) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        wgpu::BindGroupEntry { binding: 3, resource: self.params.as_entire_binding() },
+                    ],
+                })
+            };
+            let binds = [bind(src, &t.glow_b), bind(&t.glow_a, &t.glow_a), bind(&t.glow_b, &t.glow_b), bind(src, &t.glow_a)];
+            h.binds = Some((binds, bind(src, src)));
+            h.key = Some(key);
+        }
     }
 
     fn make_targets(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Targets {
@@ -315,6 +392,64 @@ impl Bloom {
         self.overlay_on.then_some(&self.ov_a)
     }
 
+    /// The backdrop texture filled by [`Self::encode_views`].
+    pub(crate) fn views_backdrop(&self) -> &wgpu::TextureView {
+        &self.ov_a
+    }
+
+    /// The backdrop blur of a frame made of several finished views, each `(view, [x, y, w, h])` in fractions of the frame.
+    pub(crate) fn encode_views(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        views: &[(&wgpu::TextureView, [f32; 4])],
+    ) {
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&self.current_params()));
+        let binds: Vec<wgpu::BindGroup> = views
+            .iter()
+            .map(|(src, _)| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tmf-render-backdrop-views"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        wgpu::BindGroupEntry { binding: 3, resource: self.params.as_entire_binding() },
+                    ],
+                })
+            })
+            .collect();
+        let mut run = |pipe: &wgpu::RenderPipeline, target: &wgpu::TextureView, draws: &[(&wgpu::BindGroup, [f32; 4])]| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tmf-render-backdrop-views"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipe);
+            let n = OVERLAY_SIZE as f32;
+            for (bind, [x, y, w, h]) in draws {
+                pass.set_viewport(x * n, y * n, w * n, h * n, 0.0, 1.0);
+                pass.set_bind_group(0, *bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        };
+        let cells: Vec<_> = binds.iter().zip(views).map(|(b, (_, r))| (b, *r)).collect();
+        const FULL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+        run(&self.ov_down, &self.ov_a, &cells);
+        run(&self.ov_blur_h, &self.ov_b, &[(&self.ov_binds[0], FULL)]);
+        run(&self.ov_blur_v, &self.ov_a, &[(&self.ov_binds[1], FULL)]);
+    }
+
     /// MediaTracker effects of the frame; `bloom_off`: the chain runs without bloom (setting off).
     pub(crate) fn set_media(&mut self, queue: &wgpu::Queue, media: MediaParams, bloom_off: bool) {
         if media == self.media && bloom_off == self.bloom_off {
@@ -339,6 +474,10 @@ impl Bloom {
         end_write: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let Some(t) = &self.targets else { return };
+        let (composite, ov_show, binds, ov_scene) = match self.hdr.as_ref().filter(|_| self.hdr_on) {
+            Some(HdrPost { composite, ov_show, binds: Some((b, ov)), .. }) => (composite, ov_show, b, ov),
+            _ => (&self.composite, &self.ov_show, &t.binds, &t.ov_scene),
+        };
         let mut run = |pipe: &wgpu::RenderPipeline,
                    view: &wgpu::TextureView,
                    bind: &wgpu::BindGroup,
@@ -364,16 +503,16 @@ impl Bloom {
             pass.draw(0..3, 0..1);
         };
         if self.overlay_on {
-            run(&self.ov_down, &self.ov_a, &t.ov_scene, None);
+            run(&self.ov_down, &self.ov_a, ov_scene, None);
             run(&self.ov_blur_h, &self.ov_b, &self.ov_binds[0], None);
             run(&self.ov_blur_v, &self.ov_a, &self.ov_binds[1], None);
         }
         if self.overlay_on && self.show_overlay {
-            run(&self.ov_show, target, &self.ov_binds[0], end_write);
+            run(ov_show, target, &self.ov_binds[0], end_write);
             return;
         }
         if self.bloom_off {
-            run(&self.composite, target, &t.binds[3], end_write);
+            run(composite, target, &binds[3], end_write);
             return;
         }
         let mut end_write = end_write;
@@ -381,10 +520,10 @@ impl Bloom {
             (&self.high, &t.glow_a),
             (&self.blur_h, &t.glow_b),
             (&self.blur_v, &t.glow_a),
-            (&self.composite, target),
+            (composite, target),
         ];
         for (k, (pipe, view)) in steps.into_iter().enumerate() {
-            run(pipe, view, &t.binds[k], if k == 3 { end_write.take() } else { None });
+            run(pipe, view, &binds[k], if k == 3 { end_write.take() } else { None });
         }
     }
 }

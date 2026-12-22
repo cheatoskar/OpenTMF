@@ -46,6 +46,11 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c.rgb, c.a * textureSample(mask, samp, i.uv2).a);
 }
 
+fn encode_srgb(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3<f32>(0.0031308));
+}
+
 // BackgroundLayerBlur (Bgs1): `mask` is the blurred scene (BackBlur) read at the screen position.
 // The original copies it into the window shape with an alpha test (rgb = BackBlur * colour, a =
 // control alpha), then blends the control over it. A pixel that passes the test becomes opaque
@@ -56,7 +61,10 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
 fn fs_blur(i: VsOut) -> @location(0) vec4<f32> {
     let t = textureSample(tex, samp, i.uv) * i.color;
     if t.a >= 0.5 {
-        let back = textureSample(mask, samp, i.pos.xy / screen.xy).rgb * i.color.rgb;
+        var back = textureSample(mask, samp, i.pos.xy / screen.xy).rgb;
+        // screen.z: the blurred scene holds linear values, the menus blend gamma-encoded ones.
+        if screen.z > 0.5 { back = encode_srgb(back); }
+        back *= i.color.rgb;
         return vec4<f32>(t.rgb * t.a + back * (1.0 - t.a), 1.0);
     }
     return t;
@@ -144,6 +152,8 @@ pub struct MenuPainter {
     /// BackBlur: the blurred scene (`SceneRenderer::backdrop_blur_view`), screen-aligned. `None`
     /// draws the `Bgs1` windows as plain alpha-blended textures.
     backdrop: Option<wgpu::TextureView>,
+    /// The backdrop holds linear values ([`Self::set_backdrop_linear`]).
+    backdrop_linear: bool,
     /// Bind groups of blur batches by texture slot (texture, sampler, BackBlur).
     blur_binds: HashMap<usize, wgpu::BindGroup>,
     /// The target must be drawn again before the next blit.
@@ -335,6 +345,7 @@ impl MenuPainter {
             clear: [0.0; 4],
             uses_blur: false,
             backdrop: None,
+            backdrop_linear: false,
             blur_binds: HashMap::new(),
             dirty: std::cell::Cell::new(false),
             visible: false,
@@ -472,7 +483,7 @@ impl MenuPainter {
         if !verts.is_empty() {
             self.queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&verts));
         }
-        self.queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
+        self.queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&[w as f32, h as f32, f32::from(u8::from(self.backdrop_linear)), 0.0]));
         if self.live_blur() {
             // The blurred scene moves: `render` draws the target every frame.
             self.dirty.set(true);
@@ -491,6 +502,20 @@ impl MenuPainter {
         }
         self.backdrop = view.cloned();
         self.refresh_blur_binds();
+        self.dirty.set(true);
+    }
+
+    /// Whether the backdrop is linear: the race's copy is (the colour space of an sRGB surface), the menu
+    /// planet's is gamma-encoded.
+    pub fn set_backdrop_linear(&mut self, linear: bool) {
+        if self.backdrop_linear == linear {
+            return;
+        }
+        self.backdrop_linear = linear;
+        if let Some(t) = &self.target {
+            let (w, h) = t.size;
+            self.queue.write_buffer(&self.screen, 0, bytemuck::cast_slice(&[w as f32, h as f32, f32::from(u8::from(linear)), 0.0]));
+        }
         self.dirty.set(true);
     }
 
@@ -580,5 +605,87 @@ impl MenuPainter {
         pass.set_pipeline(&self.blit[usize::from(self.over)]);
         pass.set_bind_group(0, &t.blit, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tmf_menu::draw::Quad;
+
+    /// Centre pixel of a `Bgs1` window (cell centre 58/57/58, alpha 129) over a backdrop of the plain colour `back`.
+    fn window_over(back: Option<[u8; 4]>, format: wgpu::TextureFormat, linear: bool) -> [u8; 3] {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let texture = |format, usage, side| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let mut painter = MenuPainter::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
+        painter.visible = true;
+        if let Some(c) = back {
+            let tex = texture(format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, 1);
+            queue.write_texture(
+                tex.as_image_copy(),
+                &c,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            painter.set_backdrop(Some(&tex.create_view(&Default::default())));
+        }
+        painter.set_backdrop_linear(linear);
+        let img = Rgba { width: 1, height: 1, pixels: vec![58, 57, 58, 129] };
+        let mut quad = Quad::new([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4], Some(0));
+        quad.blend = Blend::Blur;
+        let list = DrawList { width: 64, height: 64, clear: [0.0, 0.0, 0.0, 1.0], textures: Vec::new(), quads: vec![quad] };
+        painter.set_list(&list, &[img]);
+        let out = texture(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, 64);
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256 * 64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        painter.render(&mut enc, &out.create_view(&Default::default()));
+        enc.copy_texture_to_buffer(
+            out.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None } },
+            wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = buf.slice(..).get_mapped_range().unwrap();
+        let at = 256 * 32 + 4 * 32;
+        [data[at], data[at + 1], data[at + 2]]
+    }
+
+    /// Windows blend gamma-encoded values: the planet's copy holds them, the race's copy is linear (an sRGB texture
+    /// reads as linear values) and gives the same window once encoded.
+    #[test]
+    #[ignore = "needs a graphics adapter"]
+    fn windows_look_the_same_over_a_linear_and_a_gamma_backdrop() {
+        let (gamma, srgb) = (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+        let scene = [93, 106, 101, 255];
+        // 58 * a + 93 * (1 - a) with a = 129 / 255, and so on.
+        let want = [75, 81, 79];
+        let planet = window_over(Some(scene), gamma, false);
+        assert!(near(planet, want), "{planet:?}");
+        let race = window_over(Some(scene), srgb, true);
+        assert!(near(race, want), "{race:?}");
+        // Without a backdrop (split screen) the switch changes nothing.
+        assert_eq!(window_over(None, gamma, false), window_over(None, gamma, true));
     }
 }

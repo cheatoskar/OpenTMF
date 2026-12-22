@@ -35,12 +35,77 @@ pub fn fallback_rules() -> ChallengeRules {
 }
 
 fn observe(tracker: &mut RaceTracker, snap: &SimSnapshot, result: &mut Option<Arc<RunResult>>) {
-    for e in tracker.observe(snap) {
+    let events = tracker.observe(snap);
+    PLUGIN_SINK.with(|s| {
+        if let Some(sh) = s.borrow().as_ref().filter(|sh| sh.plugin_collect.load(Ordering::Relaxed)) {
+            collect_plugin_events(sh, snap, &events);
+        }
+    });
+    for e in events {
         match e {
             RaceEvent::Restarted => *result = None,
             RaceEvent::Finished(r) => *result = Some(Arc::new(r)),
             _ => {}
         }
+    }
+}
+
+/// A race event for plugins, with the values of the tick that caused it (spec 6.3 of docs/PLUGIN-API.md).
+#[derive(Clone, Debug)]
+pub struct PluginTick {
+    pub kind: PluginTickKind,
+    pub race_time_ms: i32,
+    pub checkpoint_index: i32,
+    pub lap: i32,
+    pub respawns: i32,
+    pub speed_kmh: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginTickKind {
+    Restart,
+    Checkpoint,
+    Respawn,
+    Finish,
+}
+
+thread_local! {
+    /// The sim thread's own `Shared`, for plugin events; unset in tests and other threads.
+    static PLUGIN_SINK: std::cell::RefCell<Option<Arc<Shared>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn collect_plugin_events(sh: &Shared, snap: &SimSnapshot, events: &[RaceEvent]) {
+    let v = snap.car.linear_velocity;
+    let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(snap.car.signed_speed.abs()) * 3.6;
+    let finish_ms = events.iter().find_map(|e| if let RaceEvent::Finished(r) = e { r.finish_time_ms } else { None });
+    let mut out = sh.plugin_events.lock().unwrap_or_else(|e| e.into_inner());
+    for e in events {
+        let t = |kind, time: u32, cp: i32, lap: i32| PluginTick {
+            kind,
+            race_time_ms: time.min(i32::MAX as u32) as i32,
+            checkpoint_index: cp,
+            lap,
+            respawns: snap.respawn_count as i32,
+            speed_kmh: speed,
+        };
+        match e {
+            RaceEvent::Restarted => out.push(t(PluginTickKind::Restart, 0, -1, 0)),
+            // The finish line is reported as FINISH only, like Horizon.
+            RaceEvent::Checkpoint(s) if Some(s.race_time_ms) != finish_ms => {
+                out.push(t(PluginTickKind::Checkpoint, s.race_time_ms, s.index as i32, s.lap as i32))
+            }
+            RaceEvent::Respawned { .. } => out.push(t(PluginTickKind::Respawn, snap.race_time_ms.min(u64::from(u32::MAX)) as u32, -1, 0)),
+            RaceEvent::Finished(r) => {
+                let mut f = t(PluginTickKind::Finish, r.finish_time_ms.unwrap_or(0), -1, r.laps.len().saturating_sub(1) as i32);
+                f.respawns = r.respawns as i32;
+                out.push(f);
+            }
+            _ => {}
+        }
+    }
+    if out.len() > 256 {
+        let n = out.len() - 256;
+        out.drain(..n);
     }
 }
 
@@ -195,6 +260,9 @@ pub struct Shared {
     /// Every published finish in order; a played run shows its finish for a single tick, which a poll can miss.
     #[cfg(test)]
     finishes: Mutex<Vec<Arc<RunResult>>>,
+    /// Set by the main thread while a plugin listens; only then the sim thread collects [`PluginTick`]s.
+    pub plugin_collect: AtomicBool,
+    plugin_events: Mutex<Vec<PluginTick>>,
 }
 
 impl Shared {
@@ -210,6 +278,11 @@ impl Shared {
                 }
             }
         }
+    }
+
+    /// Plugin events since the last call, oldest first.
+    pub fn take_plugin_events(&self) -> Vec<PluginTick> {
+        std::mem::take(&mut *self.plugin_events.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn set_go(&self, at: Option<Instant>) {
@@ -284,6 +357,8 @@ impl SimThread {
             speed_milli: AtomicU64::new(1000),
             #[cfg(test)]
             finishes: Mutex::new(Vec::new()),
+            plugin_collect: AtomicBool::new(false),
+            plugin_events: Mutex::new(Vec::new()),
         });
         let (tx, rx) = mpsc::channel::<Cmd>();
         let sh = shared.clone();
@@ -291,6 +366,7 @@ impl SimThread {
             .name("sim".into())
             .spawn(move || {
                 crate::platform::time_critical_current_thread();
+                PLUGIN_SINK.with(|s| *s.borrow_mut() = Some(sh.clone()));
                 run(&mut *sim, &sh, &rx, cfg, rules, rest)
             })
             .map_err(|e| format!("Sim-Thread: {e}"))?;
@@ -617,13 +693,14 @@ fn run(
             match sim.restart() {
                 Ok(s) => {
                     curr = Arc::new(Frame::capture(sim, s));
-                    tracker = RaceTracker::new(rules.clone());
+                    // The same tracker: it reports the restart to the plugins and starts over by itself.
                     result = None;
                     observe(&mut tracker, &curr.snap, &mut result);
                     clock.reset();
                     waiting = false;
                     playback = play_run.then(|| Playback { inputs: run_log.clone(), next: 0 });
                     if play_run {
+                        crate::plugin_host::remember_run_inputs(&run_log);
                         running = true;
                         go_at = None;
                         sh.set_go(None);
@@ -952,6 +1029,18 @@ mod tests {
     }
 
     #[test]
+    fn restart_reaches_the_plugins() {
+        let cfg = SimConfig { countdown: Duration::from_millis(50), wait_for_begin: false, loop_at_ms: None };
+        let mut st = SimThread::spawn_with(Box::new(MockSimulation::new(true)), cfg).unwrap();
+        st.shared.plugin_collect.store(true, Ordering::Relaxed);
+        assert!(wait_until(|| st.shared.ticks.load(Ordering::Relaxed) > 3, 10));
+        st.shared.take_plugin_events();
+        st.send(Cmd::Restart);
+        assert!(wait_until(|| st.shared.take_plugin_events().iter().any(|e| matches!(e.kind, PluginTickKind::Restart)), 5));
+        st.stop();
+    }
+
+    #[test]
     fn pause_freezes_ticks_and_resume_continues() {
         let mut st = SimThread::spawn(Box::new(MockSimulation::new(true))).unwrap();
         assert!(wait_until(|| st.shared.ticks.load(Ordering::Relaxed) > 3, 10));
@@ -1068,7 +1157,7 @@ mod tests {
         let mut late = stats.late_us.clone();
         late.sort_unstable();
         // With recv_timeout and the 15.6 ms timer the median was ~5 ms; generous limit so a busy machine does not fail the test.
-        assert!(late[late.len() / 2] < 4_000, "Median der Tick-Verspaetung {} us", late[late.len() / 2]);
+        assert!(late[late.len() / 2] < 4_000, "median tick delay {} us", late[late.len() / 2]);
         assert!(stats.running > Duration::from_millis(900));
         assert_eq!(poll_sleep(Duration::from_secs(1)), Duration::from_millis(1));
         assert_eq!(poll_sleep(Duration::from_micros(30)), Duration::from_micros(30));

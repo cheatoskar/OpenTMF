@@ -35,7 +35,7 @@ pub mod weathers;
 
 pub use bitmap::{BitmapLoader, ResolvedBitmap, load_bitmap};
 pub use catalog::PathCatalog;
-pub use challenge::{ChallengeParameters, CustomMusic, challenge_parameters, custom_music};
+pub use challenge::{ChallengeParameters, CustomMusic, challenge_comments, challenge_parameters, custom_music};
 pub use gbx::{ChunkCursor, Cursor, ExternalRef, Gbx, Header, RefTable};
 pub use image::{Format, Image};
 pub use mediatracker::{MediaBlock, MediaClip, MediaClips, MediaInventory, MediaTrack, media_clips, media_inventory};

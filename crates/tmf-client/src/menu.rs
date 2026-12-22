@@ -20,8 +20,13 @@ use crate::ghost::GhostSource;
 use crate::opponents::{self, Opponents};
 use tmf_menu::screens::STEREO_SLIDERS;
 
+#[path = "menu_series.rs"]
+mod menu_series;
 #[path = "menu_probe.rs"]
 mod probe;
+
+/// The split screen setup page (a copy of `FrameHotSeatCreate`, see `screens::split_create`) on the menu stack.
+const SPLIT_FRAME: &str = "FrameSplitScreenCreate";
 
 /// What the client has to do after a menu input.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +48,8 @@ pub enum Request {
     /// Stop the running video export (Cancel or Escape in the wait dialog); the partial file is removed.
     AbortVideo,
     Quit,
+    /// The plugin card of the main page (`plugin_card`).
+    PluginMenu,
     /// Script step `pause`: open the race menu as Escape would.
     Pause,
     /// Script step `shot:<file>`: picture of the next frame (PNG or JPEG by the extension).
@@ -63,10 +70,18 @@ pub enum Request {
     /// Result screen: play the run just driven again behind the result.
     WatchRun,
     /// Start a hot seat match on `path`.
-    HotSeat { path: PathBuf, players: Vec<String>, tries: u32 },
-    HotSeatGiveUp,
+    HotSeat { tracks: Vec<PathBuf>, players: Vec<String>, setup: crate::hotseat::Setup },
+    /// The next track of the hot seat series.
     HotSeatNext,
+    HotSeatGiveUp,
+    /// OK on a message of the match.
+    HotSeatConfirm,
     HotSeatRevenge,
+    /// Start a split screen race on `path`.
+    SplitScreen { path: PathBuf, setup: crate::split::Setup },
+    /// Split screen scoreboard: leave the race for the track choice, or for the party play page.
+    SplitChangeTrack,
+    SplitBackToMenu,
     /// Race on a replay's track with the replay as the ghost.
     PlayAgainst(PathBuf),
     /// Race on a track with the chosen opponent ghosts (the first one sets the splits).
@@ -132,8 +147,12 @@ enum RaceKind {
     Reward,
     /// Hot seat race menu (`FrameDialogHotSeatInGameMenu`).
     HotSeatMenu,
-    /// Hot seat scoreboard between turns and at the end (`FrameDialogHotSeatResult`).
+    /// Hot seat scoreboard at the end (`FrameDialogHotSeatResult`).
     HotSeatResult,
+    /// "It's X turn to play!", "X is eliminated!" (`FrameMessageAvatar`).
+    HotSeatMessage,
+    /// Split screen scoreboard (`FrameDialogHotSeatResult` with three buttons).
+    SplitResult,
     /// 3D glasses dialog (`FrameDialogStereoscopySettings`) from the race menu; no function.
     Stereo,
     /// Opponent choice (`FrameDialogQuickChooseGhostOpponents` and the list) from the race menu.
@@ -142,6 +161,13 @@ enum RaceKind {
     Input,
     /// "Challenge other players" (`FrameDialogSendScore`) over the result.
     SendScore,
+}
+
+impl RaceKind {
+    /// The race HUD stays visible behind the dialog.
+    fn over_hud(self) -> bool {
+        matches!(self, RaceKind::HotSeatMenu | RaceKind::HotSeatMessage | RaceKind::HotSeatResult)
+    }
 }
 
 /// Dialogs shown over the running race (the race screen stays); the others belong to the pause menu.
@@ -401,6 +427,9 @@ pub struct MenuFront {
     /// "Flat" view of the browsers (`ButtonFlat`): every file below the folder, no folder rows.
     browse_flat: bool,
     replay_flat: bool,
+    /// Search field and order of the track and replay lists (TM Horizon's list search).
+    search: crate::browser_search::Bar,
+    plugin_card: bool,
     banner_tex: HashMap<&'static str, Option<usize>>,
     race: Option<RaceDialog>,
     /// The original race HUD while racing, with the values it was last filled with.
@@ -410,6 +439,8 @@ pub struct MenuFront {
     name_tags: Vec<scene::NameTag>,
     /// System overlay over the race HUD (pointer at the top edge) with its own hover state.
     hud_bar: Option<MenuState>,
+    /// Pixel rectangles of the replay viewer's controls in the last list ([`Self::viewer_rects`]).
+    viewer_extents: Vec<[f32; 4]>,
     /// When the pointer last left the strip that opens the overlay, and when it last moved over the race.
     hud_left: Option<std::time::Instant>,
     hud_moved: Option<std::time::Instant>,
@@ -423,6 +454,9 @@ pub struct MenuFront {
     hotseat_seats: Vec<Option<String>>,
     hotseat_slot: Option<usize>,
     hotseat_message: bool,
+    hotseat_setup: crate::hotseat::Setup,
+    /// Settings entry being typed on the hot seat page: control id, text so far, still showing the old value.
+    hotseat_typing: Option<(String, String, bool)>,
     /// Page of the campaign list (`FrameSoloCampaign`).
     campaign_page: usize,
     /// Campaigns of the player's `Tracks\Campaigns`, read when the campaign list first opens.
@@ -447,8 +481,24 @@ pub struct MenuFront {
     /// The 3D garage is drawn behind the page (the page then has a transparent background).
     garage_on: bool,
     hotseat_pick: bool,
-    /// The open hot seat scoreboard is the end of the match.
-    hotseat_last: bool,
+    /// Split screen setup (`FrameSplitScreenCreate`): one seat per player with its input device, the layout of two
+    /// views, the gamepads seen so far, and the track choice starting a split screen race.
+    split_seats: Vec<Option<crate::split::Device>>,
+    split_layout: crate::split::Layout,
+    split_mode: crate::split_mode::Settings,
+    /// Settings entry being typed on the setup page: control id, text so far, still showing the old value.
+    split_typing: Option<(String, String, bool)>,
+    split_pads: Vec<usize>,
+    split_pick: bool,
+    /// Profile per split screen seat (as `hotseat_seats`, same length as `split_seats`), the seat whose profile is
+    /// being chosen, the saved gamepad (1-based place) of seats waiting for it, and whether the seats came from
+    /// `party-seats.txt` (then no defaults are filled in).
+    split_profiles: Vec<Option<String>>,
+    split_slot: Option<usize>,
+    split_waiting: Vec<Option<usize>>,
+    split_restored: bool,
+    /// Text of `party-seats.txt` as last read or written.
+    party_saved: String,
     /// Original loading screen (`FrameLoading`) while a track loads; drawn instead of the page.
     loading: Option<Screen>,
     loading_on: bool,
@@ -512,6 +562,9 @@ pub struct MenuFront {
     /// Folder shown by the track browser (`None` = the top, which joins the player's `Tracks` and ours).
     browse_dir: Option<PathBuf>,
     browse_up: Option<PathBuf>,
+    playlists: Vec<crate::playlists::Playlist>,
+    playlist_page: usize,
+    track_collections: HashMap<PathBuf, Option<&'static str>>,
     browse_page: usize,
     browse_cards: Vec<BrowseCard>,
     browse_focus: Option<usize>,
@@ -664,7 +717,7 @@ impl VideoParams {
 }
 
 /// Values of the rows added to the video dialog.
-fn video_extra(p: &tmf_video::VideoPrefs, ffmpeg_missing: bool) -> screens::VideoExtra {
+fn video_extra(p: &tmf_video::VideoPrefs, ffmpeg_missing: bool, pack: bool) -> screens::VideoExtra {
     let codec = match p.codec {
         tmf_video::Codec::H264 => "H.264",
         tmf_video::Codec::Hevc => "HEVC",
@@ -683,6 +736,7 @@ fn video_extra(p: &tmf_video::VideoPrefs, ffmpeg_missing: bool) -> screens::Vide
         hdr_blend: p.hdr_blend,
         folder,
         ffmpeg_missing,
+        folder_only: pack,
     }
 }
 
@@ -817,12 +871,15 @@ impl MenuFront {
             browse_edit: false,
             browse_flat: false,
             replay_flat: false,
+            search: crate::browser_search::Bar::new(tmf_paths::data_dir().map(|d| d.join("list-order.txt"))),
+            plugin_card: false,
             banner_tex: HashMap::new(),
             race: None,
             hud: None,
             name_tags: Vec::new(),
             hud_on: false,
             hud_bar: None,
+            viewer_extents: Vec::new(),
             hud_left: None,
             hud_moved: None,
             sounds: Vec::new(),
@@ -840,6 +897,8 @@ impl MenuFront {
             hotseat_seats: vec![None; 8],
             hotseat_slot: None,
             hotseat_message: false,
+            hotseat_setup: crate::hotseat::Setup::default(),
+            hotseat_typing: None,
             campaign_page: 0,
             user_campaigns: None,
             official_campaigns: None,
@@ -854,6 +913,9 @@ impl MenuFront {
             choice: None,
             browse_dir: None,
             browse_up: None,
+            playlists: Vec::new(),
+            playlist_page: 0,
+            track_collections: HashMap::new(),
             browse_page: 0,
             browse_cards: Vec::new(),
             browse_focus: None,
@@ -899,7 +961,17 @@ impl MenuFront {
             suggest_at: None,
             avatar_icons: HashMap::new(),
             hotseat_pick: false,
-            hotseat_last: false,
+            split_seats: vec![None; 2],
+            split_layout: crate::split::Layout::default(),
+            split_mode: crate::split_mode::Settings::default(),
+            split_typing: None,
+            split_pads: Vec::new(),
+            split_pick: false,
+            split_profiles: vec![None; 2],
+            split_slot: None,
+            split_waiting: vec![None; 2],
+            split_restored: false,
+            party_saved: String::new(),
             loading: None,
             loading_on: false,
             loading_tips_shown: true,
@@ -931,7 +1003,71 @@ impl MenuFront {
             front.error = Some(format!("Menu loader thread: {e}"));
             front.load = None;
         }
+        // Automated runs neither read nor write the seats.
+        if (!anonymous || crate::profiles::scratch_profiles()) && let Some(p) = crate::split::Party::load() {
+            front.restore_party(&p);
+        }
         front
+    }
+
+    /// The seats of the hot seat and split screen pages as saved ([`crate::split::Party`]).
+    fn restore_party(&mut self, p: &crate::split::Party) {
+        for (seat, name) in self.hotseat_seats.iter_mut().zip(&p.hotseat) {
+            seat.clone_from(name);
+        }
+        self.hotseat_setup = p.hotseat_setup;
+        self.split_mode = p.split_mode;
+        if p.split.len() >= 2 {
+            self.split_layout = p.split_layout;
+            self.split_profiles = p.split.iter().map(|(n, _)| n.clone()).collect();
+            self.split_seats = vec![None; p.split.len()];
+            self.split_waiting = p
+                .split
+                .iter()
+                .map(|(_, d)| match d {
+                    Some(crate::split::SavedDevice::Pad(n)) => Some(*n),
+                    _ => None,
+                })
+                .collect();
+            for (seat, (_, d)) in self.split_seats.iter_mut().zip(&p.split) {
+                *seat = d.and_then(|d| d.device(&[]));
+            }
+            self.split_restored = true;
+        }
+        self.party_saved = self.party().to_text();
+    }
+
+    fn party(&self) -> crate::split::Party {
+        crate::split::Party {
+            hotseat: self.hotseat_seats.clone(),
+            hotseat_setup: self.hotseat_setup,
+            split_layout: self.split_layout,
+            split_mode: self.split_mode,
+            split: self
+                .split_profiles
+                .iter()
+                .zip(&self.split_seats)
+                .zip(&self.split_waiting)
+                .map(|((n, d), w)| {
+                    let dev = d.and_then(|d| crate::split::SavedDevice::of(d, &self.split_pads)).or(w.map(crate::split::SavedDevice::Pad));
+                    (n.clone(), dev)
+                })
+                .collect(),
+        }
+    }
+
+    /// Writes `party-seats.txt` when the seats changed (not in automated runs).
+    fn save_party(&mut self) {
+        if self.anonymous {
+            return;
+        }
+        let text = self.party().to_text();
+        if text != self.party_saved {
+            match self.party().save() {
+                Ok(()) => self.party_saved = text,
+                Err(e) => eprintln!("Seats not saved: {e}"),
+            }
+        }
     }
 
     /// Takes the loaded menu set when ready; `true` once a screen is shown.
@@ -977,7 +1113,57 @@ impl MenuFront {
                 self.group_maps.entry(g.files).or_insert(maps);
             }
         }
+        if let Some(l) = self.search.due() {
+            self.search_rebuild(l, catalog);
+        }
         self.screen.is_some()
+    }
+
+    /// The search or order of `list` changed: its page is built again from the first page.
+    fn search_rebuild(&mut self, list: crate::browser_search::List, catalog: &Catalog) {
+        self.dirty = true;
+        if crate::browser_search::List::of_frame(self.nav.current()) != Some(list) || self.screen.is_none() {
+            return;
+        }
+        match list {
+            crate::browser_search::List::Tracks => self.browse_page = 0,
+            crate::browser_search::List::Replays => self.replay_page = 0,
+        }
+        self.build(catalog);
+    }
+
+    /// '/' on a list page puts the cursor into the search field; `false` when the page has none.
+    pub fn search_slash(&mut self) -> bool {
+        let on = self.race.is_none() && self.search.focus();
+        self.dirty |= on;
+        on
+    }
+
+    /// Pointer and keys for the search bar first; `Some` when it took the input.
+    fn search_input(&mut self, input: Input, catalog: &Catalog) -> Option<Vec<Request>> {
+        use crate::browser_search::PointerResult;
+        if self.race.is_some() || !self.search.shown() {
+            return None;
+        }
+        match input {
+            Input::PointerMove(p) | Input::PointerDown(p) | Input::PointerUp(p) => {
+                let (taken, changed, redraw) = self.search.pointer(p, matches!(input, Input::PointerDown(_)), matches!(input, Input::PointerUp(_)));
+                self.dirty |= redraw;
+                if let Some(l) = changed {
+                    self.search_rebuild(l, catalog);
+                }
+                (taken == PointerResult::Taken && !matches!(input, Input::PointerMove(_))).then(Vec::new)
+            }
+            // While the field has the cursor the keys are its own (Esc clears, then leaves).
+            Input::Key(k) if self.search.focused() => {
+                if k == Key::Back {
+                    self.search.escape_key();
+                    self.dirty = true;
+                }
+                Some(Vec::new())
+            }
+            Input::Key(_) => None,
+        }
     }
 
     /// Reads the chosen campaign's track headers on a thread, with the thumbnails of the group the solo page opens on.
@@ -1058,6 +1244,9 @@ impl MenuFront {
         }
         if self.screen.is_none() {
             return Vec::new();
+        }
+        if let Some(r) = self.search_input(input, catalog) {
+            return r;
         }
         if matches!(input, Input::PointerMove(_)) {
             if self.race.is_none() {
@@ -1506,28 +1695,210 @@ impl MenuFront {
         true
     }
 
-    /// Hot seat scoreboard: `ranking` (name, best time), `up_next` the next player or `None` at
-    /// the end of the match.
-    pub fn open_hotseat_result(&mut self, ranking: &[(String, Option<u32>)], up_next: Option<&str>) -> bool {
+    /// Message of a hot seat match over the scene, with the picture of `player`; `msgid` has the name as `%1`.
+    pub fn open_hotseat_message(&mut self, msgid: &str, player: &str) -> bool {
+        let icon = self.player_icon(player);
         let Some(d) = self.data.as_ref() else { return false };
-        let headline = match (up_next, ranking.first()) {
-            (Some(n), _) => screens::tr_name(&d.set, "It's $<%1$> turn to play!", n),
-            (None, Some((w, Some(_)))) => screens::tr_name(&d.set, "$<%1$> wins the match!", w),
-            (None, _) => String::new(),
-        };
-        let lines: Vec<String> = ranking
-            .iter()
-            .enumerate()
-            .map(|(i, (n, t))| format!("{}.  {n}  {}", i + 1, t.map_or_else(|| "--".to_string(), screens::race_clock)))
-            .collect();
-        let v = screens::HotSeatResultValues { headline, ranking: lines.join("\n"), last: up_next.is_none() };
-        self.hotseat_last = v.last;
-        let Some(s) = screens::hotseat_result(&d.set, &v) else { return false };
+        let text = screens::tr_name(&d.set, msgid, player);
+        let Some(s) = screens::message_avatar(&d.set, &text, icon) else { return false };
+        self.show_race(s);
+        if let Some(r) = self.race.as_mut() {
+            r.kind = RaceKind::HotSeatMessage;
+        }
+        true
+    }
+
+    /// Picture of the profile `player`.
+    fn player_icon(&mut self, player: &str) -> Option<usize> {
+        let avatar = self.profiles.iter().find(|p| p.name == player).map(|p| p.avatar.clone()).unwrap_or_default();
+        self.seat_icon(&avatar)
+    }
+
+    /// The picture on a name tag ("Enable avatars" of the profile's advanced page turns them off).
+    pub fn tag_icon(&mut self, avatar: &crate::name_tag::Avatar) -> Option<usize> {
+        use crate::name_tag::Avatar;
+        if !self.profile.show_avatars {
+            return None;
+        }
+        match avatar {
+            Avatar::None => None,
+            // A split screen seat without a profile.
+            Avatar::Profile(name) if name.is_empty() => None,
+            Avatar::Profile(name) => self.player_icon(name),
+            Avatar::File(rel) => self.avatar_icon(rel),
+        }
+    }
+
+    /// Result of a hot seat match; `ranking` = the names, the winner first.
+    pub fn open_hotseat_result(&mut self, ranking: &[&str]) -> bool {
+        let Some(winner) = ranking.first() else { return false };
+        let icon = self.player_icon(winner);
+        let Some(d) = self.data.as_ref() else { return false };
+        let headline = screens::tr_name(&d.set, "$<%1$> wins the match!", winner);
+        let Some(s) = screens::hotseat_match_result(&d.set, &headline, ranking, icon) else { return false };
         self.show_race(s);
         if let Some(r) = self.race.as_mut() {
             r.kind = RaceKind::HotSeatResult;
         }
         true
+    }
+
+    /// Goes back down the page stack to `frame` (if it is on it).
+    pub fn back_to_frame(&mut self, frame: &str, catalog: &Catalog) {
+        if let Some(k) = self.nav.stack.iter().position(|f| f == frame) {
+            self.nav.stack.truncate(k + 1);
+            self.build(catalog);
+        }
+    }
+
+    /// Split screen scoreboard at the end of a match: `ranking` (name, score text; `None` = nothing achieved), the
+    /// winner first; a `draw` names no winner.
+    pub fn open_split_result(&mut self, ranking: &[(String, Option<String>)], draw: bool) -> bool {
+        // The winner's avatar, as on the hot seat board.
+        let avatar = ranking.first().filter(|_| !draw).and_then(|(w, _)| self.profiles.iter().find(|r| r.name == *w)).map(|r| r.avatar.clone());
+        let avatar = avatar.and_then(|a| self.seat_icon(&a));
+        let Some(d) = self.data.as_ref() else { return false };
+        let headline = match ranking.first() {
+            Some((w, Some(_))) if !draw => screens::tr_name(&d.set, "$<%1$> wins the match!", w),
+            _ => String::new(),
+        };
+        let lines: Vec<String> = ranking
+            .iter()
+            .enumerate()
+            .map(|(i, (n, t))| format!("{}. {n}  {}", i + 1, t.as_deref().unwrap_or("--")))
+            .collect();
+        let v = screens::HotSeatResultValues { headline, ranking: lines.join("\n"), last: true };
+        let Some(s) = screens::split_result(&d.set, &v, avatar) else { return false };
+        self.show_race(s);
+        if let Some(r) = self.race.as_mut() {
+            r.kind = RaceKind::SplitResult;
+        }
+        true
+    }
+
+    /// The split screen setup page is shown (gamepad presses join there instead of steering the menu).
+    pub fn split_setup_open(&self) -> bool {
+        self.nav.current() == SPLIT_FRAME && self.race.is_none() && self.screen.as_ref().is_some_and(|s| s.runtime.modal.is_none())
+    }
+
+    /// Connected gamepads (gilrs ids): a disconnected one frees its seat, a new one takes the first empty seat.
+    pub fn split_sync_pads(&mut self, pads: &[usize], catalog: &Catalog) {
+        if pads == self.split_pads.as_slice() {
+            return;
+        }
+        for s in &mut self.split_seats {
+            if matches!(s, Some(crate::split::Device::Pad(id)) if !pads.contains(id)) {
+                *s = None;
+            }
+        }
+        self.split_pads = pads.to_vec();
+        for k in 0..self.split_seats.len() {
+            let Some(n) = self.split_waiting.get(k).copied().flatten() else { continue };
+            let Some(d) = crate::split::SavedDevice::Pad(n).device(pads) else { continue };
+            if self.split_seats[k].is_none() && !self.split_seats.contains(&Some(d)) {
+                self.split_seats[k] = Some(d);
+                self.split_waiting[k] = None;
+            }
+        }
+        // Before the page is first opened the defaults are made from all pads (`screens::SPLIT_CARD`).
+        if self.split_setup_open() {
+            self.split_fill_pads();
+            self.build(catalog);
+        }
+    }
+
+    /// A button press of a gamepad that has no seat: it joins on the first empty seat. `true` if it joined.
+    pub fn split_join(&mut self, pad: usize, catalog: &Catalog) -> bool {
+        let d = crate::split::Device::Pad(pad);
+        if self.split_seats.contains(&Some(d)) {
+            return false;
+        }
+        let Some(k) = self.split_join_seat() else { return false };
+        self.split_seats[k] = Some(d);
+        self.split_waiting[k] = None;
+        self.sounds.push(UiSound::Valid);
+        self.build(catalog);
+        true
+    }
+
+    /// The seat a joining device takes: the first with a profile and no device, else the first without a device.
+    fn split_join_seat(&self) -> Option<usize> {
+        let free = |k: &usize| self.split_seats[*k].is_none();
+        (0..self.split_seats.len()).filter(free).find(|k| self.split_profiles.get(*k).is_some_and(Option::is_some)).or_else(|| (0..self.split_seats.len()).find(free))
+    }
+
+    /// Gamepads without a seat take the empty seats (seats with a profile first), in connection order. A seat waiting
+    /// for its saved gamepad is kept for it.
+    fn split_fill_pads(&mut self) {
+        for &id in &self.split_pads.clone() {
+            let d = crate::split::Device::Pad(id);
+            if self.split_seats.contains(&Some(d)) {
+                continue;
+            }
+            let open = (0..self.split_seats.len())
+                .filter(|k| self.split_seats[*k].is_none() && self.split_waiting.get(*k).is_none_or(Option::is_none))
+                .min_by_key(|k| self.split_profiles.get(*k).is_none_or(Option::is_none));
+            match open {
+                Some(k) => self.split_seats[k] = Some(d),
+                None => break,
+            }
+        }
+    }
+
+    /// The profiles of the split screen seats (a seat whose profile no longer exists counts as empty).
+    fn split_rows(&self) -> Vec<Option<ProfileRow>> {
+        self.split_profiles.iter().map(|s| s.as_ref().and_then(|name| self.profiles.iter().find(|r| r.name == *name).cloned())).collect()
+    }
+
+    fn split_screen(&mut self) -> Option<Screen> {
+        let rows = self.split_rows();
+        let icons: Vec<Option<usize>> = rows.iter().map(|r| r.as_ref().and_then(|r| self.seat_icon(&r.avatar))).collect();
+        let d = self.data.as_ref()?;
+        let tr = |m: &str| d.set.assets.catalog.tr(m).to_string();
+        let labels: Vec<Option<(String, Option<String>)>> = rows
+            .iter()
+            .zip(&self.split_seats)
+            .map(|(r, dev)| {
+                let r = r.as_ref()?;
+                let name = crate::profiles::coded_of(&r.name).unwrap_or_else(|| r.name.clone());
+                Some((name, dev.map(|dev| crate::split::device_label(dev, &self.split_pads, &tr))))
+            })
+            .collect();
+        let seats: Vec<Option<screens::SplitSeat>> = labels
+            .iter()
+            .zip(&icons)
+            .map(|(l, icon)| l.as_ref().map(|(n, dev)| screens::SplitSeat { name: n, avatar: *icon, device: dev.as_deref() }))
+            .collect();
+        let fixed = self.split_seats.len() > 2;
+        let layout = match (fixed, self.split_layout) {
+            (true, _) => "Four views",
+            (false, crate::split::Layout::SideBySide) => "Side by side",
+            (false, crate::split::Layout::Stacked) => "Top and bottom",
+        };
+        let shown = |id: &str, value: String| match &self.split_typing {
+            Some((f, t, _)) if f == id => format!("{t}_"),
+            _ => value,
+        };
+        let limit = self.split_mode.time_limit_ms().map(|ms| shown("EntryTimeLimit", crate::split_mode::limit_text(ms)));
+        let count = self.split_mode.count().map(|(label, n)| (label, shown("EntryRounds", n.to_string())));
+        let count = count.as_ref().map(|(label, n)| (*label, n.as_str()));
+        let v = screens::SplitSettings { mode: self.split_mode.mode.title(), time_limit: limit.as_deref(), count, layout, layout_fixed: fixed };
+        screens::split_create(&d.set, &seats, &v)
+    }
+
+    /// Takes the typed text of a settings entry of the split screen setup page.
+    fn commit_split_typing(&mut self) {
+        match self.split_typing.take() {
+            Some((f, text, _)) if f == "EntryTimeLimit" => self.split_mode.set_time_limit(&text),
+            Some((_, text, _)) => self.split_mode.set_count(&text),
+            None => {}
+        }
+    }
+
+    fn paint_split_setup(&mut self) {
+        if let Some(s) = self.split_screen() {
+            self.show(s);
+        }
     }
 
     /// Replay controls over the scene (`None` closes them). They do not replace an open pause
@@ -1597,17 +1968,34 @@ impl MenuFront {
                 return vec![answer];
             }
             (Some(RaceKind::HotSeatResult), Event::Activated(id)) => {
-                // The pair of buttons changes meaning at the end (`screens::hotseat_result`).
-                let answer = match (id.as_str(), self.hotseat_last) {
-                    ("ButtonNext", false) => Request::HotSeatNext,
-                    ("ButtonRevenge", true) => Request::HotSeatRevenge,
-                    ("ButtonNext" | "ButtonRevenge", _) => Request::LeaveRace,
+                let answer = match id.as_str() {
+                    "ButtonRevenge" => Request::HotSeatRevenge,
+                    "ButtonNext" => Request::HotSeatNext,
+                    "ButtonQuit" => Request::SplitBackToMenu,
                     _ => return Vec::new(),
                 };
                 self.close_race_menu();
                 return vec![answer];
             }
             (Some(RaceKind::HotSeatResult), Event::Back) => return Vec::new(),
+            (Some(RaceKind::HotSeatMessage), _) => {
+                if matches!(&ev, Event::Activated(id) if id != "ButtonOk") {
+                    return Vec::new();
+                }
+                self.close_race_menu();
+                return vec![Request::HotSeatConfirm];
+            }
+            (Some(RaceKind::SplitResult), Event::Activated(id)) => {
+                let answer = match id.as_str() {
+                    "ButtonRevenge" => Request::HotSeatRevenge,
+                    "ButtonNext" => Request::SplitChangeTrack,
+                    "ButtonQuit" => Request::SplitBackToMenu,
+                    _ => return Vec::new(),
+                };
+                self.close_race_menu();
+                return vec![answer];
+            }
+            (Some(RaceKind::SplitResult), Event::Back) => return Vec::new(),
             _ => {}
         }
         if self.race.as_ref().is_some_and(|r| r.kind == RaceKind::Viewer) {
@@ -1763,6 +2151,11 @@ impl MenuFront {
                             self.script.push_front("wait".into());
                         }
                     }
+                    Some(s) if s.starts_with("shot:") => {
+                        let file = PathBuf::from(&s[5..]);
+                        self.script.pop_front();
+                        return vec![Request::Shot(file)];
+                    }
                     _ => {}
                 }
             }
@@ -1813,13 +2206,17 @@ impl MenuFront {
                     return Vec::new();
                 }
                 "wait" | "" => return Vec::new(),
+                "slash" => {
+                    self.search_slash();
+                    return Vec::new();
+                }
                 // Takes window pointer events from here on: for tests that post mouse messages to this window.
                 "pointer" => {
                     self.scripted = false;
                     return Vec::new();
                 }
                 other => {
-                    eprintln!("Menu script: unknown step '{other}' (up, down, left, right, activate, back, wait, wait:<n>, pause, confirm, backspace, pointer, type:<text>, shot:<file>, go:<id>, focus:<id>)");
+                    eprintln!("Menu script: unknown step '{other}' (up, down, left, right, activate, back, wait, wait:<n>, pause, confirm, backspace, slash, pointer, type:<text>, shot:<file>, go:<id>, focus:<id>)");
                     self.script_failed = true;
                     self.script.clear();
                     return Vec::new();
@@ -1841,7 +2238,7 @@ impl MenuFront {
             samples: p.samples,
             motion_blur: p.motion_blur,
             typing: self.video_typing.clone().map(|(f, t, _)| (f, t)),
-            extra: Some(video_extra(&self.video_prefs, self.video_codecs.is_none())),
+            extra: Some(video_extra(&self.video_prefs, self.video_codecs.is_none(), crate::pack_video().is_some())),
         };
         if let (Some(d), Some(mut s)) = (self.data.as_ref(), self.video_base.clone())
             && screens::video_dialog(&mut s, &d.set, &v)
@@ -1954,11 +2351,21 @@ impl MenuFront {
     fn on_event(&mut self, ev: Event, catalog: &Catalog) -> Vec<Request> {
         let modal = self.screen.as_ref().is_some_and(|s| s.runtime.modal.is_some());
         let frame = self.nav.current().to_string();
+        if ev == Event::Back && self.hotseat_typing.take().is_some() {
+            self.paint_hotseat_setup();
+            return Vec::new();
+        }
+        self.commit_hotseat_typing();
         if modal && ev == Event::Back && self.video_typing.is_some() {
             self.video_typing = None;
             self.paint_video_dialog();
             return Vec::new();
         }
+        if ev == Event::Back && self.split_typing.take().is_some() {
+            self.paint_split_setup();
+            return Vec::new();
+        }
+        self.commit_split_typing();
         if modal && ev == Event::Back && self.video_wait.is_some() {
             return vec![Request::AbortVideo];
         }
@@ -2003,7 +2410,8 @@ impl MenuFront {
             self.build(catalog);
             return Vec::new();
         }
-        if back && frame == "FramePlayChallenge2" && self.browse_dir.is_some() {
+        // In the hot seat mode the card leads back to the series (analysis of the original executable).
+        if back && frame == "FramePlayChallenge2" && self.browse_dir.is_some() && !self.hotseat_pick {
             self.browse_dir = self.browse_up.clone();
             self.browse_page = 0;
             self.browse_focus = None;
@@ -2067,7 +2475,7 @@ impl MenuFront {
                     let root = tmf_paths::resolve_ci(&d.game, "GameData/Tracks/Campaigns").unwrap_or_else(|| d.game.join("GameData").join("Tracks").join("Campaigns"));
                     self.campaign_choices(&root).get(i).is_some_and(|c| c.file.is_none() && c.folder == "United")
                 });
-                if united && !self.hotseat_pick {
+                if united && !self.split_pick {
                     // The solo page of United follows the game mode: the modes take the campaign list's place first.
                     self.nav.stack.pop();
                     self.modes_open = true;
@@ -2085,11 +2493,13 @@ impl MenuFront {
                 if i < self.solo_paths.len() && self.solo_sel != Some(i) {
                     self.solo_select(i);
                 } else if let Some(p) = self.solo_paths.get(i).cloned() {
-                    if self.hotseat_pick {
+                    if self.split_pick {
                         self.raced = true;
                         self.sounds.push(UiSound::StartChallenge);
-                        let players = self.hotseat_names();
-                        return vec![Request::HotSeat { path: p, players, tries: 1 }];
+                        let devices: Vec<crate::split::Device> = self.split_seats.iter().flatten().copied().collect();
+                        let names = self.split_rows().into_iter().map(|r| r.map(|r| r.name).unwrap_or_default()).collect();
+                        let setup = crate::split::Setup { layout: self.split_layout, devices, names, mode: self.split_mode, stagger_ms: 0 };
+                        return vec![Request::SplitScreen { path: p, setup }];
                     }
                     return self.start_track(p, catalog);
                 }
@@ -2248,11 +2658,22 @@ impl MenuFront {
         if let Some(&i) = self.avatar_icons.get(rel) {
             return i;
         }
+        // Replays bring paths of their own: only ones below the game data.
+        if rel.contains(':') || rel.split(['\\', '/']).any(|c| c.is_empty() || c == "..") {
+            return None;
+        }
         let d = self.data.as_mut()?;
         let path = rel.split('\\').fold(tmf_paths::child_ci(&d.game, "GameData"), |p, c| tmf_paths::child_ci(&p, c));
         let i = std::fs::read(path).ok().and_then(|b| tmf_menu::texture::decode_rgba(&b)).map(|img| d.set.add_texture(img));
         self.avatar_icons.insert(rel.to_string(), i);
         i
+    }
+
+    /// The picture of a player of a local match. A profile without one gets what the original stores in a new
+    /// profile (analysis of the original executable).
+    fn seat_icon(&mut self, avatar: &str) -> Option<usize> {
+        let default = if self.entitlement.united() { "Skins\\Avatars\\Smileys\\Smiley01.dds" } else { "Skins\\Avatars\\Flags\\other.dds" };
+        self.avatar_icon(avatar).or_else(|| self.avatar_icon(default))
     }
 
     fn file_stem(rel: &str) -> &str {
@@ -2355,7 +2776,7 @@ impl MenuFront {
 
     fn hotseat_screen(&mut self) -> Option<Screen> {
         let rows = self.hotseat_rows();
-        let icons: Vec<Option<usize>> = rows.iter().map(|r| r.as_ref().and_then(|r| self.avatar_icon(&r.avatar))).collect();
+        let icons: Vec<Option<usize>> = rows.iter().map(|r| r.as_ref().and_then(|r| self.seat_icon(&r.avatar))).collect();
         let coded: Vec<Option<String>> =
             rows.iter().map(|r| r.as_ref().map(|r| crate::profiles::coded_of(&r.name).unwrap_or_else(|| r.name.clone()))).collect();
         let seats: Vec<Option<screens::ProfileCard>> = rows
@@ -2372,7 +2793,30 @@ impl MenuFront {
                 })
             })
             .collect();
-        self.data.as_ref().and_then(|d| screens::hotseat_create(&d.set, &seats, None))
+        let shown = |id: &str, value: String| match &self.hotseat_typing {
+            Some((f, t, _)) if f == id => format!("{t}_"),
+            _ => value,
+        };
+        let v = match self.hotseat_setup.mode {
+            crate::hotseat::Mode::Time => screens::HotSeatLimit::Time(shown("EntryTimeLimit", self.hotseat_setup.time_limit_text())),
+            crate::hotseat::Mode::Tries => screens::HotSeatLimit::Tries(shown("EntryRounds", self.hotseat_setup.rounds.to_string())),
+        };
+        self.data.as_ref().and_then(|d| screens::hotseat_create(&d.set, &seats, &v))
+    }
+
+    fn paint_hotseat_setup(&mut self) {
+        if let Some(s) = self.hotseat_screen() {
+            self.show(s);
+        }
+    }
+
+    /// Takes the typed text of a settings entry of the hot seat page.
+    fn commit_hotseat_typing(&mut self) {
+        match self.hotseat_typing.take() {
+            Some((id, text, _)) if id == "EntryRounds" => self.hotseat_setup.set_rounds(&text),
+            Some((_, text, _)) => self.hotseat_setup.set_time_limit(&text),
+            None => {}
+        }
     }
 
     /// A profile already on a seat is refused with a message.
@@ -2381,6 +2825,18 @@ impl MenuFront {
             self.show_hotseat_message("Player already selected!", catalog);
         } else {
             if let Some(s) = self.hotseat_seats.get_mut(seat) {
+                *s = Some(name);
+            }
+            self.build(catalog);
+        }
+    }
+
+    /// A profile already on a split screen seat is refused with the hot seat's message.
+    fn split_assign(&mut self, seat: usize, name: String, catalog: &Catalog) {
+        if self.split_profiles.contains(&Some(name.clone())) {
+            self.show_hotseat_message("Player already selected!", catalog);
+        } else {
+            if let Some(s) = self.split_profiles.get_mut(seat) {
                 *s = Some(name);
             }
             self.build(catalog);
@@ -2409,6 +2865,16 @@ impl MenuFront {
             self.show(s);
             self.video_message = true;
             self.sounds.push(UiSound::DialogShown);
+        }
+    }
+
+    /// The plugin host runs: the main page gets the plugin card where that is switched on.
+    pub fn set_plugin_card(&mut self, host_on: bool, catalog: &Catalog) {
+        let on = host_on && crate::plugin_card::enabled();
+        let modal = self.screen.as_ref().is_some_and(|s| s.runtime.modal.is_some());
+        if on != self.plugin_card && !modal && self.nav.current() == "FrameMain" {
+            self.plugin_card = on;
+            self.build(catalog);
         }
     }
 
@@ -2641,6 +3107,8 @@ impl MenuFront {
     fn profile_base(&mut self) -> Option<Screen> {
         if self.hotseat_slot.is_some() {
             self.hotseat_screen()
+        } else if self.split_slot.is_some() {
+            self.split_screen()
         } else if self.startup_choice {
             let mut s = Screen::new(&self.data.as_ref()?.set, "FrameMenuStartUp")?;
             s.root.children.clear();
@@ -2673,12 +3141,34 @@ impl MenuFront {
 
     /// A name typed into the open entry dialog (printable characters only).
     pub fn type_text(&mut self, text: &str) {
+        if self.search.focused() {
+            self.search.type_text(text);
+            self.dirty = true;
+            return;
+        }
+        if let Some((id, t, fresh)) = self.hotseat_typing.as_mut() {
+            if std::mem::take(fresh) {
+                t.clear();
+            }
+            let time = id == "EntryTimeLimit";
+            t.extend(text.chars().filter(|c| c.is_ascii_digit() || time && *c == ':').take(5usize.saturating_sub(t.len())));
+            self.paint_hotseat_setup();
+            return;
+        }
         if let Some((_, t, fresh)) = self.video_typing.as_mut() {
             if std::mem::take(fresh) {
                 t.clear();
             }
             t.extend(text.chars().filter(char::is_ascii_digit).take(5usize.saturating_sub(t.len())));
             self.paint_video_dialog();
+            return;
+        }
+        if let Some((_, t, fresh)) = self.split_typing.as_mut() {
+            if std::mem::take(fresh) {
+                t.clear();
+            }
+            t.extend(text.chars().filter(|c| c.is_ascii_digit() || *c == ':').take(5usize.saturating_sub(t.len())));
+            self.paint_split_setup();
             return;
         }
         if let Some(name) = self.save_name.as_mut() {
@@ -2698,9 +3188,24 @@ impl MenuFront {
 
     /// Enter in the name entry: the same as the OK button.
     pub fn confirm_text(&mut self, catalog: &Catalog) -> Vec<Request> {
+        if self.search.focused() {
+            self.search.enter_key();
+            self.dirty = true;
+            return Vec::new();
+        }
+        if self.hotseat_typing.is_some() {
+            self.commit_hotseat_typing();
+            self.build(catalog);
+            return Vec::new();
+        }
         if self.video_typing.is_some() {
             self.commit_video_typing();
             self.paint_video_dialog();
+            return Vec::new();
+        }
+        if self.split_typing.is_some() {
+            self.commit_split_typing();
+            self.build(catalog);
             return Vec::new();
         }
         if self.save_name.is_some() {
@@ -2710,10 +3215,27 @@ impl MenuFront {
     }
 
     pub fn backspace(&mut self) {
+        if self.search.focused() {
+            self.search.backspace();
+            self.dirty = true;
+            return;
+        }
+        if let Some((_, t, fresh)) = self.hotseat_typing.as_mut() {
+            *fresh = false;
+            t.pop();
+            self.paint_hotseat_setup();
+            return;
+        }
         if let Some((_, t, fresh)) = self.video_typing.as_mut() {
             *fresh = false;
             t.pop();
             self.paint_video_dialog();
+            return;
+        }
+        if let Some((_, t, fresh)) = self.split_typing.as_mut() {
+            *fresh = false;
+            t.pop();
+            self.paint_split_setup();
             return;
         }
         if let Some(name) = self.save_name.as_mut() {
@@ -2728,7 +3250,7 @@ impl MenuFront {
 
     /// The name entry is open: typing goes there, not to the menu keys.
     pub fn text_entry_open(&self) -> bool {
-        matches!(self.profile_dialog, Some(ProfileDialog::Entry { .. })) || self.save_name.is_some() || self.video_typing.is_some()
+        matches!(self.profile_dialog, Some(ProfileDialog::Entry { .. })) || self.hotseat_typing.is_some() || self.save_name.is_some() || self.video_typing.is_some() || self.split_typing.is_some() || self.search.focused()
     }
 
     /// Coppers and tracks the finished run earned, queued over the result and shown at once. `before_medal` is the
@@ -2832,6 +3354,9 @@ impl MenuFront {
 
     /// Counts the coppers up while their dialog is open (one step per tick, a tone each).
     pub fn tick(&mut self) {
+        if self.search.blink() {
+            self.dirty = true;
+        }
         let Some(RaceKind::Reward) = self.race.as_ref().map(|r| r.kind) else { return };
         if let Some(Reward::Medal(m)) = self.rewards.front_mut() {
             let v = screens::medal_timeline(m.old, m.new, m.total_before, u32::try_from(m.since.elapsed().as_millis()).unwrap_or(u32::MAX));
@@ -3099,6 +3624,12 @@ impl MenuFront {
                     self.hotseat_assign(seat, name, catalog);
                     return Vec::new();
                 }
+                if let Some(seat) = self.split_slot.take() {
+                    self.profile_dialog = None;
+                    let name = self.profiles[i].name.clone();
+                    self.split_assign(seat, name, catalog);
+                    return Vec::new();
+                }
                 if self.startup_choice {
                     self.startup_choice = false;
                     self.profile_dialog = None;
@@ -3152,6 +3683,12 @@ impl MenuFront {
                     && let Some(seat) = self.hotseat_slot.take()
                 {
                     self.hotseat_assign(seat, name.clone(), catalog);
+                    return vec![Request::AddProfile(name)];
+                }
+                if rename.is_none()
+                    && let Some(seat) = self.split_slot.take()
+                {
+                    self.split_assign(seat, name.clone(), catalog);
                     return vec![Request::AddProfile(name)];
                 }
                 if self.startup_choice && rename.is_none() {
@@ -3266,6 +3803,7 @@ impl MenuFront {
                 let Some(f) = self.slider_fraction(b) else { return Vec::new() };
                 return self.slider_set(b, f);
             }
+            ("FrameMain", crate::plugin_card::ID) => return vec![Request::PluginMenu],
             (_, "ButtonWindowed") => return vec![Request::ToggleFullscreen],
             (_, "ButtonStereoscopy") => return self.toggle_stereo(),
             (_, "ButtonGraphicSettings") => self.open_display_page(),
@@ -3290,6 +3828,95 @@ impl MenuFront {
             _ if modal && self.profile_dialog.is_some() => return self.profile_control(base, index, catalog),
             _ if modal && self.ghost_dialog.is_some() => return self.ghost_control(ghost_target(card, base), index, Some(catalog)),
             _ if modal && self.hotseat_message => self.build(catalog),
+            ("FrameMultiLocal", screens::SPLIT_CARD) => {
+                // First use: devices by default, and the first seat takes the profile in use (as on the hot seat page).
+                if !self.split_restored && self.split_seats.iter().all(Option::is_none) {
+                    let n = self.split_seats.len().max(2);
+                    self.split_seats = crate::split::default_devices(n, &self.split_pads)
+                        .map(|d| d.into_iter().map(Some).collect())
+                        .unwrap_or_else(|_| vec![None; n]);
+                }
+                let active = self.profiles.get(self.profile_active).map(|r| Some(r.name.clone()));
+                if let Some(a) = active
+                    && self.split_profiles.iter().all(Option::is_none)
+                {
+                    self.split_profiles[0] = a;
+                }
+                self.split_fill_pads();
+                self.nav.stack.push(SPLIT_FRAME.into());
+                self.build(catalog);
+            }
+            (SPLIT_FRAME, "EnumGameMode") => {
+                self.split_mode.mode = self.split_mode.mode.next();
+                self.build(catalog);
+            }
+            (SPLIT_FRAME, "EntryTimeLimit") => {
+                let text = crate::split_mode::limit_text(self.split_mode.time_limit_ms().unwrap_or(0));
+                self.split_typing = Some((base.to_string(), text, true));
+                self.paint_split_setup();
+            }
+            (SPLIT_FRAME, "EntryRounds") => {
+                let text = self.split_mode.count().map_or_else(String::new, |(_, n)| n.to_string());
+                self.split_typing = Some((base.to_string(), text, true));
+                self.paint_split_setup();
+            }
+            (SPLIT_FRAME, "EnumSplitPlayers") => {
+                let n = (self.split_seats.len() % crate::split::MAX_PLAYERS + 1).max(2);
+                self.split_seats.resize(n, None);
+                self.split_profiles.resize(n, None);
+                self.split_waiting.resize(n, None);
+                self.split_fill_pads();
+                // A further seat takes a keyboard half when no free gamepad is left; it could not join by a key.
+                match crate::split::keyboard_for_open_seats(&mut self.split_seats, &self.split_waiting, &self.split_pads) {
+                    Ok(()) => self.build(catalog),
+                    Err(_) => self.show_hotseat_message("Not enough gamepads: one keyboard serves two players at most!", catalog),
+                }
+            }
+            (SPLIT_FRAME, "EnumSplitLayout") => {
+                self.split_layout = match self.split_layout {
+                    crate::split::Layout::SideBySide => crate::split::Layout::Stacked,
+                    crate::split::Layout::Stacked => crate::split::Layout::SideBySide,
+                };
+                self.build(catalog);
+            }
+            // A seat card opens the profile choice for it (as on the hot seat page).
+            (SPLIT_FRAME, "GridPlayerProfiles") if index.is_some() => {
+                self.split_slot = index;
+                self.profile_choose(0);
+            }
+            // The device line: the seat takes the next free device (`split::choose_device`).
+            (SPLIT_FRAME, "EntryLogin") if index.is_some() => {
+                let seat = index.unwrap_or(0);
+                if let Some(w) = self.split_waiting.get_mut(seat) {
+                    *w = None;
+                }
+                if crate::split::choose_device(&mut self.split_seats, seat, &self.split_pads) {
+                    self.build(catalog);
+                } else {
+                    self.show_hotseat_message("No free input device!", catalog);
+                }
+            }
+            (SPLIT_FRAME, "ButtonRemove") => {
+                if let Some(i) = index.filter(|i| *i < self.split_seats.len()) {
+                    self.split_seats[i] = None;
+                    self.split_profiles[i] = None;
+                    self.split_waiting[i] = None;
+                }
+                self.build(catalog);
+            }
+            (SPLIT_FRAME, "CardOk") => {
+                if self.split_rows().iter().any(Option::is_none) {
+                    self.show_hotseat_message("Every player needs a profile!", catalog);
+                    return Vec::new();
+                }
+                if self.split_seats.iter().any(Option::is_none) {
+                    self.show_hotseat_message("Every player needs an input device!", catalog);
+                    return Vec::new();
+                }
+                self.split_pick = true;
+                self.nav.stack.push("FrameSoloCampaign".into());
+                self.build(catalog);
+            }
             ("FrameMultiLocal", "CardHotSeat") => {
                 // The first seat takes the profile in use unless
                 // another seat has it.
@@ -3308,6 +3935,18 @@ impl MenuFront {
                 self.hotseat_slot = index;
                 self.profile_choose(0);
             }
+            ("FrameHotSeatCreate", "EnumGameMode") => {
+                self.hotseat_setup.mode = match self.hotseat_setup.mode {
+                    crate::hotseat::Mode::Time => crate::hotseat::Mode::Tries,
+                    crate::hotseat::Mode::Tries => crate::hotseat::Mode::Time,
+                };
+                self.build(catalog);
+            }
+            ("FrameHotSeatCreate", "EntryTimeLimit" | "EntryRounds") => {
+                let text = if base == "EntryRounds" { self.hotseat_setup.rounds.to_string() } else { self.hotseat_setup.time_limit_text() };
+                self.hotseat_typing = Some((base.to_string(), text, true));
+                self.paint_hotseat_setup();
+            }
             // The seat is emptied.
             ("FrameHotSeatCreate", "ButtonRemove") => {
                 if let Some(seat) = index.and_then(|i| self.hotseat_seats.get_mut(i)) {
@@ -3321,11 +3960,12 @@ impl MenuFront {
                     self.show_hotseat_message("You need to select at least two players!", catalog);
                     return Vec::new();
                 }
-                // The track comes from the solo campaigns; starting one there begins the match.
                 self.hotseat_pick = true;
-                self.nav.stack.push("FrameSoloCampaign".into());
+                self.playlist_page = 0;
+                self.nav.stack.push("FramePlaylistChoose".into());
                 self.build(catalog);
             }
+            ("FramePlaylistChoose", _) => return self.playlist_control(base, index, catalog),
             ("FrameProfileAdvanced", b) if screens::ADVANCED_CHECKS.contains(&b) => {
                 let p = &mut self.profile;
                 let flag = match b {
@@ -3527,6 +4167,9 @@ impl MenuFront {
                             } else {
                                 EditorStart::Open(f.path)
                             })];
+                        }
+                        if self.hotseat_pick {
+                            return self.start_series(vec![f.path]);
                         }
                         return self.start_track(f.path, catalog);
                     }
@@ -4377,23 +5020,31 @@ impl MenuFront {
         self.replay_pick = None;
         self.video_dialog = false;
         self.video_typing = None;
+        self.split_typing = None;
         self.video_message = false;
         if self.nav.current() != "FramePlayChallenge2" {
             self.browse_edit = false;
         }
         self.key_capture = None;
         self.hotseat_slot = None;
+        self.hotseat_typing = None;
+        self.split_slot = None;
         self.hotseat_message = false;
+        if matches!(self.nav.current(), "FrameHotSeatCreate" | SPLIT_FRAME) {
+            self.save_party();
+        }
         if self.nav.current() != "FrameConfigureInputs" {
             self.key_page = 0;
         }
-        if matches!(self.nav.current(), "FrameMain" | "FrameMultiLocal" | "FrameHotSeatCreate") {
+        if matches!(self.nav.current(), "FrameMain" | "FrameMultiLocal" | "FrameHotSeatCreate" | SPLIT_FRAME) {
             self.hotseat_pick = false;
+            self.split_pick = false;
         }
         if self.nav.current() != "FrameVehicleProfile" {
             self.paint_editor = false;
         }
         let frame = self.nav.current().to_string();
+        self.search.enter(crate::browser_search::List::of_frame(&frame));
         if matches!(frame.as_str(), "FrameSoloCampaign" | "FrameSolo") {
             self.load_user_campaigns();
             self.load_official_campaigns();
@@ -4404,11 +5055,13 @@ impl MenuFront {
             "FrameSolo" if !demo => self.solo_screen(catalog),
             "FrameViewReplay2" if !demo => self.replay_screen(catalog),
             "FramePlayChallenge2" if !demo => self.browse_screen(catalog),
+            "FramePlaylistChoose" => self.playlist_screen(catalog),
             "FrameConfigureInputs" => self.controls_screen(),
             "FrameVehicleProfile" if !demo => self.vehicles_screen(),
             "FrameStatistics" if !demo => self.statistics_screen(catalog),
             "FrameProfile2" if !demo => self.profile_screen(),
             "FrameHotSeatCreate" => self.hotseat_screen(),
+            SPLIT_FRAME => self.split_screen(),
             "FrameChallengeSlots" => self.data.as_ref().and_then(|d| screens::challenge_slots(&d.set, &UPLOAD_SLOTS_EMPTY)),
             "FrameProfileAdvanced" => {
                 let p = &self.profile;
@@ -4482,6 +5135,12 @@ impl MenuFront {
         match screen {
             Some(mut s) => {
                 s.grey_unavailable(&frame);
+                if self.split_pick && matches!(frame.as_str(), "FrameSoloCampaign" | "FrameSolo") {
+                    screens::mode_header(&mut s, "Split screen", "Inputs");
+                }
+                if frame == "FrameMain" && self.plugin_card {
+                    crate::plugin_card::add(&mut s);
+                }
                 if frame == "FrameEditors" {
                     // The original shows the card only with United, offline too.
                     s.runtime.disabled.remove("CardUploadableTrack");
@@ -4675,9 +5334,14 @@ impl MenuFront {
             self.solo_pages = 1;
         }
         self.solo_paths = maps[shown.clone()].iter().map(|m| m.file.path().to_path_buf()).collect();
+        let locked: Vec<bool> = maps[shown.clone()].iter().map(|m| self.split_pick && !self.split_mode.plays_on(m.laps)).collect();
         let mut s = screens::solo(&d.set, group, &tracks[shown], medals, None, (self.solo_page + 1, self.solo_pages))?;
         if let Some(i) = self.solo_sel.filter(|i| *i < self.solo_paths.len()) {
             s.runtime.selected.insert(format!("GridChallenges#{i}"));
+        }
+        // Laps "takes place on multilap (cyclical) tracks": the others cannot be chosen for it.
+        for i in (0..locked.len()).filter(|i| locked[*i]) {
+            s.runtime.disabled.insert(format!("GridChallenges#{i}"));
         }
         // The card model has a second `EntryName` in `FrameNone` (white `TextChallengeNameMedalNone`); runtime texts are keyed
         // per card, so it got the name too and covered the card's dark label. The original shows the dark label on cards
@@ -4725,8 +5389,16 @@ impl MenuFront {
         let opts = ListOptions { flat: self.browse_flat, include_empty_folders: true, ..Default::default() };
         let mut folders: Vec<(String, PathBuf)> = Vec::new();
         let mut maps: Vec<(&tmf_library::MapEntry, Option<u32>)> = Vec::new();
+        let game_maps: Vec<tmf_library::MapEntry>;
         let (path, up);
         match &self.browse_dir {
+            Some(d) if self.game_tracks().is_some_and(|g| d.starts_with(g)) => {
+                let tracks = self.game_tracks().unwrap_or_default();
+                (folders, game_maps) = self.game_dir(d);
+                maps.extend(game_maps.iter().map(|m| (m, None)));
+                path = display_path(&tracks, d).unwrap_or_default();
+                up = d.parent().filter(|p| *p != tracks).map(Path::to_path_buf);
+            }
             None => {
                 for root in user.iter() {
                     let l = lib.list_dir(root, &opts);
@@ -4758,6 +5430,8 @@ impl MenuFront {
                 up = if at_root { None } else { d.parent().map(Path::to_path_buf) };
             }
         }
+        let s = self.search.search(crate::browser_search::List::Tracks);
+        tmf_library::search::apply_to_maps(lib, &s.query, s.order, &mut folders, &mut maps);
         let total = folders.len() + maps.len();
         let pages = total.div_ceil(screens::BROWSE_PAGE).max(1);
         let first = self.browse_page.min(pages - 1) * screens::BROWSE_PAGE;
@@ -4794,6 +5468,11 @@ impl MenuFront {
         let mut s = screens::browse_tracks(&self.data.as_ref()?.set, &view.path, view.tracks, &rows, (self.browse_page, view.pages), self.browse_edit);
         if let (Some(s), true) = (s.as_mut(), self.browse_flat) {
             s.runtime.selected.insert("ButtonFlat".into());
+        }
+        // Reference `nacht-2212/hs-05-challenge-gewaehlt.png`.
+        if let (Some(s), true) = (s.as_mut(), self.hotseat_pick) {
+            screens::mode_header(s, "Hot Seat", "Hotseat");
+            s.runtime.set("CardHeader/EntryStrInt2", "Select challenges");
         }
         self.browse_cards = view.cards;
         self.browse_up = view.up;
@@ -4893,6 +5572,8 @@ impl MenuFront {
         if self.replay_flat {
             files.sort_by_cached_key(|r| r.file.file_name().to_lowercase());
         }
+        let s = self.search.search(crate::browser_search::List::Replays);
+        tmf_library::search::apply_to_replays(lib, &s.query, s.order, &mut folders, &mut files);
         let total = folders.len() + files.len();
         let pages = total.div_ceil(PAGE).max(1);
         let first = self.replay_page.min(pages - 1) * PAGE;
@@ -5050,7 +5731,7 @@ impl MenuFront {
             }
             *shown = v.clone();
             // Under the race menu or result the HUD is not drawn: no new list for its values.
-            self.dirty |= self.race.is_none();
+            self.dirty |= self.race.as_ref().is_none_or(|r| r.kind.over_hud());
         }
         self.hud_on = true;
         true
@@ -5060,7 +5741,7 @@ impl MenuFront {
     /// textures (indices of the list point into them).
     /// The race menu when open (over the scene), else the race HUD when shown, else the page.
     pub fn draw(&mut self) -> Option<(DrawList, &[Rgba])> {
-        let d = self.data.as_ref()?;
+        let d = self.data.as_mut()?;
         let hud = self.hud.as_ref().filter(|_| self.hud_on).map(|(s, _)| s);
         let loading = self.loading.as_ref().filter(|_| self.loading_on);
         let (screen, state) = match (&self.race, hud, loading) {
@@ -5079,20 +5760,103 @@ impl MenuFront {
         }
         let (w, h) = self.size;
         let mut list = if over {
-            scene::draw_over_scene(&screen.root, &d.set.assets, &screen.runtime, w, h, &visuals)
+            let viewer = loading.is_none() && self.race.as_ref().is_some_and(|r| r.kind == RaceKind::Viewer);
+            let wanted: &[&str] = if viewer { &screens::REPLAY_VIEWER_CONTROLS } else { &[] };
+            let (list, extents) = scene::draw_over_scene_extents(&screen.root, &d.set.assets, &screen.runtime, w, h, &visuals, wanted);
+            self.viewer_extents = extents;
+            list
         } else {
             scene::draw_with(&screen.root, &d.set.assets, &screen.runtime, w, h, &visuals)
         };
+        // The race HUD stays visible behind the hot seat dialogs (references `nacht-2212/hs-10`, `hs-19`, `hs-21`).
+        if let (Some(r), Some(s), None) = (&self.race, hud, loading)
+            && r.kind.over_hud()
+        {
+            let mut q = scene::draw_over_scene(&s.root, &d.set.assets, &s.runtime, w, h, &Default::default()).quads;
+            q.append(&mut list.quads);
+            list.quads = q;
+        }
         // The tags live in their own overlay under the interface (`PlayerInfosUpdate`: overlay index 0).
         if loading.is_none() && hud.is_some() && !self.name_tags.is_empty() {
             let mut q = scene::draw_name_tags(&d.set.assets, &self.name_tags, w, h);
             q.append(&mut list.quads);
             list.quads = q;
         }
+        // The search bar over the list's title, only on the page itself (Horizon: no dialog in front).
+        let bar_page = loading.is_none() && self.race.is_none() && hud.is_none() && screen.runtime.modal.is_none();
+        let inp = self.search.list().filter(|_| bar_page).and_then(|l| crate::browser_search::bar_input(&screen.root, &screen.runtime, &d.set.assets, l));
+        let mut bar = self.search.quads(inp, &d.set.assets, &mut d.set.textures, w, h);
+        list.quads.append(&mut bar);
         self.dirty = false;
         self.drawn = Some((self.size, over, visuals));
         self.blur_wanted = over && list.quads.iter().any(|q| q.blend == tmf_menu::draw::Blend::Blur);
         Some((list, &d.set.textures))
+    }
+
+    /// Where the replay viewer's controls are on screen (x0, y0, x1, y1), empty while it is not shown.
+    pub fn viewer_rects(&self) -> &[[f32; 4]] {
+        let shown = !self.loading_on && self.race.as_ref().is_some_and(|r| r.kind == RaceKind::Viewer);
+        if shown { &self.viewer_extents } else { &[] }
+    }
+
+    /// Split screen: the race HUD once per player, merged into one list for the `frame`. Each view gets the full-screen HUD
+    /// scaled to fit it (the frame's aspect, so glyphs keep their proportions), its groups pinned to the view's edges
+    /// ([`crate::split::arrange_view`]) and clipped to the view `[x, y, w, h]`; the track `title` (name, author) is drawn
+    /// once, centred at the top of the frame. `None` without menu data.
+    pub fn draw_split_hud(
+        &mut self,
+        views: &[(screens::RaceHudValues, Vec<scene::NameTag>, [u32; 4])],
+        title: (&str, &str),
+        frame: (u32, u32),
+    ) -> Option<(DrawList, &[Rgba])> {
+        let mut all: Option<DrawList> = None;
+        let mut clear = None;
+        if let Some((_, _, r)) = views.first() {
+            let virt = crate::split::hud_layout_size(frame, (r[2], r[3]));
+            self.resize(virt.0, virt.1);
+            let t = screens::RaceHudValues { challenge_name: title.0.to_string(), author: title.1.to_string(), ..Default::default() };
+            self.set_hud(Some(&t));
+            self.set_name_tags(Vec::new());
+            self.dirty = true;
+            if let Some((mut list, _)) = self.draw() {
+                clear = crate::split::centre_title(&mut list, virt, frame.0);
+                all = Some(list);
+            }
+        }
+        let own_avatar = self.profile.avatar.clone();
+        for (v, tags, r) in views {
+            let virt = crate::split::hud_layout_size(frame, (r[2], r[3]));
+            self.resize(virt.0, virt.1);
+            // The card shows the picture of the view's player (`set_hud` takes it from the profile in use).
+            let player = v.positions.iter().find(|p| p.active).map(|p| p.name.as_str());
+            self.profile.avatar = self.profiles.iter().find(|p| Some(p.name.as_str()) == player).map(|p| p.avatar.clone()).unwrap_or_default();
+            self.set_hud(Some(v));
+            self.set_name_tags(Vec::new());
+            self.dirty = true;
+            let Some((mut list, _)) = self.draw() else { continue };
+            let place = crate::split::Place { right: r[0] > 0, full_width: r[2] >= frame.0, bottom: r[1] > 0 };
+            let clear = clear.map(|c| [c[0] - r[0] as f32, c[1] - r[1] as f32, c[2] - r[0] as f32, c[3] - r[1] as f32]);
+            crate::split::arrange_view(&mut list, virt, (r[2], r[3]), place, clear);
+            if let Some(d) = self.data.as_ref().filter(|_| !tags.is_empty()) {
+                // Anchors are view pixels; sizes follow the scaled HUD.
+                let mut q = scene::draw_name_tags(&d.set.assets, tags, virt.0, virt.1);
+                q.append(&mut list.quads);
+                list.quads = q;
+            }
+            crate::split::offset_list(&mut list, *r);
+            match all.as_mut() {
+                Some(a) => a.quads.append(&mut list.quads),
+                None => all = Some(list),
+            }
+        }
+        self.profile.avatar = own_avatar;
+        self.resize(frame.0, frame.1);
+        self.dirty = true;
+        // No view with a HUD (free camera over the whole frame): an empty list, else the last one stays on screen.
+        let mut all = all.unwrap_or_default();
+        all.width = frame.0;
+        all.height = frame.1;
+        Some((all, &self.data.as_ref()?.set.textures))
     }
 
     /// The planet data once its loader has finished (taken once; `None` while loading or missing).
@@ -5422,12 +6186,13 @@ mod tests {
     #[test]
     fn video_extra_rows_follow_the_prefs() {
         let mut p = tmf_video::VideoPrefs::default();
-        let x = video_extra(&p, false);
+        let x = video_extra(&p, false, false);
         assert_eq!((x.preset.as_str(), x.format.as_str(), x.quality_text.as_str()), ("YouTube", "MP4 (H.264)", "80"));
         assert!(!x.ten_bit_possible && x.hardware && x.hdr_blend && !x.ffmpeg_missing);
         p.apply_preset(tmf_video::UsePreset::Discord);
-        assert_eq!(video_extra(&p, false).quality_text, "8 Mbit/s");
-        let none = video_extra(&p, true);
+        assert_eq!(video_extra(&p, false, false).quality_text, "8 Mbit/s");
+        assert!(!x.folder_only && video_extra(&p, false, true).folder_only);
+        let none = video_extra(&p, true, false);
         assert!(none.ffmpeg_missing && none.format.starts_with("PNG + WAV"));
     }
 

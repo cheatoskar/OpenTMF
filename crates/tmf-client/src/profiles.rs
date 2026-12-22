@@ -55,11 +55,17 @@ pub trait ProfileBackend: Send {
     fn stats_file(&self, id: &str) -> Option<PathBuf>;
 }
 
+/// Test hook `TMF_LOCAL_PROFILES`: an automated run uses the profiles and party seats of the scratch folder
+/// `TMF_DATA_DIR`.
+pub fn scratch_profiles() -> bool {
+    std::env::var_os("TMF_LOCAL_PROFILES").is_some() && std::env::var_os("TMF_DATA_DIR").is_some()
+}
+
 /// Trimmed name or the reason it is not allowed.
 pub fn clean_name(name: &str) -> Result<String, String> {
     let n = name.trim();
     if n.is_empty() {
-        return Err("Name fehlt".into());
+        return Err("Name missing".into());
     }
     if n.chars().count() > MAX_NAME_CHARS {
         return Err(format!("Name has more than {MAX_NAME_CHARS} characters"));

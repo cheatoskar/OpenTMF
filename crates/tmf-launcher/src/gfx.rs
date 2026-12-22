@@ -33,7 +33,8 @@ impl Driver {
         }
     }
 
-    pub fn frame(&mut self, mut f: impl FnMut(&mut egui::Ui)) {
+    /// Returns the time after which egui wants the next frame.
+    pub fn frame(&mut self, mut f: impl FnMut(&mut egui::Ui)) -> std::time::Duration {
         self.ctx.set_pixels_per_point(self.ppp);
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -49,7 +50,9 @@ impl Driver {
         self.painter.apply_textures(&full.textures_delta);
         // epaint 0.38 debug-asserts that a dropped delta was consumed.
         full.textures_delta.clear();
+        let repaint = full.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::ZERO, |v| v.repaint_delay);
         self.jobs = self.ctx.tessellate(full.shapes, full.pixels_per_point);
+        repaint
     }
 
     pub fn render(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {

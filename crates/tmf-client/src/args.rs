@@ -47,6 +47,16 @@ pub struct Args {
     pub register: Option<String>,
     pub unregister: bool,
     pub association_status: bool,
+    /// `--split N`: local split screen with N = 2..4 players on the given track (`--track` or a track file).
+    pub split: Option<usize>,
+    /// `--split-layout vertical|horizontal`: two players side by side (default) or above each other.
+    pub split_layout: Option<String>,
+    /// `--safe-mode`: plugins are listed but none is loaded (docs/PLUGIN-API.md 13.2).
+    pub safe_mode: bool,
+    /// `--shader-pack <id>[:<look>[:<level>]]`: switch this installed shader pack on for this run (profile unchanged).
+    pub shader_pack: Option<String>,
+    /// `--managed-by tm-horizon`: TM Horizon updates this install (install.json `updates`).
+    pub managed_by: Option<String>,
 }
 
 pub const MENU_SCREENS: [&str; 4] = ["main", "tracks", "replays", "settings"];
@@ -60,6 +70,13 @@ tmf-client [--replay <path>] [--live] [--packs <path>] [--frames N] [--mock] [--
            [--size WxH] [--countdown S] [--profile] [--present immediate|mailbox|fifo] [--latency 1-3] [--backend vulkan|dx12|metal] [--no-indirect]
 
   <file.Gbx> | tmtp://...   open a track or replay or a link (also /file=<path>, /url=<link>, /useexedir, /singleinst as in the original)
+  --track <file>   drive this track (same as giving the file)
+  --race-against <replay>   drive the replay's track live with the replay as ghost (= --replay <replay> --live)
+  --safe-mode      start without plugins (they stay listed in the plugin menu)
+  --shader-pack <id>[:<look>[:<level>]]   switch an installed shader pack on for this run, with that look
+  --managed-by tm-horizon   TM Horizon updates this install (recorded in install.json)
+  --split N        local split screen, N = 2..4 players on the track (input: one gamepad each, otherwise keyboard
+                   WASD and arrows); with --split-layout vertical (side by side, default) or horizontal
   --tmx <id|link>  load a track from TMX (cached), with --tmx-site tmnf|tmuf|nations|sunrise|original (default tmnf)
   --tmx-replay [n] with --tmx: also fetch the n-th best replay of the track (default 1) and watch it
   --tmx-search <text> [--tmx-author <name>] [--tmx-env <environment>] [--tmx-count N]   search TMX and print the hits
@@ -77,7 +94,8 @@ tmf-client [--replay <path>] [--live] [--packs <path>] [--frames N] [--mock] [--
   --menu-script <steps>
                    operate the original menus by script, one step per frame, comma separated: up, down,
                    left, right, activate, back, wait, pause (also while racing), go:<card-id>, focus:<card-id>,
-                   shot:<file> (image of the next frame, .png or .jpg), type:<text>, confirm, backspace
+                   shot:<file> (image of the next frame, .png or .jpg), type:<text>, confirm, backspace,
+                   slash (the cursor into a list's search field)
                    (e.g. go:CardSolo,go:GridCampaigns#1,go:CardDifficultyNormal); --frames counts only afterwards
   --camera <name>  start camera: close (race camera 1), far (2), cockpit (3), chase (own chase camera)
   --no-audio       without sound (automated runs never have sound)
@@ -115,7 +133,21 @@ impl Args {
         let mut it = it.into_iter().peekable();
         while let Some(arg) = it.next() {
             match arg.as_str() {
-                "--replay" => a.replay = Some(value(&mut it, "--replay")?.into()),
+                "--replay" | "--track" => a.replay = Some(value(&mut it, "--replay")?.into()),
+                "--split" => {
+                    let v = value(&mut it, "--split")?;
+                    match v.parse::<usize>() {
+                        Ok(n) if (2..=crate::split::MAX_PLAYERS).contains(&n) => a.split = Some(n),
+                        _ => return Err(format!("--split: expected 2 to 4 players, got '{v}'")),
+                    }
+                }
+                "--split-layout" => {
+                    let v = value(&mut it, "--split-layout")?;
+                    if crate::split::Layout::from_name(&v).is_none() {
+                        return Err(format!("--split-layout: expected vertical or horizontal, got '{v}'"));
+                    }
+                    a.split_layout = Some(v);
+                }
                 "--packs" => a.packs = Some(value(&mut it, "--packs")?.into()),
                 "--frames" => {
                     let v = value(&mut it, "--frames")?;
@@ -180,6 +212,13 @@ impl Args {
                 }
                 "--size" => a.size = Some(size(&value(&mut it, "--size")?)?),
                 "--live" => a.live = true,
+                "--race-against" => {
+                    a.replay = Some(PathBuf::from(value(&mut it, "--race-against")?));
+                    a.live = true;
+                }
+                "--safe-mode" => a.safe_mode = true,
+                "--shader-pack" => a.shader_pack = Some(value(&mut it, "--shader-pack")?),
+                "--managed-by" => a.managed_by = Some(value(&mut it, "--managed-by")?),
                 "--mock" => a.mock = true,
                 "--autopilot" => a.autopilot = true,
                 "--vsync" => a.vsync = true,
@@ -249,6 +288,9 @@ impl Args {
         }
         if a.look.is_some() && a.camera_at.is_none() {
             return Err("--look needs --camera-at".to_string());
+        }
+        if a.split.is_some() && a.replay.as_deref().is_none_or(|p| !crate::sim_factory::is_challenge(p)) {
+            return Err("--split needs a track (--track <file.Challenge.Gbx>)".to_string());
         }
         Ok(a)
     }

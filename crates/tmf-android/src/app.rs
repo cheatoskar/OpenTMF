@@ -52,6 +52,8 @@ thread_local! {
     static TOUCH_DEVICE: std::cell::Cell<Option<DeviceId>> = const { std::cell::Cell::new(None) };
     static UPDATE: RefCell<UpdateState> = RefCell::new(UpdateState::default());
     static KEEP_ON: RefCell<screen::KeepOn> = RefCell::new(screen::KeepOn::default());
+    /// The on-screen keyboard is shown for a plugin's text field.
+    static SOFT_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Default)]
@@ -338,6 +340,11 @@ fn take_opened(app: &AndroidApp) -> Option<Opened> {
     }
 }
 
+/// The touch buttons on screen, for plugins (`get_hud_rects`).
+pub fn touch_rects() -> Vec<[f32; 4]> {
+    TOUCH.with(|t| t.borrow().rects())
+}
+
 /// Called by `Gfx::encode` after the UI: the touch buttons over everything.
 pub fn render_overlay(
     device: &wgpu::Device,
@@ -408,6 +415,21 @@ impl App {
         });
     }
 
+    /// The on-screen keyboard follows ImGui's text focus of the plugin host (docs/PLUGIN-API.md 5.2) and the menu's
+    /// own text entries (list search, profile name, file name). The characters come back as key events with text,
+    /// which `plugin_host` hands to ImGui and `menu_window_event` to `MenuFront::type_text`/`backspace`/`confirm_text`.
+    fn sync_soft_input(&self) {
+        let want = tmf_plugins::input::wants_text() || self.menu.as_ref().is_some_and(|m| m.text_entry_open());
+        if SOFT_INPUT.with(|s| s.replace(want)) == want {
+            return;
+        }
+        ANDROID_APP.with(|a| {
+            if let Some(app) = a.borrow().as_ref() {
+                if want { app.show_soft_input(true) } else { app.hide_soft_input(false) }
+            }
+        });
+    }
+
     /// Back in the foreground: a new surface for the new native window.
     pub(crate) fn android_resumed(&mut self) {
         SUSPENDED.with(|s| s.set(false));
@@ -432,7 +454,8 @@ impl App {
             };
         }
         let Phase::Race(race) = &self.phase else { return TouchMode::Hidden };
-        if self.load_ready {
+        // The touch layer draws over the plugin layer and would take the fingers meant for the open plugin menu.
+        if self.load_ready || tmf_plugins::input::menu_open() {
             return TouchMode::Hidden;
         }
         match self.ui.screen {
@@ -454,6 +477,7 @@ impl App {
                     Btn::Respawn => KeyCode::Enter,
                     Btn::Restart => KeyCode::Backspace,
                     Btn::Pause => KeyCode::Escape,
+                    Btn::Plugins => continue,
                 };
                 ed.touch_key(code, pressed);
             }
@@ -473,6 +497,7 @@ impl App {
                     }
                     continue;
                 }
+                Btn::Plugins => continue,
             };
             let code = self.keys.map().keys(action).next();
             if let Some(code) = code {
@@ -623,10 +648,12 @@ impl App {
         if matches!(event, WindowEvent::RedrawRequested) {
             self.poll_update();
             self.sync_keep_screen_on();
+            self.sync_soft_input();
         }
         poll_pad_devices();
         let mode = self.touch_mode();
         let editor = matches!(self.phase, Phase::Editor(_));
+        let plugins = !editor && self.plugins.can_open_menu();
         // No respawn after the finish; the client sends no driving input then anyway.
         let finished = matches!(&self.phase, Phase::Race(r) if r.view.curr.snap.race_completed);
         let (used, gone) = PADS.with(|p| {
@@ -636,6 +663,7 @@ impl App {
         let mut changed = TOUCH.with(|t| {
             let mut t = t.borrow_mut();
             t.pad_drives = !editor;
+            t.plugins = plugins;
             let mut c = t.set_mode(mode).changed;
             c.extend(t.set_respawn(!finished).changed);
             if gone {
@@ -690,6 +718,9 @@ impl App {
                 }
                 self.touch_apply(el, out.changed);
                 self.editor_buttons(out.editor);
+                if out.plugin_menu {
+                    self.plugins.open_menu();
+                }
                 if out.consumed {
                     return true;
                 }
@@ -730,7 +761,9 @@ impl App {
                 }
                 if k.state == ElementState::Pressed && !k.repeat {
                     let editing = TOUCH.with(|t| t.borrow().mode == TouchMode::Edit);
-                    if editing {
+                    if self.plugins.menu_open() || tmf_plugins::input::captured() {
+                        self.plugins.menu_back();
+                    } else if editing {
                         TOUCH.with(|t| t.borrow_mut().mode = TouchMode::Paused);
                     } else {
                         self.android_back(el);

@@ -51,6 +51,10 @@ impl RecordingSim {
         Ok((RecordingSim { inner, rec, slot: slot.clone(), finished: false, horns_seen, horn_open: false }, slot))
     }
 
+    pub fn set_autosave(&mut self, on: bool) {
+        self.rec.set_autosave(on);
+    }
+
     #[allow(dead_code)]
     pub fn write_options(&self) -> &WriteOptions {
         self.rec.write_options()

@@ -52,7 +52,7 @@ pub struct TrackGpu {
     pub car: Option<CarHandle>,
     pub sphere: DynamicMeshId,
     /// Cars of the medal ghost slots, uploaded on first use (`crate::skin::ghost_cars`).
-    pub ghost_cars: [Option<CarHandle>; 4],
+    pub ghost_cars: [Option<CarHandle>; crate::skin::CAR_SLOTS],
 }
 
 /// What to draw below the UI: a loaded track seen from a camera, or the plain menu background.
@@ -61,6 +61,48 @@ pub struct SceneView<'a> {
     pub dynamic: &'a [DynamicObject],
     /// Entries of `dynamic` that form the own best-run ghost.
     pub ghost_glass: std::ops::Range<usize>,
+    /// Entries of `dynamic` that belong to ghost cars, own and opponents (`SceneRenderer::set_ghost_cars`).
+    pub ghost_cars: std::ops::Range<usize>,
+}
+
+/// One player's picture of a split-screen frame: its scene and its rectangle `[x, y, w, h]` of the frame.
+pub struct SplitView<'a> {
+    pub scene: SceneView<'a>,
+    pub rect: [u32; 4],
+}
+
+/// Photo mode's compare split in one frame (TMVS photo.cpp:674 `applySplit`): the game's image, or another look, on one
+/// side of a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compare {
+    /// The line's middle in pixels; outside the frame in a large photo's tile the line does not cross.
+    pub x: i32,
+    /// A quarter of the line's width.
+    pub t: u32,
+    /// The other picture is on the right.
+    pub swap: bool,
+}
+
+struct CompareGpu {
+    size: (u32, u32),
+    t: u32,
+    plain: wgpu::Texture,
+    line: wgpu::Texture,
+}
+
+/// The line's columns inside a frame `w` wide: (first column of the line, first of the frame, count).
+fn line_columns(c: Compare, w: u32) -> Option<(u32, u32, u32)> {
+    let half = 2 * c.t as i32;
+    let (l, r) = ((c.x - half).max(0), (c.x + half).min(w as i32));
+    (r > l).then(|| ((l - (c.x - half)) as u32, l as u32, (r - l) as u32))
+}
+
+/// Equal-sized offscreen targets, one per split-screen view; the renderer draws each at the cell size and the frame
+/// gets them by copy.
+struct SplitTargets {
+    size: (u32, u32),
+    textures: Vec<wgpu::Texture>,
+    views: Vec<wgpu::TextureView>,
 }
 
 pub struct Gfx {
@@ -79,6 +121,12 @@ pub struct Gfx {
     pub ui: UiLayer,
     /// Original menus (menu_gfx), drawn between the scene/clear pass and tmf-ui.
     pub menu: crate::menu_gfx::MenuPainter,
+    /// Dear ImGui of the plugin host, drawn last; only when plugins are installed (`plugin_host.rs`).
+    pub plugins: Option<crate::plugin_gfx::ImGuiPainter>,
+    /// The frame under it as a texture (menu glass), made with the plugin host.
+    plugin_view: Option<crate::plugin_view::PluginView>,
+    /// While a plugin asks for GPU times.
+    plugin_times: Option<crate::plugin_times::PluginTimes>,
     /// Planet behind the menu pages (`tmf_render::menu_bg`), once its data is loaded.
     pub menu_bg: Option<tmf_render::menu_bg::MenuBackground>,
     /// Draw the planet instead of the plain clear when no track is shown.
@@ -100,6 +148,14 @@ pub struct Gfx {
     render_res: Option<[u32; 2]>,
     /// The editor draws for the window size it was given: no scaling while it runs.
     render_scaling: bool,
+    /// Split screen: the swapchain images take copies (`enable_split`), and the views' targets.
+    split_copy: bool,
+    split: Option<SplitTargets>,
+    /// Split screen: make the blurred copy of the views for the menu windows.
+    pub split_blur: bool,
+    /// Photo mode's compare split for the next frames (`enable_split` first).
+    pub compare: Option<Compare>,
+    compare_gpu: Option<CompareGpu>,
 }
 
 /// The size the frame is drawn at in a `window` sized window: `res` if it is smaller with the window's aspect ratio
@@ -253,6 +309,13 @@ impl Gfx {
             ..Default::default()
         }))
         .map_err(|e| format!("Geraet: {e}"))?;
+        // wgpu reports a lost device (driver reset, out of video memory at a submit) only here: every later call fails
+        // silently until one that needs its result panics, e.g. "Failed to get mapped range" in `create_buffer_init`.
+        device.set_device_lost_callback(|reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                eprintln!("Graphics device lost ({reason:?}): {message}");
+            }
+        });
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -304,6 +367,9 @@ impl Gfx {
             scene,
             ui,
             menu,
+            plugins: None,
+            plugin_view: None,
+            plugin_times: None,
             menu_bg: None,
             menu_bg_on: false,
             menu_bg_t0: Instant::now(),
@@ -317,7 +383,112 @@ impl Gfx {
             window_px: (size.width.max(1), size.height.max(1)),
             render_res: None,
             render_scaling: true,
+            split_copy: false,
+            split: None,
+            split_blur: false,
+            compare: None,
+            compare_gpu: None,
         })
+    }
+
+    /// The plugin host's painter, created on first use.
+    pub fn plugin_painter(&mut self) -> &mut crate::plugin_gfx::ImGuiPainter {
+        let (device, queue, format) = (&self.device, &self.queue, self.config.format);
+        self.plugins.get_or_insert_with(|| crate::plugin_gfx::ImGuiPainter::new(device, queue, format))
+    }
+
+    /// Creates what the plugin host needs beside the painter, so that opening its menu compiles nothing.
+    pub fn plugin_view(&mut self) -> &mut crate::plugin_view::PluginView {
+        if self.plugin_view.is_none() {
+            self.allow_raw_views();
+        }
+        let (device, queue, format) = (&self.device, &self.queue, self.config.format);
+        self.plugin_view.get_or_insert_with(|| {
+            tmf_plugins::gfx::set_gpu_times_supported(device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
+            crate::plugin_view::PluginView::new(device, queue, format)
+        })
+    }
+
+    /// Lets the swapchain images be drawn on without the sRGB conversion, for the plugin ImGui. Vulkan on Android cannot:
+    /// there the frame goes through the plugin view's own target while plugins draw.
+    fn allow_raw_views(&mut self) {
+        let plain = self.config.format.remove_srgb_suffix();
+        // `TMF_NO_RAW_VIEWS=1`: the way without them on any device, for tests.
+        let can = self.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS)
+            && std::env::var_os("TMF_NO_RAW_VIEWS").is_none();
+        if can && plain != self.config.format && !self.config.view_formats.contains(&plain) {
+            self.pending = None;
+            self.config.view_formats.push(plain);
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    /// The window's image (or a screenshot's, made with the same `view_formats`) without the sRGB conversion.
+    fn raw_view(&self, tex: &wgpu::Texture) -> Option<wgpu::TextureView> {
+        let plain = self.config.format.remove_srgb_suffix();
+        (plain == self.config.format || self.config.view_formats.contains(&plain))
+            .then(|| tex.create_view(&wgpu::TextureViewDescriptor { format: Some(plain), ..Default::default() }))
+    }
+
+    /// `Some`: the frame goes into this target first and [`Self::end_plugin_view`] brings it to the window.
+    /// `scene`: the frame shows the 3D view. `raw`: the window has a [`Self::raw_view`].
+    fn begin_plugin_view(&mut self, scene: bool, raw: bool) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+        let size = (self.config.width, self.config.height);
+        let pv = self.plugin_view.as_mut()?;
+        if !scene {
+            for r in tmf_plugins::gfx::take_view_requests() {
+                tmf_plugins::gfx::finish_view(r.id, Err(tmf_plugins::abi::ERR_WRONG_STATE));
+            }
+        }
+        let painter = self.plugins.as_mut().filter(|p| p.draws());
+        let blur = painter.as_ref().is_some_and(|p| p.wants_blur());
+        if !blur && (raw || painter.is_none()) && !tmf_plugins::gfx::view_wanted() {
+            pv.idle();
+            return None;
+        }
+        let target = pv.begin(size);
+        if !blur {
+            pv.drop_glass();
+        } else if let Some(p) = painter
+            && let Some(blurred) = pv.ensure_glass()
+        {
+            p.set_view(tmf_plugins::gfx::MENU_BLUR_TEXTURE, &blurred);
+        }
+        Some(target)
+    }
+
+    /// The 3D view is drawn, menus and HUD are not: pictures for plugins.
+    fn shoot_plugin_views(&mut self, enc: &mut wgpu::CommandEncoder) {
+        if let Some(pv) = self.plugin_view.as_mut() {
+            for r in tmf_plugins::gfx::take_view_requests() {
+                pv.shoot(enc, r);
+            }
+        }
+    }
+
+    /// End of a frame, after its submit: finished pictures to their plugins.
+    pub fn deliver_plugin_views(&mut self) {
+        if let Some(pv) = self.plugin_view.as_mut() {
+            pv.deliver();
+        }
+    }
+
+    /// The plugin ImGui on top of the frame, which is in the own target (`own`) or in the window.
+    fn end_plugin_view(&self, enc: &mut wgpu::CommandEncoder, own: bool, window: &wgpu::TextureView, raw: Option<&wgpu::TextureView>) {
+        match self.plugin_view.as_ref().filter(|_| own) {
+            Some(pv) => {
+                pv.draw_glass(enc);
+                if let (Some(p), Some(target)) = (&self.plugins, pv.paint()) {
+                    p.render(enc, target);
+                }
+                pv.to_window(enc, window);
+            }
+            None => {
+                if let (Some(p), Some(raw)) = (&self.plugins, raw) {
+                    p.render(enc, raw);
+                }
+            }
+        }
     }
 
     /// Android suspend: the native window goes away, nothing may still hold an image of its swapchain.
@@ -350,11 +521,34 @@ impl Gfx {
         self.menu_bg = Some(tmf_render::menu_bg::MenuBackground::new(&self.device, &self.queue, self.config.format, data));
     }
 
-    /// GPU time of the scene pass of the frames finished since the last call (`TMF_GPUTIME=1`).
+    /// GPU time of the scene pass of the frames finished since the last call (`TMF_GPUTIME=1`, or a plugin asks).
     pub fn take_gpu_timings(&mut self) -> Option<tmf_render::GpuTimings> {
+        self.poll_plugin_times();
         let t = self.scene.take_gpu_timings().filter(|t| t.frames > 0)?;
-        self.gpu_log.push(&t, &self.scene.stats);
+        if let Some(p) = self.plugin_times.as_mut() {
+            p.add(&t);
+        }
+        if self.scene.settings().gpu_timing {
+            self.gpu_log.push(&t, &self.scene.stats);
+        }
         Some(t)
+    }
+
+    /// Measures only while a plugin asks (`gpu_times`).
+    fn poll_plugin_times(&mut self) {
+        if self.plugin_view.is_none() {
+            return;
+        }
+        let on = tmf_plugins::gfx::gpu_times_wanted();
+        if on != self.plugin_times.is_some() {
+            self.scene.set_gpu_timing(on || self.scene.settings().gpu_timing);
+            self.scene.set_tmvs_timing(on);
+            self.plugin_times = on.then(crate::plugin_times::PluginTimes::new);
+        }
+        let scene = &mut self.scene;
+        if let Some(passes) = self.plugin_times.as_mut().and_then(|p| p.take(|| scene.take_tmvs_timings())) {
+            tmf_plugins::gfx::set_gpu_times(&passes);
+        }
     }
 
     pub fn msaa_samples(&self) -> u32 {
@@ -395,6 +589,11 @@ impl Gfx {
 
     pub fn present_mode(&self) -> wgpu::PresentMode {
         self.config.present_mode
+    }
+
+    /// The window takes linear values (the scene and its copies hold them then).
+    pub fn srgb_surface(&self) -> bool {
+        self.config.format != self.config.format.remove_srgb_suffix()
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -540,13 +739,78 @@ impl Gfx {
         self.scene.set_headlight_pose(None);
     }
 
-    fn encode(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, scene: Option<&SceneView>, ui: bool) {
+    /// The other side of the compare split, in its own submission (the renderer stages its buffers on the queue).
+    fn draw_other(&mut self, scene: Option<&SceneView>) {
+        let (Some(c), Some(s), true) = (self.compare, scene, self.has_track && self.split_copy) else {
+            self.compare_gpu = None;
+            return;
+        };
+        let size = self.size();
+        if self.compare_gpu.as_ref().is_none_or(|g| g.size != size || g.t != c.t) {
+            let make = |label, width, usage| {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.config.format,
+                    usage: usage | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+            };
+            let plain = make("compare plain", size.0, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            let line = make("compare line", 4 * c.t, wgpu::TextureUsages::COPY_DST);
+            // Light with dark edges, so it shows on sky and snow as on asphalt.
+            let row: Vec<u8> = (0..4 * c.t).flat_map(|x| if (c.t..3 * c.t).contains(&x) { [235, 235, 235, 255] } else { [16, 16, 16, 255] }).collect();
+            self.queue.write_texture(
+                line.as_image_copy(),
+                &row.repeat(size.1 as usize),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * c.t), rows_per_image: Some(size.1) },
+                line.size(),
+            );
+            self.compare_gpu = Some(CompareGpu { size, t: c.t, plain, line });
+        }
+        let Some(view) = self.compare_gpu.as_ref().map(|g| g.plain.create_view(&wgpu::TextureViewDescriptor::default())) else { return };
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("compare plain") });
+        self.scene.set_ghost_glass(s.ghost_glass.clone());
+        self.scene.render_other(&mut enc, &view, &s.camera, s.dynamic);
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    fn compose_compare(&self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) {
+        let (Some(c), Some(g)) = (self.compare, &self.compare_gpu) else { return };
+        let (w, h) = (tex.width(), tex.height());
+        if g.size != (w, h) {
+            return;
+        }
+        let mut copy = |src: &wgpu::Texture, from: u32, to: u32, width: u32| {
+            if width > 0 {
+                let at = |texture, x| wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y: 0, z: 0 }, aspect: wgpu::TextureAspect::All };
+                enc.copy_texture_to_texture(at(src, from), at(tex, to), wgpu::Extent3d { width, height: h, depth_or_array_layers: 1 });
+            }
+        };
+        let cut = c.x.clamp(0, w as i32) as u32;
+        let (from, width) = if c.swap { (cut, w - cut) } else { (0, cut) };
+        copy(&g.plain, from, from, width);
+        if let Some((src, dst, n)) = line_columns(c, w) {
+            copy(&g.line, src, dst, n);
+        }
+    }
+
+    fn encode(&mut self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, scene: Option<&SceneView>, ui: bool) {
+        let (window, raw) = (&tex.create_view(&wgpu::TextureViewDescriptor::default()), self.raw_view(tex));
+        let own = self.begin_plugin_view(scene.is_some() && self.has_track, raw.is_some());
+        let (tex, view) = own.as_ref().map_or((tex, window), |o| (&o.0, &o.1));
         self.scene_time = Duration::ZERO;
         match scene.filter(|_| self.has_track) {
             Some(s) => {
                 let t = Instant::now();
                 self.scene.set_ghost_glass(s.ghost_glass.clone());
+                self.scene.set_ghost_cars(s.ghost_cars.clone());
                 self.scene.render(enc, view, &s.camera, s.dynamic);
+                self.compose_compare(enc, tex);
                 self.scene_time = t.elapsed();
             }
             None if self.menu_bg_on && self.menu_bg.is_some() && !self.blank => {
@@ -579,12 +843,16 @@ impl Gfx {
                 });
             }
         }
+        if own.is_some() {
+            self.shoot_plugin_views(enc);
+        }
         self.menu.render(enc, view);
         if ui {
             self.ui.render(enc, view);
         }
+        self.end_plugin_view(enc, own.is_some(), window, raw.as_ref());
         #[cfg(target_os = "android")]
-        crate::android::render_overlay(&self.device, &self.queue, self.config.format, enc, view, [self.config.width, self.config.height]);
+        crate::android::render_overlay(&self.device, &self.queue, self.config.format, enc, window, [self.config.width, self.config.height]);
     }
 
     fn take_surface_texture(&mut self) -> Option<wgpu::SurfaceTexture> {
@@ -616,7 +884,125 @@ impl Gfx {
         }
     }
 
-    pub fn render(&mut self, scene: Option<&SceneView>, ui: bool) -> FrameResult {
+    /// Lets the swapchain images be copy targets, which the split-screen frame needs. `false` when the surface cannot.
+    pub fn enable_split(&mut self) -> bool {
+        if self.split_copy {
+            return true;
+        }
+        let caps = self.surface.get_capabilities(&self.adapter);
+        if !caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+            return false;
+        }
+        self.pending = None;
+        self.config.usage |= wgpu::TextureUsages::COPY_DST;
+        self.surface.configure(&self.device, &self.config);
+        self.split_copy = true;
+        true
+    }
+
+    fn ensure_split_targets(&mut self, n: usize, size: (u32, u32)) {
+        if self.split.as_ref().is_some_and(|s| s.size == size && s.textures.len() >= n) {
+            return;
+        }
+        let textures: Vec<wgpu::Texture> = (0..n)
+            .map(|_| {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("split view"),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+            })
+            .collect();
+        let views = textures.iter().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default())).collect();
+        self.split = Some(SplitTargets { size, textures, views });
+    }
+
+    /// Draws every view into its own target, each in its own submission: the renderer stages its per-frame buffers
+    /// on the queue, so two views in one command buffer would both see the last view's. `before(scene, k)` sets the
+    /// view's per-camera inputs (particles, headlight) before its render.
+    fn draw_split_views(&mut self, views: &[SplitView], before: &mut dyn FnMut(&mut SceneRenderer, usize)) {
+        let Some(first) = views.first() else { return };
+        let size = (first.rect[2].max(1), first.rect[3].max(1));
+        self.ensure_split_targets(views.len(), size);
+        self.scene.resize(size.0, size.1);
+        let t = Instant::now();
+        for (k, v) in views.iter().enumerate() {
+            let Some(target) = self.split.as_ref().map(|s| s.views[k].clone()) else { return };
+            self.scene.select_view(k);
+            self.scene.skip_frame_updates(k > 0);
+            before(&mut self.scene, k);
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("split view") });
+            self.scene.set_ghost_glass(v.scene.ghost_glass.clone());
+            self.scene.set_ghost_cars(v.scene.ghost_cars.clone());
+            self.scene.render(&mut enc, &target, &v.scene.camera, v.scene.dynamic);
+            self.queue.submit(Some(enc.finish()));
+        }
+        self.scene.select_view(0);
+        self.scene.skip_frame_updates(false);
+        self.scene_time = t.elapsed();
+    }
+
+    /// Black frame, the views copied into their rectangles, then the menus/HUD and tmf-ui on top.
+    fn compose_split(&mut self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, views: &[SplitView], ui: bool) {
+        let (window, raw) = (&tex.create_view(&wgpu::TextureViewDescriptor::default()), self.raw_view(tex));
+        let own = self.begin_plugin_view(true, raw.is_some());
+        let (tex, view) = own.as_ref().map_or((tex, window), |o| (&o.0, &o.1));
+        drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("split-clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }));
+        if let Some(st) = &self.split {
+            let (fw, fh) = (tex.width(), tex.height());
+            for (v, src) in views.iter().zip(&st.textures) {
+                let [x, y, _, _] = v.rect;
+                let w = st.size.0.min(fw.saturating_sub(x));
+                let h = st.size.1.min(fh.saturating_sub(y));
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { texture: src, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+            }
+        }
+        if let Some(st) = self.split.as_ref().filter(|_| self.split_blur) {
+            let (fw, fh) = (tex.width() as f32, tex.height() as f32);
+            let cells: Vec<_> = views
+                .iter()
+                .zip(&st.views)
+                .map(|(v, src)| (src, [v.rect[0] as f32 / fw, v.rect[1] as f32 / fh, v.rect[2] as f32 / fw, v.rect[3] as f32 / fh]))
+                .collect();
+            self.scene.blur_split_backdrop(enc, &cells);
+        }
+        if own.is_some() {
+            self.shoot_plugin_views(enc);
+        }
+        self.menu.render(enc, view);
+        if ui {
+            self.ui.render(enc, view);
+        }
+        self.end_plugin_view(enc, own.is_some(), window, raw.as_ref());
+    }
+
+    /// A split-screen frame (`enable_split` first): one scene render per view, composed into the swapchain image.
+    pub fn render_split(&mut self, views: &[SplitView], ui: bool, before: &mut dyn FnMut(&mut SceneRenderer, usize)) -> FrameResult {
         let t0 = Instant::now();
         let (frame, early) = match self.pending.take() {
             Some((f, took)) => (f, Some(took)),
@@ -626,9 +1012,95 @@ impl Gfx {
             },
         };
         let t1 = Instant::now();
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.draw_split_views(views, before);
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("split frame") });
+        self.compose_split(&mut enc, &frame.texture, views, ui);
+        let t_rec = Instant::now();
+        let commands = enc.finish();
+        let t2 = Instant::now();
+        self.queue.submit(Some(commands));
+        let t3 = Instant::now();
+        self.queue.present(frame);
+        let t4 = Instant::now();
+        self.times = PhaseTimes {
+            acquire: early.unwrap_or(t1 - t0),
+            encode: t2 - t1,
+            scene: self.scene_time,
+            finish: t2 - t_rec,
+            submit: t3 - t2,
+            present: t4 - t3,
+        };
+        FrameResult::Presented
+    }
+
+    /// [`Self::render_split`] into an own texture, read back (never the desktop).
+    pub fn capture_split(&mut self, views: &[SplitView], ui: bool, before: &mut dyn FnMut(&mut SceneRenderer, usize)) -> Result<Screenshot, String> {
+        let (w, h) = self.size();
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("screenshot"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &self.config.view_formats,
+            texture_binding_view_dimension: None,
+        });
+        self.draw_split_views(views, before);
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("screenshot") });
+        self.compose_split(&mut enc, &tex, views, ui);
+        let rgba = tmf_render::read_back(&self.device, &self.queue, enc, &tex, self.config.format)?;
+        // `TMF_SPLIT_VERIFY=1|<file.png>`: the frame drawn three times more at one frozen animation time: twice as cached
+        // (the control), once with every view's shadow maps and light masks redrawn. They match except where a map was
+        // drawn while textures were still loading (one player keeps such a map as well).
+        if let Some(v) = std::env::var_os("TMF_SPLIT_VERIFY") {
+            let mut once = |gfx: &mut Self, redraw: bool| {
+                if redraw {
+                    gfx.scene.redraw_camera_maps();
+                }
+                gfx.draw_split_views(views, before);
+                let mut enc = gfx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("screenshot") });
+                gfx.compose_split(&mut enc, &tex, views, ui);
+                tmf_render::read_back(&gfx.device, &gfx.queue, enc, &tex, gfx.config.format)
+            };
+            let diff = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count();
+            self.scene.set_time(Some(1000.0));
+            let cached = once(self, false)?;
+            let control = once(self, false)?;
+            let redrawn = once(self, true)?;
+            self.scene.set_time(None);
+            println!(
+                "Split verify: {} of {} pixels differ with every view's maps redrawn (control without redraw: {})",
+                diff(&cached, &redrawn),
+                w * h,
+                diff(&cached, &control)
+            );
+            let p = std::path::PathBuf::from(v);
+            if p.extension().is_some() {
+                crate::screenshot::save(&p.with_extension("cached.png"), &Screenshot { width: w, height: h, rgba: cached })?;
+                crate::screenshot::save(&p, &Screenshot { width: w, height: h, rgba: redrawn })?;
+            }
+        }
+        Ok(Screenshot { width: w, height: h, rgba })
+    }
+
+    pub fn render(&mut self, scene: Option<&SceneView>, ui: bool) -> FrameResult {
+        let t0 = Instant::now();
+        if self.split.take().is_some() {
+            self.scene.resize(self.config.width, self.config.height);
+        }
+        let (frame, early) = match self.pending.take() {
+            Some((f, took)) => (f, Some(took)),
+            None => match self.take_surface_texture() {
+                Some(f) => (f, None),
+                None => return FrameResult::Skipped,
+            },
+        };
+        let t1 = Instant::now();
+        self.draw_other(scene);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        self.encode(&mut enc, &view, scene, ui);
+        self.encode(&mut enc, &frame.texture, scene, ui);
         let t_rec = Instant::now();
         let commands = enc.finish();
         let t2 = Instant::now();
@@ -669,16 +1141,42 @@ impl Gfx {
             | wgpu::CurrentSurfaceTexture::Occluded
             | wgpu::CurrentSurfaceTexture::Validation => return FrameResult::Skipped,
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("editor-frame") });
-        ed.draw(&mut enc, &view);
+        self.encode_editor(&mut enc, &frame.texture, ed);
         self.queue.submit(Some(enc.finish()));
         self.queue.present(frame);
         FrameResult::Presented
     }
 
+    fn encode_editor(&mut self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, ed: &mut tmf_editor_app::App) {
+        let (window, raw) = (&tex.create_view(&wgpu::TextureViewDescriptor::default()), self.raw_view(tex));
+        let own = self.begin_plugin_view(false, raw.is_some());
+        ed.draw(enc, own.as_ref().map_or(window, |o| &o.1));
+        self.end_plugin_view(enc, own.is_some(), window, raw.as_ref());
+    }
+
+    /// The editor's frame as an image (plugin scripts), as [`Self::capture`] does for the game.
+    pub fn capture_editor(&mut self, ed: &mut tmf_editor_app::App) -> Result<Screenshot, String> {
+        self.capture_with(|g, enc, tex| g.encode_editor(enc, tex, ed))
+    }
+
+    /// The scene alone, without HUD, menus and plugin windows (photo mode).
+    pub fn capture_scene(&mut self, scene: &SceneView) -> Result<Screenshot, String> {
+        let visible = std::mem::replace(&mut self.menu.visible, false);
+        let plugins = self.plugins.take();
+        let shot = self.capture(Some(scene), false);
+        self.menu.visible = visible;
+        self.plugins = plugins;
+        shot
+    }
+
     /// Renders the same frame into an own texture and reads it back; never captures the desktop.
     pub fn capture(&mut self, scene: Option<&SceneView>, ui: bool) -> Result<Screenshot, String> {
+        self.draw_other(scene);
+        self.capture_with(|g, enc, tex| g.encode(enc, tex, scene, ui))
+    }
+
+    fn capture_with(&mut self, draw: impl FnOnce(&mut Self, &mut wgpu::CommandEncoder, &wgpu::Texture)) -> Result<Screenshot, String> {
         let (w, h) = self.size();
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("screenshot"),
@@ -687,13 +1185,12 @@ impl Gfx {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.config.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &self.config.view_formats,
             texture_binding_view_dimension: None,
         });
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("screenshot") });
-        self.encode(&mut enc, &view, scene, ui);
+        draw(self, &mut enc, &tex);
         let rgba = tmf_render::read_back(&self.device, &self.queue, enc, &tex, self.config.format)?;
         Ok(Screenshot { width: w, height: h, rgba })
     }
@@ -719,6 +1216,16 @@ mod tests {
         let q = render_quality(&g);
         assert_eq!((q.shadows, q.shader_quality, q.detail), (L::Off, L::Low, L::Medium));
         assert!(!q.water_geometry && !q.high_quality_trees && !q.dynamic_colors);
+    }
+
+    #[test]
+    fn compare_line_is_cut_at_the_frames_edges() {
+        let c = |x| Compare { x, t: 2, swap: false };
+        assert_eq!(line_columns(c(50), 100), Some((0, 46, 8)));
+        assert_eq!(line_columns(c(1), 100), Some((3, 0, 5)));
+        assert_eq!(line_columns(c(99), 100), Some((0, 95, 5)));
+        assert_eq!(line_columns(c(-4), 100), None);
+        assert_eq!(line_columns(c(500), 100), None);
     }
 
     #[test]

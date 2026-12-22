@@ -123,6 +123,8 @@ pub struct GhostTrack {
     pub checkpoints_total: u32,
     pub map_uid: String,
     pub player: String,
+    /// The player's avatar picture as the replay names it (`Skins\Avatars\...`), empty without one.
+    pub avatar: String,
 }
 
 #[cfg(feature = "physics")]
@@ -141,6 +143,9 @@ impl GhostTrack {
     /// straight from the file; any other ghost, and files whose sample buffer needs repair, go through a temporary
     /// single-ghost copy ([`crate::extract`]).
     pub fn from_replay_nth(packs: &Path, replay: &Path, n: usize, progress: &Progress) -> SimResult<GhostTrack> {
+        let legacy_dir = std::env::temp_dir().join(format!("tmf-ghosts-{}", std::process::id()));
+        let legacy = crate::legacy::write_fv_compatible(replay, &legacy_dir).ok().flatten();
+        let replay = legacy.as_deref().unwrap_or(replay);
         let file = ReplayFile::read_path(replay).map_err(|e| SimError(e.to_string()))?;
         let ghost = file.ghost_at(n).ok_or_else(|| SimError(format!("replay has no ghost {n}")))?;
         let repair = ghost.samples.as_ref().is_some_and(|s| s.trailing_samples > 0);
@@ -154,7 +159,7 @@ impl GhostTrack {
             p
         };
         let opened = ForeverSimulation::open(packs, &open_path, Mode::Replay);
-        if let Some(p) = &temp {
+        for p in temp.iter().chain(&legacy) {
             let _ = std::fs::remove_file(p);
         }
         let mut sim = opened?;
@@ -169,6 +174,7 @@ impl GhostTrack {
             checkpoints_total: 0,
             map_uid: file.info.as_ref().map(|i| i.map.id.as_str().to_string()).unwrap_or_default(),
             player: ghost_player(&file, ghost),
+            avatar: ghost.avatar.clone(),
         };
         let mut recorder = SplitRecorder::default();
         let mut snap = sim.snapshot()?;
@@ -233,6 +239,7 @@ impl GhostTrack {
             checkpoints_total: ghost.checkpoints.len() as u32,
             map_uid: file.info.as_ref().map(|i| i.map.id.as_str().to_string()).unwrap_or(ghost.map_uid.clone()),
             player: ghost_player(file, ghost),
+            avatar: ghost.avatar.clone(),
         })
     }
 

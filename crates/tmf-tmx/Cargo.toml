@@ -9,6 +9,7 @@ description = "TrackMania Exchange client (tracks, replays, search), download ca
 [dependencies]
 tmf-paths = { path = "../tmf-paths" }
 tmf-gbx = { path = "../tmf-gbx" }
+tmf-net = { path = "../tmf-net" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # System TLS (SChannel/OpenSSL/Security.framework): no C toolchain build of a TLS library.

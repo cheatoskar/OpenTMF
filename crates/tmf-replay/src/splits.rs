@@ -20,6 +20,8 @@ pub struct SplitComparer {
     reference: Vec<u32>,
     reference_finish: Option<u32>,
     run: SplitRecorder,
+    /// Splits [`Self::follow`] has seen.
+    followed: usize,
     seq: u32,
     last: Option<SplitDelta>,
 }
@@ -64,6 +66,16 @@ impl SplitComparer {
         };
         self.last = Some(delta);
         Some(delta)
+    }
+
+    /// For a reader that does not see every tick: `count` splits so far, the newest at `time_ms`.
+    pub fn follow(&mut self, count: usize, time_ms: u32) -> Option<SplitDelta> {
+        if count < self.followed {
+            self.last = None;
+        }
+        let new = count > self.followed;
+        self.followed = count;
+        if new { self.checkpoint(count - 1, time_ms) } else { None }
     }
 
     /// Latest split of the current attempt.
@@ -115,6 +127,17 @@ mod tests {
         c.observe(&snap(0, 0, None));
         assert_eq!(c.last(), None);
         assert!(c.run_times().is_empty());
+    }
+
+    #[test]
+    fn a_late_reader_gets_the_exact_time() {
+        let mut c = SplitComparer::from_times(vec![1000, 2500, 4000], Some(4000));
+        assert_eq!(c.follow(0, 0), None);
+        assert_eq!(c.follow(1, 1000).map(|s| (s.index, s.diff_ms)), Some((0, 0)));
+        assert_eq!(c.follow(1, 1000), None);
+        assert_eq!(c.follow(3, 3990).map(|s| (s.index, s.diff_ms)), Some((2, -10)), "two in one frame: the newest");
+        assert_eq!((c.follow(0, 0), c.last()), (None, None), "restart");
+        assert_eq!(c.follow(1, 990).map(|s| (s.index, s.diff_ms)), Some((0, -10)));
     }
 
     #[test]

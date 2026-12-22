@@ -1,13 +1,13 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Baut ForeverValidator (schlank, nur CPU) plus den C-Shim fv_shim.dll in den BuildDir (Standard: %LOCALAPPDATA%\tmnf-fv-build).
+  Builds ForeverValidator (slim, CPU only) plus the C shim fv_shim.dll into BuildDir (default: %LOCALAPPDATA%\tmnf-fv-build).
 
 .DESCRIPTION
-  Release, clang-cl + Ninja aus den VS-BuildTools, CUDA/HIP/Vulkan aus, keine Tests.
-  Ergebnis (das liest crates/tmf-physics-sys/build.rs):
+  Release, clang-cl + Ninja from the VS Build Tools, CUDA/HIP/Vulkan off, no tests.
+  Result (read by crates/tmf-physics-sys/build.rs):
     <BuildDir>\dist\fv_shim.dll, fv_shim.lib, fv_shim.h
-    <BuildDir>\dist\libcrypto-3-x64.dll, z.dll   (Laufzeitabhängigkeiten von FV)
+    <BuildDir>\dist\libcrypto-3-x64.dll, z.dll   (runtime dependencies of FV)
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-fv.ps1
@@ -17,7 +17,7 @@
 param(
     [string]$BuildDir = $(if ($env:TMF_FV_BUILD_DIR) { $env:TMF_FV_BUILD_DIR } else { Join-Path (Split-Path -Parent $PSScriptRoot) "target\fv-build" }),
     [string]$FvSource = $env:FV_SOURCE_DIR,
-    # OpenSSL (Crypto) und zlib, die FV braucht; hier aus dem vorhandenen vcpkg-Baum (nur lesen).
+    # OpenSSL (crypto) and zlib, needed by FV; taken from an existing vcpkg tree (read only).
     [string]$DepsRoot = $env:FV_DEPS_ROOT,
     [string]$VsRoot = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools",
     [string]$Target = "fv_shim",
@@ -39,12 +39,11 @@ $ClangCl = Join-Path $VsRoot "VC\Tools\Llvm\x64\bin\clang-cl.exe"
 
 foreach ($p in @($Vcvars, $CMake, $Ninja, $ClangCl, (Join-Path $FvSource "CMakeLists.txt"),
                  (Join-Path $DepsRoot "lib\libcrypto.lib"), (Join-Path $DepsRoot "lib\z.lib"))) {
-    if (-not (Test-Path -LiteralPath $p)) { throw "Fehlt: $p" }
+    if (-not (Test-Path -LiteralPath $p)) { throw "Missing: $p" }
 }
-# BuildDir frei wählbar (Standard unter %LOCALAPPDATA%; E: wird nicht mehr verlangt).
 
 if ($Clean -and (Test-Path -LiteralPath $BuildDir)) {
-    Write-Host "Lösche $BuildDir"
+    Write-Host "Deleting $BuildDir"
     Remove-Item -Recurse -Force -LiteralPath $BuildDir
 }
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
@@ -54,10 +53,10 @@ if ($Symbols) {
     $env:LDFLAGS = "/DEBUG"
 }
 
-# Compiler-Umgebung aus vcvars64.bat übernehmen.
-Write-Host "Lade Compiler-Umgebung aus vcvars64.bat"
+# Take over the compiler environment of vcvars64.bat.
+Write-Host "Loading the compiler environment from vcvars64.bat"
 $envDump = & cmd.exe /c "`"$Vcvars`" >nul 2>&1 && set"
-if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat fehlgeschlagen" }
+if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed" }
 foreach ($line in $envDump) {
     $i = $line.IndexOf("=")
     if ($i -gt 0) { [Environment]::SetEnvironmentVariable($line.Substring(0, $i), $line.Substring($i + 1)) }
@@ -79,13 +78,13 @@ if ($patches.Count -gt 0) {
     $patchedSrc = Join-Path $BuildDir "fv-src"
     $stampFile = Join-Path $patchedSrc ".tmnf-patched"
     if (-not (Test-Path -LiteralPath $stampFile) -or ((Get-Content -LiteralPath $stampFile -Raw).Trim() -ne $stampText)) {
-        Write-Host "Patche ForeverValidator-Kopie: $patchedSrc"
+        Write-Host "Patching the ForeverValidator copy: $patchedSrc"
         if (Test-Path -LiteralPath $patchedSrc) { Remove-Item -Recurse -Force -LiteralPath $patchedSrc }
         & robocopy $FvSource $patchedSrc /E /XD .git build /NFL /NDL /NJH /NJS /NP | Out-Null
-        if ($LASTEXITCODE -ge 8) { throw "robocopy fehlgeschlagen (Exit $LASTEXITCODE)" }
+        if ($LASTEXITCODE -ge 8) { throw "robocopy failed (exit $LASTEXITCODE)" }
         foreach ($patch in $patches) {
             & git -C $patchedSrc apply --whitespace=nowarn $patch.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Patch nicht anwendbar: $($patch.Name)" }
+            if ($LASTEXITCODE -ne 0) { throw "Patch does not apply: $($patch.Name)" }
         }
         Set-Content -LiteralPath $stampFile -Value $stampText -Encoding ascii
     }

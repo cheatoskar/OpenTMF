@@ -112,6 +112,8 @@ pub fn start_textures(packs: Option<PathBuf>) -> SharedTextures {
 
 pub struct LoadRequest {
     pub track: TrackRequest,
+    /// Opened by the physics in place of the track (`laps::track_with_laps`).
+    pub physics_file: Option<std::path::PathBuf>,
     pub ghost: Option<GhostSource>,
     /// Pack name of the environment for the sounds; `None` = no sound.
     pub sound_env: Option<&'static str>,
@@ -128,6 +130,11 @@ pub struct LoadRequest {
     /// Bake an own lightmap in the background when the track has none ([`crate::bake`]).
     pub bake: bool,
     pub fx_quality: Option<tmf_fx::Quality>,
+    /// Split screen: this many more simulations of the same track (players 2..N).
+    pub extra_players: usize,
+    /// Split screen and hot seat: the car choice of the profiles of players 2..N (`skin::player_cars`); empty: the track's ghost skins.
+    #[cfg_attr(not(feature = "fv"), allow(dead_code))]
+    pub split_cars: Vec<crate::split::ProfileCar>,
 }
 
 pub struct Loaded {
@@ -148,7 +155,7 @@ pub struct Loaded {
     pub car: Option<CarModel>,
     /// Car of each medal ghost slot (0 author .. 3 bronze) with its skin ([`crate::skin::ghost_cars`]); `textures`
     /// answers their materials.
-    pub ghost_cars: [Option<CarModel>; 4],
+    pub ghost_cars: [Option<CarModel>; crate::skin::CAR_SLOTS],
     pub fx: Option<crate::fx::ClientFx>,
     pub ghost: Option<Ghost>,
     pub audio: Option<AudioEngine>,
@@ -157,6 +164,8 @@ pub struct Loaded {
     /// Block skins of the map for `SceneRenderer::set_block_skins`; `None` without any.
     pub skins: Option<Arc<tmf_bink::MapSkins>>,
     pub warnings: Vec<String>,
+    /// Split screen: the simulations of players 2..N (`LoadRequest::extra_players`).
+    pub extra_sims: Vec<Box<dyn Simulation>>,
     pub load_time: Duration,
     pub steps: Vec<(&'static str, Duration)>,
 }
@@ -298,11 +307,16 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         crate::lightmap::start_read(track, &tmf_paths::game_dir_of(packs), req.bake)
     });
     let t_phys0 = Instant::now();
-    let created = sim_factory::create(&req.track).map_err(|e| e.to_string())?;
+    let created = sim_factory::create_with(&req.track, req.physics_file.as_deref()).map_err(|e| e.to_string())?;
     let t_phys = t_phys0.elapsed();
     step("Physics");
     let mut warnings = created.warnings;
     let sim = created.sim;
+    let mut extra_sims = Vec::new();
+    for _ in 0..req.extra_players {
+        let r = TrackRequest { record: false, ..req.track.clone() };
+        extra_sims.push(sim_factory::create_with(&r, req.physics_file.as_deref()).map_err(|e| e.to_string())?.sim);
+    }
     let mode = sim.mode();
     let t_scene0 = Instant::now();
     let scene = sim.render_scene().map_err(|e| format!("Track: {e}"))?;
@@ -310,7 +324,7 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
     step("Scene");
     let t_extras0 = Instant::now();
     let extras = sim.render_scene_extras().unwrap_or_else(|e| {
-        warnings.push(format!("Zusatzdaten der Szene: {e}"));
+        warnings.push(format!("Extra data of the scene: {e}"));
         None
     });
     let t_extras = t_extras0.elapsed();
@@ -331,7 +345,7 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         Some(Err(e)) => (None, format!("Mood: estimated values ({e})")),
         None => (None, "Mood: estimated values (no track from the game data)".to_string()),
     };
-    let mut fx = fx_result.and_then(|r| r.map_err(|e| eprintln!("Partikel aus: {e}")).ok());
+    let mut fx = fx_result.and_then(|r| r.map_err(|e| eprintln!("Particles off: {e}")).ok());
     step("Mood");
     let t_lm0 = Instant::now();
     let (lightmap, lightmap_note, missing_ident, lightmap_info) = match game_track {
@@ -375,12 +389,26 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         }
     }
     let t_find_skin = t_find_skin0.elapsed();
+    #[cfg(feature = "fv")]
+    let ghost_cars = match (game_track, car.as_ref()) {
+        (Some((track, packs)), Some(c)) if !req.split_cars.is_empty() => {
+            let (user_dirs, game_dir) = (tmf_paths::user_dirs_for(Some(packs)), tmf_paths::game_dir_of(packs));
+            let players: Vec<(Option<PathBuf>, bool)> = req
+                .split_cars
+                .iter()
+                .map(|p| (garage_skin(track, Mode::Live, &p.skins, &user_dirs, &game_dir).map(|(z, _)| z), p.custom_car_models))
+                .collect();
+            let first = preloaded_skin.found.as_ref().map(|s| s.zip.as_path());
+            crate::skin::player_cars(track, packs, c, first, &players, req.extra_players > 0)
+        }
+        _ => ghost_cars,
+    };
     let t_skin_body0 = Instant::now();
     #[cfg(feature = "fv")]
     let car = match (car, preloaded_skin.found.as_mut().and_then(|s| s.body.take())) {
         (Some(car), Some(body)) => {
             if let Some(s) = &preloaded_skin.found {
-                println!("Skin-Karosserie: {} ({}, {} Teile)", s.zip.display(), body.entry, body.parts.len());
+                println!("Skin body: {} ({}, {} parts)", s.zip.display(), body.entry, body.parts.len());
             }
             Some(tmf_skin::body::apply(&car, &body))
         }
@@ -500,6 +528,7 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         textures,
         skins,
         warnings,
+        extra_sims,
         load_time,
         steps,
     })
@@ -585,7 +614,7 @@ fn preload_skin(
         match tmf_skin::body::read(&zip) {
             Ok(b) => b,
             Err(e) => {
-                warnings.push(format!("Skin-Karosserie {}: {e}; Standardmodell", zip.display()));
+                warnings.push(format!("Skin body {}: {e}; default model", zip.display()));
                 None
             }
         }
@@ -670,6 +699,7 @@ mod tests {
         let textures = start_textures(None);
         let mut l = Loader::spawn(LoadRequest {
             track: TrackRequest { mock: true, ..Default::default() },
+            physics_file: None,
             ghost: None,
             sound_env: None,
             sound_device: None,
@@ -679,6 +709,8 @@ mod tests {
             custom_car_models: true,
             bake: false,
             fx_quality: None,
+            extra_players: 0,
+            split_cars: Vec::new(),
         });
         let t0 = Instant::now();
         let loaded = loop {

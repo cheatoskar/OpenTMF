@@ -18,6 +18,7 @@ pub mod extract;
 pub mod file;
 pub mod gbx;
 pub mod ghost;
+pub mod legacy;
 #[cfg(feature = "physics")]
 pub mod recorder;
 pub mod records;

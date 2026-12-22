@@ -48,6 +48,8 @@ mod script;
 mod mediafiles;
 mod shadows;
 mod simple;
+mod openmap;
+pub use openmap::OpenMap;
 mod state;
 pub mod touch;
 mod ui;

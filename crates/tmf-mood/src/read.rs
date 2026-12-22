@@ -168,9 +168,27 @@ fn decode_rgb(format: tmf_gbx::Format, w: usize, h: usize, data: &[u8]) -> Optio
     Some(out)
 }
 
+/// TMVS engine.cpp:2694. Between the last (sunset) and the first (night) texel of the gradients the sun outshines the
+/// moon, so the sun lights the map: the game's log on Island has (0.498, 0.247, 0.133) from (1, 0, 0).
+const MIDNIGHT: f32 = 0.0;
+
 /// Reads the mood of `environment` from the packs. Values that cannot be read keep the built-in
 /// default (see [`MoodParams::defaults`]); `notes` collects what failed.
 pub fn read_mood(set: &PackSet, environment: &str, mood: Mood) -> (MoodParams, Vec<String>) {
+    let (mut p, notes) = read_mood_at(set, environment, mood, None);
+    // TMVS config.cpp:534 `moodOfDayTime`: up to 0.25 is the night.
+    if p.day_x.value > 0.25 {
+        let mut m = read_mood_at(set, environment, mood, Some(MIDNIGHT)).0;
+        // The renderer's mark for a night, whichever of the two gives the light.
+        m.light_is_moon = true;
+        p.midnight = Some(Box::new(m));
+    }
+    (p, notes)
+}
+
+/// `at`: another time of day (gradient x) than the mood file's, as TMVS sets it for a map lit at midnight
+/// (engine.cpp:2832 `loadSceneDetour`).
+fn read_mood_at(set: &PackSet, environment: &str, mood: Mood, at: Option<f32>) -> (MoodParams, Vec<String>) {
     let mut p = MoodParams::defaults(environment, mood);
     let mut notes = Vec::new();
     let src = |path: &str| Source::File(path.to_string());
@@ -189,6 +207,9 @@ pub fn read_mood(set: &PackSet, environment: &str, mood: Mood) -> (MoodParams, V
         if let Some(g) = m.ambient_occ_gain(set) {
             p.ambient_occ_gain = Val::new(g, Source::File(m.ambient_occ.clone().unwrap_or_default()));
         }
+    }
+    if let Some(x) = at {
+        p.day_x = Val::new(x, Source::Formula("TMVS GameNight"));
     }
     let x = p.day_x.value;
     let x_src = p.day_x.source.clone();

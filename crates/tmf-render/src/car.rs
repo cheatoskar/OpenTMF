@@ -63,6 +63,9 @@ fn link_kind(name: &str) -> Option<(usize, bool)> {
 impl SceneRenderer {
     /// Textures come from the texture source of the current scene, so call after `load_scene`.
     pub fn add_car_model(&mut self, model: &CarModel) -> CarHandle {
+        if self.car_wheels.is_none() {
+            self.car_wheels = tyre_layout(&model.wheels);
+        }
         let mut parts = Vec::new();
         let mut cache: std::collections::HashMap<(u32, u32), Option<DynamicMeshId>> =
             std::collections::HashMap::new();
@@ -139,10 +142,34 @@ impl SceneRenderer {
             };
             parts.push(PartRef { mesh: id, wheel: p.wheel, spins: p.spins, body: p.body, link, transform });
         }
+        self.mark_car(model, &parts);
         CarHandle {
             parts,
             pivots: model.wheels.map(|w| Vec3::from_array(w.pivot)),
             body_pivot: Vec3::from_array(model.body_pivot),
+        }
+    }
+}
+
+impl SceneRenderer {
+    /// Remembers how to find the car's box from one of its drawn parts (the improved look keeps its paint out of the glow).
+    fn mark_car(&mut self, model: &CarModel, parts: &[PartRef]) {
+        let once = |p: &&PartRef| p.wheel.is_none() && p.link.is_none() && parts.iter().filter(|q| q.mesh == p.mesh).count() == 1;
+        let Some(part) = parts.iter().find(once) else { return };
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for p in model.parts.iter().filter(|p| p.visible && p.lod_level == 0) {
+            let wheel = p.wheel.map_or(Vec3::ZERO, |w| Vec3::from_array(model.wheels[usize::from(w).min(3)].pivot));
+            let t = Mat4::from_translation(wheel) * Mat4::from_cols_array_2d(&p.transform);
+            for v in model.meshes.get(p.mesh as usize).into_iter().flat_map(|m| &m.vertices) {
+                let q = t.transform_point3(Vec3::from_array(v.position));
+                (lo, hi) = (lo.min(q), hi.max(q));
+            }
+        }
+        // Room for suspension travel and body tilt.
+        let half = (hi - lo) * 0.5 + 0.12;
+        if half.is_finite() {
+            let to_box = part.transform.inverse() * Mat4::from_translation((lo + hi) * 0.5) * Mat4::from_scale(half);
+            self.car_marks.push((part.mesh, to_box));
         }
     }
 }
@@ -330,4 +357,16 @@ mod tests {
         assert!(out[0].transform.transform_point3(pivot + Vec3::Y).distance(pivot + Vec3::Y) > 0.1);
         assert!(out[1].transform.abs_diff_eq(Mat4::IDENTITY, 1e-6), "parts outside the body node stay put");
     }
+}
+
+/// TMVS `CarPose` tyres (pipeline.h:85-95): front axle, rear axle (along forward), half the track, contact height
+/// (along up), metres from the car's origin.
+fn tyre_layout(wheels: &[tmf_scene::CarWheel; 4]) -> Option<[f32; 4]> {
+    let axle = |front: bool| {
+        let w: Vec<_> = wheels.iter().filter(|w| w.front == front).collect();
+        (!w.is_empty()).then(|| w.iter().map(|w| w.pivot[2]).sum::<f32>() / w.len() as f32)
+    };
+    let half_track = wheels.iter().map(|w| w.pivot[0].abs()).sum::<f32>() / 4.0;
+    let contact = wheels.iter().map(|w| w.pivot[1] - w.radius).sum::<f32>() / 4.0;
+    Some([axle(true)?, axle(false)?, half_track, contact]).filter(|_| half_track > 0.1)
 }

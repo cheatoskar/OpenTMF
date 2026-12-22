@@ -178,6 +178,8 @@ pub struct MoodParams {
     pub flare_moon: Option<String>,
     /// `CameraFarZ` of the weather (Stadium 80000 m): far plane of the original camera, `R` of the cloud grid.
     pub camera_far_z: Option<f32>,
+    /// The same mood file with its time of day at midnight (gradient x 0), for TMVS GameNight; `None` for a night mood.
+    pub midnight: Option<Box<MoodParams>>,
 }
 
 pub const LIGHT_DIR_SOURCE: &str =
@@ -391,6 +393,7 @@ impl MoodParams {
             flare_sun: None,
             flare_moon: None,
             camera_far_z: None,
+            midnight: None,
         }
     }
 

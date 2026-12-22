@@ -13,7 +13,7 @@ pub mod site;
 pub use api::{Environment, Page, ReplayInfo, Search, TrackInfo, Tmx};
 pub use cache::Dirs;
 pub use http::{Http, HttpError, Response, UreqHttp};
-pub use modpack::{ModPack, ModPackRef, Prepared, mod_pack_ref, prepare};
+pub use modpack::{ModPack, ModPackRef, Prepared, mod_pack_ref, prepare, prepare_music};
 pub use site::{PageLink, Site, TrackRef};
 
 pub type Result<T> = std::result::Result<T, Error>;

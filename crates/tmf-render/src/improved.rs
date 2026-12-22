@@ -158,7 +158,13 @@ struct Params {
     ao: [f32; 4],
     grade: [f32; 4],
     grade2: [f32; 4],
+    /// World to car box (-1..1) of the cars nearest to the camera; `cars[0]` = count.
+    car_box: [[[f32; 4]; 4]; GLOW_CARS],
+    cars: [f32; 4],
 }
+
+/// Cars whose paint is kept out of the glow at a time.
+const GLOW_CARS: usize = 8;
 
 /// What the screen passes need of the frame.
 pub(crate) struct Frame {
@@ -175,8 +181,21 @@ pub(crate) struct Frame {
     pub view_proj: Mat4,
     pub proj: Mat4,
     pub cam: Vec3,
+    /// Box (-1..1) to world of every car in the frame.
+    pub cars: Vec<Mat4>,
     pub effects: u32,
     pub strength: ImprovedStrength,
+    /// Host effects an active shader pack drives (tmvs-needs H8); `None` without a pack.
+    pub pack: Option<tmf_shaderpack::HostParams>,
+    /// A pack owns the hdr slot: the composite writes its light into an `Rgba16Float` target without tone curve.
+    pub hdr_out: bool,
+}
+
+/// Pipelines that only run while a shader pack is active (the shaft decay as a parameter, the hdr composite).
+struct PackPipes {
+    rays: wgpu::RenderPipeline,
+    rays2: wgpu::RenderPipeline,
+    compose_hdr: wgpu::RenderPipeline,
 }
 
 const SHAFT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -189,6 +208,7 @@ const GLOW_LEVELS: usize = 5;
 struct Targets {
     size: (u32, u32),
     depth: wgpu::TextureView,
+    hdr_base: bool,
     /// The original's output (bloom composite), read by the composite.
     base: wgpu::TextureView,
     shafts_a: wgpu::TextureView,
@@ -232,6 +252,8 @@ pub(crate) struct ImprovedPost {
     dummy: wgpu::TextureView,
     dummy_half_depth: wgpu::TextureView,
     targets: Option<Targets>,
+    pipeline_layout: wgpu::PipelineLayout,
+    pack_pipes: Option<PackPipes>,
 }
 
 impl ImprovedPost {
@@ -375,6 +397,8 @@ impl ImprovedPost {
             dummy: small("tmf-render-improved-dummy", wgpu::TextureFormat::Rgba8Unorm, 1),
             dummy_half_depth: small("tmf-render-improved-dummy-half-depth", HALF_DEPTH_FORMAT, 1),
             targets: None,
+            pipeline_layout: pl,
+            pack_pipes: None,
         }
     }
 
@@ -382,15 +406,58 @@ impl ImprovedPost {
         self.samples
     }
 
+    /// Builds the pipelines a shader pack needs (once, the first time a pack is active).
+    pub(crate) fn ensure_pack_pipes(&mut self, device: &wgpu::Device) {
+        if self.pack_pipes.is_some() {
+            return;
+        }
+        let depth_ty = if self.samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
+        let src = include_str!("improved_post.wgsl").replace("DEPTH_TEXTURE", depth_ty).replace("w *= 0.985;", "w *= p.grade2.z;")
+            + include_str!("improved_hdr.wgsl");
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tmf-render-improved-pack"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let pipe = |label, fs, format| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&self.pipeline_layout),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        self.pack_pipes = Some(PackPipes {
+            rays: pipe("tmf-render-improved-rays-pack", "fs_rays", SHAFT_FORMAT),
+            rays2: pipe("tmf-render-improved-rays2-pack", "fs_rays2", SHAFT_FORMAT),
+            compose_hdr: pipe("tmf-render-improved-compose-hdr", "fs_compose_hdr", crate::pack::HDR_FORMAT),
+        });
+    }
+
+    /// The glow pyramid's top level (a pack's `bloom` input).
+    pub(crate) fn glow_view(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.up[0])
+    }
+
     /// The target the original's post chain writes while the improved passes run (valid after `ensure`).
     pub(crate) fn base(&self) -> Option<&wgpu::TextureView> {
         self.targets.as_ref().map(|t| &t.base)
     }
 
-    /// Makes the targets for `size` and the main pass's depth view (or the stand-in without depth).
-    pub(crate) fn ensure(&mut self, device: &wgpu::Device, depth: Option<&wgpu::TextureView>, size: (u32, u32)) {
+    /// Makes the targets for `size` and the main pass's depth view (or the stand-in without depth). `hdr_base`: `base`
+    /// holds the float scene (`crate::renderer::GAME_HDR_FORMAT`).
+    pub(crate) fn ensure(&mut self, device: &wgpu::Device, depth: Option<&wgpu::TextureView>, size: (u32, u32), hdr_base: bool) {
         let depth = depth.unwrap_or(&self.dummy_depth).clone();
-        if self.targets.as_ref().is_some_and(|t| t.size == size && t.depth == depth) {
+        if self.targets.as_ref().is_some_and(|t| t.size == size && t.depth == depth && t.hdr_base == hdr_base) {
             return;
         }
         let mk = |label, w: u32, h: u32, format| {
@@ -411,7 +478,7 @@ impl ImprovedPost {
         let (w, h) = size;
         let (qw, qh) = (w.div_ceil(4), h.div_ceil(4));
         let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
-        let base = mk("tmf-render-improved-base", w, h, self.format);
+        let base = mk("tmf-render-improved-base", w, h, if hdr_base { crate::renderer::GAME_HDR_FORMAT } else { self.format });
         let shafts_a = mk("tmf-render-shafts-a", qw, qh, SHAFT_FORMAT);
         let shafts_b = mk("tmf-render-shafts-b", qw, qh, SHAFT_FORMAT);
         let glow_src = mk("tmf-render-glow-src", hw, hh, GLOW_FORMAT);
@@ -459,6 +526,7 @@ impl ImprovedPost {
             bind_composite: bind(&shafts_a, &up[0], &ao_a),
             size,
             depth,
+            hdr_base,
             base,
             shafts_a,
             shafts_b,
@@ -521,10 +589,11 @@ impl ImprovedPost {
         if shafts || glow || ao {
             run(encoder, &self.prep, &[&t.half_depth, &t.glow_src], &t.bind_prep, None);
         }
+        let pp = self.pack_pipes.as_ref().filter(|_| f.pack.is_some());
         if shafts {
             run(encoder, &self.ray_mask, &[&t.shafts_a], &t.bind_plain, None);
-            run(encoder, &self.rays, &[&t.shafts_b], &t.bind_rays, None);
-            run(encoder, &self.rays2, &[&t.shafts_a], &t.bind_rays2, None);
+            run(encoder, pp.map_or(&self.rays, |p| &p.rays), &[&t.shafts_b], &t.bind_rays, None);
+            run(encoder, pp.map_or(&self.rays2, |p| &p.rays2), &[&t.shafts_a], &t.bind_rays2, None);
         }
         if glow {
             for k in 0..GLOW_LEVELS {
@@ -542,7 +611,11 @@ impl ImprovedPost {
             run(encoder, &self.ao_h, &[&t.ao_b], &t.bind_ao_h, None);
             run(encoder, &self.ao_v, &[&t.ao_a], &t.bind_ao_v, None);
         }
-        run(encoder, &self.composite, &[target], &t.bind_composite, end_write);
+        let composite = match pp {
+            Some(p) if f.hdr_out => &p.compose_hdr,
+            _ => &self.composite,
+        };
+        run(encoder, composite, &[target], &t.bind_composite, end_write);
     }
 }
 
@@ -566,6 +639,18 @@ fn params(f: &Frame, size: (u32, u32), linear: bool) -> Params {
     } else {
         (0.3, 0.0)
     };
+    // A pack scales TMVS's own levels; ours are weaker.
+    let glow = if f.pack.as_ref().is_some_and(|h| h.glow.is_some()) { glow } else { glow * 0.55 };
+    let mut near = f.cars.clone();
+    near.sort_by(|a, b| {
+        let d = |m: &Mat4| m.w_axis.truncate().distance_squared(f.cam);
+        d(a).total_cmp(&d(b))
+    });
+    near.truncate(GLOW_CARS);
+    let mut car_box = [[[0.0; 4]; 4]; GLOW_CARS];
+    for (out, m) in car_box.iter_mut().zip(&near) {
+        *out = m.inverse().to_cols_array_2d();
+    }
     let haze = on(IMPROVED_HAZE, st.haze);
     let grade = on(IMPROVED_GRADE, st.grade);
     let night = |n: f32, d: f32| if f.night { n } else { d };
@@ -573,7 +658,7 @@ fn params(f: &Frame, size: (u32, u32), linear: bool) -> Params {
     let fog = Vec3::from_array(f.fog_color);
     let fog = fog / fog.dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(1e-3);
     let cool = (Vec3::new(0.9, 0.97, 1.1) * 0.5 + fog.min(Vec3::splat(1.5)) * 0.5).to_array();
-    Params {
+    let mut p = Params {
         texel: [1.0 / w as f32, 1.0 / h as f32, 1.0 / qw as f32, 1.0 / qh as f32],
         sun: [f.sun_uv[0], f.sun_uv[1], shafts, f32::from(u8::from(f.night))],
         sun_color: [f.sun_color[0], f.sun_color[1], f.sun_color[2], f32::from(u8::from(linear))],
@@ -586,7 +671,34 @@ fn params(f: &Frame, size: (u32, u32), linear: bool) -> Params {
         ao: [0.85 * on(IMPROVED_AO, st.ao), 0.9, 0.35 * 0.5 * 0.2 * low * haze, f32::from(u8::from(f.sunset))],
         grade: [1.0 + night(0.06, 0.04) * grade, 1.0, night(0.15, 0.09) * grade, 0.3 * grade],
         grade2: [0.8, 1.0, 0.0, 0.0],
+        car_box,
+        cars: [near.len() as f32, 0.0, 0.0, 0.0],
+    };
+    // A shader pack's host params in TMVS scale (tmvs-needs H8): shafts = GodRays x 0.3 x sun weight (no sunset step),
+    // ray-blur decay per tap, AOStrength as is, glow as a factor. Only the pack pipelines read grade2.z.
+    if let Some(h) = f.pack {
+        if let Some(g) = h.shafts {
+            p.sun[2] = if !f.night && f.sun_weight > 0.0 && e & IMPROVED_SHAFTS != 0 { g * 0.3 * f.sun_weight } else { 0.0 };
+        }
+        if let Some(a) = h.ao {
+            p.ao[0] = if e & IMPROVED_AO != 0 { a } else { 0.0 };
+        }
+        if let Some(g) = h.glow {
+            p.k[0] *= g;
+            p.k[1] *= g;
+        }
+        p.grade2[2] = h.shaft_decay.unwrap_or(0.985);
+        // The TMVS chain brings its own AO (PS_OcclusionShadow), glow (emissive x HighlightBoost in PS_Lighting), haze
+        // (PS_LightSurface) and sun (sky pass): ours step aside so nothing is added twice.
+        if f.hdr_out && h.tmvs.any() {
+            p.ao[0] = 0.0;
+            p.k = [0.0, 0.0, p.k[2], p.k[3]];
+            p.haze[3] = 0.0;
+            p.ao[2] = 0.0;
+            p.grade2[3] = 1.0;
+        }
     }
+    p
 }
 
 /// Spot shadow selection: the strongest lit spots whose cone reaches near the camera. Returns the light indices and
@@ -664,7 +776,11 @@ mod tests {
     fn screen_passes_validate() {
         for depth in ["texture_depth_multisampled_2d", "texture_depth_2d"] {
             validate(&include_str!("improved_post.wgsl").replace("DEPTH_TEXTURE", depth));
+            let pack = include_str!("improved_post.wgsl").replace("DEPTH_TEXTURE", depth).replace("w *= 0.985;", "w *= p.grade2.z;");
+            assert!(pack.contains("w *= p.grade2.z;"), "shaft decay hook gone");
+            validate(&(pack + include_str!("improved_hdr.wgsl")));
         }
+        validate(include_str!("pack_host.wgsl"));
     }
 
     #[test]

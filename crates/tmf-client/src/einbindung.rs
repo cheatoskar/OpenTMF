@@ -72,7 +72,7 @@ fn search(args: &Args, text: &str) -> Result<Next, String> {
         .map_err(|e| e.to_string())?;
     for t in &page.results {
         println!(
-            "{}:{}  {}  von {}  Autorenzeit {}  {}",
+            "{}:{}  {}  by {}  author time {}  {}",
             site.name(),
             t.track_id,
             t.track_name,
@@ -89,7 +89,7 @@ fn open_tmx(args: &mut Args, input: &str) -> Result<Next, String> {
     let r = TrackRef::parse(input, site_of(args)).map_err(|e| e.to_string())?;
     let tmx = Tmx::new(r.site, http(), dirs()?);
     let info = tmx.info(r.id).map_err(|e| e.to_string())?;
-    println!("TMX {}:{} \"{}\" von {}, Autorenzeit {}", r.site.name(), r.id, info.track_name, info.author(), ms(info.author_time));
+    println!("TMX {}:{} \"{}\" by {}, author time {}", r.site.name(), r.id, info.track_name, info.author(), ms(info.author_time));
     let track = tmx.download_track(r.id).map_err(|e| e.to_string())?;
     println!("Track: {}", track.display());
     args.replay = Some(track);
@@ -142,7 +142,7 @@ fn open_link(args: &mut Args, l: &TmtpLink) -> Result<Next, String> {
 }
 
 fn association(args: &Args) -> Result<Next, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Programmdatei: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("program file: {e}"))?;
     let backup = std::env::var_os("TMF_SHELL_BACKUP")
         .map(std::path::PathBuf::from)
         .or_else(|| tmf_paths::data_dir().map(|d| d.join("shell-backup.json")))

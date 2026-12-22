@@ -130,6 +130,10 @@ pub struct ExportSettings {
     pub output: PathBuf,
     /// Frames in flight between renderer and encoder thread.
     pub queue_depth: usize,
+    /// TMVS `VideoAspect`: 0 as shot, 1 2:1, 2 2.39:1. Rows cropped off evenly at the top and bottom of the finished frame.
+    pub aspect: u8,
+    /// No encoder for `codec` works: HEVC, then H.264 instead of failing (TMVS `videoencoder.cpp:722`).
+    pub codec_fallback: bool,
     /// Let a source that can (the renderer) average and convert on the GPU ([`crate::FrameSource::begin_converted`]).
     pub source_converts: bool,
 }
@@ -158,12 +162,30 @@ impl Default for ExportSettings {
             audio_bitrate_kbps: 256,
             output: PathBuf::from("export.mp4"),
             queue_depth: 3,
+            aspect: 0,
+            codec_fallback: false,
             source_converts: true,
         }
     }
 }
 
+/// The picture's height for `VideoAspect` (TMVS videofile.cpp:182 `croppedHeight`): a multiple of 8, never taller than the
+/// frame.
+pub fn cropped_height(width: u32, height: u32, aspect: u8) -> u32 {
+    if aspect == 0 {
+        return height;
+    }
+    let ratio = if aspect == 1 { 2.0 } else { 2.39 };
+    let h = (f64::from(width) / ratio / 8.0 + 0.5) as u32 * 8;
+    if h >= 16 && h < height { h } else { height }
+}
+
 impl ExportSettings {
+    /// Rows of the written video.
+    pub fn output_height(&self) -> u32 {
+        cropped_height(self.width, self.height, self.aspect)
+    }
+
     /// Number of video frames: the last frame starts before the end of the range.
     pub fn frame_count(&self) -> u64 {
         let n = self.duration_s * self.fps.as_f64();
@@ -260,6 +282,18 @@ mod tests {
         assert_eq!(Rational::from_f64(60.0), Rational::new(60, 1));
         let s = ExportSettings { duration_s: 0.51, fps: Rational::new(10, 1), ..Default::default() };
         assert_eq!(s.frame_count(), 6);
+    }
+
+    #[test]
+    fn aspect_crops_to_multiples_of_eight() {
+        assert_eq!(cropped_height(1920, 1080, 0), 1080);
+        assert_eq!(cropped_height(1920, 1080, 1), 960);
+        assert_eq!(cropped_height(1920, 1080, 2), 800);
+        assert_eq!(cropped_height(2560, 1440, 2), 1072);
+        // Already as wide, or too small to crop.
+        assert_eq!(cropped_height(2560, 1072, 2), 1072);
+        assert_eq!(cropped_height(1280, 400, 1), 400);
+        assert_eq!(cropped_height(24, 24, 2), 24);
     }
 
     #[test]

@@ -24,7 +24,11 @@ pub fn pack_name(env: tmf_ui::Environment) -> &'static str {
 /// Pack name of the environment a track file is made for (its header names it).
 pub fn track_environment(path: &Path) -> Option<&'static str> {
     let bytes = std::fs::read(path).ok()?;
-    let env = tmf_mood::ident::ident_of_file(&bytes).ok()?.environment;
+    environment_pack(&tmf_mood::ident::ident_of_file(&bytes).ok()?.environment)
+}
+
+/// Pack name of an environment as a track or a setting names it.
+pub fn environment_pack(env: &str) -> Option<&'static str> {
     Some(match env.to_ascii_lowercase().as_str() {
         "stadium" => "Stadium",
         "speed" | "desert" => "Speed",

@@ -44,6 +44,8 @@ pub struct AudioPlan<'a> {
     pub horn: Option<Vec<u8>>,
     pub volumes: Volumes,
     pub music: bool,
+    /// TMVS values of the video's shader pack: its weather sound goes in too (TMVS audio.cpp:479 `exportBegin`).
+    pub weather: Option<tmf_shaderpack::TmvsValues>,
 }
 
 /// Pack name of the environment a replay or track was made for (the sound banks are named like it).
@@ -121,10 +123,19 @@ pub fn mix(plan: &AudioPlan<'_>, start_s: f64, duration_s: f64) -> Result<AudioT
     {
         eprintln!("Horn: {e}");
     }
+    let mut weather = tmf_audio::weather::Director::default();
+    let rain = plan.weather.filter(|v| v.any() && v.get("WeatherSound") > 0.0);
+    if let Some(v) = &rain {
+        engine.begin_weather(&mut weather, v)?;
+    }
     let horns = horn_presses(plan.replay);
     let silent_engine = Volumes { engine: 0.0, ..plan.volumes };
     let (mut last, mut prev_turbo, mut horn_ms, mut ended) = (None::<usize>, 0u8, i64::MIN, false);
     let mut out = engine.render_timeline(start_s, duration_s, STEP_S, |t, c| {
+        // The renderer's clock is the video time too (`VideoSource`), so thunder follows the flashes in the picture.
+        if let Some(v) = &rain {
+            weather.update(c, Some(v), t as f32, STEP_S as f32, true);
+        }
         let Some(end) = plan.ticks.len().checked_sub(1) else { return };
         // After the run's last state the car is gone: no engine droning on (finish and respawn tones still ring out).
         if !ended && t > (end + 1) as f64 * STEP_S {

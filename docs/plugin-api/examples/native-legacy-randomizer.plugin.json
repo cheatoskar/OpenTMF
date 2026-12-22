@@ -1,0 +1,52 @@
+{
+  "_note": "kind native, phase 1 target. Port of Legacy Randomizer via a new host_opentmf.cpp behind LR/src/plugin/host.h. No `menu` and no `settings` permission (natives always have settings, data folder and log). TMX API calls go through the host's shared TMX lane (1 request/s per host for all plugins and OpenTMF itself), screenshots through the media lane.",
+  "id": "legacy-randomizer",
+  "name": "Legacy Randomizer",
+  "version": "0.5.0",
+  "kind": "native",
+  "abi": 1,
+  "min_host": "0.5.0",
+  "games": [
+    "opentmf"
+  ],
+  "binaries": {
+    "windows-x64": "legacy_randomizer_plugin.dll",
+    "linux-x64": "liblegacy_randomizer_plugin.so",
+    "android-arm64": "liblegacy_randomizer_plugin.so"
+  },
+  "online": "solo-only",
+  "description": "Random TMX maps one after another, with skips and medals.",
+  "author": "TM Horizon authors",
+  "license": "MIT",
+  "icon": "icon.png",
+  "enabled_by_default": false,
+  "ui": {
+    "min_w": 520,
+    "min_h": 360,
+    "pref_w": 860,
+    "pref_h": 600
+  },
+  "permissions": [
+    "ui",
+    "read-game",
+    "game-control",
+    "network"
+  ],
+  "network": {
+    "hosts": [
+      "tmnf.exchange",
+      "tmuf.exchange",
+      "nations.tm-exchange.com",
+      "sunrise.tm-exchange.com",
+      "original.tm-exchange.com"
+    ],
+    "media": [
+      "tmnf.exchange/trackshow/",
+      "tmuf.exchange/trackshow/",
+      "nations.tm-exchange.com/trackshow/",
+      "sunrise.tm-exchange.com/trackshow/",
+      "original.tm-exchange.com/trackshow/"
+    ],
+    "why": "Downloads random maps and their screenshots from TMX."
+  }
+}

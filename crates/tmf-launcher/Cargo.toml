@@ -1,6 +1,6 @@
 [package]
 name = "tmf-launcher"
-version = "0.3.1"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -23,12 +23,22 @@ gilrs = "0.11"
 tmf-audio = { path = "../tmf-audio" }
 tmf-devwin = { path = "../tmf-devwin" }
 tmf-paths = { path = "../tmf-paths" }
+tmf-shell = { path = "../tmf-shell" }
 tmf-library = { path = "../tmf-library" }
 tmf-ui = { path = "../tmf-ui" }
 # Update check and direct update (src/update): release check, downloads and checksums shared with the Android app;
 # ZIP reader as in tmf-audio.
 tmf-update = { path = "../tmf-update" }
+tmf-net = { path = "../tmf-net" }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Mods page (src/mods): plugin.json, profile.json and index files.
+serde_json = "1"
+# Signed TM Horizon hub index (src/mods/hub.rs), as TM Horizon's launcher checks it (ed25519-dalek verify_strict).
+ed25519-dalek = "=2.2.0"
+base64 = "=0.23.1"
+sha2 = "0.10"
+# Icons of hub entries (PNG or JPEG).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [build-dependencies]
 embed-resource = "3"

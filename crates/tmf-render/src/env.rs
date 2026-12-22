@@ -260,6 +260,10 @@ pub const MATERIAL_FLAG_SKY_PANORAMA: u32 = 0x4000_0000;
 /// GPU material flag: start light with a `Glow` atlas (`MaterialDesc::traffic_glow`) in the occlusion slot; `fresnel_slot`
 /// = 1 when the atlas cells run along u (Speed: red, yellow, green), 0 along v (Island: green, yellow, red).
 pub const MATERIAL_FLAG_TRAFFIC_GLOW: u32 = 0x2000_0000;
+/// GPU material flag: block material TMVS RoadSheenFix damps (`renderer::road_sheen_flags`): its fresnel table.
+pub const MATERIAL_FLAG_ROAD_SHEEN: u32 = 0x1000_0000;
+/// GPU material flag: ... and its reflection cube's horizon (DefaultCubeReflectSoft).
+pub const MATERIAL_FLAG_ROAD_HORIZON: u32 = 0x0800_0000;
 
 /// Sky dome materials whose colour comes from the gradient (`Sky\Media\Material\SkyDay`, shader
 /// `SkyDayPC2`: `TcGradientV = Position * GbxVPositionToTexCoord0`).

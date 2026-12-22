@@ -85,11 +85,12 @@ pub struct Sound {
     turbo_tick: Option<u64>,
     last_count: Option<u8>,
     applied: Option<Volumes>,
+    weather: tmf_audio::weather::Director,
 }
 
 impl Sound {
     pub fn new(engine: AudioEngine) -> Sound {
-        Sound { engine, last_tick: None, turbo: 0, turbo_tick: None, last_count: None, applied: None }
+        Sound { engine, last_tick: None, turbo: 0, turbo_tick: None, last_count: None, applied: None, weather: Default::default() }
     }
 
     pub fn set_volumes(&mut self, v: Volumes) {
@@ -102,6 +103,13 @@ impl Sound {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn set_paused(&self, paused: bool) {
         self.engine.set_paused(paused);
+    }
+
+    /// TMVS weather sound, once per shown frame (not per split-screen view): `weather` from
+    /// `SceneRenderer::tmvs_weather`. In the pause the race stays on screen, so it goes on there, as in TMVS.
+    pub fn weather(&mut self, weather: Option<(tmf_render::shaderpack::TmvsValues, f32)>, dt: f32, audible: bool) {
+        let (values, time) = weather.map_or((None, 0.0), |(v, t)| (Some(v), t));
+        self.weather.update(&mut self.engine, values.as_ref(), time, dt, audible);
     }
 
     /// Time difference of the next checkpoint to the reference run (ghost or personal best) in ms, negative =
@@ -177,6 +185,39 @@ impl Sound {
             self.last_tick = Some(snap.tick);
             self.engine.update_with_controls(snap, controls);
         }
+    }
+}
+
+impl Sound {
+    /// Split screen: cars whose loops sound (player 1 is car 0).
+    pub fn set_cars(&mut self, n: usize) {
+        self.engine.set_cars(n);
+    }
+
+    pub fn set_car_mix(&mut self, k: usize, gain: f32, pan: f32) {
+        self.engine.set_car_mix(k, gain, pan);
+    }
+
+    /// Split screen: the loops of car `k` (> 0) from that player's frame; its events stay silent.
+    pub fn update_car(
+        &mut self,
+        k: usize,
+        snap: &SimSnapshot,
+        ground: Option<&[(u16, bool); 4]>,
+        slip: Option<&[tmf_scene::WheelSlip; 4]>,
+        controls: Option<Controls>,
+    ) {
+        match ground {
+            Some(g) => {
+                self.engine.set_car_wheels(k, g, &snap.car.wheel_contact);
+                if let Some(id) = dominant_surface(g, &snap.car.wheel_contact) {
+                    self.engine.set_car_surface(k, id);
+                }
+            }
+            None => self.engine.clear_car_wheels(k),
+        }
+        self.engine.set_car_wheel_slip(k, slip);
+        self.engine.update_car(k, snap, controls);
     }
 }
 

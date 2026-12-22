@@ -1,0 +1,30 @@
+{
+  "_note": "<data>/plugins/profile.json, Horizon's profile.json format 1 (HC/docs/profile-json.md) unchanged, so OpenTMF's launcher (Mods page) and TM Horizon can both write it. OpenTMF reads it once at start; the in-game plugin menu writes enabled changes back. Missing file: every installed plugin with enabled_by_default true is on. game \"opentmf\". Event is_pb compares with the profile's record on the map (all sessions), Horizon with the session (answer to OFFEN-20).",
+  "format": 1,
+  "profile": "OpenTMF",
+  "game": "opentmf",
+  "safe_mode": false,
+  "menu_key": "Insert",
+  "bar": true,
+  "plugins": [
+    {
+      "id": "legacy-randomizer",
+      "version": "0.5.0",
+      "enabled": true
+    },
+    {
+      "id": "wr-hunter",
+      "enabled": false
+    },
+    {
+      "id": "scripts",
+      "enabled": true
+    },
+    {
+      "id": "tmvs-look",
+      "enabled": true
+    }
+  ],
+  "written_by": "OpenTMF 0.5.0",
+  "written_at": "2026-12-20T10:05:00Z"
+}

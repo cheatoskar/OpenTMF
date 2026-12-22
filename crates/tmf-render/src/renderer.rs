@@ -33,6 +33,8 @@ use crate::texture::{
     PreparedTexture, TexFormat, TextureImage, TextureQuality, TextureSource, prepare, prepare_for_gpu,
 };
 
+mod fsr;
+
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Initial dynamic instance capacity; the buffer grows on demand.
 const DYNAMIC_INSTANCES: usize = 256;
@@ -219,7 +221,9 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
         | wgpu::Features::TIMESTAMP_QUERY
         | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
         | wgpu::Features::PIPELINE_CACHE
-        | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
+        | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY
+        // TMVS height map, light grid and caster maps: R32F/RG32F in filtered slots
+        | wgpu::Features::FLOAT32_FILTERABLE;
     if env_on("TMF_FORCE_NO_BC") {
         want.remove(wgpu::Features::TEXTURE_COMPRESSION_BC);
     }
@@ -682,6 +686,13 @@ struct Globals {
     imp: [[f32; 4]; 2],
     imp_spot_vp: [[[f32; 4]; 4]; crate::improved::SPOT_MAPS],
     imp_spot: [[f32; 4]; 2 * crate::improved::SPOT_MAPS],
+    // TMVS engine side while the chain runs (`tmvs_engine_globals`): RoadSheenFix; water calm lod bias, finest level,
+    // ripple share
+    tmvs: [f32; 4],
+    // TMVS GhostTint: colour, alpha
+    ghost_tint: [f32; 4],
+    // render scale (`fsr.rs`): log2 and value, 0 and 1 at full size
+    scale: [f32; 4],
 }
 
 /// Block lights in the shader at a time: the nearest to the camera.
@@ -895,6 +906,19 @@ const SHADING_ALL: [u32; SHADING_MODELS] = [
     SHADING_TERRAIN,
 ];
 
+/// TMVS RoadSheenFix's materials (plugin.cpp:5064-5070, 3790-3810, 4514-4540): Stadium blocks, whose first texture
+/// (the diffuse map) has `Stadium` in its path, with a FresnelSpec table; their reflection cube too where it is
+/// DefaultCubeReflectSoft (plugin.cpp:5080). Capture 464's material table: 20-62, 66-71 and 84, not the grass or the ads.
+fn road_sheen_flags(shading: u32, diffuse: Option<&str>, desc: Option<&MaterialDesc>) -> u32 {
+    let (true, Some(file), Some(d)) = (is_block(shading), diffuse, desc) else { return 0 };
+    let fresnel = d.shader_fresnel.as_deref().or(d.bitmap("Fresnel"));
+    if !file.contains("Stadium") || !fresnel.is_some_and(|f| f.to_ascii_lowercase().contains("fresnelspec")) {
+        return 0;
+    }
+    let horizon = d.bitmap("ReflectSoft").is_some_and(|c| c.to_ascii_lowercase().contains("cubereflectsoft"));
+    crate::env::MATERIAL_FLAG_ROAD_SHEEN | if horizon { crate::env::MATERIAL_FLAG_ROAD_HORIZON } else { 0 }
+}
+
 fn is_block(shading: u32) -> bool {
     shading == SHADING_BLOCK || shading == SHADING_BLOCK_NRM
 }
@@ -961,7 +985,11 @@ struct Pipelines {
     blend_one_sided: wgpu::RenderPipeline,
     /// Parts of the own best-run ghost (`INSTANCE_GHOST_GLASS`): blended, one-sided, no texture reads.
     ghost_glass: wgpu::RenderPipeline,
+    /// TMVS GhostTint: two-sided, one-sided.
+    ghost_tint: [wgpu::RenderPipeline; 2],
     additive: wgpu::RenderPipeline,
+    /// `additive` into the TMVS added-light target (`crate::added`).
+    additive_added: wgpu::RenderPipeline,
     wire: Option<wgpu::RenderPipeline>,
     /// Depth only, into the sun shadow map.
     shadow: wgpu::RenderPipeline,
@@ -1051,6 +1079,17 @@ pub struct SceneRenderer {
     flare_fade: Vec<f32>,
     flare_clock: Option<f64>,
     flare_settle: bool,
+    /// Camera-bound state of the views not being drawn (`select_view`); the drawn view's lives in the fields above.
+    views: Vec<Option<ViewState>>,
+    view: usize,
+    /// Bumped by every `rebuild_bind0`: a view's cached bind groups older than this are rebuilt when it is selected.
+    bind0_gen: u64,
+    /// The selected view's cloud sprites go to the particle buffer at the next `render` even when its cache holds.
+    clouds_reupload: bool,
+    /// Bumped whenever the render bundles are dropped: a view's cached bundles older than this are not used.
+    bundles_gen: u64,
+    /// Time-driven animation (tweens, linked parts) is already written for this frame by an earlier view.
+    skip_frame_updates: bool,
     layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipes: Pipelines,
@@ -1061,6 +1100,10 @@ pub struct SceneRenderer {
     sampler: wgpu::Sampler,
     lm_sampler: wgpu::Sampler,
     lin_sampler: wgpu::Sampler,
+    /// The caller's projection of this frame, with the TAA jitter, before ViewDistance.
+    sky_proj: Mat4,
+    /// TMVS TextureFiltering in force (`update_texture_filtering`), 0 = off.
+    tex_filtering: u16,
     lm_view: wgpu::TextureView,
     /// Ambient cube array, reflection cube array, global fresnel table (placeholders until a
     /// scene provides them).
@@ -1088,6 +1131,10 @@ pub struct SceneRenderer {
     clock: Instant,
     /// Animation time set by the caller (video export); otherwise the time since creation.
     time: Option<f64>,
+    /// With a set time: seconds it advances per rendered frame (a fixed-rate clock), and whether a frame was
+    /// rendered since `set_time`.
+    time_step: Option<f64>,
+    time_rendered: bool,
     /// Bink videos on materials (`crate::bink`) and the block skins for the next scene load.
     videos: crate::bink::Videos,
     pending_skins: Option<Arc<tmf_bink::MapSkins>>,
@@ -1156,6 +1203,8 @@ pub struct SceneRenderer {
     dyn_verts: Vec<GpuVertex>,
     dyn_idx: Vec<u32>,
     dyn_materials: Vec<DynamicMaterial>,
+    /// TMVS class bits (`crate::matmask`) per dynamic material, from its description (`set_car_paint`).
+    dyn_tmvs_class: Vec<u32>,
     /// Dynamic materials with car paint and their Fresnel table, kept across scene reloads.
     dyn_car_paint: Vec<(u32, Option<String>)>,
     /// Car glass materials (`SportCarGlassPC3`) and their fresnel table, re-applied like `dyn_car_paint`.
@@ -1163,6 +1212,27 @@ pub struct SceneRenderer {
     /// Effects of the improved look (`crate::improved`), 0 = the original look.
     improved: u32,
     improved_post: Option<crate::improved::ImprovedPost>,
+    /// Shader packs (`crate::pack`, docs/PLUGIN-API.md 8): made when the first one is set; the list to rebuild them.
+    packs: Option<crate::pack::Packs>,
+    pack_list: Vec<crate::pack::ActivePack>,
+    tmvs_capture: Option<std::sync::Arc<crate::TmvsCapture>>,
+    pack_failures: Vec<(String, String)>,
+    pack_mode_value: f32,
+    tmvs_timing: bool,
+    /// The additive draws again into a float target while the TMVS chain runs with `GameHdr` (`crate::added`).
+    added: Option<crate::added::AddedLight>,
+    /// TMVS caster maps (`crate::casters`), built on the first frame the chain asks for them.
+    casters: Option<crate::casters::Casters>,
+    /// The chain reads the caster maps this frame.
+    casters_on: bool,
+    /// The main pass's float targets and pipelines while the TMVS chain runs with GameHdr; made on first use.
+    game_hdr: Option<GameHdr>,
+    /// The main pass's pipelines while the chain runs: (float scene, tag target) and the set.
+    pipes_chain: Option<((bool, bool), Pipelines)>,
+    /// The scene shader with the TMVS tag outputs (`crate::matmask::tag_source`), made on first use.
+    tag_shader: Option<wgpu::ShaderModule>,
+    /// The TMVS material mask's targets while the chain runs with GameMaterials.
+    mat_mask: Option<crate::matmask::Mask>,
     /// Floodlights with a shadow map (improved look): light index, light-space matrix; their globals and the pass
     /// bind groups. The maps hold the static scene and are redrawn when the selection changes.
     spots: Vec<(usize, Mat4)>,
@@ -1172,6 +1242,35 @@ pub struct SceneRenderer {
     headlight: Option<Headlight>,
     /// Car matrix of this frame (`set_headlight_pose`); `None`: projector off.
     headlight_pose: Option<Mat4>,
+    trail_in: crate::tmvs::trail::TrailIn,
+    /// The first car model's tyres since the scene load (the player's), for the TMVS spray (`CarPose::wheels`).
+    pub(crate) car_wheels: Option<[f32; 4]>,
+    /// One part of every car model with the car's box (-1..1) in the part's space.
+    pub(crate) car_marks: Vec<(DynamicMeshId, Mat4)>,
+    /// The boxes of the frame's cars (`improved::Frame::cars`).
+    car_boxes: Vec<Mat4>,
+    /// The video export's samples per frame (1 live): above 1 TMVS turns its edge smoothing and the TAA jitter off.
+    pub(crate) export_samples: u32,
+    /// A video export renders (TMVS `g_exporting`).
+    pub(crate) exporting: bool,
+    splash_test: u8,
+    photo: Option<PhotoView>,
+    photo_dof: Option<crate::photo_dof::PhotoDof>,
+    car_lamps_hidden: bool,
+    focus: Option<crate::focus::FocusProbe>,
+    /// The compare split's other side with a look of its own (TMVS `g_pipelineB`), and its packs as set.
+    other_packs: Option<crate::pack::Packs>,
+    other_list: Vec<crate::pack::ActivePack>,
+    /// [`Self::render_other`] draws.
+    other_side: bool,
+    /// TMVS GameNight and EngineMoon.
+    night: crate::tmvs::night::Night,
+    /// Scene materials with the horizon painted on, and the groups drawn with them (TMVS GameSkyClouds).
+    horizon_materials: Vec<bool>,
+    horizon_groups: Vec<u32>,
+    /// `s_index` of TMVS's Halton jitter (plugin.cpp:6516) and this frame's jitter in uv (`g_jitterUV`).
+    taa_jitter_index: u32,
+    taa_jitter_uv: [f32; 2],
     headlight_slot: u32,
     /// Texture paths of the `*CarSkin` materials and the replacement set by `set_car_skin`.
     car_skin_paths: Vec<String>,
@@ -1182,12 +1281,13 @@ pub struct SceneRenderer {
     /// All bits set for every dynamic instance (cars take every selected block light).
     dyn_mask_buf: wgpu::Buffer,
     dyn_scratch: Vec<GpuInstance>,
-    /// (mesh, first instance, class, own-ghost glass) runs of `dyn_scratch`.
-    dyn_draws: Vec<(u32, u32, MaterialClass, bool)>,
+    /// (mesh, first instance, class, own-ghost glass, TMVS ghost tint) runs of `dyn_scratch`.
+    dyn_draws: Vec<(u32, u32, MaterialClass, bool, bool)>,
     /// Shadow role (`ROLE_*`) of each entry of `dyn_scratch`.
     dyn_roles: Vec<u8>,
     shadow_roles: Option<ShadowRoles>,
     ghost_glass: std::ops::Range<usize>,
+    ghost_cars: std::ops::Range<usize>,
     /// `ShadowRoles::map_key` of the map parts last drawn into the static cascade.
     map_shadow_key: u64,
     shadow: ShadowMap,
@@ -1216,7 +1316,9 @@ pub struct SceneRenderer {
     /// All texture coordinate sets per mesh (`set_mesh_uv_sets`), for the next load.
     pending_uv_sets: Vec<Vec<Vec<[f32; 2]>>>,
 
+    /// The 3D image's size: the target's (`fsr.full`), or smaller with TMVS RenderScale.
     size: (u32, u32),
+    fsr: fsr::Fsr,
     msaa_view: Option<wgpu::TextureView>,
     depth_view: wgpu::TextureView,
 
@@ -1258,6 +1360,37 @@ struct Readback {
     post: bool,
     /// 0 pending, 1 mapped, 2 failed.
     done: Arc<std::sync::atomic::AtomicU8>,
+}
+
+struct ViewState {
+    sun_occ: crate::sunocc::SunOcclusion,
+    flare_fade: Vec<f32>,
+    flare_clock: Option<f64>,
+    /// `None` until the view was drawn once.
+    cache: Option<ViewCache>,
+}
+
+/// Camera-bound maps of a view kept between frames, so a view redraws them only when its own camera asks for it:
+/// the shadow maps (static cascade and floodlight maps; the car cascades are redrawn every frame anyway), the bind
+/// groups that sample them, the floodlight choice and the block-light masks of the instances.
+struct ViewCache {
+    shadow: ShadowMap,
+    bind0: wgpu::BindGroup,
+    refl_bind: Option<wgpu::BindGroup>,
+    spot_binds: Vec<wgpu::BindGroup>,
+    bundles: Option<Bundles>,
+    bundles_gen: u64,
+    bind_gen: u64,
+    spots: Vec<(usize, Mat4)>,
+    spot_redraw: bool,
+    shadow_vp_static: Option<Mat4>,
+    static_shadow_key: Option<[i32; 6]>,
+    static_shadow_redraw: bool,
+    map_shadow_key: u64,
+    blk_sel: Vec<u32>,
+    light_mask_buf: wgpu::Buffer,
+    light_masks_stale: bool,
+    clouds: crate::clouds::CloudCache,
 }
 
 struct Timing {
@@ -1576,6 +1709,17 @@ fn empty_buffer(
     })
 }
 
+/// What photo mode asks of a frame (TMVS `Pipeline::Inputs`: `focusPoint`, `freeze`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhotoView {
+    /// The clicked focus point in uv; `None`: the usual spot.
+    pub focus: Option<[f32; 2]>,
+    /// The tiles of a large photo: the focus and the haze colour keep their values.
+    pub freeze: bool,
+    /// Depth of field and sharpening for a frame without packs.
+    pub plain: crate::PlainPhoto,
+}
+
 impl SceneRenderer {
     /// Compiles all pipelines up front (TM compiled on first bind and hitched). `format` may be
     /// sRGB or not; the shader compensates. `adapter` only clamps MSAA to what is supported.
@@ -1725,7 +1869,7 @@ impl SceneRenderer {
             source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
         });
         let pipe_cache = PipeCache::open(device, adapter, &src);
-        let pipes = make_pipelines(device, &shader, &layout, format, &caps, &settings, pipe_cache.as_ref().map(|c| &c.cache));
+        let pipes = make_pipelines(device, &shader, &layout, format, &caps, &settings, pipe_cache.as_ref().map(|c| &c.cache), None);
         if let Some(c) = &pipe_cache {
             c.save();
         }
@@ -1744,15 +1888,7 @@ impl SceneRenderer {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
         let sampler = make_sampler(device, settings.anisotropy);
-        let lm_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("tmf-render-lm-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+        let lm_sampler = make_lm_sampler(device, 1);
         let lin_sampler = make_sampler(device, 1);
         let white = device.create_texture_with_data(
             queue,
@@ -1871,6 +2007,12 @@ impl SceneRenderer {
             flare_fade: Vec::new(),
             flare_clock: None,
             flare_settle: false,
+            views: Vec::new(),
+            view: 0,
+            bind0_gen: 0,
+            clouds_reupload: false,
+            bundles_gen: 0,
+            skip_frame_updates: false,
             device: device.clone(),
             queue: queue.clone(),
             format,
@@ -1888,6 +2030,8 @@ impl SceneRenderer {
             sampler,
             lm_sampler,
             lin_sampler,
+            tex_filtering: 0,
+            sky_proj: Mat4::IDENTITY,
             lm_view: white_view.clone(),
             env_views,
             mood: None,
@@ -1900,6 +2044,8 @@ impl SceneRenderer {
             reflection: None,
             clock: Instant::now(),
             time: None,
+            time_step: None,
+            time_rendered: false,
             videos: crate::bink::Videos::new(),
             pending_skins: None,
             start_lights: StartLights::default(),
@@ -1950,16 +2096,49 @@ impl SceneRenderer {
             dyn_verts: Vec::new(),
             dyn_idx: Vec::new(),
             dyn_materials: Vec::new(),
+            dyn_tmvs_class: Vec::new(),
             dyn_car_paint: Vec::new(),
             dyn_car_glass: Vec::new(),
             improved: 0,
             improved_post: None,
+            packs: None,
+            pack_list: Vec::new(),
+            tmvs_capture: None,
+            pack_failures: Vec::new(),
+            pack_mode_value: 0.0,
+            tmvs_timing: false,
+            added: None,
+            casters: None,
+            casters_on: false,
+            game_hdr: None,
+            pipes_chain: None,
+            tag_shader: None,
+            mat_mask: None,
             spots: Vec::new(),
             spot_redraw: false,
             spot_globals: Vec::new(),
             spot_binds: Vec::new(),
             headlight: None,
             headlight_pose: None,
+            trail_in: Default::default(),
+            car_wheels: None,
+            car_marks: Vec::new(),
+            car_boxes: Vec::new(),
+            export_samples: 1,
+            exporting: false,
+            splash_test: 0,
+            photo: None,
+            focus: None,
+            photo_dof: None,
+            car_lamps_hidden: false,
+            other_packs: None,
+            other_list: Vec::new(),
+            other_side: false,
+            night: crate::tmvs::night::Night::new(),
+            horizon_materials: Vec::new(),
+            horizon_groups: Vec::new(),
+            taa_jitter_index: 0,
+            taa_jitter_uv: [0.0; 2],
             headlight_slot: 0,
             car_skin_paths: Vec::new(),
             car_skin_view: None,
@@ -1980,6 +2159,7 @@ impl SceneRenderer {
             dyn_roles: Vec::with_capacity(DYNAMIC_INSTANCES),
             shadow_roles: None,
             ghost_glass: 0..0,
+            ghost_cars: 0..0,
             map_shadow_key: 0,
             shadow,
             shadow_vp: None,
@@ -2000,6 +2180,7 @@ impl SceneRenderer {
             pending_uv2: None,
             pending_uv_sets: Vec::new(),
             size: (1, 1),
+            fsr: fsr::Fsr::new(device, adapter, format, caps.samples),
             msaa_view,
             depth_view,
             visible: Default::default(),
@@ -2027,6 +2208,25 @@ impl SceneRenderer {
         self.timing.as_mut().map(Timing::take)
     }
 
+    /// Switches [`Self::take_gpu_timings`] on or off while running; `false`: no timestamps on this device.
+    pub fn set_gpu_timing(&mut self, on: bool) -> bool {
+        if on != self.timing.is_some() {
+            self.timing = if on { Timing::new(&self.device, &self.queue) } else { None };
+        }
+        self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+    }
+
+    /// GPU time per pass of the TMVS chain (`TIMESTAMP_QUERY`); off by default.
+    pub fn set_tmvs_timing(&mut self, on: bool) {
+        self.tmvs_timing = on;
+    }
+
+    /// Averages per TMVS pass since the last call (label "chain": the whole chain); `None` while off, unsupported
+    /// or before the chain ran.
+    pub fn take_tmvs_timings(&mut self) -> Option<Vec<crate::tmvs::PassTime>> {
+        self.packs.as_mut().and_then(crate::pack::Packs::take_tmvs_timings)
+    }
+
     pub fn settings(&self) -> Settings {
         self.settings
     }
@@ -2040,41 +2240,47 @@ impl SceneRenderer {
         let old = self.settings;
         self.settings = s;
         if s.msaa != old.msaa || s.alpha_to_coverage != old.alpha_to_coverage {
-            self.caps.samples = supported_samples(&self.device, adapter, self.format, s.msaa);
-            self.pipes = make_pipelines(
-                &self.device,
-                &self.shader,
-                &self.layout,
-                self.format,
-                &self.caps,
-                &s,
-                self.pipe_cache.as_ref().map(|c| &c.cache),
-            );
-            if let Some(c) = &self.pipe_cache {
-                c.save();
-            }
-            (self.depth_view, self.msaa_view) = make_targets(
-                &self.device,
-                self.format,
-                self.size,
-                self.caps.samples,
-                crate::improved::needs_depth(self.improved),
-            );
-            self.particles.retarget(&self.device, &particle_target(self.format, &self.caps));
-            self.sprites.retarget(
-                &self.device,
-                &crate::sprites::Target {
-                    format: self.format,
-                    samples: self.caps.samples,
-                    alpha_to_coverage: s.alpha_to_coverage,
-                },
-            );
-            self.bundles = None;
+            self.fsr.own_samples = supported_samples(&self.device, adapter, self.format, s.msaa);
+            self.caps.samples = self.wanted_samples();
+            self.rebuild_for_samples();
         }
         if s.anisotropy != old.anisotropy {
-            self.sampler = make_sampler(&self.device, s.anisotropy);
+            self.sampler = make_sampler(&self.device, self.albedo_anisotropy());
             self.rebuild_bind0();
         }
+    }
+
+    /// Pipelines and targets for `caps.samples` and `settings.alpha_to_coverage`.
+    fn rebuild_for_samples(&mut self) {
+        let s = self.settings;
+        self.pipes = make_pipelines(
+            &self.device,
+            &self.shader,
+            &self.layout,
+            self.format,
+            &self.caps,
+            &s,
+            self.pipe_cache.as_ref().map(|c| &c.cache),
+            None,
+        );
+        if let Some(c) = &self.pipe_cache {
+            c.save();
+        }
+        self.pipes_chain = None;
+        self.game_hdr = None;
+        self.mat_mask = None;
+        (self.depth_view, self.msaa_view) =
+            make_targets(&self.device, self.format, self.size, self.caps.samples, self.sampled_depth());
+        self.particles.retarget(&self.device, &particle_target(self.format, &self.caps));
+        self.sprites.retarget(
+            &self.device,
+            &crate::sprites::Target {
+                format: self.format,
+                samples: self.caps.samples,
+                alpha_to_coverage: s.alpha_to_coverage,
+            },
+        );
+        self.drop_bundles();
     }
 
     /// Improved look (graphics option): a mask of `IMPROVED_*` effects, 0 = the original look. Rebuilds the scene
@@ -2085,17 +2291,19 @@ impl SceneRenderer {
             return;
         }
         let shader_changed = crate::improved::shader_effects(effects) != crate::improved::shader_effects(self.improved);
-        let depth_changed = crate::improved::needs_depth(effects) != crate::improved::needs_depth(self.improved);
+        let pd = self.packs_need_depth();
+        let depth_changed = (crate::improved::needs_depth(effects) || pd) != (crate::improved::needs_depth(self.improved) || pd);
         let spots_changed = (effects ^ self.improved) & crate::improved::IMPROVED_SPOT_SHADOWS != 0;
         self.improved = effects;
         if depth_changed {
             (self.depth_view, self.msaa_view) =
-                make_targets(&self.device, self.format, self.size, self.caps.samples, crate::improved::needs_depth(effects));
+                make_targets(&self.device, self.format, self.size, self.caps.samples, crate::improved::needs_depth(effects) || pd);
         }
         if spots_changed {
             self.shadow = ShadowMap::new(&self.device, self.shadow.size, self.shadow_layers());
             self.static_shadow_key = None;
             self.spots.clear();
+            self.views.clear();
             self.rebuild_bind0();
         }
         if let Some(c) = &mut self.clouds {
@@ -2115,8 +2323,12 @@ impl SceneRenderer {
                 &self.caps,
                 &self.settings,
                 self.pipe_cache.as_ref().map(|c| &c.cache),
+                None,
             );
-            self.bundles = None;
+            self.pipes_chain = None;
+            self.tag_shader = None;
+            self.sprites.reset_chain();
+            self.drop_bundles();
         }
     }
 
@@ -2217,30 +2429,374 @@ impl SceneRenderer {
             view_proj: proj * camera.view,
             proj,
             cam: camera.position,
+            cars: self.car_boxes.clone(),
             effects: self.improved,
             strength: self.quality.improved,
+            pack: self.packs.as_ref().and_then(crate::pack::Packs::host_params),
+            hdr_out: self.packs.as_ref().is_some_and(|p| p.mode() == crate::pack::Mode::Hdr),
         }
+    }
+
+    fn packs_need_depth(&self) -> bool {
+        self.packs.as_ref().is_some_and(crate::pack::Packs::needs_depth)
+    }
+
+    /// The depth target is read by a screen pass (improved look or a shader pack).
+    fn sampled_depth(&self) -> bool {
+        crate::improved::needs_depth(self.improved) || self.packs_need_depth() || self.photo.is_some()
+    }
+
+    /// Shader packs (docs/PLUGIN-API.md 8), in any order (the renderer sorts by `order`, then id); empty = none, and the
+    /// frame is drawn exactly as without this function. Returns the packs whose shaders or pipelines failed: they are
+    /// left out (the plugin host switches them off with a message).
+    pub fn set_shader_packs(&mut self, list: Vec<crate::pack::ActivePack>) -> Vec<(String, String)> {
+        let before = self.sampled_depth();
+        self.pack_list = list.clone();
+        let mut failed = Vec::new();
+        if list.is_empty() {
+            if let Some(p) = &mut self.packs {
+                p.set(&self.device, &self.queue, Vec::new());
+            }
+        } else {
+            let p = self.packs.get_or_insert_with(|| crate::pack::Packs::new(&self.device, &self.queue, self.format, self.caps.samples));
+            failed = p.set(&self.device, &self.queue, list);
+            self.pack_list.retain(|a| !failed.iter().any(|(id, _)| *id == a.pack.id));
+        }
+        if self.sampled_depth() != before {
+            (self.depth_view, self.msaa_view) =
+                make_targets(&self.device, self.format, self.size, self.caps.samples, self.sampled_depth());
+        }
+        failed
+    }
+
+    /// The mood for the shader packs' looks: 0 Sunrise, 1 Day, 2 Sunset, 3 Night.
+    pub fn shader_mood(&self) -> u32 {
+        match self.mood.as_ref() {
+            Some(m) if m.is_night => 3,
+            Some(m) if m.mood == tmf_mood::Mood::Sunrise => 0,
+            Some(m) if m.mood == tmf_mood::Mood::Sunset => 2,
+            Some(m) if m.mood == tmf_mood::Mood::Night => 3,
+            // The map's own time of day, also while GameNight lights it at midnight (plugin.cpp:8092).
+            Some(_) => 1,
+            _ if self.env.light_is_moon => 3,
+            _ => 1,
+        }
+    }
+
+    /// Packs that failed while drawing (switched off), since the last call.
+    pub fn take_shader_pack_failures(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pack_failures)
+    }
+
+    /// TMVS's water splash test for checking the splash without a car in the water: 0 off, 1 splash, 2 with the
+    /// wake, 3 drips (TMVS `WaterSplashTest`, a developer setting).
+    pub fn set_water_splash_test(&mut self, mode: u8) {
+        self.splash_test = mode.min(3);
+    }
+
+    /// TMVS photo mode: `in.photo` of the chain, no ViewDistance, the wider maps; the packs read `frame.mode.w` 1.
+    pub fn set_photo(&mut self, view: Option<PhotoView>) {
+        let before = self.sampled_depth();
+        self.photo = view;
+        if view.is_none() {
+            self.focus = None;
+            self.photo_dof = None;
+        }
+        if self.sampled_depth() != before {
+            (self.depth_view, self.msaa_view) =
+                make_targets(&self.device, self.format, self.size, self.caps.samples, self.sampled_depth());
+        }
+    }
+
+    /// Photo mode hides the cars: the flares of the car's lamps go with them.
+    pub fn set_car_lamps_hidden(&mut self, hidden: bool) {
+        self.car_lamps_hidden = hidden;
+    }
+
+    /// The measured focus distance in metres (photo mode, from the second or third frame on).
+    pub fn photo_focus(&self) -> Option<f32> {
+        self.focus.as_ref().and_then(crate::focus::FocusProbe::value)
+    }
+
+    /// `frame.mode.x` of the shader-pack prelude: 0 race, 1 replay, 2 replay editor, 3 video export, 4 menu.
+    pub fn set_shader_frame_mode(&mut self, mode: u32) {
+        self.pack_mode_value = mode as f32;
+    }
+
+    /// The prelude's `struct Frame` (spec 8.3): no matrices, no camera position.
+    /// Camera and light for the TMVS chain (only built while a pack drives `tmvs.*`).
+    /// TMVS's TAA jitter (plugin.cpp:6483-6521): a Halton (2, 3) offset of up to half a pixel in NDC, one of 8 per
+    /// frame, while the TMVS TAA and TAAJitter are on and TAA ran in the last frame; none in a supersampled export.
+    fn taa_jitter(&mut self) -> Option<[f32; 2]> {
+        fn halton(index: u32, base: u32) -> f32 {
+            let (mut f, mut r, mut i) = (1.0f32, 0.0f32, index);
+            while i > 0 {
+                f /= base as f32;
+                r += f * (i % base) as f32;
+                i /= base;
+            }
+            r
+        }
+        let on = self.export_samples <= 1
+            && self.packs.as_ref().is_some_and(|p| {
+                p.mode() == crate::pack::Mode::Hdr
+                    && p.tmvs_taa_ran()
+                    && p.host_params().is_some_and(|h| h.tmvs.get("TAA") > 0.5 && h.tmvs.get("TAAJitter") > 0.5)
+            });
+        if !on {
+            self.taa_jitter_uv = [0.0; 2];
+            return None;
+        }
+        self.taa_jitter_index = self.taa_jitter_index % 8 + 1;
+        let (w, h) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
+        let jx = (halton(self.taa_jitter_index, 2) - 0.5) * 2.0 / w;
+        let jy = (halton(self.taa_jitter_index, 3) - 0.5) * 2.0 / h;
+        self.taa_jitter_uv = [jx * 0.5, -jy * 0.5];
+        Some([jx, jy])
+    }
+
+    fn tmvs_frame(&self, camera: &Camera) -> crate::tmvs::FrameIn {
+        let f = self.improved_frame(camera);
+        let t = self.time.unwrap_or_else(|| self.clock.elapsed().as_secs_f64());
+        let cap = self.tmvs_capture.as_deref();
+        crate::tmvs::FrameIn {
+            view: camera.view,
+            proj: f.proj,
+            cam: camera.position,
+            size: self.size,
+            time: (t % 100_000.0) as f32,
+            sun_dir: match cap {
+                Some(c) => c.sun_dir.map(Vec3::from),
+                None => Some(f.sun_dir),
+            },
+            // The light's colour as the game sets it (TMVS reads the D3D light's Diffuse, plugin.cpp:7738), not linearised.
+            sun_color: cap.and_then(|c| c.sun_color).unwrap_or(f.sun_color),
+            moon_replaced: self.night.applied().moon != crate::tmvs::night::Moon::Game,
+            // engine.cpp:5165-5182: Stadium's water blocks at 8 m (kind 2), else the water plane the scene draws
+            // (kind 1) or none (0: the chain measures the sea on the water material). A capture: the previewer's
+            // default (pipeline.h:70, no engine).
+            water: match cap {
+                Some(_) => [0.0, 0.0, -1.0],
+                None if self.mood.as_ref().is_some_and(|m| m.environment.eq_ignore_ascii_case("Stadium")) => [8.0, self.water_level.unwrap_or(8.0), 2.0],
+                None => match self.water_level {
+                    Some(y) => [-1e30, y, 1.0],
+                    None => [-1e30, -1e30, 0.0],
+                },
+            },
+            photo: self.photo.is_some(),
+            freeze: self.photo.is_some_and(|v| v.freeze),
+            focus_point: self.photo.and_then(|v| v.focus),
+            car: self.headlight_pose.zip(self.car_wheels.filter(|_| cap.is_none()).or(cap.map(|_| [0.0; 4]))).map(|(m, wheels)| crate::tmvs::CarPose {
+                position: m.w_axis.truncate(),
+                forward: m.z_axis.truncate().normalize_or_zero(),
+                right: m.x_axis.truncate().normalize_or_zero(),
+                up: m.y_axis.truncate().normalize_or_zero(),
+                wheels,
+            }),
+            jitter: self.taa_jitter_uv,
+            cinematic: self.exporting || (1.0..=3.0).contains(&self.pack_mode_value),
+            splash_test: self.splash_test,
+            supersampled: self.export_samples > 1,
+            engine: false,
+            linear_target: linear_target(self.format),
+            materials: false,
+            lamps: false,
+            trail: crate::tmvs::trail::TrailIn { view: self.view, ..self.trail_in },
+        }
+    }
+
+    /// TMVS GameHdr (plugin.cpp:2902): the main pass draws into float targets while the chain runs with it. They hold
+    /// the frame format's values (the same globals), without the clamp at 1.
+    fn game_hdr_wanted(&self) -> bool {
+        self.settings.debug_view == DebugView::None
+            && self.packs.as_ref().is_some_and(|p| {
+                p.mode() == crate::pack::Mode::Hdr && p.host_params().is_some_and(|h| h.tmvs.any() && h.tmvs.get("GameHdr") > 0.5)
+            })
+    }
+
+    /// The TMVS values while the chain runs; the engine-side switches (tmvs-pre-capture.md) act only then.
+    fn tmvs_chain(&self) -> Option<tmf_shaderpack::TmvsValues> {
+        if self.settings.debug_view != DebugView::None {
+            return None;
+        }
+        let p = self.packs.as_ref().filter(|p| p.mode() == crate::pack::Mode::Hdr)?;
+        p.host_params().map(|h| h.tmvs).filter(tmf_shaderpack::TmvsValues::any)
+    }
+
+    /// For the weather sound: the TMVS values while the chain runs and the clock its lightning follows (`tmvs_frame`).
+    pub fn tmvs_weather(&self) -> Option<(tmf_shaderpack::TmvsValues, f32)> {
+        let t = self.time.unwrap_or_else(|| self.clock.elapsed().as_secs_f64());
+        self.tmvs_chain().map(|v| (v, (t % 100_000.0) as f32))
+    }
+
+    /// GameNight and EngineMoon: the light of this frame.
+    fn update_night(&mut self) {
+        let t = self.tmvs_chain();
+        let now = self.clock.elapsed().as_secs_f64();
+        if let Some(env) = self.night.update(t.as_ref(), now, self.other_side, &self.env) {
+            self.env = env;
+        }
+    }
+
+    /// The game's sun halo goes under a night sky (plugin.cpp:6543); only for packs that know GameSkyClouds, which
+    /// TMVS decides next to it, or on a map lit at midnight.
+    fn sun_flare_hidden(&self) -> bool {
+        self.tmvs_chain().is_some_and(|t| {
+            crate::tmvs::regs::sky_replaces_sun(&t) && (t.has("GameSkyClouds") || self.night.applied().midnight)
+        })
+    }
+
+    /// GameSkyClouds off (plugin.cpp:6544, engine.cpp:1948): the painted horizon isn't drawn under a night sky.
+    fn horizon_hidden(&self) -> bool {
+        !self.horizon_groups.is_empty()
+            && self.tmvs_chain().is_some_and(|t| {
+                crate::tmvs::regs::sky_replaces_sun(&t) && t.has("GameSkyClouds") && t.get("GameSkyClouds") <= 0.5
+            })
+    }
+
+    /// A look with a sky or volumetric clouds of its own shows those only. Deviation from TMVS 2.3.0, where the game's
+    /// clouds stay in front of them; GameSkyClouds keeps them.
+    fn game_clouds_hidden(&self) -> bool {
+        self.tmvs_chain().is_some_and(|t| crate::tmvs::regs::own_clouds(&t))
+    }
+
+    /// `Globals::tmvs`. RoadSheenFix: plugin.cpp:5048-5093 (shader.wgsl `road_sheen`). WaterCalm (plugin.cpp:4044-4085,
+    /// WaterLook not 0): the water normal map's lod bias plus calm x 4, its finest level that many whole levels (at most
+    /// its last; our height map has 10), its ripples drawn towards their mean by mirrorms.h:56 `calmRippleShare`.
+    fn tmvs_engine_globals(&self) -> [f32; 4] {
+        let Some(t) = self.tmvs_chain() else { return [0.0, 0.0, 0.0, 1.0] };
+        let sheen = if t.get("RoadSheenFix") > 0.5 { 1.0 } else { 0.0 };
+        let calm = t.get("WaterCalm").min(1.0);
+        if t.get("WaterLook") as i32 == 0 || calm <= 0.0 {
+            return [sheen, 0.0, 0.0, 1.0];
+        }
+        let share = (1.0 - 0.6 * calm) * if t.get("SharpWaterMirror") > 0.5 { 0.5 } else { 1.0 };
+        [sheen, calm * 4.0, (calm * 4.0).floor().min(9.0), share]
+    }
+
+    /// TMVS GhostTint (plugin.cpp:3519-3524): GhostColor and alpha 0.25 + 0.5 x GhostVisibility; `None` = off.
+    fn ghost_tint(&self) -> Option<[f32; 4]> {
+        let t = self.tmvs_chain().filter(|t| t.get("GhostTint") > 0.5)?;
+        let c = t.color("GhostColor");
+        Some([c[0], c[1], c[2], 0.25 + 0.5 * t.get("GhostVisibility")])
+    }
+
+    /// TMVS ViewDistance (settings.h:85-87; plugin.cpp:6553-6557; engine.cpp:1466-1495): steps 1..4 stop the main
+    /// camera at 1500 / 1000 / 700 / 500 m (its ZClip far, or its own far when that is nearer); not in the video export.
+    /// Deviation: as the projection's far plane, so the frustum culling drops the groups beyond it as well.
+    fn view_distance(&self) -> Option<f32> {
+        const METRES: [f32; 5] = [0.0, 1500.0, 1000.0, 700.0, 500.0];
+        if self.exporting || self.photo.is_some() {
+            return None;
+        }
+        let step = self.tmvs_chain().map_or(0, |t| t.get("ViewDistance") as usize);
+        METRES.get(step).copied().filter(|m| *m > 0.0)
+    }
+
+    fn albedo_anisotropy(&self) -> u16 {
+        if self.settings.anisotropy >= 2 { self.settings.anisotropy } else { self.tex_filtering.max(1) }
+    }
+
+    /// TMVS TextureFiltering (plugin.cpp:3685-3750): N (2..16) x anisotropic filtering for every mipped texture the
+    /// draws read that is not filtered anisotropic already (our albedo maps keep the graphics setting when it is on).
+    /// Deviation: also in the water mirror's pass, which shares the samplers (TMVS: the main camera only).
+    fn update_texture_filtering(&mut self) {
+        let n = self.tmvs_chain().map_or(0, |t| t.get("TextureFiltering") as u16);
+        let n = if n >= 2 { n } else { 0 };
+        if n == self.tex_filtering {
+            return;
+        }
+        self.tex_filtering = n;
+        self.sampler = make_sampler(&self.device, self.albedo_anisotropy());
+        self.lin_sampler = make_sampler(&self.device, n.max(1));
+        self.lm_sampler = make_lm_sampler(&self.device, n.max(1));
+        self.rebuild_bind0();
+    }
+
+    /// TMVS GameMaterials (settings.h:27, pipeline.cpp:1288): the material mask while the chain runs.
+    fn tag_wanted(&self) -> bool {
+        self.settings.debug_view == DebugView::None
+            && self.packs.as_ref().is_some_and(|p| {
+                p.mode() == crate::pack::Mode::Hdr && p.host_params().is_some_and(|h| h.tmvs.any() && h.tmvs.get("GameMaterials") > 0.5)
+            })
+    }
+
+    fn pack_frame(&mut self, camera: &Camera, improved_on: bool) -> crate::pack::FrameValues {
+        let f = self.improved_frame(camera);
+        let t = self.time.unwrap_or_else(|| self.clock.elapsed().as_secs_f64());
+        let hdr = f.hdr_out || self.packs.as_ref().is_some_and(|p| p.mode() == crate::pack::Mode::Hdr);
+        let time = self.packs.as_mut().map_or([0.0; 4], |p| p.clock(t));
+        let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        let (w, h) = self.size;
+        let (a, b) = (f.proj.w_axis.z, f.proj.z_axis.z);
+        let sv = camera.view.transform_vector3(f.sun_dir);
+        let up = {
+            let y = f.sun_dir.y;
+            let x = ((y + 0.02) / 0.07).clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let mood = match self.mood.as_ref().map(|m| m.mood) {
+            _ if f.night => 3.0,
+            Some(tmf_mood::Mood::Sunrise) => 0.0,
+            Some(tmf_mood::Mood::Sunset) => 2.0,
+            _ => 1.0,
+        };
+        // A TMVS capture as input brings its own light colour, as in `tmvs_frame`.
+        let sc = self.tmvs_capture.as_deref().and_then(|c| c.sun_color).unwrap_or(f.sun_color).map(lin);
+        let fc = self.env.fog_color.map(lin);
+        [
+            [w as f32, h as f32, 1.0 / w.max(1) as f32, 1.0 / h.max(1) as f32],
+            time,
+            [a / (1.0 + b), if b.abs() > 1e-9 { a / b } else { 0.0 }, a, b],
+            [1.0 / f.proj.x_axis.x, 1.0 / f.proj.y_axis.y, f.proj.y_axis.y / f.proj.x_axis.x, 0.0],
+            [f.sun_uv[0], f.sun_uv[1], f.sun_weight, up],
+            [sc[0], sc[1], sc[2], f32::from(u8::from(self.env.light_is_moon))],
+            [sv.x, sv.y, -sv.z, 0.0],
+            [fc[0], fc[1], fc[2], if self.env.fog_end > 0.0 { 1.0 / self.env.fog_end } else { 0.0 }],
+            [mood, f32::from(u8::from(f.night)), f32::from(u8::from(f.sunset)), f32::from(u8::from(improved_on))],
+            [1.0, 0.8, 1.0, f32::from(u8::from(hdr))],
+            [
+                if self.exporting { 3.0 } else { self.pack_mode_value },
+                self.caps.samples as f32,
+                self.export_samples as f32,
+                f32::from(u8::from(self.photo.is_some() || self.exporting)),
+            ],
+        ]
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
         let size = (width.max(1), height.max(1));
-        if size != self.size {
-            self.size = size;
-            crate::activity::target();
-            (self.depth_view, self.msaa_view) =
-                make_targets(&self.device, self.format, size, self.caps.samples, crate::improved::needs_depth(self.improved));
+        if size != self.fsr.full {
+            self.fsr.full = size;
+            self.set_scene_size(self.scene_size());
             self.update_reflection();
         }
     }
 
+    fn set_scene_size(&mut self, size: (u32, u32)) {
+        if size != self.size {
+            self.size = size;
+            crate::activity::target();
+            (self.depth_view, self.msaa_view) =
+                make_targets(&self.device, self.format, size, self.caps.samples, self.sampled_depth());
+        }
+    }
+
+    /// The target's size, as given to [`Self::resize`].
     pub fn size(&self) -> (u32, u32) {
-        self.size
+        self.fsr.full
     }
 
     /// Restricts the 3D scene to a rectangle of the target (`None`: the whole target). Outside it
     /// the target is black. The camera's aspect must be the rectangle's ([`Viewport::aspect`]).
     pub fn set_viewport(&mut self, viewport: Option<Viewport>) {
         self.viewport = viewport;
+    }
+
+    /// A TMVS capture as the TMVS chain's input instead of this renderer's frame (render-bench `--tmvs-capture`): its
+    /// float image, added light, depth, materials, sun and light colour. The frame size must be the capture's.
+    pub fn set_tmvs_capture(&mut self, capture: Option<std::sync::Arc<crate::TmvsCapture>>) {
+        self.tmvs_capture = capture;
     }
 
     /// Shadow roles of the `dynamic` entries for the following renders; see [`ShadowRoles`].
@@ -2256,13 +2812,20 @@ impl SceneRenderer {
         self.ghost_glass = parts;
     }
 
+    /// Entries of the `dynamic` slice of the following renders that belong to ghost cars, the own best run's and the
+    /// opponents'. Only TMVS's GhostTint reads them.
+    pub fn set_ghost_cars(&mut self, parts: std::ops::Range<usize>) {
+        self.ghost_cars = parts;
+    }
+
     pub fn viewport(&self) -> Option<Viewport> {
         self.viewport
     }
 
     /// Aspect of the scene: the viewport's, or the whole target's.
     pub fn scene_aspect(&self) -> f32 {
-        self.viewport.map_or(self.size.0 as f32 / self.size.1.max(1) as f32, |v| v.clamped(self.size).aspect())
+        let full = self.fsr.full;
+        self.viewport.map_or(full.0 as f32 / full.1.max(1) as f32, |v| v.clamped(full).aspect())
     }
 
     /// Profiling: bits switch shader features off for A/B timing (render-bench `--ab`):
@@ -2280,6 +2843,7 @@ impl SceneRenderer {
     pub fn set_debug_features(&mut self, bits: u32) {
         self.debug_features = bits;
         self.light_masks_stale = true;
+        self.views.clear();
     }
 
     /// Switches the backdrop blur of dialogs over the race: after the scene and before the UI, a
@@ -2295,6 +2859,16 @@ impl SceneRenderer {
     /// (origin top left) at the window's place.
     pub fn backdrop_blur_view(&self) -> Option<&wgpu::TextureView> {
         self.bloom.overlay_view()
+    }
+
+    /// [`Self::backdrop_blur_view`] of a split-screen frame, from its finished `views` with their rectangles `[x, y, w, h]`
+    /// in fractions of the frame; leave [`Self::set_backdrop_blur`] off meanwhile.
+    pub fn blur_split_backdrop(&self, encoder: &mut wgpu::CommandEncoder, views: &[(&wgpu::TextureView, [f32; 4])]) {
+        self.bloom.encode_views(&self.device, &self.queue, encoder, views);
+    }
+
+    pub fn split_backdrop_view(&self) -> &wgpu::TextureView {
+        self.bloom.views_backdrop()
     }
 
     /// MediaTracker effects of the next frames (clip time `t` evaluated by `tmf_media::evaluate`): fade over the
@@ -2334,6 +2908,7 @@ impl SceneRenderer {
         if size != self.shadow.size {
             self.shadow = ShadowMap::new(&self.device, size, self.shadow_layers());
             self.static_shadow_key = None;
+            self.views.clear();
             self.rebuild_bind0();
         }
     }
@@ -2356,6 +2931,16 @@ impl SceneRenderer {
     }
 
     fn rebuild_bind0(&mut self) {
+        self.make_bind0s();
+        self.bind0_gen += 1;
+    }
+
+    fn drop_bundles(&mut self) {
+        self.bundles = None;
+        self.bundles_gen += 1;
+    }
+
+    fn make_bind0s(&mut self) {
         self.bind0 = make_bind0(
             &self.device,
             &self.bgl0,
@@ -2391,6 +2976,7 @@ impl SceneRenderer {
                 (&self.shadow.dummy, &self.shadow.sampler),
             ));
         }
+        self.make_caster_binds();
         self.spot_binds = self
             .spot_globals
             .iter()
@@ -2411,7 +2997,17 @@ impl SceneRenderer {
 
     /// Creates or drops the water reflection target to match the scene and the size.
     fn update_reflection(&mut self) {
-        let want = self.water_level.map(|_| ((self.size.0 / 2).max(1), (self.size.1 / 2).max(1)));
+        // TMVS SharpWaterMirror (plugin.cpp:4269-4280 waterMirrorSide): the game's 512 mirror and pool floor at up to
+        // 4x, a power of two, at most the screen's shorter side. Deviation: ours are screen-aligned at half size, so
+        // the same factor, at most the screen's size.
+        let sharp = self.tmvs_chain().is_some_and(|t| t.get("SharpWaterMirror") > 0.5);
+        let mut side = 512;
+        let full = self.fsr.full;
+        while sharp && side * 2 <= full.0.min(full.1).min(4 * 512) {
+            side *= 2;
+        }
+        let scale = |v: u32| (v / 2 * (side / 512)).clamp(1, v.max(1));
+        let want = self.water_level.map(|_| (scale(full.0), scale(full.1)));
         if want == self.reflection.as_ref().map(|r| r.size) {
             return;
         }
@@ -2486,6 +3082,18 @@ impl SceneRenderer {
     /// `None` returns to wall-clock time.
     pub fn set_time(&mut self, seconds: Option<f64>) {
         self.time = seconds;
+        self.time_rendered = false;
+    }
+
+    /// With a time from [`Self::set_time`], every frame after the first renders `step` seconds later, like a
+    /// video's clock (time-weighted histories need a frame delta); `None` keeps the time fixed.
+    pub fn set_time_step(&mut self, step: Option<f64>) {
+        self.time_step = step;
+    }
+
+    /// Frames [`Self::capture`] renders.
+    pub fn capture_frames(&self) -> usize {
+        if self.sun.is_some() || !self.block_flares.is_empty() { 2 } else { 1 }
     }
 
     /// Block skins of the next scene ([`tmf_bink::map::map_skins`] on that scene); consumed by the next
@@ -2501,8 +3109,9 @@ impl SceneRenderer {
     }
 
     fn update_clouds(&mut self, camera: &Camera) {
+        let hidden = self.debug_features & 2048 != 0 || self.game_clouds_hidden();
         let Some(c) = &mut self.clouds else { return };
-        if self.debug_features & 2048 != 0 {
+        if hidden {
             self.particles.set_clouds(&self.device, &self.queue, &[]);
             c.cache = Default::default();
             return;
@@ -2510,7 +3119,8 @@ impl SceneRenderer {
         let t = self.time.unwrap_or_else(|| self.clock.elapsed().as_secs_f64()) * 1000.0;
         let rgb = (Vec3::from_array(self.env.clouds_min), Vec3::from_array(self.env.clouds_max));
         let cam = crate::clouds::Camera3 { position: camera.position };
-        if c.cache.update(&c.data, &cam, t, self.env.cloud_range, self.env.sun_dir, rgb) {
+        let rebuilt = c.cache.update(&c.data, &cam, t, self.env.cloud_range, self.env.sun_dir, rgb);
+        if rebuilt || std::mem::take(&mut self.clouds_reupload) {
             // Improved night sky: it brings its own night clouds (TMVS replaces the whole sky), the original's go.
             let thin = (self.improved & crate::improved::IMPROVED_NIGHT_SKY != 0 && self.env.light_is_moon).then(Vec::new);
             let batch = ParticleBatch {
@@ -2530,7 +3140,8 @@ impl SceneRenderer {
     /// Clouds write no depth, so the cloud sprites' opacity on the sun ray dims it [V: the
     /// original's clouds and the query; the fade in/out over time (3 per second) is left out].
     fn update_sun(&mut self, camera: &Camera) {
-        let Some(s) = self.sun.as_ref().filter(|_| self.debug_features & 512 == 0) else {
+        let hidden = self.debug_features & 512 != 0 || self.sun_flare_hidden();
+        let Some(s) = self.sun.as_ref().filter(|_| !hidden) else {
             self.particles.set_sun(&self.device, &self.queue, &[]);
             self.particles.set_sun_probe(&self.device, &self.queue, &[]);
             return;
@@ -2555,7 +3166,7 @@ impl SceneRenderer {
             return;
         }
         let radius = SUN_DISTANCE * self.env.flare_deg.to_radians().tan();
-        let seen = 1.0 - self.clouds.as_ref().map_or(0.0, |c| c.cover(camera.position, self.env.sun_dir, self.cloud_shift));
+        let seen = 1.0 - self.clouds.as_ref().filter(|_| !self.game_clouds_hidden()).map_or(0.0, |c| c.cover(camera.position, self.env.sun_dir, self.cloud_shift));
         let c = self.env.sun_color.map(|v| v.clamp(0.0, 1.0) * seen);
         let p = Particle {
             position: (camera.position + self.env.sun_dir * SUN_DISTANCE).to_array(),
@@ -2593,7 +3204,7 @@ impl SceneRenderer {
         // The rear lights carry no NightOnly flag, yet the reference captures of the original show their flares only
         // when the car lights are on (sunset, night: 000, 001, 007-009, 404, 405 and the night starts) and never by
         // day or at sunrise (003, 004, 010, 011, 012, IslandA1 start). Mechanism in the exe not read.
-        if let (Some(layer), Some(pose)) = (self.lamps.as_ref().filter(|_| lights_on), self.headlight_pose) {
+        if let (Some(layer), Some(pose)) = (self.lamps.as_ref().filter(|_| lights_on && !self.car_lamps_hidden), self.headlight_pose) {
             let parts: Vec<Particle> = layer
                 .lamps
                 .iter()
@@ -2700,7 +3311,110 @@ impl SceneRenderer {
         self.block_flares = flares;
         self.flare_fade.clear();
         self.sun_occ.reset_flares(self.block_flares.len());
+        self.views.clear();
         self.load_flare_textures();
+    }
+
+    /// Several cameras per frame (local split screen): the following renders belong to view `k`. Each view keeps its
+    /// own flare occlusion results and flare fades, which lag a frame and would otherwise mix the cameras. Views must
+    /// be submitted in separate command buffers: every `render` stages buffer writes on the queue.
+    pub fn select_view(&mut self, k: usize) {
+        if k == self.view {
+            return;
+        }
+        let len = self.views.len().max(k.max(self.view) + 1);
+        self.views.resize_with(len, || None);
+        let incoming = self.views[k].take().unwrap_or_else(|| {
+            let mut sun_occ = crate::sunocc::SunOcclusion::new(&self.device);
+            sun_occ.reset_flares(self.block_flares.len());
+            ViewState { sun_occ, flare_fade: Vec::new(), flare_clock: None, cache: None }
+        });
+        let cache = self.swap_view_cache(incoming.cache);
+        let outgoing = ViewState {
+            sun_occ: std::mem::replace(&mut self.sun_occ, incoming.sun_occ),
+            flare_fade: std::mem::replace(&mut self.flare_fade, incoming.flare_fade),
+            flare_clock: std::mem::replace(&mut self.flare_clock, incoming.flare_clock),
+            cache: Some(cache),
+        };
+        self.views[self.view] = Some(outgoing);
+        self.view = k;
+    }
+
+    /// Split screen: the views after the first of a frame leave the time-driven animation (tweens, linked parts) as the
+    /// first view wrote it.
+    pub fn skip_frame_updates(&mut self, skip: bool) {
+        self.skip_frame_updates = skip;
+    }
+
+    /// Every view redraws its camera-bound maps at its next `render` (check of the per-view caches: the picture must
+    /// not change).
+    #[doc(hidden)]
+    pub fn redraw_camera_maps(&mut self) {
+        self.static_shadow_key = None;
+        self.spots.clear();
+        self.light_masks_stale = true;
+        for c in self.views.iter_mut().flatten().filter_map(|v| v.cache.as_mut()) {
+            c.static_shadow_key = None;
+            c.spots.clear();
+            c.light_masks_stale = true;
+        }
+    }
+
+    /// Puts a view's cached maps in place (a first-time view gets empty ones, drawn by its first `render`) and returns
+    /// those of the view left.
+    fn swap_view_cache(&mut self, incoming: Option<ViewCache>) -> ViewCache {
+        let inc = incoming.unwrap_or_else(|| ViewCache {
+            shadow: ShadowMap::new(&self.device, self.shadow.size, self.shadow_layers()),
+            bind0: self.bind0.clone(),
+            refl_bind: None,
+            spot_binds: Vec::new(),
+            bundles: None,
+            bundles_gen: 0,
+            bind_gen: u64::MAX,
+            spots: Vec::new(),
+            spot_redraw: false,
+            shadow_vp_static: None,
+            static_shadow_key: None,
+            static_shadow_redraw: false,
+            map_shadow_key: 0,
+            blk_sel: Vec::new(),
+            light_mask_buf: all_lights_buffer(&self.device, 1),
+            light_masks_stale: true,
+            clouds: Default::default(),
+        });
+        let stale = inc.bind_gen != self.bind0_gen || (self.reflection.is_some() && inc.refl_bind.is_none());
+        let refl_bind = match (self.reflection.as_mut(), inc.refl_bind) {
+            (Some(r), Some(b)) => Some(std::mem::replace(&mut r.bind, b)),
+            (Some(r), None) => Some(r.bind.clone()),
+            (None, _) => None,
+        };
+        let out = ViewCache {
+            shadow: std::mem::replace(&mut self.shadow, inc.shadow),
+            bind0: std::mem::replace(&mut self.bind0, inc.bind0),
+            refl_bind,
+            spot_binds: std::mem::replace(&mut self.spot_binds, inc.spot_binds),
+            bundles: std::mem::replace(&mut self.bundles, inc.bundles.filter(|_| inc.bundles_gen == self.bundles_gen)),
+            bundles_gen: self.bundles_gen,
+            bind_gen: self.bind0_gen,
+            spots: std::mem::replace(&mut self.spots, inc.spots),
+            spot_redraw: std::mem::replace(&mut self.spot_redraw, inc.spot_redraw),
+            shadow_vp_static: std::mem::replace(&mut self.shadow_vp_static, inc.shadow_vp_static),
+            static_shadow_key: std::mem::replace(&mut self.static_shadow_key, inc.static_shadow_key),
+            static_shadow_redraw: std::mem::replace(&mut self.static_shadow_redraw, inc.static_shadow_redraw),
+            map_shadow_key: std::mem::replace(&mut self.map_shadow_key, inc.map_shadow_key),
+            blk_sel: std::mem::replace(&mut self.blk_sel, inc.blk_sel),
+            light_mask_buf: std::mem::replace(&mut self.light_mask_buf, inc.light_mask_buf),
+            light_masks_stale: std::mem::replace(&mut self.light_masks_stale, inc.light_masks_stale),
+            clouds: match self.clouds.as_mut() {
+                Some(c) => std::mem::replace(&mut c.cache, inc.clouds),
+                None => inc.clouds,
+            },
+        };
+        self.clouds_reupload = true;
+        if stale {
+            self.make_bind0s();
+        }
+        out
     }
 
     fn load_flare_textures(&mut self) {
@@ -2781,6 +3495,7 @@ impl SceneRenderer {
         self.block_lights = lights;
         self.light_reach.clear();
         self.light_masks_stale = true;
+        self.views.clear();
     }
 
     /// Lamps of the mood: night and sunset light every block light, day only those not marked night-only.
@@ -2868,6 +3583,7 @@ impl SceneRenderer {
         let need = (masks.len().max(1) * 4) as u64;
         if self.light_mask_buf.size() < need {
             self.light_mask_buf = all_lights_buffer(&self.device, masks.len());
+            // Only this view's bundles bind its mask buffer.
             self.bundles = None;
         }
         if !masks.is_empty() {
@@ -3007,6 +3723,13 @@ impl SceneRenderer {
         self.headlight_pose = car_to_world;
     }
 
+    /// The race start and the respawns so far of the car of `set_headlight_pose` (TMVS NeonTrail: a new run, a new
+    /// line).
+    pub fn set_trail_run(&mut self, run: u64, respawns: u32) {
+        self.trail_in.run = run;
+        self.trail_in.respawns = respawns;
+    }
+
     fn ensure_headlight_slot(&mut self) {
         let Some(path) = self.headlight.as_ref().map(|h| h.texture.clone()) else {
             self.headlight_slot = 0;
@@ -3039,6 +3762,7 @@ impl SceneRenderer {
         if let Some(m) = mood {
             self.env = Environment::from_mood(m);
         }
+        self.night.load(mood);
     }
 
     pub fn load_scene_with(
@@ -3047,6 +3771,8 @@ impl SceneRenderer {
         source: Arc<dyn TextureSource>,
         extras: &SceneExtras,
     ) {
+        self.car_wheels = None;
+        self.trail_in.map = self.trail_in.map.wrapping_add(1);
         let key = (Arc::clone(&source), self.mood.clone(), self.settings.texture_quality);
         let keep_slots = self
             .slot_key
@@ -3069,6 +3795,7 @@ impl SceneRenderer {
                 self.env.prelight = p;
             }
         }
+        self.night.load(self.mood.as_ref());
         let with_linked = self.scene_with_linked(scene, source.as_ref());
         let (scene, linked_parts) = match &with_linked {
             Some((s, l)) => (s, l.as_slice()),
@@ -3136,6 +3863,7 @@ impl SceneRenderer {
         let mut mat_slots = Vec::with_capacity(total_materials);
         let mut visible = Vec::with_capacity(total_materials);
         self.materials.clear();
+        self.horizon_materials.clear();
         let t0 = Instant::now();
         let mut aux_slots = vec![[0u32; 5]; total_materials];
         let mut mat_shading = Vec::with_capacity(scene.materials.len());
@@ -3325,15 +4053,17 @@ impl SceneRenderer {
             let grass_planar = if grass_scales.is_some() { crate::env::MATERIAL_FLAG_GRASS_PLANAR } else { 0 };
             let src_one = desc.as_ref().is_some_and(|d| d.blend & 0xf == 1);
             let flat_lake = desc.as_ref().is_some_and(MaterialDesc::flat_lake);
+            self.horizon_materials.push(desc.as_ref().is_some_and(MaterialDesc::painted_horizon));
             self.materials.push(GpuMaterial {
                 color: [c[0], c[1], c[2], 1.0],
                 slot,
-                class: class.index(),
+                class: class.index() | desc.as_ref().map_or(0, crate::matmask::of_desc),
                 flags: crate::env::material_flags(&m.source_path)
                     | if src_one { crate::env::MATERIAL_FLAG_SRC_ONE } else { 0 }
                     | if flat_lake { crate::env::MATERIAL_FLAG_FLAT_LAKE } else { 0 }
                     | if desc.as_ref().is_some_and(MaterialDesc::multi_y) { crate::env::MATERIAL_FLAG_MULTI_Y } else { 0 }
                     | if pos_uv.is_some() { crate::env::MATERIAL_FLAG_POS_UV } else { 0 }
+                    | road_sheen_flags(shading, diffuse.as_deref(), desc.as_ref())
                     | if desc.as_ref().is_some_and(MaterialDesc::soil) { crate::env::MATERIAL_FLAG_SOIL } else { 0 }
                     | grass_planar
                     | if sky_pano.is_some() { crate::env::MATERIAL_FLAG_SKY_PANORAMA } else { 0 }
@@ -3564,6 +4294,9 @@ impl SceneRenderer {
         self.water_level = water_level(scene, &built.groups, &built.scene_index);
         self.update_reflection();
         self.groups = built.groups;
+        if let Some(c) = &mut self.casters {
+            c.reset();
+        }
         self.instances = built.instances;
         self.scene_index = built.scene_index;
         self.linked = linked_parts
@@ -3592,6 +4325,13 @@ impl SceneRenderer {
             }
         }
         tie_ranks(&mut self.instances, &self.scene_index);
+        self.horizon_groups = (0..self.groups.len() as u32)
+            .filter(|&gi| {
+                let g = &self.groups[gi as usize];
+                let m = self.instances[g.first_instance as usize].misc[0] as usize;
+                self.horizon_materials.get(m).copied().unwrap_or(false)
+            })
+            .collect();
         self.scene_instances = self.instances.len();
         self.scene_triangles = self
             .groups
@@ -3656,7 +4396,9 @@ impl SceneRenderer {
             let table = (self.scene_material_count + i) as u32;
             let slot = dm.texture.as_deref().map_or(0, |p| self.slot_for(p, table));
             self.request_if_new(slot);
-            self.materials.push(dyn_gpu_material(dm, slot));
+            let mut g = dyn_gpu_material(dm, slot);
+            g.class |= self.dyn_tmvs_class.get(i).copied().unwrap_or(0);
+            self.materials.push(g);
         }
         self.dyn_materials = dyn_mats;
         for (mat, fresnel) in self.dyn_car_paint.clone() {
@@ -3691,6 +4433,7 @@ impl SceneRenderer {
         self.load_flare_textures();
         self.sun = None;
         self.sun_occ.reset();
+        self.views.clear();
         if let (Some(m), Some(src)) = (&self.mood, self.source.clone())
             && let Some(path) = if m.light_is_moon { m.flare_moon.as_ref() } else { m.flare_sun.as_ref() }
             && let Ok(tex) = src.load(path).map_err(|e| e.to_string()).and_then(|i| self.add_particle_texture(i))
@@ -3713,7 +4456,7 @@ impl SceneRenderer {
         self.upload_materials();
         self.tex_dirty = true;
         self.rebuild_texture_bindings();
-        self.bundles = None;
+        self.drop_bundles();
     }
 
     /// Deduplicated by path.
@@ -3860,7 +4603,7 @@ impl SceneRenderer {
         self.dyn_scene_mat.push((dm, scene_material));
         self.copy_scene_material(dm, scene_material);
         self.upload_materials();
-        self.bundles = None;
+        self.drop_bundles();
         true
     }
 
@@ -3898,6 +4641,7 @@ impl SceneRenderer {
     fn upload_instances(&mut self) {
         self.inst_bounds.clear();
         self.light_masks_stale = true;
+        self.views.clear();
         let bytes: &[u8] = if self.instances.is_empty() {
             &[0u8; 80]
         } else {
@@ -3913,7 +4657,7 @@ impl SceneRenderer {
                     contents: bytes,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 });
-            self.bundles = None;
+            self.drop_bundles();
         }
     }
 
@@ -3932,7 +4676,7 @@ impl SceneRenderer {
             // No bump map: the white slot 0 gives `water_normal` a flat height field, the normal straight up.
             let water = MaterialClass::Water.index();
             let flat: Vec<GpuMaterial> =
-                self.materials.iter().map(|m| GpuMaterial { normal_slot: if m.class == water { 0 } else { m.normal_slot }, ..*m }).collect();
+                self.materials.iter().map(|m| GpuMaterial { normal_slot: if m.class & 0xff == water { 0 } else { m.normal_slot }, ..*m }).collect();
             self.queue.write_buffer(&self.material_buf, 0, bytemuck::cast_slice(&flat));
             self.bind_materials(&flat);
         } else if !self.materials.is_empty() {
@@ -3967,7 +4711,7 @@ impl SceneRenderer {
             binds.push(b);
         }
         self.mat_binds = binds;
-        self.bundles = None;
+        self.drop_bundles();
     }
 
     /// Texture bind group of a draw of material `m` (`None`: white).
@@ -3980,6 +4724,7 @@ impl SceneRenderer {
 
     /// Rects are indexed like `RenderScene::instances`.
     pub fn set_lightmap(&mut self, lm: Option<&LightmapData>) -> Result<(), String> {
+        self.views.clear();
         match lm {
             None => {
                 self.has_lightmap = false;
@@ -4038,6 +4783,14 @@ impl SceneRenderer {
         let stem = desc.shader.rsplit(['\\', '/']).next().unwrap_or("");
         let Some(dm) = self.dyn_meshes.get(id.0 as usize) else { return };
         let mat = dm.material;
+        let bits = crate::matmask::of_desc(desc);
+        if let Some(c) = self.dyn_tmvs_class.get_mut(mat as usize) {
+            *c = bits;
+        }
+        if let Some(m) = self.materials.get_mut(self.scene_material_count + mat as usize) {
+            m.class = (m.class & 0xff) | bits;
+            self.dyn_dirty = true;
+        }
         if stem.contains("CarSkin")
             && let Some(path) = self.dyn_materials.get(mat as usize).and_then(|m| m.texture.clone())
             && !self.car_skin_paths.contains(&path)
@@ -4186,6 +4939,7 @@ impl SceneRenderer {
         self.request_if_new(slot);
         self.materials.push(dyn_gpu_material(&material, slot));
         self.dyn_materials.push(material);
+        self.dyn_tmvs_class.push(0);
         self.dyn_meshes.push(DynMesh {
             range,
             material: mat_idx,
@@ -4199,9 +4953,11 @@ impl SceneRenderer {
     /// Textures stay cached for the scene.
     pub fn clear_dynamic_meshes(&mut self) {
         self.dyn_meshes.clear();
+        self.car_marks.clear();
         self.dyn_verts.clear();
         self.dyn_idx.clear();
         self.dyn_materials.clear();
+        self.dyn_tmvs_class.clear();
         self.dyn_car_paint.clear();
         self.dyn_car_glass.clear();
         self.car_skin_paths.clear();
@@ -4477,7 +5233,7 @@ impl SceneRenderer {
             self.bound_views = self.slots.iter().take(cap).map(|s| s.view.clone()).collect();
             self.bind_texture_array();
         }
-        self.bundles = None;
+        self.drop_bundles();
     }
 
     /// The bindless bind group from `bound_views`, white past them. wgpu tracks every entry of it in every pass
@@ -4501,7 +5257,7 @@ impl SceneRenderer {
             }],
         }));
         self.bound_len = len;
-        self.bundles = None;
+        self.drop_bundles();
     }
 
     fn write_globals(&self, cam: &Camera, reflection: bool) {
@@ -4520,7 +5276,8 @@ impl SceneRenderer {
         let mut view_rot = cam.view;
         view_rot.w_axis = glam::Vec4::W;
         let proj = REVERSE_Z * cam.proj;
-        let sky_vp = proj * view_rot;
+        // The sky and the water mirror keep the far plane ViewDistance cut (TMVS: the main camera's ZClip only).
+        let sky_vp = REVERSE_Z * self.sky_proj * view_rot;
         let lights_on = self.lights_on();
         let (headlight_on, headlight_matrix) = match (&self.headlight, self.headlight_pose) {
             (Some(h), Some(pose)) if self.headlight_slot != 0 && (lights_on || !h.night_only) => {
@@ -4600,7 +5357,7 @@ impl SceneRenderer {
                 if e.light_is_moon { 1.0 } else { 0.0 },
                 self.dome_height,
             ],
-            refl_view_proj: (proj * cam.view * mirror_y(self.water_level.unwrap_or(0.0)))
+            refl_view_proj: (REVERSE_Z * self.sky_proj * cam.view * mirror_y(self.water_level.unwrap_or(0.0)))
                 .to_cols_array_2d(),
             wave: [
                 self.water_level.unwrap_or(0.0),
@@ -4681,9 +5438,14 @@ impl SceneRenderer {
             imp,
             imp_spot_vp,
             imp_spot,
+            tmvs: self.tmvs_engine_globals(),
+            ghost_tint: self.ghost_tint().unwrap_or_default(),
+            scale: self.scale_globals(),
         };
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&g));
+        // The light maps' passes have their own size.
+        let g = Globals { scale: fsr::FULL_SCALE, ..g };
         if let Some(far) = self.shadow_vp_far {
             let mut far_g = g;
             far_g.shadow_view_proj = far.to_cols_array_2d();
@@ -4695,6 +5457,13 @@ impl SceneRenderer {
             st_g.shadow_view_proj = vp.to_cols_array_2d();
             self.queue
                 .write_buffer(&self.globals_static_buf, 0, bytemuck::bytes_of(&st_g));
+        }
+        if let Some(c) = self.casters.as_ref().filter(|_| self.casters_on) {
+            for k in [crate::casters::NEAR, crate::casters::FAR].into_iter().filter(|&k| c.redraw[k]) {
+                let mut cg = g;
+                cg.shadow_view_proj = c.clip(k).to_cols_array_2d();
+                self.queue.write_buffer(&c.globals[k], 0, bytemuck::bytes_of(&cg));
+            }
         }
         if self.spot_redraw {
             for (k, &(_, vp)) in self.spots.iter().enumerate() {
@@ -4835,6 +5604,11 @@ impl SceneRenderer {
             }
             self.visible[class_slot(g.class)].push(i as u32);
         }
+        if self.horizon_hidden() {
+            for v in &mut self.visible {
+                v.retain(|gi| !self.horizon_groups.contains(gi));
+            }
+        }
         for c in [MaterialClass::Opaque, MaterialClass::AlphaTest] {
             front_to_back(&self.groups, &mut self.visible[class_slot(c)], cam.position);
         }
@@ -4945,12 +5719,54 @@ impl SceneRenderer {
         camera: &Camera,
         dynamic: &[DynamicObject],
     ) {
+        self.render_scaled(encoder, target, camera, dynamic);
+        self.encode_media_overlays(encoder, target);
+    }
+
+    /// The 3D image at `size` (`target` has it).
+    fn render_scene(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        camera: &Camera,
+        dynamic: &[DynamicObject],
+    ) {
+        let jittered;
+        let camera = match self.taa_jitter() {
+            Some(j) => {
+                jittered = Camera { proj: jitter_proj(camera.proj, j), ..*camera };
+                &jittered
+            }
+            None => camera,
+        };
+        self.sky_proj = camera.proj;
+        self.car_boxes.clear();
+        if self.improved & crate::improved::IMPROVED_GLOW != 0 {
+            let marks = &self.car_marks;
+            let boxed = |o: &DynamicObject| marks.iter().find(|(m, _)| *m == o.mesh).map(|(_, b)| o.transform * *b);
+            self.car_boxes.extend(dynamic.iter().filter_map(boxed));
+        }
+        let limited;
+        let camera = match self.view_distance() {
+            Some(far) => {
+                limited = Camera { proj: limit_far(camera.proj, far), ..*camera };
+                &limited
+            }
+            None => camera,
+        };
+        if let (Some(t), Some(step), true) = (self.time, self.time_step, self.time_rendered) {
+            self.time = Some(t + step);
+        }
+        self.time_rendered = true;
         if let Some(t) = &mut self.timing {
             t.collect(&self.device);
         }
         self.upload_dynamic();
-        self.update_tweens();
-        self.update_linked();
+        if !self.skip_frame_updates {
+            self.update_tweens();
+            self.update_linked();
+        }
+        self.update_night();
         self.update_clouds(camera);
         self.sun_occ.collect(&self.device);
         self.update_sun(camera);
@@ -4958,6 +5774,8 @@ impl SceneRenderer {
         self.update_spots(camera);
         let uploaded = self.pump_textures();
         self.update_videos();
+        self.update_reflection();
+        self.update_texture_filtering();
         if self.caps.bindless && self.bound_len != usize::MAX && self.slots.len() > self.bound_len {
             self.bind_texture_array();
         }
@@ -5019,6 +5837,7 @@ impl SceneRenderer {
             )
         });
         self.update_static_shadow(camera, wire);
+        self.update_casters(camera, wire);
         let map_key = ShadowRoles::map_key(roles.as_ref(), dynamic);
         if map_key != self.map_shadow_key {
             self.map_shadow_key = map_key;
@@ -5047,23 +5866,24 @@ impl SceneRenderer {
         };
         self.dyn_roles.clear();
         let eye = camera.position;
-        let mut sorted: Vec<(&DynamicObject, MaterialClass, u32, u8)> = dynamic
+        let tinted = if self.ghost_tint().is_some() { self.ghost_cars.clone() } else { 0..0 };
+        let mut sorted: Vec<(&DynamicObject, MaterialClass, u32, u8, bool)> = dynamic
             .iter()
             .enumerate()
             .filter(|(_, o)| (o.mesh.0 as usize) < self.dyn_meshes.len())
             .map(|(i, o)| {
                 let dm = &self.dyn_meshes[o.mesh.0 as usize];
                 let (c, flags) = class_of(i, o, self.dyn_materials[dm.material as usize].class);
-                (o, c, flags, ShadowRoles::role(roles.as_ref(), i))
+                (o, c, flags, ShadowRoles::role(roles.as_ref(), i), tinted.contains(&i))
             })
             .collect();
         // Own-ghost parts last, far to near (the original sorts each blended part by depth); the others keep their order.
-        sorted.sort_by_key(|(o, c, flags, _)| {
+        sorted.sort_by_key(|(o, c, flags, ..)| {
             let glass = flags & INSTANCE_GHOST_GLASS != 0;
             let far_first = if glass { u32::MAX - o.transform.w_axis.truncate().distance(eye).to_bits() } else { 0 };
             (glass, far_first, o.mesh.0, *c)
         });
-        for (o, class, flags, role) in sorted {
+        for (o, class, flags, role, tint) in sorted {
             self.dyn_roles.push(role);
             let dm = &self.dyn_meshes[o.mesh.0 as usize];
             let table = (self.scene_material_count + dm.material as usize) as u32;
@@ -5074,8 +5894,8 @@ impl SceneRenderer {
             self.dyn_scratch.push(inst);
             let glass = flags & INSTANCE_GHOST_GLASS != 0;
             match self.dyn_draws.last() {
-                Some(d) if d.0 == o.mesh.0 && d.2 == class && d.3 == glass => {}
-                _ => self.dyn_draws.push((o.mesh.0, first, class, glass)),
+                Some(d) if d.0 == o.mesh.0 && d.2 == class && d.3 == glass && d.4 == tint => {}
+                _ => self.dyn_draws.push((o.mesh.0, first, class, glass, tint)),
             }
         }
         let need = (self.dyn_scratch.len() * std::mem::size_of::<GpuInstance>()) as u64;
@@ -5097,9 +5917,14 @@ impl SceneRenderer {
             );
         }
 
+        // Render bundles are recorded for the frame's format; the float scene draws without them.
+        let game_hdr = !wire && self.game_hdr_wanted();
+        let tag = !wire && self.tag_wanted();
+        let chain_main = game_hdr || tag;
         let mode = match self.settings.draw_mode {
             DrawMode::Indirect if self.indirect_draws() && !wire => DrawMode::Indirect,
-            DrawMode::Bundles if !wire => DrawMode::Bundles,
+            DrawMode::Bundles if chain_main && self.indirect_draws() => DrawMode::Indirect,
+            DrawMode::Bundles if !wire && !chain_main => DrawMode::Bundles,
             _ => DrawMode::Direct,
         };
         if mode == DrawMode::Bundles && self.bundles.is_none() {
@@ -5203,6 +6028,7 @@ impl SceneRenderer {
             self.encode_static_shadow(encoder, &mut st, runs);
             self.static_shadow_redraw = false;
         }
+        self.encode_casters(encoder, &mut st);
         if self.spot_redraw {
             self.encode_spot_shadows(encoder, &mut st);
             self.spot_redraw = false;
@@ -5281,6 +6107,19 @@ impl SceneRenderer {
         let media_post = debug_none && self.media.needs_post();
         let improved_post = debug_none && crate::improved::has_post(self.improved);
         let post = (self.settings.post_fx && debug_none) || self.bloom.backdrop_on() || media_post || improved_post;
+        if let Some(p) = &mut self.packs {
+            p.set_samples(&self.device, self.caps.samples);
+        }
+        if self.packs.as_ref().is_some_and(|p| p.format() != self.format) {
+            self.packs = None;
+            let list = std::mem::take(&mut self.pack_list);
+            let failed = self.set_shader_packs(list);
+            self.pack_failures.extend(failed);
+        }
+        let pack_mode = match &self.packs {
+            Some(p) if debug_none => p.mode(),
+            _ => crate::pack::Mode::Off,
+        };
         self.bloom.set_media(
             &self.queue,
             if media_post {
@@ -5288,30 +6127,109 @@ impl SceneRenderer {
             } else {
                 Default::default()
             },
-            !self.settings.post_fx && !(media_post && self.media.bloom.is_some()),
+            // A pack in the hdr slot does its own bloom (tmvs-needs H2).
+            !self.settings.post_fx && !(media_post && self.media.bloom.is_some()) || pack_mode == crate::pack::Mode::Hdr,
         );
         self.bloom.show_overlay = self.debug_features & 1024 != 0;
         let scene_view = post.then(|| self.bloom.scene_view(&self.device, &self.queue, self.size).clone());
-        let keep_depth = improved_post && crate::improved::needs_depth(self.improved);
+        let improved_depth = improved_post && crate::improved::needs_depth(self.improved);
+        let plain_photo = self.photo.filter(|v| debug_none && pack_mode == crate::pack::Mode::Off && v.plain.runs());
+        let keep_depth = improved_depth || pack_mode != crate::pack::Mode::Off && self.packs_need_depth() || plain_photo.is_some();
         if improved_post {
             if self.improved_post.as_ref().is_none_or(|ip| ip.samples() != self.caps.samples) {
                 self.improved_post = Some(crate::improved::ImprovedPost::new(&self.device, self.format, self.caps.samples));
             }
-            let depth = keep_depth.then_some(&self.depth_view);
+            let depth = improved_depth.then_some(&self.depth_view);
             if let Some(ip) = self.improved_post.as_mut() {
-                ip.ensure(&self.device, depth, self.size);
+                ip.ensure(&self.device, depth, self.size, game_hdr);
+                if pack_mode != crate::pack::Mode::Off {
+                    ip.ensure_pack_pipes(&self.device);
+                }
             }
+        }
+        // With a pack the host chain writes the packs' targets instead of `target` (spec 8.2).
+        let chain_view = match self.packs.as_mut().filter(|_| pack_mode != crate::pack::Mode::Off) {
+            Some(p) => {
+                p.keep_world = self.fsr.keep_world;
+                p.ensure(&self.device, self.size);
+                p.chain_view(improved_post).cloned()
+            }
+            None if plain_photo.is_some() => {
+                if self.photo_dof.as_ref().is_none_or(|d| !d.fits(self.format, self.caps.samples)) {
+                    self.photo_dof = Some(crate::photo_dof::PhotoDof::new(&self.device, self.format, self.caps.samples));
+                }
+                self.photo_dof.as_mut().map(|d| d.image(&self.device, self.size).clone())
+            }
+            None => None,
+        };
+        let host_target = chain_view.as_ref().unwrap_or(target);
+        let hdr_views = if game_hdr {
+            if self.game_hdr.as_ref().is_none_or(|g| g.size != self.size || g.samples != self.caps.samples) {
+                self.game_hdr = Some(GameHdr::new(&self.device, self.size, self.caps.samples));
+            }
+            let g = self.game_hdr.as_mut().expect("made above");
+            if post && !improved_post && g.out.is_none() {
+                g.out = Some(game_hdr_target(&self.device, "tmf-render-game-hdr-out", self.size, 1));
+            }
+            Some((g.msaa.clone(), g.scene.clone(), g.out.clone()))
+        } else {
+            self.game_hdr = None;
+            None
+        };
+        if tag {
+            if self.mat_mask.as_ref().is_none_or(|m| m.size != self.size || m.samples != self.caps.samples) {
+                self.mat_mask = Some(crate::matmask::Mask::new(&self.device, self.size, self.caps.samples));
+            }
+            if self.tag_shader.is_none() {
+                let src = crate::improved::apply(shader_source(self.caps.bindless, self.caps.texture_slots), self.improved);
+                let src = crate::matmask::tag_source(&src, &crate::matmask::SCENE_TAGS, crate::matmask::SCENE_TAG_FNS);
+                self.tag_shader = Some(self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("tmf-render-shader-tag"),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                }));
+            }
+        } else {
+            self.mat_mask = None;
+        }
+        if chain_main {
+            let format = if game_hdr { GAME_HDR_FORMAT } else { self.format };
+            let tag_shader = self.tag_shader.as_ref().filter(|_| tag);
+            if self.pipes_chain.as_ref().is_none_or(|(k, _)| *k != (game_hdr, tag)) {
+                let pipes = make_pipelines(
+                    &self.device,
+                    &self.shader,
+                    &self.layout,
+                    format,
+                    &self.caps,
+                    &self.settings,
+                    self.pipe_cache.as_ref().map(|c| &c.cache),
+                    tag_shader,
+                );
+                self.pipes_chain = Some(((game_hdr, tag), pipes));
+            }
+            std::mem::swap(&mut self.pipes, &mut self.pipes_chain.as_mut().expect("made above").1);
+            self.particles.set_chain(&self.device, Some((format, tag)));
+            self.sprites.set_chain(&self.device, Some((format, tag_shader)));
+        }
+        if post {
+            self.bloom.set_hdr_source(&self.device, hdr_views.as_ref().map(|h| &h.1));
         }
         let mut sun_queried = false;
         {
-            let main_target = scene_view.as_ref().unwrap_or(target);
-            let (color, resolve) = match &self.msaa_view {
-                Some(ms) => (ms, Some(main_target)),
-                None => (main_target, None),
+            let (color, resolve) = match &hdr_views {
+                Some((Some(ms), scene, _)) => (ms, Some(scene)),
+                Some((None, scene, _)) => (scene, None),
+                None => {
+                    let main_target = scene_view.as_ref().unwrap_or(host_target);
+                    match &self.msaa_view {
+                        Some(ms) => (ms, Some(main_target)),
+                        None => (main_target, None),
+                    }
+                }
             };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("tmf-render-main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let tag_attachment = self.mat_mask.as_ref().map(crate::matmask::Mask::attachment);
+            let attachments = [
+                Some(wgpu::RenderPassColorAttachment {
                     view: color,
                     depth_slice: None,
                     resolve_target: resolve,
@@ -5323,7 +6241,12 @@ impl SceneRenderer {
                             wgpu::StoreOp::Store
                         },
                     },
-                })],
+                }),
+                tag_attachment,
+            ];
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tmf-render-main"),
+                color_attachments: &attachments[..if self.mat_mask.is_some() { 2 } else { 1 }],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -5467,31 +6390,104 @@ impl SceneRenderer {
                 mark(&mut pass, &self.timing, TS_TRANSPARENT);
             }
         }
+        if chain_main {
+            std::mem::swap(&mut self.pipes, &mut self.pipes_chain.as_mut().expect("swapped in above").1);
+            self.particles.set_chain(&self.device, None);
+            self.sprites.set_chain(&self.device, None);
+            if let Some(m) = &self.mat_mask {
+                m.encode(encoder);
+            }
+        }
         self.sun_occ.resolve(encoder, sun_queried);
+        // TMVS EngineLights (pipeline.cpp:3297): the light the additive draws added, apart.
+        let tmvs_added = !wire
+            && keep_depth
+            && pack_mode == crate::pack::Mode::Hdr
+            && self.packs.as_ref().and_then(crate::pack::Packs::host_params).is_some_and(|h| h.tmvs.any() && h.tmvs.get("GameHdr") > 0.5);
+        if tmvs_added {
+            if self.added.as_ref().is_none_or(|a| !a.fits(self.size, self.caps.samples)) {
+                self.added = Some(crate::added::AddedLight::new(&self.device, self.size, self.caps.samples));
+            }
+            self.particles.ensure_added(&self.device);
+            let added = self.added.as_ref().expect("made above");
+            let mut pass = added.begin(&self.device, encoder, &self.depth_view);
+            if let Some(v) = self.viewport.map(|v| v.clamped(self.size)) {
+                pass.set_viewport(v.x as f32, v.y as f32, v.width as f32, v.height as f32, 0.0, 1.0);
+                pass.set_scissor_rect(v.x, v.y, v.width, v.height);
+            }
+            let pipe = &self.pipes.additive_added;
+            let c = MaterialClass::Additive;
+            if mode == DrawMode::Indirect {
+                self.encode_indirect_with(&mut pass, c, &class_ranges[class_slot(c)], &mut st, Some(pipe));
+            } else {
+                self.encode_list(&mut pass, c, &self.visible[class_slot(c)], &mut st, Some(pipe));
+            }
+            st.draw_calls += self.particles.encode_added(&mut pass, &self.bind0);
+        }
         if improved_post && let Some(base) = self.improved_post.as_ref().and_then(|ip| ip.base()).cloned() {
             self.bloom.encode(encoder, &base, None);
             let frame = self.improved_frame(camera);
             let writes = self.timing.as_ref().and_then(Timing::post_writes);
+            let hdr = self.packs.as_ref().filter(|_| pack_mode == crate::pack::Mode::Hdr).and_then(|p| p.hdr_view()).cloned();
             if let Some(ip) = self.improved_post.as_mut() {
-                ip.encode(&self.queue, encoder, target, &frame, writes);
+                ip.encode(&self.queue, encoder, hdr.as_ref().unwrap_or(host_target), &frame, writes);
             }
         } else if post {
-            self.bloom.encode(encoder, target, self.timing.as_ref().and_then(Timing::post_writes));
+            let out = hdr_views.as_ref().and_then(|h| h.2.as_ref()).unwrap_or(host_target);
+            self.bloom.encode(encoder, out, self.timing.as_ref().and_then(Timing::post_writes));
         }
-        if debug_none && !self.media.overlays.is_empty() {
-            let aspect = self.viewport.map_or(self.size.0 as f32 / self.size.1.max(1) as f32, |v| {
-                let v = v.clamped(self.size);
-                v.width as f32 / v.height.max(1) as f32
-            });
-            let source = self.source.clone();
-            let bc = self.caps.bc;
-            let quality = self.settings.texture_quality;
-            self.media_overlays.prepare(&self.device, &self.queue, &self.media.overlays, aspect, &|path| {
-                let img = source.as_ref()?.load(path).ok()?;
-                crate::texture::prepare_for_gpu(img, bc, quality).ok()
-            });
+        if pack_mode != crate::pack::Mode::Off {
+            let frame = self.pack_frame(camera, improved_post);
+            let depth_lin = (frame[2][2], frame[2][3]);
+            let tmvs = self
+                .packs
+                .as_ref()
+                .is_some_and(|p| pack_mode == crate::pack::Mode::Hdr && p.host_params().is_some_and(|h| h.tmvs.any()))
+                .then(|| self.tmvs_frame(camera));
+            if let Some(p) = self.packs.as_mut() {
+                p.set_tmvs_frame(tmvs);
+                p.tmvs_timing = self.tmvs_timing;
+                p.tmvs_added = self.added.as_ref().filter(|_| tmvs_added).map(|a| a.color.clone());
+                p.tmvs_materials = self.mat_mask.as_ref().map(|m| m.mask.clone());
+                p.game_hdr = match &hdr_views {
+                    Some((_, scene, out)) if !improved_post => Some(out.clone().unwrap_or_else(|| scene.clone())),
+                    _ => None,
+                };
+                p.tmvs_casters = self.casters.as_ref().filter(|_| self.casters_on).map(crate::casters::Casters::maps);
+                p.tmvs_capture = self.tmvs_capture.clone();
+            }
+            let depth = keep_depth.then(|| self.depth_view.clone());
+            let bloom = self.improved_post.as_ref().filter(|_| improved_post).and_then(|ip| ip.glow_view()).cloned();
             let vp = self.viewport.map(|v| v.clamped(self.size)).map(|v| [v.x, v.y, v.width, v.height]);
-            self.media_overlays.encode(encoder, target, vp);
+            if let Some(p) = self.packs.as_mut() {
+                let failed = p.encode(&self.device, &self.queue, encoder, target, depth.as_ref(), bloom.as_ref(), improved_post, frame, vp);
+                if !failed.is_empty() {
+                    self.pack_list.clear();
+                    self.pack_failures.extend(failed);
+                }
+                if let Some(v) = self.photo.filter(|v| !v.freeze && !self.other_side)
+                    && let Some(depth) = p.depth_texture()
+                {
+                    let probe = self.focus.get_or_insert_with(|| crate::focus::FocusProbe::new(&self.device));
+                    probe.collect(&self.device);
+                    probe.copy(encoder, depth, v.focus, depth_lin);
+                }
+            }
+        }
+        if let Some(v) = plain_photo {
+            let proj = REVERSE_Z * camera.proj;
+            let lin = (proj.w_axis.z, proj.z_axis.z);
+            let focus = self.photo_focus();
+            if let Some(d) = self.photo_dof.as_mut() {
+                d.encode(&self.device, &self.queue, encoder, &self.depth_view, target, v.plain, focus, lin);
+                if !v.freeze && !self.other_side
+                    && let Some(depth) = d.depth_texture()
+                {
+                    let probe = self.focus.get_or_insert_with(|| crate::focus::FocusProbe::new(&self.device));
+                    probe.collect(&self.device);
+                    probe.copy(encoder, depth, v.focus, lin);
+                }
+            }
         }
         if let Some(t) = &mut self.timing {
             t.resolve(encoder, post);
@@ -5513,12 +6509,43 @@ impl SceneRenderer {
         self.stats = st;
     }
 
+    /// The MediaTracker images and texts, over the scaled-up 3D image.
+    fn encode_media_overlays(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        if self.settings.debug_view == DebugView::None && !self.media.overlays.is_empty() {
+            let full = self.fsr.full;
+            let aspect = self.viewport.map_or(full.0 as f32 / full.1.max(1) as f32, |v| {
+                let v = v.clamped(full);
+                v.width as f32 / v.height.max(1) as f32
+            });
+            let source = self.source.clone();
+            let bc = self.caps.bc;
+            let quality = self.settings.texture_quality;
+            self.media_overlays.prepare(&self.device, &self.queue, &self.media.overlays, aspect, &|path| {
+                let img = source.as_ref()?.load(path).ok()?;
+                crate::texture::prepare_for_gpu(img, bc, quality).ok()
+            });
+            let vp = self.viewport.map(|v| v.clamped(full)).map(|v| [v.x, v.y, v.width, v.height]);
+            self.media_overlays.encode(encoder, target, vp);
+        }
+    }
+
     fn encode_indirect(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         class: MaterialClass,
         runs: &[(u64, u32, u32)],
         st: &mut FrameStats,
+    ) {
+        self.encode_indirect_with(pass, class, runs, st, None);
+    }
+
+    fn encode_indirect_with(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        class: MaterialClass,
+        runs: &[(u64, u32, u32)],
+        st: &mut FrameStats,
+        pipeline: Option<&wgpu::RenderPipeline>,
     ) {
         if runs.is_empty() {
             return;
@@ -5531,7 +6558,7 @@ impl SceneRenderer {
         pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
         st.bind_group_switches += 1;
         for &(offset, count, shading) in runs {
-            pass.set_pipeline(self.pipes.for_class(class, shading));
+            pass.set_pipeline(pipeline.unwrap_or_else(|| self.pipes.for_class(class, shading)));
             multi_draw(pass, &self.indirect_buf, offset, count);
             st.draw_calls += 1;
             st.pipeline_switches += 1;
@@ -5564,7 +6591,7 @@ impl SceneRenderer {
         pass.set_vertex_buffer(1, self.dyn_inst_buf.slice(..));
         pass.set_vertex_buffer(2, self.dyn_mask_buf.slice(..));
         pass.set_index_buffer(self.dyn_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-        for (k, &(mesh, first, class, _)) in self.dyn_draws.iter().enumerate() {
+        for (k, &(mesh, first, class, ..)) in self.dyn_draws.iter().enumerate() {
             if class == MaterialClass::Sky {
                 continue;
             }
@@ -5628,6 +6655,111 @@ impl SceneRenderer {
         }
     }
 
+    /// TMVS CasterShadows (pipeline.cpp:3489-3500): the maps the chain's long shadows and volumetric light read,
+    /// only while a pack drives the chain with them on.
+    fn update_casters(&mut self, camera: &Camera, wire: bool) {
+        let sun = if wire || !self.device.features().contains(wgpu::Features::FLOAT32_FILTERABLE) {
+            None
+        } else {
+            self.packs
+                .as_ref()
+                .filter(|p| p.mode() == crate::pack::Mode::Hdr)
+                .and_then(crate::pack::Packs::host_params)
+                .filter(|h| {
+                    let t = &h.tmvs;
+                    t.any()
+                        && t.get("CasterShadows") > 0.5
+                        && (t.get("LongShadows") > 0.0 && t.get("ShadowStrength") > 0.0 || t.get("VolumetricLight") > 0.0)
+                })
+                .and_then(|h| crate::tmvs::regs::light_world(&h.tmvs, Some(self.env.sun_dir.normalize_or_zero())))
+        };
+        let alpha = self.tmvs_chain().is_none_or(|t| t.get("CasterAlphaTest") > 0.5);
+        let no_horizon = self.horizon_hidden();
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        if sun.is_some() {
+            for (gi, g) in self.groups.iter().enumerate() {
+                let casts = g.class == MaterialClass::Opaque || alpha && g.class == MaterialClass::AlphaTest;
+                if !casts || no_horizon && self.horizon_groups.contains(&(gi as u32)) {
+                    continue;
+                }
+                lo = lo.min(g.center - g.radius);
+                hi = hi.max(g.center + g.radius);
+            }
+        }
+        self.casters_on = sun.is_some() && lo.x <= hi.x;
+        let Some(sun) = sun.filter(|_| self.casters_on) else {
+            if let Some(c) = &mut self.casters {
+                c.redraw = [false; 2];
+            }
+            return;
+        };
+        if self.casters.is_none() {
+            let pipes = caster_pipelines(&self.device, &self.shader, &self.layout);
+            self.casters = Some(crate::casters::Casters::new(&self.device, pipes, std::mem::size_of::<Globals>() as u64));
+            self.make_caster_binds();
+        }
+        if let Some(c) = &mut self.casters {
+            c.set_photo(self.photo.is_some());
+            c.set_no_horizon(no_horizon);
+            c.update(sun, camera.position, (lo, hi), alpha);
+        }
+    }
+
+    fn make_caster_binds(&mut self) {
+        let Some(mut c) = self.casters.take() else { return };
+        c.binds = [0, 1].map(|k| {
+            Some(make_bind0(
+                &self.device,
+                &self.bgl0,
+                (&c.globals[k], &self.material_buf),
+                [&self.sampler, &self.lm_sampler, &self.lin_sampler],
+                [&self.lm_view, &self.white_view, &self.white_view],
+                &self.env_views,
+                (&self.shadow.dummy, &self.shadow.sampler),
+            ))
+        });
+        self.casters = Some(c);
+    }
+
+    /// The caster maps due this frame: opaque and alpha-tested static groups (the near map: those over its region).
+    fn encode_casters(&mut self, encoder: &mut wgpu::CommandEncoder, st: &mut FrameStats) {
+        let Some(redraw) = self.casters.as_ref().filter(|_| self.casters_on).map(|c| c.redraw) else { return };
+        let ts: Vec<_> = [crate::casters::NEAR, crate::casters::FAR]
+            .into_iter()
+            .map(|k| {
+                let label = if k == crate::casters::NEAR { "host:casters-near" } else { "host:casters-far" };
+                if redraw[k] { self.packs.as_mut().and_then(|p| p.timing_host(&self.device, label)) } else { None }
+            })
+            .collect();
+        let Some(c) = self.casters.as_ref() else { return };
+        let mut drawn = [false; 2];
+        for k in [crate::casters::NEAR, crate::casters::FAR] {
+            let Some(bind) = c.binds[k].as_ref().filter(|_| c.redraw[k]) else { continue };
+            let (mut opaque, mut cut) = (Vec::new(), Vec::new());
+            for (gi, g) in self.groups.iter().enumerate() {
+                if k == crate::casters::NEAR && !c.overlaps(k, g.center, g.radius)
+                    || c.no_horizon && self.horizon_groups.contains(&(gi as u32))
+                {
+                    continue;
+                }
+                match g.class {
+                    MaterialClass::Opaque => opaque.push(gi as u32),
+                    MaterialClass::AlphaTest if c.alpha => cut.push(gi as u32),
+                    _ => {}
+                }
+            }
+            let mut pass = c.begin(encoder, k, ts[k].as_ref());
+            self.encode_list_in(&mut pass, bind, MaterialClass::Opaque, &opaque, st, Some(&c.pipes[0]));
+            self.encode_list_in(&mut pass, bind, MaterialClass::AlphaTest, &cut, st, Some(&c.pipes[1]));
+            drawn[k] = true;
+        }
+        if let Some(c) = &mut self.casters {
+            for k in [crate::casters::NEAR, crate::casters::FAR].into_iter().filter(|&k| drawn[k]) {
+                c.drawn(k);
+            }
+        }
+    }
+
     /// Static opaque and cut-out scene groups inside the static cascade into its layer.
     fn encode_static_shadow(&self, encoder: &mut wgpu::CommandEncoder, st: &mut FrameStats, runs: Option<[(u64, u32); 2]>) {
         let Some(vp) = self.shadow_vp_static else { return };
@@ -5668,7 +6800,7 @@ impl SceneRenderer {
         pass.set_vertex_buffer(2, self.dyn_mask_buf.slice(..));
         pass.set_index_buffer(self.dyn_ibuf.slice(..), wgpu::IndexFormat::Uint32);
         let mut cur: Option<(bool, u32)> = None;
-        for (k, &(mesh, first, class, _)) in self.dyn_draws.iter().enumerate() {
+        for (k, &(mesh, first, class, ..)) in self.dyn_draws.iter().enumerate() {
             let cut = match class {
                 MaterialClass::Opaque => false,
                 MaterialClass::AlphaTest | MaterialClass::AlphaBlend => true,
@@ -5765,7 +6897,7 @@ impl SceneRenderer {
             return;
         }
         let mut set = false;
-        for (k, &(mesh, first, class, glass)) in self.dyn_draws.iter().enumerate() {
+        for (k, &(mesh, first, class, glass, tint)) in self.dyn_draws.iter().enumerate() {
             if class.is_transparent() != transparent || class == MaterialClass::Sky {
                 continue;
             }
@@ -5783,11 +6915,8 @@ impl SceneRenderer {
             }
             let dm = &self.dyn_meshes[mesh as usize];
             let gm = &self.materials[self.scene_material_count + dm.material as usize];
-            pass.set_pipeline(if glass {
-                &self.pipes.ghost_glass
-            } else {
-                self.pipes.for_class(class, class_pipeline_shading(class, gm.shading, gm.flags))
-            });
+            let shading = class_pipeline_shading(class, gm.shading, gm.flags);
+            pass.set_pipeline(if glass { &self.pipes.ghost_glass } else { self.pipes.for_class(class, shading) });
             pass.set_bind_group(1, self.mat_bind(Some((self.scene_material_count + dm.material as usize) as u32)), &[]);
             let r = dm.range;
             pass.draw_indexed(
@@ -5796,7 +6925,59 @@ impl SceneRenderer {
                 first..end,
             );
             st.draw_calls += 1;
+            // plugin.cpp:3526-3560 (ghostRedrawBegin): the ghost's blended draw once more in the colour.
+            if tint && matches!(class, MaterialClass::AlphaBlend | MaterialClass::Additive) {
+                let one_sided = glass || class == MaterialClass::Additive || shading & SHADING_ONE_SIDED != 0;
+                pass.set_pipeline(&self.pipes.ghost_tint[usize::from(one_sided)]);
+                pass.draw_indexed(r.first_index..r.first_index + r.index_count, r.base_vertex, first..end);
+                st.draw_calls += 1;
+            }
         }
+    }
+
+    /// The packs of the compare split's other side; empty: the game's image, and their targets are freed.
+    pub fn set_other_packs(&mut self, list: Vec<crate::pack::ActivePack>, reset_history: bool) {
+        self.other_list = list.clone();
+        if list.is_empty() {
+            self.other_packs = None;
+            return;
+        }
+        let p = self.other_packs.get_or_insert_with(|| crate::pack::Packs::new(&self.device, &self.queue, self.format, self.caps.samples));
+        if reset_history {
+            p.reset_history();
+        }
+        // The same packs run on the first side, which reports a failure.
+        p.set(&self.device, &self.queue, list);
+    }
+
+    /// The frame for the other side of photo mode's compare split: with [`Self::set_other_packs`]'s look, or as without
+    /// the shader packs. In its own submission, before [`Self::render`] draws the same frame.
+    pub fn render_other(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, camera: &Camera, dynamic: &[DynamicObject]) {
+        // The packs' targets wait aside: the next render uses them again.
+        let packs = std::mem::replace(&mut self.packs, self.other_packs.take());
+        let list = std::mem::replace(&mut self.pack_list, std::mem::take(&mut self.other_list));
+        let plain = self.packs.is_none();
+        let photo = self.photo;
+        // plugin.cpp:985: the game's image takes the lens and nothing else, not even the sharpening.
+        if plain && let Some(v) = &mut self.photo {
+            v.plain.sharpen = 0.0;
+        }
+        let jitter = self.taa_jitter_index;
+        self.other_side = true;
+        let game_hdr = self.game_hdr.take();
+        let mat_mask = self.mat_mask.take();
+        self.select_view(1);
+        self.skip_frame_updates = true;
+        self.render(encoder, target, camera, dynamic);
+        self.skip_frame_updates = false;
+        self.select_view(0);
+        self.other_side = false;
+        self.taa_jitter_index = jitter;
+        self.other_packs = std::mem::replace(&mut self.packs, packs);
+        self.other_list = std::mem::replace(&mut self.pack_list, list);
+        self.photo = photo;
+        self.game_hdr = game_hdr;
+        self.mat_mask = mat_mask;
     }
 
     /// Renders into an own texture and reads it back as RGBA8. Blocks on the GPU.
@@ -5805,7 +6986,7 @@ impl SceneRenderer {
         camera: &Camera,
         dynamic: &[DynamicObject],
     ) -> Result<(u32, u32, Vec<u8>), String> {
-        let (w, h) = self.size;
+        let (w, h) = self.fsr.full;
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tmf-render-capture"),
             size: wgpu::Extent3d {
@@ -5822,7 +7003,7 @@ impl SceneRenderer {
             texture_binding_view_dimension: None,
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        if self.sun.is_some() || !self.block_flares.is_empty() {
+        if self.capture_frames() == 2 {
             // The flares' occlusion results lag a frame; a still takes them from its own camera first.
             let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tmf-render-capture-sun") });
             self.render(&mut enc, &view, camera, dynamic);
@@ -5838,6 +7019,46 @@ impl SceneRenderer {
         self.render(&mut enc, &view, camera, dynamic);
         let rgba = read_back(&self.device, &self.queue, enc, &tex, self.format)?;
         Ok((w, h, rgba))
+    }
+
+    /// The last frame's float game image (the main pass's resolved target while the TMVS chain runs with GameHdr)
+    /// as RGBA half floats, rows top-down; `None` without it.
+    pub fn read_game_hdr(&self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        let Some(g) = &self.game_hdr else { return Ok(None) };
+        let tex = g.scene.texture();
+        let (w, h) = (tex.width(), tex.height());
+        let row = w * 8;
+        let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tmf-render-game-hdr-readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tmf-render-game-hdr-readback") });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("GPU: {e}"))?;
+        rx.recv().map_err(|e| format!("Readback: {e}"))?.map_err(|e| format!("Readback: {e}"))?;
+        let data = buf.slice(..).get_mapped_range().map_err(|e| format!("Readback: {e:?}"))?;
+        let mut out = Vec::with_capacity((row * h) as usize);
+        for y in 0..h as usize {
+            out.extend_from_slice(&data[y * padded as usize..][..row as usize]);
+        }
+        drop(data);
+        buf.unmap();
+        Ok(Some((w, h, out)))
     }
 }
 
@@ -5913,6 +7134,53 @@ pub fn read_back(
     Ok(rgba)
 }
 
+/// The main pass's target while the TMVS chain runs with GameHdr (plugin.cpp:2902: the main camera draws into an
+/// A16B16G16R16F target, multisampled like the frame, resolved at its end). It holds the values the frame's format
+/// would (display values on a format without linear light, as the game's own float target does).
+pub(crate) const GAME_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+struct GameHdr {
+    size: (u32, u32),
+    samples: u32,
+    msaa: Option<wgpu::TextureView>,
+    scene: wgpu::TextureView,
+    /// The original's post chain (media grade and fade) into float when it runs without the improved passes.
+    out: Option<wgpu::TextureView>,
+}
+
+impl GameHdr {
+    fn new(device: &wgpu::Device, size: (u32, u32), samples: u32) -> Self {
+        GameHdr {
+            size,
+            samples,
+            msaa: (samples > 1).then(|| game_hdr_target(device, "tmf-render-game-hdr-msaa", size, samples)),
+            scene: game_hdr_target(device, "tmf-render-game-hdr", size, 1),
+            out: None,
+        }
+    }
+}
+
+fn game_hdr_target(device: &wgpu::Device, label: &str, size: (u32, u32), samples: u32) -> wgpu::TextureView {
+    let usage = if samples > 1 {
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+    } else {
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC
+    };
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format: GAME_HDR_FORMAT,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 /// Targets that store linear light: sRGB formats (encoded on write) and float formats.
 pub(crate) fn linear_target(format: wgpu::TextureFormat) -> bool {
     format != format.remove_srgb_suffix() || format == wgpu::TextureFormat::Rgba16Float
@@ -5974,9 +7242,9 @@ pub(crate) fn shader_source(bindless: bool, slots: u32) -> String {
     let textures_decl = if bindless {
         format!(
             "@group(1) @binding(0) var textures: binding_array<texture_2d<f32>, {slots}>;
-             fn albedo_tex(slot: u32, uv: vec2<f32>) -> vec4<f32> {{ return textureSample(textures[slot], samp, uv); }}
-             fn aux_tex(slot: u32, uv: vec2<f32>) -> vec4<f32> {{ return textureSample(textures[slot], lin_samp, uv); }}
-             fn aux_grad(slot: u32, uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>) -> vec4<f32> {{ return textureSampleGrad(textures[slot], lin_samp, uv, gx, gy); }}
+             fn albedo_tex(slot: u32, uv: vec2<f32>) -> vec4<f32> {{ return textureSampleBias(textures[slot], samp, uv, g.scale.x); }}
+             fn aux_tex(slot: u32, uv: vec2<f32>) -> vec4<f32> {{ return textureSampleBias(textures[slot], lin_samp, uv, g.scale.x); }}
+             fn aux_grad(slot: u32, uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>) -> vec4<f32> {{ return textureSampleGrad(textures[slot], lin_samp, uv, gx * g.scale.y, gy * g.scale.y); }}
              fn tex_level(slot: u32, uv: vec2<f32>) -> vec4<f32> {{ return textureSampleLevel(textures[slot], lm_samp, uv, 0.0); }}
              fn tex_mean(slot: u32) -> vec4<f32> {{ return textureSampleLevel(textures[slot], lm_samp, vec2<f32>(0.5), 16.0); }}"
         )
@@ -5998,12 +7266,12 @@ pub(crate) fn shader_source(bindless: bool, slots: u32) -> String {
              }",
         );
         for (name, sig, call, miss) in [
-            ("albedo_tex", "uv: vec2<f32>", "textureSample(T, samp, uv)", "textureSample(tex, samp, uv)"),
-            ("aux_tex", "uv: vec2<f32>", "textureSample(T, lin_samp, uv)", "vec4<f32>(1.0)"),
+            ("albedo_tex", "uv: vec2<f32>", "textureSampleBias(T, samp, uv, g.scale.x)", "textureSampleBias(tex, samp, uv, g.scale.x)"),
+            ("aux_tex", "uv: vec2<f32>", "textureSampleBias(T, lin_samp, uv, g.scale.x)", "vec4<f32>(1.0)"),
             (
                 "aux_grad",
                 "uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>",
-                "textureSampleGrad(T, lin_samp, uv, gx, gy)",
+                "textureSampleGrad(T, lin_samp, uv, gx * g.scale.y, gy * g.scale.y)",
                 "vec4<f32>(1.0)",
             ),
             ("tex_level", "uv: vec2<f32>", "textureSampleLevel(T, lm_samp, uv, 0.0)", "vec4<f32>(1.0)"),
@@ -6124,6 +7392,36 @@ fn set_aux(m: &mut GpuMaterial, kind: AuxMap, slot: u32) {
         AuxMap::Fresnel => m.fresnel_slot = slot,
         AuxMap::Normal => m.normal_slot = slot,
     }
+}
+
+/// A directx perspective (left- or right-handed, depth 0..1) with its far plane at most `far`.
+fn limit_far(proj: Mat4, far: f32) -> Mat4 {
+    let (zz, wz) = (proj.z_axis.z, proj.w_axis.z);
+    if zz == 0.0 {
+        return proj;
+    }
+    let near = (wz / zz).abs();
+    let own = if (zz.abs() - 1.0).abs() < 1e-7 { f32::INFINITY } else { zz.abs() * near / (zz.abs() - 1.0) };
+    if own <= far || far <= near {
+        return proj;
+    }
+    let mut p = proj;
+    p.z_axis.z = zz.signum() * far / (far - near);
+    p.w_axis.z = -near * far / (far - near);
+    p
+}
+
+fn make_lm_sampler(device: &wgpu::Device, anisotropy: u16) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("tmf-render-lm-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        anisotropy_clamp: anisotropy.clamp(1, 16),
+        ..Default::default()
+    })
 }
 
 fn make_sampler(device: &wgpu::Device, anisotropy: u16) -> wgpu::Sampler {
@@ -6666,6 +7964,8 @@ struct PipeDesc<'a> {
     /// Lean pipeline (`LEAN` in the shader).
     lean: bool,
     color_writes: wgpu::ColorWrites,
+    /// One sample into `crate::added::FORMAT` instead of the scene target.
+    added: bool,
 }
 
 /// On-disk pipeline cache (Vulkan only): the driver's compiled pipelines, keyed by adapter and by the
@@ -6767,11 +8067,65 @@ fn particle_target(format: wgpu::TextureFormat, caps: &Caps) -> crate::particles
         samples: caps.samples,
         depth_compare: wgpu::CompareFunction::GreaterEqual,
         ribbon_bias: 4,
+        tag: false,
     }
 }
 
 /// Depth steps the pre-pass lies behind the shading pass (`Pipelines::prepass`).
 const PREPASS_BIAS: i32 = 16;
+
+const VATTRS: [wgpu::VertexAttribute; 6] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Unorm8x4, 3 => Float32x2, 4 => Float32x2, 10 => Float32x2];
+const IATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Uint32x4];
+const MATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![11 => Uint32];
+
+/// Vertex, instance and light-mask streams of the scene pipelines.
+fn scene_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 3] {
+    [
+        Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &VATTRS,
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &IATTRS,
+        }),
+        Some(wgpu::VertexBufferLayout { array_stride: 4, step_mode: wgpu::VertexStepMode::Instance, attributes: &MATTRS }),
+    ]
+}
+
+/// TMVS caster maps (`crate::casters`): the static cascade's shaders writing the depth into an R32F target, both
+/// faces, no bias (casters.cpp:1390-1404).
+fn caster_pipelines(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout) -> [wgpu::RenderPipeline; 2] {
+    let buffers = scene_buffers();
+    let make = |label, vs, fs| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState { module: shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &buffers },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: crate::casters::FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    [make("tmvs-caster", "vs_shadow", "fs_caster"), make("tmvs-caster-cut", "vs_shadow_cut", "fs_caster_cut")]
+}
 
 fn make_pipelines(
     device: &wgpu::Device,
@@ -6781,30 +8135,23 @@ fn make_pipelines(
     caps: &Caps,
     settings: &Settings,
     cache: Option<&wgpu::PipelineCache>,
+    tag: Option<&wgpu::ShaderModule>,
 ) -> Pipelines {
     crate::activity::pipelines();
-    let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Unorm8x4, 3 => Float32x2, 4 => Float32x2, 10 => Float32x2];
-    let iattrs = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Uint32x4];
-    let mattrs = wgpu::vertex_attr_array![11 => Uint32];
-    let buffers = [
-        Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GpuVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &vattrs,
-        }),
-        Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GpuInstance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &iattrs,
-        }),
-        Some(wgpu::VertexBufferLayout {
-            array_stride: 4,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &mattrs,
-        }),
-    ];
+    let buffers = scene_buffers();
     let samples = caps.samples;
     let make = |d: PipeDesc| {
+        // The TMVS tag target (crate::matmask) as a second attachment of the main pass.
+        let tagged = tag.filter(|_| !d.added);
+        let shader = tagged.unwrap_or(shader);
+        let targets = [
+            Some(wgpu::ColorTargetState {
+                format: if d.added { crate::added::FORMAT } else { format },
+                blend: d.blend,
+                write_mask: d.color_writes,
+            }),
+            Some(crate::matmask::tag_of(d.fs).target()),
+        ];
         let constants = d.shading.map(|s| [("SHADING", f64::from(s)), ("LEAN", f64::from(u8::from(d.lean)))]);
         let options = wgpu::PipelineCompilationOptions {
             constants: constants.as_ref().map_or(&[], |c| &c[..]),
@@ -6823,11 +8170,7 @@ fn make_pipelines(
                 module: shader,
                 entry_point: Some(d.fs),
                 compilation_options: options.clone(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: d.blend,
-                    write_mask: d.color_writes,
-                })],
+                targets: &targets[..if tagged.is_some() { 2 } else { 1 }],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -6844,9 +8187,9 @@ fn make_pipelines(
                 bias: d.bias,
             }),
             multisample: wgpu::MultisampleState {
-                count: samples,
+                count: if d.added { 1 } else { samples },
                 mask: !0,
-                alpha_to_coverage_enabled: d.a2c,
+                alpha_to_coverage_enabled: d.a2c && !d.added,
             },
             multiview_mask: None,
             cache,
@@ -6867,6 +8210,7 @@ fn make_pipelines(
         shading: None,
         lean: false,
         color_writes: wgpu::ColorWrites::ALL,
+        added: false,
     };
     let additive = wgpu::BlendState {
         color: wgpu::BlendComponent {
@@ -7014,11 +8358,12 @@ fn make_pipelines(
             cull: None,
             ..base_copy(&base)
         }),
-        water: make(transparent(
-            "tmf-render-water",
-            "fs_water",
-            wgpu::BlendState::ALPHA_BLENDING,
-        )),
+        // TMVS reads the water plane from the game's depth (its captures hold it there), so the chain's pipelines write
+        // it; the original image needs no such depth.
+        water: make(PipeDesc {
+            depth_write: tag.is_some() || format == GAME_HDR_FORMAT,
+            ..transparent("tmf-render-water", "fs_water", wgpu::BlendState::ALPHA_BLENDING)
+        }),
         shadow: device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tmf-render-shadow"),
             layout: Some(layout),
@@ -7088,9 +8433,17 @@ fn make_pipelines(
             cull: Some(wgpu::Face::Back),
             ..transparent("tmf-render-ghost-glass", "fs_ghost_glass", wgpu::BlendState::ALPHA_BLENDING)
         }),
+        ghost_tint: [None, Some(wgpu::Face::Back)].map(|cull| {
+            make(PipeDesc { cull, ..transparent("tmf-render-ghost-tint", "fs_ghost_tint", wgpu::BlendState::ALPHA_BLENDING) })
+        }),
         additive: make(PipeDesc {
             cull: Some(wgpu::Face::Back),
             ..transparent("tmf-render-additive", "fs_additive", additive)
+        }),
+        additive_added: make(PipeDesc {
+            cull: Some(wgpu::Face::Back),
+            added: true,
+            ..transparent("tmf-render-additive-added", "fs_additive", additive)
         }),
         wire: caps.wireframe.then(|| {
             make(PipeDesc {
@@ -7213,6 +8566,9 @@ mod tests {
         let car = r.add_car_model(&model);
         assert_eq!(car.part_count(), 1);
         assert_eq!(r.car_skin_slots(), 1);
+        // The mesh is a point at the origin: the car box is only the margin around it.
+        assert_eq!(r.car_marks.len(), 1);
+        assert!(r.car_marks[0].1.transform_point3(glam::Vec3::ONE).abs_diff_eq(glam::Vec3::splat(0.12), 1e-5));
         assert!(r.car_skin_view.is_none());
 
         assert!(r.set_car_skin(&tmf_skin::Rgba8 { width: 4, height: 4, data: vec![0; 10] }).is_err());
@@ -7339,4 +8695,12 @@ mod tests {
         let (a, b, c) = terrain_scales(0.004, 0.005, 0.0008);
         assert_eq!((f32::from_bits(a), f32::from_bits(b), c >> 16), (0.004, 0.005, 0x128e));
     }
+}
+
+/// Shifts the image by `ndc` (x right, y up), as TMVS adds its jitter to the projection's third row
+/// (engine.cpp:3103-3107); RH projection, w = -z.
+fn jitter_proj(mut proj: Mat4, ndc: [f32; 2]) -> Mat4 {
+    proj.z_axis.x -= ndc[0];
+    proj.z_axis.y -= ndc[1];
+    proj
 }

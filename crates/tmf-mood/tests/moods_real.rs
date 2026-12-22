@@ -55,3 +55,26 @@ fn all_moods_from_packs() {
         std::fs::write(path, &out).expect("write snapshot");
     }
 }
+
+/// TMVS GameNight: every mood but the night has its own midnight, a night with the light along (-1, 0, 0).
+#[test]
+#[ignore = "needs the installed game packs"]
+fn midnight_has_the_games_light() {
+    let set = PackSet::open(tmf_paths::find_packs(None).expect("packs folder")).expect("packs");
+    for env in ENVIRONMENTS {
+        for mood in Mood::ALL {
+            let (p, _) = read_mood(&set, env, mood);
+            assert_eq!(p.midnight.is_none(), mood == Mood::Night, "{env} {mood}");
+            if let Some(m) = &p.midnight {
+                assert!(m.light_is_moon && m.is_night, "{env} {mood}");
+                if env == "Island" && mood == Mood::Day {
+                    // The game's log: SetBaseRGB at time of day 0, whole bytes.
+                    let c = m.light_color.value;
+                    assert!([0.498, 0.247, 0.133].iter().zip(c).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{c:?}");
+                }
+                // engine.cpp:611: A01 lit at midnight, the light travels along (-1, 0, 0).
+                assert!((m.light_dir.value[0] - 1.0).abs() < 1e-3, "{env} {mood}: {:?}", m.light_dir.value);
+            }
+        }
+    }
+}

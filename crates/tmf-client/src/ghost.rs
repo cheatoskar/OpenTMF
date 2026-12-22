@@ -2,7 +2,6 @@
 
 use glam::{Quat, Vec3};
 use std::path::{Path, PathBuf};
-use tmf_scene::SimSnapshot;
 use tmf_ui::Split;
 
 /// Tint of the player's own ghost (the best run): `Ghosts_UpdateAsync` sets the diffuse colour of the
@@ -112,11 +111,15 @@ pub fn medal_index(available: [bool; 4], medal: usize) -> usize {
 pub struct Ghost {
     pub medal: Option<u8>,
     pub own: bool,
+    /// Slot of its car (`skin::GhostCars`); `None` = the player's car.
+    pub car_slot: Option<usize>,
     #[cfg(feature = "fv")]
     track: tmf_replay::GhostTrack,
     #[cfg(feature = "fv")]
     splits: tmf_replay::SplitComparer,
     pub player: String,
+    /// The replay file it comes from (plugin host: `get_ghost`).
+    pub source: PathBuf,
 }
 
 #[cfg_attr(not(feature = "fv"), allow(dead_code))]
@@ -126,12 +129,26 @@ impl Ghost {
     pub fn load(src: &GhostSource) -> Result<Ghost, String> {
         let track = tmf_replay::GhostTrack::from_recorded_samples_nth(&src.path, src.nth).map_err(|e| e.to_string())?;
         let splits = tmf_replay::SplitComparer::new(&track);
-        Ok(Ghost { medal: src.medal, own: src.own, player: track.player.clone(), track, splits })
+        Ok(Ghost { medal: src.medal, own: src.own, car_slot: src.medal.filter(|_| !src.own).map(ghost_slot), player: track.player.clone(), source: src.path.clone(), track, splits })
+    }
+
+    /// A run of this session, driven by `player` with the car of `car_slot`.
+    #[cfg(feature = "fv")]
+    pub fn from_replay(replay: &[u8], player: &str, car_slot: Option<usize>) -> Result<Ghost, String> {
+        let file = tmf_replay::ReplayFile::parse(replay).map_err(|e| e.to_string())?;
+        let track = tmf_replay::GhostTrack::from_file_ghost(&file, 0).map_err(|e| e.to_string())?;
+        let splits = tmf_replay::SplitComparer::new(&track);
+        Ok(Ghost { medal: None, own: false, car_slot, player: player.to_string(), source: PathBuf::new(), track, splits })
+    }
+
+    #[cfg(not(feature = "fv"))]
+    pub fn from_replay(_replay: &[u8], _player: &str, _car_slot: Option<usize>) -> Result<Ghost, String> {
+        Err("Ghosts need the feature `fv`".into())
     }
 
     #[cfg(not(feature = "fv"))]
     pub fn load(_src: &GhostSource) -> Result<Ghost, String> {
-        Err("Ghosts brauchen das Feature `fv`".into())
+        Err("Ghosts need the feature `fv`".into())
     }
 
     pub fn finish_ms(&self) -> Option<u32> {
@@ -139,6 +156,22 @@ impl Ghost {
         return self.track.finish_ms;
         #[cfg(not(feature = "fv"))]
         None
+    }
+
+    /// Race time of each checkpoint, the finish last when the run finished.
+    pub fn checkpoint_ms(&self) -> &[u32] {
+        #[cfg(feature = "fv")]
+        return &self.track.checkpoint_ms;
+        #[cfg(not(feature = "fv"))]
+        &[]
+    }
+
+    /// Avatar picture stored in the replay, empty without one.
+    pub fn avatar(&self) -> &str {
+        #[cfg(feature = "fv")]
+        return &self.track.avatar;
+        #[cfg(not(feature = "fv"))]
+        ""
     }
 
     /// Pose at a race time; `None` once the ghost has finished (the game hides it then).
@@ -158,13 +191,13 @@ impl Ghost {
         }
     }
 
-    /// Feed every snapshot the render thread sees; returns a new split when a checkpoint was taken.
-    pub fn observe(&mut self, s: &SimSnapshot) -> Option<Split> {
+    /// The attempt as the render thread sees it; returns a new split when a checkpoint was taken.
+    pub fn observe(&mut self, h: &tmf_rules::RaceHud) -> Option<Split> {
         #[cfg(feature = "fv")]
-        return self.splits.observe(s).map(|d| Split { index: d.index, diff_ms: d.diff_ms, seq: d.seq });
+        return self.splits.follow(h.splits as usize, h.split_ms).map(|d| Split { index: d.index, diff_ms: d.diff_ms, seq: d.seq });
         #[cfg(not(feature = "fv"))]
         {
-            let _ = s;
+            let _ = h;
             None
         }
     }
@@ -245,5 +278,16 @@ mod tests {
         assert!(is_drawn(0, true, false, 3) && !is_drawn(1, true, false, 3));
         assert_eq!((0..4).filter(|i| is_drawn(*i, true, true, 1)).count(), 2, "first ghost plus one opponent");
         assert_eq!((0..4).filter(|i| is_drawn(*i, true, true, 0)).count(), 1);
+    }
+
+    #[cfg(feature = "fv")]
+    #[test]
+    #[ignore = "needs testdata/C15-Speed_4869.Replay.Gbx"]
+    fn ghost_of_a_run_of_this_session() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/C15-Speed_4869.Replay.Gbx");
+        let path = std::env::var("TMF_TEST_REPLAY").unwrap_or_else(|_| path.into());
+        let g = super::Ghost::from_replay(&std::fs::read(path).unwrap(), "Player 2", Some(0)).unwrap();
+        assert_eq!((g.finish_ms(), g.player.as_str(), g.own), (Some(48_690), "Player 2", false));
+        assert!(g.pose_at(10_000.0).is_some());
     }
 }

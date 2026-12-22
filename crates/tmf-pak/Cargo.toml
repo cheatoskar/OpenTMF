@@ -4,15 +4,15 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Lesezugriff auf die verschlüsselten .pak-Archive von TrackMania United/Nations Forever (Port der ForeverValidator-Logik)"
+description = "Read access to the encrypted .pak archives of TrackMania United/Nations Forever (port of the ForeverValidator logic)"
 
 [dependencies]
 blowfish = "0.9"
 md-5 = "0.10"
 crc32fast = "1"
-# zlib-rs: reiner Rust-Port von zlib. Das Feedback-Verfahren der Paks haengt davon ab,
-# wann zlib die naechste verschluesselte Seite anfordert; ein zlib-Port verhaelt sich
-# dabei wie die C-Bibliothek, die ForeverValidator benutzt.
+# zlib-rs: pure Rust port of zlib. The feedback cipher of the paks depends on when zlib
+# asks for the next encrypted page; a zlib port behaves there like the C library that
+# ForeverValidator uses.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 memmap2 = "0.9"
 thiserror = "2"

@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.4.0 - 2026-12-22
+
+- Mods: native plugins and shader packs, on Windows, Linux and Android. The launcher's Mods page installs them from the
+  TM Horizon Hub (signed index) or a ZIP file, shows the rights each mod asks for, updates enabled mods (can be turned
+  off) and asks first when an update wants new rights. New mods start switched off. In the game, Insert opens the plugin
+  menu; on Android a button in the touch bar does. The interface is documented in `docs/plugin-api`.
+- TM Vibrant Shaders 2.3 as a mod: its effect chain ported to this renderer, with the whole menu, all looks, weather,
+  photo mode (F6) and video export with the chosen look. With the mod off, it does not touch the image.
+- Split-screen for 2 to 4 players on one PC: Time Attack, Laps and Rounds with the rules of the original, a scoreboard,
+  and a free choice of keyboard or gamepad per player. Camera 7 fills the window with the free camera, camera 1
+  to 3 bring the views of the players back; with three players the fourth view shows the free camera. It flies on the
+  keys no player uses and turns with the right mouse button held.
+- Hot seat as in the original: setup page, player cards, take-over, scoreboard, ghosts of the other players, and the
+  official track series.
+- Search and sorting in the track and replay lists.
+- Stadium grass blades as in the original: fine and translucent, coloured by the lit ground behind them, so they run
+  out into the lawn without the hard edge about 19 m ahead of the camera.
+- Improved look: the glow of lamps and neon borders is weaker, and car paint no longer glows.
+- Fixes: the race menu has the button spacing of the original, and in split-screen its dark, blurred background;
+  checkpoint times were shown up to one hundredth late; windows over the race were too dark; night light on
+  Island was violet; dots in the soft shadows of the improved look close to the camera; replays of some early game versions
+  load; names of old track files are readable; Android: with three-button navigation, the button bar no longer lies over
+  the right edge of the game and takes the touches there; the launcher no longer redraws all the time, which kept the
+  GPU busy while it was open.
+
 ## v0.3.1 - 2026-12-18
 
 - Animated LED boards and the animated menu planet no longer need ffmpeg: OpenTMF decodes the game's Bink videos

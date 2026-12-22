@@ -124,6 +124,13 @@ fn map_binary(layout: &HeaderLayout, buf: &[u8]) -> Option<MapBinary> {
     Some(MapBinary { uid, env, author, name })
 }
 
+/// The name of a challenge as its binary header has it. The XML name is URL-encoded in files of older games; the
+/// XML version doesn't tell (TMc.6 of game version 0.2.0.8 still is).
+pub fn challenge_name(bytes: &[u8]) -> Option<String> {
+    let layout = gbx::parse_layout(bytes).ok()?;
+    (layout.class_id == gbx::CLASS_MAP).then(|| map_binary(&layout, bytes))?.map(|b| b.name).filter(|n| !n.is_empty())
+}
+
 fn extract_map(file: FileMeta, layout: &HeaderLayout, buf: &[u8]) -> Result<MapEntry, String> {
     let xml = xml_chunk(layout, buf, gbx::CHUNK_MAP_XML);
     let bin = map_binary(layout, buf);
@@ -418,6 +425,16 @@ mod tests {
         );
         let Record::Map(m) = record_from_window(meta("C:/x/a.Challenge.Gbx"), &f) else { panic!() };
         assert_eq!(m.name_raw, "Bonus A-0");
+    }
+
+    #[test]
+    fn challenge_name_ignores_the_encoded_xml_name_of_tmc6() {
+        let xml = r#"<header type="challenge" version="TMc.6" exever="0.2.0.8"><ident uid="U" name="Speed%21" author="a"/></header>"#;
+        let xml = || (0x2400_3005, false, xml_chunk_bytes(xml));
+        let f = build_gbx(0x2400_3000, &[(0x2400_3003, false, map_info_chunk("U", "Island", "a", "Speed!")), xml()]);
+        assert_eq!(challenge_name(&f).as_deref(), Some("Speed!"));
+        assert_eq!(challenge_name(&build_gbx(0x2400_3000, &[xml()])), None);
+        assert_eq!(challenge_name(b"no gbx"), None);
     }
 
     #[test]

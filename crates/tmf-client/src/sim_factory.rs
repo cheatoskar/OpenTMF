@@ -18,6 +18,9 @@ pub struct TrackRequest {
     /// Live runs are recorded; a finish replaces the autosave if it is faster.
     #[cfg_attr(not(feature = "fv"), allow(dead_code))]
     pub record: bool,
+    /// Recorded only for the ghosts of a hot seat match: no autosave.
+    #[cfg_attr(not(feature = "fv"), allow(dead_code))]
+    pub match_run: bool,
 }
 
 /// Result of a finished live run, written by the sim thread.
@@ -71,12 +74,43 @@ impl TrackRequest {
             packs,
             mock: args.mock,
             autopilot: args.autopilot,
-            record: false,
+            record: record_automated_run(args),
+            match_run: false,
         }
     }
 }
 
+/// Test hook `TMF_RECORD=1`: an automated live run is recorded like a played one (autosave, result-screen replay,
+/// `save_replay`). Only with `TMF_DATA_DIR`, so the run never writes into the player's own data.
+fn record_automated_run(args: &Args) -> bool {
+    args.automated()
+        && args.live
+        && !args.mock
+        && std::env::var_os("TMF_RECORD").is_some()
+        && std::env::var_os("TMF_DATA_DIR").is_some()
+}
+
+/// The file ForeverValidator is opened with: replays of early game versions it cannot read go through a rewritten
+/// copy in our cache (`tmf_replay::legacy`); everything else is used as is.
+#[cfg(feature = "fv")]
+pub fn fv_path(path: &Path) -> PathBuf {
+    if is_challenge(path) {
+        return path.to_path_buf();
+    }
+    let dir = tmf_paths::cache_dir().unwrap_or_else(std::env::temp_dir).join("fv-compat");
+    match tmf_replay::legacy::write_fv_compatible(path, &dir) {
+        Ok(Some(p)) => p,
+        _ => path.to_path_buf(),
+    }
+}
+
 pub fn create(req: &TrackRequest) -> SimResult<Created> {
+    create_with(req, None)
+}
+
+/// `physics_file`: opened by the physics in place of the track (`laps::track_with_laps`).
+#[cfg_attr(not(feature = "fv"), allow(unused_variables))]
+pub fn create_with(req: &TrackRequest, physics_file: Option<&Path>) -> SimResult<Created> {
     #[cfg(feature = "fv")]
     if !req.mock {
         use tmf_scene::SimError;
@@ -85,22 +119,32 @@ pub fn create(req: &TrackRequest) -> SimResult<Created> {
         })?;
         let path = req.path.as_deref().ok_or_else(|| SimError("no track given".to_string()))?;
         let mode = effective_mode(req);
-        let sim = tmf_physics::ForeverSimulation::open(packs, path, mode)?;
+        let fv = physics_file.map_or_else(|| fv_path(path), Path::to_path_buf);
+        let sim = tmf_physics::ForeverSimulation::open(packs, &fv, mode)?;
+        if mode == Mode::Replay
+            && let Ok(events) = sim.inputs()
+        {
+            crate::plugin_host::remember_replay_inputs(path, events.iter().map(|e| (e.time_ms, e.action, e.switch_state, e.analog)));
+        }
         let warnings = sim.visual_errors().to_vec();
-        let drive = if mode == Mode::Live { std::env::var_os("TMF_DRIVE").map(PathBuf::from) } else { None };
+        let drive = if mode == Mode::Live { std::env::var("TMF_DRIVE").ok() } else { None };
         let wrap = |s: Box<dyn Simulation>| -> SimResult<Box<dyn Simulation>> {
             match &drive {
                 Some(p) => {
-                    let replay = tmf_physics::ForeverSimulation::open(packs, p, Mode::Replay)?;
-                    Ok(Box::new(crate::scripted::ScriptedSim::new(s, &replay)?))
+                    let open = |f: &str| tmf_physics::ForeverSimulation::open(packs, &fv_path(Path::new(f)), Mode::Replay);
+                    let replays = p.split(';').map(open).collect::<Result<Vec<_>, _>>()?;
+                    Ok(Box::new(crate::scripted::ScriptedSim::new(s, &replays)?))
                 }
                 None => Ok(s),
             }
         };
         if mode == Mode::Live && req.record {
             let player = crate::player::current(packs, path);
-            match crate::recording::RecordingSim::new(sim, path, player) {
-                Ok((rec, slot)) => return Ok(Created { sim: wrap(Box::new(rec))?, outcome: Some(slot), warnings }),
+            match crate::recording::RecordingSim::new(sim, &fv, player) {
+                Ok((mut rec, slot)) => {
+                    rec.set_autosave(!req.match_run);
+                    return Ok(Created { sim: wrap(Box::new(rec))?, outcome: Some(slot), warnings });
+                }
                 Err((sim, e)) => {
                     let mut warnings = warnings;
                     warnings.push(format!("run is not recorded: {e}"));

@@ -355,6 +355,7 @@ pub struct Runtime {
     pub list_rows: HashMap<String, Vec<[String; 2]>>,
     /// Entries the player can edit: drawn on a dark strip with the style's second text colour (reference
     /// `screenshot_233115.png`: nickname, e-mail and description of the profile page), keyed like [`Runtime::texts`].
+    /// Enums get the same strip and the first text colour.
     pub editable: HashSet<String>,
     /// Entries whose text carries colour codes (`$f00`): drawn per character in those colours (player names,
     /// reference `profilwahl-start-globus.png`), keyed like [`Runtime::texts`].
@@ -497,6 +498,9 @@ struct Ctx<'a> {
     chosen: bool,
     /// An ancestor is chosen: its parts (the card background) carry the flag too.
     chosen_above: bool,
+    /// Controls whose drawn extent is wanted ([`draw_over_scene_extents`]), and what was found.
+    wanted: &'a [&'a str],
+    extents: Vec<[f32; 4]>,
 }
 
 pub fn style_of<'a>(assets: &'a Assets, it: &Item) -> Option<&'a Arc<Style>> {
@@ -525,7 +529,7 @@ pub fn draw_with(
     h: u32,
     visuals: &HashMap<ItemPath, Visual>,
 ) -> DrawList {
-    draw_impl(root, assets, runtime, w, h, visuals, runtime.background.or(assets.background))
+    draw_impl(root, assets, runtime, w, h, visuals, runtime.background.or(assets.background), &[]).0
 }
 
 /// Like [`draw_with`] for a dialog over the running race: no still background (behind a window
@@ -538,9 +542,34 @@ pub fn draw_over_scene(
     h: u32,
     visuals: &HashMap<ItemPath, Visual>,
 ) -> DrawList {
-    let mut list = draw_impl(root, assets, runtime, w, h, visuals, None);
+    draw_over_scene_extents(root, assets, runtime, w, h, visuals, &[]).0
+}
+
+/// [`draw_over_scene`], and for each drawn control with an id in `wanted` the pixel rectangle (x0, y0, x1, y1) that its
+/// quads and those of its children cover.
+pub fn draw_over_scene_extents(
+    root: &Item,
+    assets: &Assets,
+    runtime: &Runtime,
+    w: u32,
+    h: u32,
+    visuals: &HashMap<ItemPath, Visual>,
+    wanted: &[&str],
+) -> (DrawList, Vec<[f32; 4]>) {
+    let (mut list, extents) = draw_impl(root, assets, runtime, w, h, visuals, None, wanted);
     list.clear = [0.0; 4];
-    list
+    (list, extents)
+}
+
+fn extent(quads: &[(f32, Quad)]) -> Option<[f32; 4]> {
+    quads
+        .iter()
+        .map(|(_, q)| match q.clip {
+            Some(c) => [q.rect[0].max(c[0]), q.rect[1].max(c[1]), q.rect[2].min(c[2]), q.rect[3].min(c[3])],
+            None => q.rect,
+        })
+        .filter(|r| r[2] > r[0] && r[3] > r[1])
+        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
 }
 
 /// Part of an environment's loading picture (`LoadScreen.Texture.gbx`, 1024x1024) shown: a 4:3
@@ -552,6 +581,7 @@ fn load_screen_uv() -> [f32; 4] {
     [0.0, 0.125, 1.0, 0.875]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_impl(
     root: &Item,
     assets: &Assets,
@@ -560,8 +590,9 @@ fn draw_impl(
     h: u32,
     visuals: &HashMap<ItemPath, Visual>,
     background: Option<usize>,
-) -> DrawList {
-    let mut cx = Ctx { vp: Viewport::new(w, h), assets, runtime, visuals, out: Vec::new(), background, root_id: root.id.as_deref(), chosen: false, chosen_above: false };
+    wanted: &[&str],
+) -> (DrawList, Vec<[f32; 4]>) {
+    let mut cx = Ctx { vp: Viewport::new(w, h), assets, runtime, visuals, out: Vec::new(), background, root_id: root.id.as_deref(), chosen: false, chosen_above: false, wanted, extents: Vec::new() };
     if let Some(bg) = background {
         // Placeholder for the planet video (BgPlanete.bik): the still background, tinted.
         let (w, h) = (cx.vp.w, cx.vp.h);
@@ -575,13 +606,14 @@ fn draw_impl(
     // visual is keyed by its view depth and that one list is sorted by depth;
     // frames are not drawn as blocks. Stable for equal depth (tree order).
     cx.out.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    DrawList {
+    let list = DrawList {
         width: w,
         height: h,
         clear: [0.08, 0.0, 0.0, 1.0],
         textures: Vec::new(),
         quads: cx.out.into_iter().map(|(_, q)| q).collect(),
-    }
+    };
+    (list, cx.extents)
 }
 
 /// Card id that runtime values of the children of `it` are keyed by.
@@ -643,6 +675,11 @@ fn draw_tree(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
         path.pop();
     }
     cx.chosen_above = above;
+    if it.id.as_deref().is_some_and(|id| cx.wanted.contains(&id))
+        && let Some(r) = extent(&cx.out[start..])
+    {
+        cx.extents.push(r);
+    }
     // A disabled card without a dedicated disabled atlas cell has no visible disabled state in
     // its styles, so fade the whole card (our choice; the original's dimming is not in the data).
     // Cards whose icons define a disabled cell (`cells[2]`, e.g. `Bgs1InRace` `BgButtonSmall`
@@ -973,7 +1010,7 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
     }
     let is_label = classes::is_kind_of(it.class, classes::CCONTROL_LABEL);
     let is_entry = classes::is_kind_of(it.class, classes::CCONTROL_ENTRY);
-    let editable = is_entry && cx.runtime.editable.contains(&key);
+    let editable = (is_entry || is_enum) && cx.runtime.editable.contains(&key);
     if editable {
         cx.out.push((z, quad(cx.vp.rect(c, half), [0.0; 4], EDIT_FIELD_FILL, None)));
     }
@@ -1006,7 +1043,8 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
     let state = if label_first_state {
         0
     } else if editable && visual == Visual::Normal {
-        1
+        // `nacht-2212/hs-01`: the game mode (enum) blue, the time limit (entry) gold.
+        usize::from(is_entry)
     } else {
         visual.text_state()
     };
@@ -1319,7 +1357,11 @@ pub struct NameTag {
     pub anchor: [f32; 2],
     /// 0..1: fades out between 200 and 250 m from the camera.
     pub alpha: f32,
+    /// World-up part of the camera's up vector: the box rises over the car by it, so it sinks as the camera looks down.
+    pub up: f32,
     pub text: String,
+    /// The player's avatar, left of the name.
+    pub icon: Option<usize>,
 }
 
 /// Distance fade of a name tag (`PlayerInfosUpdate`): full up to 200 m, gone beyond 250 m.
@@ -1347,13 +1389,16 @@ const TAG_LINE_WIDTH: f32 = 0.0025 * TAG_DISPLAY_SIZE;
 // Gap: the font format behind both (analysis of the original executable in `PlayerInfosUpdate`) is not traced.
 const TAG_TEXT_STRETCH: f32 = 1.25;
 const TAG_PAD: f32 = 0.0225;
+// The overlay spans [-1, 1] horizontally as well, so the avatar keeps its size against the window width: `TAG_TEXT` of
+// half the width, 4/3 of that of half the height, and a tenth of its width to the name.
+const TAG_ICON_GAP: f32 = 0.1;
 
-/// Quads of the name tags (drawn under the HUD): `BgRacePlayerName` of `BgsPlayerCard` as the box, the white name in
-/// it, `BgRacePlayerLine` from the box down to the car.
+/// Quads of the name tags (drawn under the HUD): `BgRacePlayerName` of `BgsPlayerCard` as the box, the avatar and the
+/// white name in it, `BgRacePlayerLine` from the box down to the car.
 pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<Quad> {
     let runtime = Runtime::default();
     let visuals = HashMap::new();
-    let mut cx = Ctx { vp: Viewport::new(w, h), assets, runtime: &runtime, visuals: &visuals, out: Vec::new(), background: None, root_id: None, chosen: false, chosen_above: false };
+    let mut cx = Ctx { vp: Viewport::new(w, h), assets, runtime: &runtime, visuals: &visuals, out: Vec::new(), background: None, root_id: None, chosen: false, chosen_above: false, wanted: &[], extents: Vec::new() };
     let atlas = assets.styles.get("BgsPlayerCard").and_then(|s| s.atlas.clone());
     let font = assets.font.as_ref().filter(|_| !tags.is_empty()).map(|f| Font { aspect: f.aspect * TAG_TEXT_STRETCH, ..f.clone() });
     let font = font.as_ref();
@@ -1370,9 +1415,13 @@ pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<
         let size = TAG_TEXT * u / (cx.vp.h / 1.5);
         let text_w = font.map_or(0.0, |f| text_width(f, cx.vp, &t.text, size, false, Some(to_menu_x(TAG_CLIP_RATIO * TAG_TEXT * u))).0 * cx.vp.w * 0.5);
         let border = atlas.as_ref().and_then(|a| a.icons.get("BgRacePlayerName")).map_or(0.0, |i| i.border);
-        let (bw, bh) = (text_w + 2.0 * TAG_PAD * u, (TAG_BOX + border) * u);
-        let c = [t.anchor[0], t.anchor[1] - TAG_ALTITUDE * u];
-        let rect = [c[0] - bw * 0.5, c[1] - bh * 0.5, c[0] + bw * 0.5, c[1] + bh * 0.5];
+        let icon = t.icon.map(|tex| (tex, TAG_TEXT * half_w, TAG_TEXT * 4.0 / 3.0 * u));
+        let icon_w = icon.map_or(0.0, |(_, iw, _)| iw * if t.text.is_empty() { 1.0 } else { 1.0 + TAG_ICON_GAP });
+        let (bw, bh) = (icon_w + text_w + 2.0 * TAG_PAD * u, (TAG_BOX + border) * u);
+        // The offset leads to the lower edge of the box.
+        let bottom = t.anchor[1] - TAG_ALTITUDE * t.up * u;
+        let rect = [t.anchor[0] - bw * 0.5, bottom - bh, t.anchor[0] + bw * 0.5, bottom];
+        let cy = bottom - bh * 0.5;
         if let Some(a) = atlas.as_ref() {
             if let Some(cell) = a.icons.get("BgRacePlayerName").and_then(|i| i.cell(0)) {
                 nine_slice(&mut cx, z, rect, a.cell_uv_inset(cell), a, a.texture_for(0), (border * u).min(bw * 0.5).min(bh * 0.5));
@@ -1385,14 +1434,39 @@ pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<
                 cx.out.push((z, atlas_quad(line, a.cell_uv_inset(cell), a, a.texture_for(0))));
             }
         }
+        let mut text_x = t.anchor[0];
+        if let Some((tex, iw, ih)) = icon {
+            let x = rect[0] + border * half_w;
+            cx.out.push((z, quad([x, cy - ih * 0.5, x + iw, cy + ih * 0.5], [0.0, 0.0, 1.0, 1.0], [1.0; 4], Some(tex))));
+            text_x = (x + icon_w + rect[2] - border * half_w) * 0.5;
+        }
         let ts = TextState { flags: 0, color: [1.0; 4], format: String::new() };
-        let anchor = cx.vp.menu(c[0], c[1]);
+        let anchor = cx.vp.menu(text_x, cy);
         draw_text(&mut cx, font, (z, anchor), Align { h: 1, v: 1 }, &t.text, size, Some(to_menu_x(TAG_CLIP_RATIO * TAG_TEXT * u)), &ts, None);
         for (_, q) in &mut cx.out[first..] {
             q.color[3] *= t.alpha;
         }
     }
     cx.out.into_iter().map(|(_, q)| q).collect()
+}
+
+/// Quads of one line of plain `text` in the main menu font for a `w` x `h` window: `anchor` in pixels, `size_px` the
+/// text size in pixels (the glyph cell is `cell_scale` times it), placed by `align`. Codes are not interpreted.
+pub fn text_quads(assets: &Assets, w: u32, h: u32, text: &str, anchor: [f32; 2], size_px: f32, align: Align, color: [f32; 4]) -> Vec<Quad> {
+    let runtime = Runtime::default();
+    let visuals = HashMap::new();
+    let mut cx = Ctx { vp: Viewport::new(w, h), assets, runtime: &runtime, visuals: &visuals, out: Vec::new(), background: None, root_id: None, chosen: false, chosen_above: false, wanted: &[], extents: Vec::new() };
+    let size = size_px / (cx.vp.h / 1.5);
+    let anchor = cx.vp.menu(anchor[0], anchor[1]);
+    let ts = TextState { flags: 0, color, format: String::new() };
+    draw_text(&mut cx, assets.font.as_ref(), (0.0, anchor), align, text, size, None, &ts, None);
+    cx.out.into_iter().map(|(_, q)| q).collect()
+}
+
+/// Width in pixels of `text` drawn by [`text_quads`].
+pub fn text_width_px(assets: &Assets, w: u32, h: u32, text: &str, size_px: f32) -> f32 {
+    let vp = Viewport::new(w, h);
+    assets.font.as_ref().map_or(0.0, |f| text_width(f, vp, text, size_px / (vp.h / 1.5), false, None).0 * vp.w * 0.5)
 }
 
 #[cfg(test)]

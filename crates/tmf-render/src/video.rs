@@ -19,6 +19,8 @@ const RING: usize = 3;
 
 /// Scene state at a timeline position: camera (without jitter) and dynamic objects.
 pub type SceneAt<'a> = dyn FnMut(f64) -> (Camera, Vec<DynamicObject>) + 'a;
+/// The player's car-to-world matrix at a time (`SceneRenderer::set_headlight_pose`).
+pub type CarAt<'a> = dyn FnMut(f64) -> Option<Mat4> + 'a;
 
 struct Target {
     tex: wgpu::Texture,
@@ -30,6 +32,7 @@ struct Target {
 pub struct RendererSource<'a> {
     renderer: &'a mut SceneRenderer,
     scene_at: Box<SceneAt<'a>>,
+    car_at: Option<Box<CarAt<'a>>>,
     target: Option<Target>,
     next: usize,
     gpu: Option<gpu::GpuConvert>,
@@ -38,7 +41,13 @@ pub struct RendererSource<'a> {
 impl<'a> RendererSource<'a> {
     /// The renderer keeps its scene; its size is set to the export size in `prepare`.
     pub fn new(renderer: &'a mut SceneRenderer, scene_at: Box<SceneAt<'a>>) -> Self {
-        RendererSource { renderer, scene_at, target: None, next: 0, gpu: None }
+        RendererSource { renderer, scene_at, car_at: None, target: None, next: 0, gpu: None }
+    }
+
+    /// Sets the car pose for every frame (headlight, TMVS spray).
+    pub fn with_car(mut self, car_at: Box<CarAt<'a>>) -> Self {
+        self.car_at = Some(car_at);
+        self
     }
 }
 
@@ -119,8 +128,13 @@ impl FrameSource for RendererSource<'_> {
         let (w, h) = (t.tex.width(), t.tex.height());
         let device = self.renderer.device().clone();
         let queue = self.renderer.queue().clone();
+        self.renderer.export_samples = subs.len() as u32;
+        self.renderer.exporting = true;
         for (k, sub) in subs.iter().enumerate() {
             let (mut cam, dynamic) = (self.scene_at)(sub.time_s);
+            if let Some(c) = self.car_at.as_mut() {
+                self.renderer.set_headlight_pose(c(sub.time_s));
+            }
             cam.proj = jitter_projection(cam.proj, sub.jitter_px, (w, h));
             self.renderer.set_time(Some(sub.time_s));
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tmf-render-video") });
@@ -154,6 +168,11 @@ impl FrameSource for RendererSource<'_> {
             return Err(VideoError::Settings(format!("frame buffer {}x{} for a {w}x{h} target", out.width, out.height)));
         }
         let (mut cam, dynamic) = (self.scene_at)(sub.time_s);
+        if let Some(c) = self.car_at.as_mut() {
+            self.renderer.set_headlight_pose(c(sub.time_s));
+        }
+        self.renderer.export_samples = sub.count;
+        self.renderer.exporting = true;
         cam.proj = jitter_projection(cam.proj, sub.jitter_px, (w, h));
         self.renderer.set_time(Some(sub.time_s));
         let device = self.renderer.device().clone();
@@ -200,6 +219,8 @@ impl FrameSource for RendererSource<'_> {
     }
 
     fn finish(&mut self) {
+        self.renderer.export_samples = 1;
+        self.renderer.exporting = false;
         self.gpu = None;
         self.target = None;
     }

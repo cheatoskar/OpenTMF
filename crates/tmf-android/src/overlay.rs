@@ -114,6 +114,39 @@ fn two_digits(p: vec2<f32>, a: u32, b: u32) -> f32 {
     return min(digit(p + vec2(0.15, 0.0), a), digit(p - vec2(0.15, 0.0), b));
 }
 
+// Distance to the arc of circle (c, r) from angle a0 to a1 (counter-clockwise, a1 - a0 < 2 pi).
+fn arc(p: vec2<f32>, c: vec2<f32>, r: f32, a0: f32, a1: f32) -> f32 {
+    let q = p - c;
+    let rel = atan2(q.y, q.x) - 0.5 * (a0 + a1);
+    let wrapped = rel - 6.2831853 * floor((rel + 3.1415927) / 6.2831853);
+    if abs(wrapped) <= 0.5 * (a1 - a0) {
+        return abs(length(q) - r);
+    }
+    return min(length(p - c - r * vec2(cos(a0), sin(a0))), length(p - c - r * vec2(cos(a1), sin(a1))));
+}
+
+// Lucide "puzzle" (horizon-ui-core's Mods tab, HZ_ICON_PUZZLE), rebuilt from its 24-unit path as an outline: a
+// diamond (edges 7.778 from the centre, corners rounded by 2.414), knobs of radius 2.5 on the upper right and lower
+// left edges, notches of radius 2.5 in the other two, joined by fillets of radius 1. The path is symmetric to both
+// diagonals, so one quadrant of the folded diagonal frame holds every piece. Stroke 2.4 units instead of Lucide's 2,
+// as heavy as the other icons here.
+fn puzzle(p: vec2<f32>) -> f32 {
+    let k = 0.038;
+    let q = p / k;
+    let f = abs(vec2(q.x - q.y, q.x + q.y)) * 0.70710678;
+    let e = 7.7782;
+    let c = 5.3642;
+    let t = 2.9844;
+    var d = seg(f, vec2(e, t), vec2(e, c));
+    d = min(d, seg(f, vec2(c, e), vec2(t, e)));
+    d = min(d, arc(f, vec2(c, c), 2.414, 0.0, 1.5707963));
+    d = min(d, arc(f, vec2(e + 1.0, t), 1.0, 3.1415927, 5.2621));
+    d = min(d, arc(f, vec2(10.6066, 0.0), 2.5, 0.0, 2.1205));
+    d = min(d, arc(f, vec2(t, e - 1.0), 1.0, 1.5707963, 3.6913));
+    d = min(d, arc(f, vec2(0.0, 4.9497), 2.5, -1.5707963, 0.5497));
+    return (d - 1.2) * k;
+}
+
 // Signed distance of the icon (negative inside), in units of the button radius.
 fn icon_d(icon: u32, p: vec2<f32>) -> f32 {
     switch icon {
@@ -147,6 +180,8 @@ fn icon_d(icon: u32, p: vec2<f32>) -> f32 {
         case 26u: { return two_digits(p * 0.7, 9u, 0u) / 0.7; }
         case 23u: { return min(digit(p + vec2(0.3, 0.0), 1u), two_digits(p - vec2(0.15, 0.0), 2u, 0u)); }
         case 24u: { return min(abs(length(p + vec2(0.16, 0.0)) - 0.14), abs(length(p - vec2(0.16, 0.0)) - 0.14)) - 0.05; }
+        // Plugin menu.
+        case 27u: { return puzzle(p); }
         default: { return 1.0; }
     }
 }

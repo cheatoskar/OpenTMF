@@ -37,6 +37,14 @@ fn only_newer_complete_unskipped_releases_are_offered() {
     assert!(update::current() >= Version::parse("0.1.0").unwrap());
 }
 
+#[test]
+fn a_development_build_is_offered_only_its_release_or_newer() {
+    let dev = Version::parse("0.4.0-dev").unwrap();
+    assert!(!update::offered(&release("0.3.1", true, true), &dev, None), "older release");
+    assert!(update::offered(&release("0.4.0", true, true), &dev, None), "its own release");
+    assert_eq!(update::current().to_string(), env!("CARGO_PKG_VERSION"));
+}
+
 fn temp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("tmf-android-update-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

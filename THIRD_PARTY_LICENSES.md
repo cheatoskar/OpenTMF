@@ -18,6 +18,24 @@ them in the Windows package. Full license texts are in [`LICENSES/`](LICENSES/).
 - License: **MIT**, "Copyright (c) 2026 The TM Vibrant Shaders authors (https://github.com/cheatoskar/TM-Vibrant-Shaders)" - [`LICENSES/TMVS-MIT.txt`](LICENSES/TMVS-MIT.txt).
 - Ported to WGSL in `crates/tmf-render/src/improved.wgsl` (only compiled in when the improved look is on).
 
+## AMD FidelityFX Super Resolution 1 (render scale)
+
+- Source: `ffx_fsr1.h` (EASU and RCAS), as ported in the TMVS shader `shaders/tmvs.hlsl`.
+- License: **MIT**, "Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved." -
+  [`LICENSES/FidelityFX-FSR1-MIT.txt`](LICENSES/FidelityFX-FSR1-MIT.txt).
+- Ported to WGSL in `crates/tmf-render/src/tmvs/easu.wgsl` and `crates/tmf-render/src/renderer/fsr.wgsl`; runs only
+  while a shader pack sets a render scale below 1 or TMVS's aurora sky.
+
+## Dear ImGui and horizon-ui-core (plugin menu and plugin widgets)
+
+- Dear ImGui 1.91.5, https://github.com/ocornut/imgui - **MIT**, "Copyright (c) 2014-2024 Omar Cornut" -
+  [`LICENSES/DearImGui-MIT.txt`](LICENSES/DearImGui-MIT.txt). Unmodified copy in `cpp/imgui/`.
+- horizon-ui-core 1.0.5 (tag `ui-core-v1.0.5`, commit `7d95687` of https://github.com/cheatoskar/horizon-client), the plugin menu,
+  bar, widgets and toasts of TM Horizon - **MIT**, "Copyright (c) 2026 The TM Horizon authors (https://github.com/cheatoskar/horizon-client)" -
+  [`LICENSES/horizon-ui-core-MIT.txt`](LICENSES/horizon-ui-core-MIT.txt). Copied unchanged into `cpp/horizon-ui-core/`
+  with its own `tools/vendor.py`.
+- Both are compiled into `tmf-client` (crate `tmf-plugins`); they only run when a plugin is installed.
+
 ## FFmpeg Bink video decoder (animated screens and menu planet)
 
 - Source: FFmpeg n9.0.2 (commit `946fcce07b6dcd0331c8cc609192aeff5e1924f8`), files `libavcodec/bink.c`,
@@ -27,6 +45,13 @@ them in the Windows package. Full license texts are in [`LICENSES/`](LICENSES/).
   These files keep FFmpeg's copyright and license notice and stay under LGPL-2.1-or-later; they are compiled into the
   binaries, which as a whole are GPL-3.0-or-later (permitted by LGPL-2.1). The YUV to RGB step
   (`crates/tmf-bink/src/yuv.rs`) is own code that reproduces libswscale's fixed-point rounding.
+
+## minimp3 and the weather recordings (plugin weather sound)
+
+- minimp3 (https://github.com/lieff/minimp3, commit `ea99364f61c14656440e8d77e9c233ccf3124633`), copied unchanged into
+  `cpp/minimp3/` - **CC0 1.0** (public domain dedication, `cpp/minimp3/LICENSE`).
+- Twelve recordings of rain, storm wind and thunder from freesound.org, as shipped with TM Vibrant Shaders - all
+  **CC0 1.0**; titles, authors and links in `crates/tmf-audio/assets/weather/CREDITS.md`.
 
 ## lzokay (LZO1X codec inside ForeverValidator)
 
@@ -55,7 +80,8 @@ install is needed. They are redistributed under the Visual Studio redistribution
 
 ## Fonts compiled into the binaries
 
-egui's default fonts (crate `epaint_default_fonts`) are embedded for the developer UI, the launcher and the editor.
+egui's default fonts (crate `epaint_default_fonts`) are embedded for the developer UI, the launcher and the editor;
+Barlow, the Lucide subset and the Noto fallback subset come with horizon-ui-core for the plugin menu.
 The game's menus and HUD use the fonts of your installed game at runtime; they are not shipped.
 
 | Font | License |
@@ -64,6 +90,9 @@ The game's menus and HUD use the fonts of your installed game at runtime; they a
 | Hack Regular | MIT / Bitstream Vera - [`LICENSES/fonts/Hack-Regular.txt`](LICENSES/fonts/Hack-Regular.txt) |
 | Noto Emoji | SIL Open Font License 1.1 - [`LICENSES/fonts/OFL.txt`](LICENSES/fonts/OFL.txt) |
 | emoji-icon-font, egui-icons | MIT - [`LICENSES/fonts/emoji-icon-font-mit-license.txt`](LICENSES/fonts/emoji-icon-font-mit-license.txt), [`LICENSES/fonts/egui-icons.txt`](LICENSES/fonts/egui-icons.txt) |
+| Barlow (Regular, Medium, SemiBold, Condensed Bold, Condensed ExtraBold Italic), plugin menu | SIL Open Font License 1.1 - [`LICENSES/fonts/Barlow-OFL.txt`](LICENSES/fonts/Barlow-OFL.txt) |
+| Lucide icon subset (`lucide-subset.ttf`), plugin menu | ISC - [`LICENSES/fonts/Lucide-ISC.txt`](LICENSES/fonts/Lucide-ISC.txt) |
+| Noto fallback subset (`NotoFallback-Subset.ttf`: Greek, Cyrillic, Hebrew, Thai, Devanagari, phonetic letters, symbols and kana from Noto Sans, Noto Sans Symbols, Noto Sans Symbols 2, Noto Sans JP, Noto Sans Hebrew, Noto Sans Thai and Noto Sans Devanagari), player names in the plugin menu | SIL Open Font License 1.1 - [`LICENSES/fonts/NotoFallback-OFL.txt`](LICENSES/fonts/NotoFallback-OFL.txt) |
 
 ## Rust crates
 

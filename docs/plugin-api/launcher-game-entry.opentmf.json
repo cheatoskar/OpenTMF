@@ -1,0 +1,35 @@
+{
+  "_note": "Suggestion for TM Horizon (catalog.ts Title + scan.rs InstallInfo). Game id \"opentmf\", own family \"opentmf\" (NOT \"forever\": Forever plugins expect the original exe; \"all\" includes opentmf; Horizon defines OPENTMF, Game::Name() = \"opentmf\", IsForever() = false, IsOpenTMF()). Detection: read install.json; version from install.json, never from the exe; no exe-name guessing, never run the exe to probe. Get: GitHub release cheatoskar/OpenTMF, releases/latest, asset by exact name, SHA256SUMS.txt; on Linux restore the zip's Unix mode bits; never leave *.old files; honour .opentmf-update.lock; write <install>/.tm-horizon-managed when TM Horizon installed it. Launch: PLUGIN-API.md section 13 (Startvertrag); Linux /file=<path> as one plain argv entry. No Join button (no network play). First start without packs: start OpenTMF.exe, it asks for the TMNF/TMUF install (or pass --packs <dir>). Art files: cover.jpg 600x900, hero.jpg 1920x620, logo.png ~600x200 transparent, delivered by OpenTMF.",
+  "title": {
+    "id": "opentmf",
+    "name": "OpenTMF",
+    "short": "OpenTMF",
+    "family": "opentmf",
+    "year": 2026,
+    "gradient": "linear-gradient(135deg,#0b3d2e,#0a1a2f)",
+    "modSystem": "OpenTMF",
+    "store": {
+      "label": "GitHub",
+      "url": "https://github.com/cheatoskar/OpenTMF/releases/latest"
+    },
+    "blurb": "blurb.opentmf",
+    "art": {
+      "cover": "store-art/opentmf/cover.jpg",
+      "hero": "store-art/opentmf/hero.jpg",
+      "logo": "store-art/opentmf/logo.png"
+    },
+    "join": false
+  },
+  "install": {
+    "source": "OpenTMF",
+    "path": "<localappdata>\\Programs\\OpenTMF",
+    "exe": "<localappdata>\\Programs\\OpenTMF\\OpenTMF.exe",
+    "modified": "2026-12-20T10:05:00Z"
+  },
+  "release_assets": {
+    "windows-x64": "opentmf-windows-x64.zip",
+    "linux-x64": "opentmf-linux-x64.zip",
+    "android-arm64": "opentmf.apk",
+    "sums": "SHA256SUMS.txt"
+  }
+}

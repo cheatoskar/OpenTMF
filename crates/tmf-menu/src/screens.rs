@@ -738,12 +738,61 @@ pub fn input_settings(set: &MenuSet, v: &InputSettingsValues) -> Option<Screen> 
     Some(s)
 }
 
+/// A series on [`playlist_choose`].
+pub struct PlaylistRow {
+    pub name: String,
+    pub tracks: usize,
+    /// Banner of the environment all its tracks share (analysis of the original executable); a mixed series has none.
+    pub banner: Option<usize>,
+}
+
+/// Rows per page of [`playlist_choose`] (`GridCards`, 12 x 1).
+pub const PLAYLIST_PAGE: usize = 12;
+
+/// Series choice of the hot seat mode (`FramePlaylistChoose`, analysis of the original executable; reference
+/// `nacht-2212/hs-04-serie-waehlen.png`): `rows` of page `page.0` (1-based) of `page.1`, `total` series.
+pub fn playlist_choose(set: &MenuSet, rows: &[PlaylistRow], total: usize, page: (u32, u32)) -> Option<Screen> {
+    let mut s = Screen::new(set, "FramePlaylistChoose")?;
+    nav(&mut s, ("Hot Seat", "Select a series", "Hotseat"), "Back");
+    for (id, text) in [("CardOfficialTracks", "Official Tracks"), ("CardMyTracks", "My Tracks"), ("CardDownloadedTracks", "Downloaded Tracks")] {
+        card(&mut s, id, text, "Browse");
+    }
+    s.runtime.set("/EntryCount", &total.to_string());
+    let models = vec![Some("MatchSettings"); rows.len()];
+    let ids = s.fill_rows("GridCards", &models);
+    for (id, r) in ids.iter().zip(rows) {
+        s.runtime.set_literal(&format!("{id}/EntryName"), &r.name);
+        s.runtime.set(&format!("{id}/EntryChallengesCount"), &r.tracks.to_string());
+        s.runtime.set(&format!("{id}/EntryTracks"), if r.tracks == 1 { "Track" } else { "Tracks" });
+        s.hide(&[&format!("{id}/EnumMedals")]);
+        match r.banner {
+            Some(t) => {
+                s.runtime.images.insert(format!("{id}/ButtonBanner"), t);
+            }
+            None => s.hide(&[&format!("{id}/ButtonBanner")]),
+        }
+    }
+    if page.1 <= 1 {
+        s.hide(&["PagerGridCards"]);
+    } else {
+        pager(&mut s, page);
+    }
+    Some(s)
+}
+
+/// Header of the track choice as a part of `mode` (analysis of the original executable).
+pub fn mode_header(s: &mut Screen, title: &str, icon: &str) {
+    s.runtime.set("CardHeader/EntryStrInt1", title);
+    s.runtime.set("CardHeader/EnumNat1", icon);
+}
+
 /// `msgid` with a player name for `$<%1$>` (TM colour push/pop around the name).
 pub fn tr_name(set: &MenuSet, msgid: &str, name: &str) -> String {
     set.assets.catalog.tr(msgid).replace("$<%1$>", name).replace("%1", name)
 }
 
-/// Party play (`FrameMultiLocal`): hot seat ("On this computer"); the LAN card is greyed out (no LAN play).
+/// Party play (`FrameMultiLocal`): hot seat ("On this computer"), split screen (our addition) and the LAN card,
+/// greyed out (no LAN play).
 pub fn party(set: &MenuSet) -> Option<Screen> {
     let mut s = Screen::new(set, "FrameMultiLocal")?;
     nav(&mut s, ("Party Play", "Choose a mode", "Hotseat"), "Back");
@@ -751,15 +800,178 @@ pub fn party(set: &MenuSet) -> Option<Screen> {
     // Exe pairs the icon "Lan" with the text "On a local network" (de.mo: "Im lokalen Netzwerk").
     card(&mut s, "CardLan", "On a local network", "Lan");
     s.runtime.disabled.insert("CardLan".into());
+    add_split_card(&mut s);
+    card(&mut s, SPLIT_CARD, "Split screen", "Inputs");
     Some(s)
 }
 
+/// The split screen card of `FrameMultiLocal`.
+pub const SPLIT_CARD: &str = "CardSplitScreen";
+
+/// The original has no split screen: its card is a copy of `CardHotSeat` in the slot under it, one card pitch lower
+/// (the pitch of `CardHotSeat` to `CardLan` in `FrameNavButtons`); the LAN card moves down by that pitch.
+fn add_split_card(s: &mut Screen) {
+    let (Some(hot), Some(lan)) = (s.root.find("CardHotSeat").cloned(), s.root.find("CardLan").map(|c| c.pos[1])) else { return };
+    let pitch = hot.pos[1] - lan;
+    let mut c = hot;
+    c.translate(0.0, -pitch);
+    c.id = Some(SPLIT_CARD.into());
+    s.shift("CardLan", -pitch);
+    if let Some(p) = s.root.find_mut("FrameNavButtons") {
+        p.children.push(c);
+    }
+}
+
+/// One seat of the split screen setup with a profile: its name (colour codes kept), avatar and the input device's
+/// name (`None`: waiting for a device).
+pub struct SplitSeat<'a> {
+    pub name: &'a str,
+    pub avatar: Option<usize>,
+    pub device: Option<&'a str>,
+}
+
+/// Settings of the split screen setup page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SplitSettings<'a> {
+    /// Game mode, a msgid of the game's catalogue ("Time Attack", "Laps", "Race").
+    pub mode: &'a str,
+    /// "5:00"; `None` hides the row (a mode without a time limit).
+    pub time_limit: Option<&'a str>,
+    /// Label (msgid) and value of the mode's count ("Laps").
+    pub count: Option<(&'a str, &'a str)>,
+    /// Layout of the views (an own text, see [`own_texts`]); fixed for three and four players.
+    pub layout: &'a str,
+    pub layout_fixed: bool,
+}
+
+/// Distance of the added columns of the settings box to the data's column (`FrameGameMode`), to the left and right.
+const SPLIT_COLUMN: f32 = 0.41;
+
+/// Split screen setup, built from the hot seat page (`FrameHotSeatCreate`): game mode (`EnumGameMode`) and time limit
+/// (`EntryTimeLimit`) in their rows of the settings box; left of them, as a copy of the mode's row, the player count
+/// (`EnumSplitPlayers`, 2 to 4); right of them the screen layout (`EnumSplitLayout`, a copy too) and the mode's count
+/// (`EntryRounds`, the data's "Tries" row with its own label); one seat per player in `GridPlayerProfiles`. As on the
+/// hot seat page a seat with a profile shows the model `Profile` (name, avatar, remove cross; the card opens the profile
+/// choice), an empty one `ProfileAsk` ("Click to add a player"). Added: the account line reads "Input:" and the seat's
+/// device ("Press a button to join" without one), and is a target of its own (`<card id>/EntryLogin`, the next free
+/// device).
+pub fn split_create(set: &MenuSet, seats: &[Option<SplitSeat>], v: &SplitSettings) -> Option<Screen> {
+    let mut s = Screen::new(set, "FrameHotSeatCreate")?;
+    nav(&mut s, ("Split screen", "Register the Players", "Inputs"), "Back");
+    let models: Vec<Option<&str>> = seats.iter().map(|c| Some(if c.is_some() { "Profile" } else { "ProfileAsk" })).collect();
+    let ids = s.fill_models("GridPlayerProfiles", &models, 0);
+    s.runtime.inner_buttons.insert("ButtonRemove".into());
+    s.runtime.inner_buttons.insert("EntryLogin".into());
+    for (id, seat) in ids.iter().zip(seats) {
+        match seat {
+            Some(c) => {
+                s.runtime.set_literal(&format!("{id}/EntryNickname"), c.name);
+                s.runtime.coded.insert(format!("{id}/EntryNickname"));
+                match c.device {
+                    Some(d) => s.runtime.set_literal(&format!("{id}/EntryLogin"), d),
+                    None => s.runtime.set(&format!("{id}/EntryLogin"), "Press a button to join"),
+                }
+                s.runtime.set(&format!("{id}/LabelLogin"), "Input:");
+                s.runtime.clickable.insert(format!("{id}/EntryLogin"));
+                if let Some(t) = c.avatar {
+                    s.runtime.images.insert(format!("{id}/ButtonAvatar"), t);
+                }
+            }
+            None => {
+                s.runtime.set(&format!("{id}/LabelClickToAdd"), "Click to add a player");
+                s.runtime.hide(&format!("{id}/Login"));
+            }
+        }
+    }
+    if let Some(row) = s.root.find("FrameGameMode").cloned() {
+        for (name, dx) in [("SplitPlayers", SPLIT_COLUMN), ("SplitLayout", -SPLIT_COLUMN)] {
+            let mut copy = row.clone();
+            copy.translate(dx, 0.0);
+            copy.id = Some(format!("Frame{name}"));
+            for c in &mut copy.children {
+                c.id = c.id.as_deref().map(|i| i.replace("GameMode", name));
+            }
+            if let Some(p) = s.root.find_mut("FrameSettings") {
+                p.children.push(copy);
+            }
+        }
+    }
+    s.runtime.set("/LabelSplitPlayers", "Players");
+    s.runtime.set_literal("/EnumSplitPlayers", &seats.len().to_string());
+    s.runtime.clickable.insert("/EnumSplitPlayers".into());
+    if let Some(f) = s.root.find_mut("FrameRounds") {
+        f.translate(-SPLIT_COLUMN, 0.0);
+    }
+    s.runtime.set_literal("/EnumGameMode", &set.assets.catalog.tr(v.mode));
+    s.runtime.clickable.insert("/EnumGameMode".into());
+    match v.time_limit {
+        Some(t) => {
+            s.runtime.set_literal("/EntryTimeLimit", t);
+            s.runtime.clickable.insert("/EntryTimeLimit".into());
+        }
+        None => s.hide(&["FrameTimeLimit"]),
+    }
+    match v.count {
+        Some((label, n)) => {
+            s.runtime.set("/LabelRounds", label);
+            s.runtime.set_literal("/EntryRounds", n);
+            s.runtime.clickable.insert("/EntryRounds".into());
+        }
+        None => s.hide(&["FrameRounds"]),
+    }
+    s.runtime.set("/LabelSplitLayout", "Layout");
+    s.runtime.set_literal("/EnumSplitLayout", &set.assets.catalog.tr(v.layout));
+    if v.layout_fixed {
+        s.runtime.disabled.insert("EnumSplitLayout".into());
+    } else {
+        s.runtime.clickable.insert("/EnumSplitLayout".into());
+    }
+    s.runtime.editable.extend(["/EnumSplitPlayers", "/EnumGameMode", "/EntryTimeLimit", "/EntryRounds", "/EnumSplitLayout"].map(String::from));
+    s.hide(&["LabelPlayerCount", "FrameNbPlayers", "QuadBgThumbnail"]);
+    s.texts(&[("CardOk/EntryStrInt1", "Start")]);
+    Some(s)
+}
+
+/// Split screen scoreboard: the hot seat result at the end of a match with all three of its buttons as the data
+/// places them ("Revenge" and the right-hand button in a row, `ButtonQuit` below); the right-hand one changes the track.
+pub fn split_result(set: &MenuSet, v: &HotSeatResultValues, avatar: Option<usize>) -> Option<Screen> {
+    let mut s = hotseat_result(set, &HotSeatResultValues { last: true, ..v.clone() })?;
+    // Buttons and winner's avatar as on the original's board (reference `hs-21-ergebnistafel.png`).
+    s.texts(&[("ButtonNext/EntryStrInt1", "Next"), ("ButtonQuit/EntryStrInt1", "Quit")]);
+    s.runtime.hidden.remove("ButtonQuit");
+    if let Some(t) = avatar {
+        s.runtime.hidden.remove("LabelAvatar");
+        s.runtime.images.insert("/LabelAvatar".into(), t);
+    }
+    Some(s)
+}
+
+/// Result of a hot seat match (analysis of the original executable, reference `nacht-2212/hs-21`): the winner with picture,
+/// the names in order, "Revenge" and "Next" in a row, "Quit" below.
+pub fn hotseat_match_result(set: &MenuSet, headline: &str, ranking: &[&str], avatar: Option<usize>) -> Option<Screen> {
+    let lines: Vec<String> = ranking.iter().enumerate().map(|(i, n)| format!("{}. {n}", i + 1)).collect();
+    let mut s = hotseat_result(set, &HotSeatResultValues { headline: headline.into(), ranking: lines.join("\n"), last: true })?;
+    s.texts(&[("ButtonNext/EntryStrInt1", "Next"), ("ButtonQuit/EntryStrInt1", "Quit")]);
+    s.runtime.hidden.remove("ButtonQuit");
+    s.runtime.hidden.remove("LabelAvatar");
+    s.picture("LabelAvatar", avatar, [0.331, 0.223]);
+    s.shift("LabelRanking", 0.018);
+    Some(s)
+}
+
+/// Game mode of the hot seat page and the text of its entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HotSeatLimit {
+    Time(String),
+    Tries(String),
+}
+
 /// Hot seat setup (`FrameHotSeatCreate`, "Register the Players"): game mode (`EnumGameMode`: "Time" with
-/// `EntryTimeLimit`, or "Tries" with `EntryRounds` when `tries` is set), eight seats in `GridPlayerProfiles`
+/// `EntryTimeLimit`, or "Tries" with `EntryRounds`; analysis of the original executable), eight seats in `GridPlayerProfiles`
 /// (`GridPlayerProfiles#<i>`) and `CardOk` ("Start"). A seat with a profile shows the card model
 /// `Profile` (name, account, avatar, remove cross `ButtonRemove`), an empty seat the model `ProfileAsk` ("Click to
 /// add a player"); both models are in the grid's data, the original keeps one profile per seat.
-pub fn hotseat_create(set: &MenuSet, seats: &[Option<ProfileCard>], tries: Option<u32>) -> Option<Screen> {
+pub fn hotseat_create(set: &MenuSet, seats: &[Option<ProfileCard>], limit: &HotSeatLimit) -> Option<Screen> {
     let mut s = Screen::new(set, "FrameHotSeatCreate")?;
     nav(&mut s, ("Hot Seat", "Register the Players", "Hotseat"), "Back");
     let models: Vec<Option<&str>> = seats.iter().map(|c| Some(if c.is_some() { "Profile" } else { "ProfileAsk" })).collect();
@@ -787,19 +999,17 @@ pub fn hotseat_create(set: &MenuSet, seats: &[Option<ProfileCard>], tries: Optio
     }
     // The player count buttons are not shown in the original (eight seats, `MenuHotSeatCreate_InitPlayerProfiles`).
     s.hide(&["LabelPlayerCount", "FrameNbPlayers"]);
-    let mode = set.assets.catalog.tr(if tries.is_some() { "Tries" } else { "Time" }).to_string();
-    s.runtime.set_literal("/EnumGameMode", &mode);
-    match tries {
-        None => {
-            // Default 5:00 as in the original reference image.
-            s.texts(&[("/EntryTimeLimit", "5:00")]);
-            s.hide(&["FrameRounds"]);
-        }
-        Some(n) => {
-            s.texts(&[("/EntryRounds", &n.to_string())]);
-            s.hide(&["FrameTimeLimit"]);
-        }
+    let (mode, entry, text, other) = match limit {
+        HotSeatLimit::Time(t) => ("|HotSeat|Time", "/EntryTimeLimit", t, "FrameRounds"),
+        HotSeatLimit::Tries(t) => ("|HotSeat|Tries", "/EntryRounds", t, "FrameTimeLimit"),
+    };
+    s.runtime.set_literal("/EnumGameMode", &set.assets.catalog.tr(mode));
+    s.runtime.set_literal(entry, text);
+    for id in ["/EnumGameMode", entry] {
+        s.runtime.clickable.insert(id.to_string());
+        s.runtime.editable.insert(id.to_string());
     }
+    s.hide(&[other]);
     s.texts(&[("CardOk/EntryStrInt1", "Start")]);
     // As in the profile list: the avatar without the `BgIconBorder` frame.
     s.hide(&["QuadBgThumbnail"]);
@@ -958,19 +1168,13 @@ pub fn race_menu(set: &MenuSet) -> Option<Screen> {
     s.runtime.disabled.insert("ButtonSelectOpponents".to_string());
     // The disabled text colour of the style is dark blue: unreadable on the grey button.
     s.runtime.colors.insert("ButtonSelectOpponents/EntryStrInt1".to_string(), [0.72, 0.72, 0.72, 1.0]);
-    s.stack_cards_by(
-        "Grid",
-        &["ButtonOfficial", "ButtonSelectOpponents", "ButtonInputSettings", "ButtonStereoscopySettings"],
-        RACE_MENU_STEP,
-    );
+    s.stack_cards("Grid", &["ButtonOfficial", "ButtonSelectOpponents", "ButtonInputSettings", "ButtonStereoscopySettings"]);
     for id in ["ButtonOfficial", "ButtonChallengeRankings", "ButtonSelectOpponents", "ButtonInputSettings", "ButtonStereoscopySettings"] {
         s.shift(id, -RACE_MENU_DROP);
     }
     Some(s)
 }
 
-/// Row distance of the race menu's entries in grid cells (measured on the original).
-const RACE_MENU_STEP: f32 = 4.0 / 3.0;
 /// Distance the entries sit below the top of their grid, in menu units (measured).
 const RACE_MENU_DROP: f32 = 0.0694;
 
@@ -1071,6 +1275,27 @@ pub struct RaceHudValues {
     pub previous: Option<String>,
     /// Cards of `FramePositions` (top left): the ghost or record raced against.
     pub positions: Vec<PositionCard>,
+    /// Hot seat: a card per player in seat order (`FrameTimers`), empty otherwise.
+    pub hotseat: Vec<HotSeatCard>,
+    /// Time left in a mode with a time limit ("4:01"), the network interface's `FrameCountDownEndMatch`.
+    pub time_left: Option<String>,
+}
+
+/// Card of a hot seat player (`CardHotSeatPlayer<n>`, analysis of the original executable).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HotSeatCard {
+    pub name: String,
+    /// Best time, empty without one.
+    pub score: String,
+    /// Time or tries left (0..=1).
+    pub left: f32,
+}
+
+/// Time left as the network race shows it (manual p. 24, item 6: "4:01"): minutes and seconds, a started second
+/// counted in full so that 0:00 is the end.
+pub fn time_left_clock(ms: u32) -> String {
+    let s = ms.div_ceil(1000);
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1100,9 +1325,18 @@ pub const RACE_HUD: &str = crate::set::RACE_ROOT.0;
 /// never shows are hidden; [`Screen::set_race_hud`] fills it each frame.
 pub fn race_hud(set: &MenuSet) -> Option<Screen> {
     let mut s = Screen::new(set, RACE_HUD)?;
+    // The remaining time is a part of the network interface only; it goes into the solo root at `FrameNet`'s place.
+    if let Some(mut f) = set.frame(crate::set::NET_FRAME.0).and_then(|f| f.find(TIME_LEFT)).cloned() {
+        let [x, y] = crate::set::NET_FRAME_POS;
+        f.translate(x, y);
+        s.root.children.push(f);
+    }
     s.set_race_hud(&RaceHudValues::default());
     Some(s)
 }
+
+/// Remaining time of the match with its sand timer icon, in `FrameNet.Frame.Gbx`.
+const TIME_LEFT: &str = "FrameCountDownEndMatch";
 
 /// Scale and opacity of a countdown quad `age` seconds after it appeared. The style `321Go`
 /// carries a `CControlEffectMaster` with a `CControlEffectSimi` (a scaling effect), but its keys
@@ -1136,11 +1370,10 @@ impl Screen {
         r.colors.clear();
         r.coded.retain(|k| !k.starts_with("GridPositions#"));
         self.hide(&[
-            // Not in a solo race: downloads, pack info, hot-seat timers, links, multiplayer
+            // Not in a solo race: downloads, pack info, links, multiplayer
             // positions, stunt names, official-race tag, race messages, the ad under the time.
             "FrameDownload",
             "FramePackDescInfo",
-            "FrameTimers",
             "UrlLinks",
             "FrameStuntsInfo",
             "FrameOfficial",
@@ -1197,9 +1430,28 @@ impl Screen {
             Some((lap, count)) => self.texts(&[("/EntryLapIndex", &lap.to_string()), ("/EntryLapCount", &count.to_string())]),
             None => self.hide(&["FrameLaps"]),
         }
+        match &v.time_left {
+            Some(t) => self.runtime.set("/EntryCountDownEndMatch", t),
+            None => self.hide(&[TIME_LEFT]),
+        }
         match &v.score {
             Some(p) => self.runtime.set("/LabelTotalStuntPoints", p),
             None => self.hide(&["FrameTotalStuntsPoints"]),
+        }
+        if v.hotseat.is_empty() {
+            self.hide(&["FrameTimers"]);
+        }
+        for k in 1..=if v.hotseat.is_empty() { 0 } else { 8 } {
+            let id = format!("CardHotSeatPlayer{k}");
+            match v.hotseat.get(k - 1) {
+                Some(c) => {
+                    self.runtime.set_literal(&format!("{id}/EntryPlayerName"), &c.name);
+                    self.runtime.coded.insert(format!("{id}/EntryPlayerName"));
+                    self.runtime.set(&format!("{id}/EntryPlayerBestScore"), &c.score);
+                    self.runtime.sliders.insert(format!("{id}/RangeTimeLeft"), c.left);
+                }
+                None => self.runtime.hide(&id),
+            }
         }
         if v.positions.is_empty() {
             self.hide(&["FramePositions"]);
@@ -1309,6 +1561,19 @@ pub struct ReplayViewValues {
     pub track: String,
     pub author: String,
 }
+
+/// The controls [`replay_viewer`] shows: texts of the top band, transport buttons, camera and quit.
+pub const REPLAY_VIEWER_CONTROLS: [&str; 9] = [
+    "LabelNewTime",
+    "LabelNewTimeValue",
+    "LabelBestTime",
+    "LabelBestTimeValue",
+    "LabelTrackName",
+    "LabelTrackAuthor",
+    "FrameReplayButtons",
+    "ButtonRetry",
+    "ButtonQuit",
+];
 
 /// Replay viewer over the scene, built from the race result frame (`FrameDialogChallengeResult`):
 /// replay time and speed in the top bar, `FrameReplayButtons` (`ButtonRewind`, `ButtonPause`,
@@ -1454,6 +1719,8 @@ pub struct VideoExtra {
     pub folder: String,
     /// No ffmpeg: format, quality, 10 bit and encoder rows are greyed.
     pub ffmpeg_missing: bool,
+    /// A shader pack's own video page sets everything but the folder: only that row is added.
+    pub folder_only: bool,
 }
 
 /// Row pitch of the dialog (`LabelResX` 0.227, `LabelResY` 0.180).
@@ -1487,6 +1754,21 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("Editing", "Schnitt"),
             ("Small", "Klein"),
             ("PNG + WAV (ffmpeg not found)", "PNG + WAV (ffmpeg fehlt)"),
+            ("Split screen", "Split-Screen"),
+            ("Press a button to join", "Zum Mitspielen eine Taste drücken"),
+            ("Layout", "Aufteilung"),
+            ("Side by side", "Nebeneinander"),
+            ("Top and bottom", "Übereinander"),
+            ("Four views", "Vier Bilder"),
+            ("Keyboard", "Tastatur"),
+            ("Input:", "Eingabe:"),
+            ("Keyboard (W A S D)", "Tastatur (W A S D)"),
+            ("Keyboard (arrow keys)", "Tastatur (Pfeiltasten)"),
+            ("Gamepad %1", "Gamepad %1"),
+            ("No free input device!", "Kein freies Eingabegerät!"),
+            ("Not enough gamepads: one keyboard serves two players at most!", "Zu wenige Gamepads: Eine Tastatur reicht nur für zwei Spieler!"),
+            ("Every player needs an input device!", "Jeder Spieler braucht ein Eingabegerät!"),
+            ("Every player needs a profile!", "Jeder Spieler braucht ein Profil!"),
         ],
         _ => &[],
     }
@@ -1511,7 +1793,8 @@ fn add_row_control(s: &mut Screen, set: &MenuSet, parent: &str, template: &str, 
 fn add_video_rows(s: &mut Screen, set: &MenuSet, v: &VideoValues, x: &VideoExtra) {
     let Some((base_y, z)) = s.root.find("LabelVideoHqMB").and_then(|l| Some(((l.extent()?[1] + l.extent()?[3]) * 0.5, l.pos[2]))) else { return };
     let value_left = s.root.find("EntryResX").and_then(Item::extent).map(|e| e[2]);
-    for (k, (label, msgid, control, template)) in VIDEO_ROWS.iter().enumerate() {
+    let rows = if x.folder_only { &VIDEO_ROWS[VIDEO_ROWS.len() - 1..] } else { &VIDEO_ROWS[..] };
+    for (k, (label, msgid, control, template)) in rows.iter().enumerate() {
         let y = base_y - VIDEO_ROW * (k + 1) as f32;
         add_row_control(s, set, "FrameParameters", "LabelVideoHqMB", label, y, None, z);
         s.runtime.set(&format!("/{label}"), msgid);
@@ -1523,6 +1806,17 @@ fn add_video_rows(s: &mut Screen, set: &MenuSet, v: &VideoValues, x: &VideoExtra
             add_row_control(s, set, "FrameParameters", "EntryRumbleIntensity", "EntryVideoQuality", y, e.map(|e| e[0] - 0.02), z);
         }
     }
+    s.runtime.set_literal("/EntryVideoFolder", &x.folder);
+    // The window grows by the added rows; the buttons move down with it and the window stays centred.
+    let extra = VIDEO_ROW * rows.len() as f32;
+    for b in ["ButtonOk", "ButtonCancel"] {
+        s.shift(b, -extra);
+    }
+    s.runtime.grow.insert("FrameDialogShootVideo>QuadBg".into(), extra);
+    s.shift("FrameDialogShootVideo", extra * 0.5);
+    if x.folder_only {
+        return;
+    }
     s.runtime.set_literal("/EnumVideoShutter", &format!("{}\u{b0}", x.shutter));
     // Enum values are drawn as they are: translated here.
     let tr = |m: &str| set.assets.catalog.tr(m).to_string();
@@ -1530,7 +1824,6 @@ fn add_video_rows(s: &mut Screen, set: &MenuSet, v: &VideoValues, x: &VideoExtra
     s.runtime.set_literal("/EnumVideoFormat", &tr(&x.format));
     s.runtime.sliders.insert("/SliderVideoQuality".into(), f32::from(x.quality.min(100)) / 100.0);
     s.runtime.set_literal("/EntryVideoQuality", &x.quality_text);
-    s.runtime.set_literal("/EntryVideoFolder", &x.folder);
     for id in ["EnumVideoShutter", "EnumVideoPreset", "EnumVideoFormat"] {
         s.runtime.clickable.insert(format!("/{id}"));
     }
@@ -1547,13 +1840,6 @@ fn add_video_rows(s: &mut Screen, set: &MenuSet, v: &VideoValues, x: &VideoExtra
     if !(v.hq && v.samples > 2 && v.motion_blur) {
         s.hide(&["LabelVideoShutter", "EnumVideoShutter"]);
     }
-    // The window grows by the added rows; the buttons move down with it and the window stays centred.
-    let extra = VIDEO_ROW * VIDEO_ROWS.len() as f32;
-    for b in ["ButtonOk", "ButtonCancel"] {
-        s.shift(b, -extra);
-    }
-    s.runtime.grow.insert("FrameDialogShootVideo>QuadBg".into(), extra);
-    s.shift("FrameDialogShootVideo", extra * 0.5);
 }
 
 /// "Shoot the video" (`FrameDialogShootVideo`) over the replay browser. Visibility as in the original:
@@ -1628,6 +1914,29 @@ pub fn message(set: &MenuSet, message: &str) -> Option<Screen> {
     Some(s)
 }
 
+/// Message box with a picture (`FrameMessageAvatar`, analysis of the original executable): the player's avatar, a text of one or
+/// two lines, OK. The original fits window, picture and rows to the text; the sizes here are measured on the references
+/// `nacht-2212/hs-06`, `hs-10` (one line) and `hs-17` (two).
+pub fn message_avatar(set: &MenuSet, text: &str, avatar: Option<usize>) -> Option<Screen> {
+    const LINE: f32 = 0.0355;
+    let mut s = dialog(set, "FrameMessageAvatar")?;
+    let extra = text.lines().count().saturating_sub(1) as f32 * LINE;
+    s.runtime.set_literal("/LabelMessage", text);
+    s.texts(&[("ButtonOk/EntryStrInt1", "Ok")]);
+    s.hide(&["UrlLinks"]);
+    if let Some(w) = s.root.children.iter_mut().find(|c| c.id.as_deref() == Some("QuadBg")) {
+        w.translate(0.0, extra * 0.5);
+    }
+    s.runtime.grow.insert("FrameMessageAvatar>QuadBg".into(), 0.032 + extra);
+    s.runtime.widen.insert("FrameMessageAvatar>QuadBg".into(), 0.031);
+    s.picture("LabelAvatar", avatar, [0.0, 0.09 + extra * 0.5]);
+    s.center_at("LabelMessage", [0.0, -0.189 + extra * 0.5]);
+    if let Some(b) = s.root.find_mut("ButtonOk") {
+        b.translate(0.203, 0.433 - extra * 0.5);
+    }
+    Some(s)
+}
+
 /// The binding prompt of the inputs page (`FrameMessage` with an empty
 /// button text, so `ButtonOk` is hidden): "Press new key (or 'escape' to cancel)".
 pub fn key_prompt(set: &MenuSet) -> Option<Screen> {
@@ -1656,11 +1965,10 @@ impl Screen {
     /// Places the cards `ids` of the plain grid `grid` one cell apart from the top-left of the
     /// grid's box, as the original arranges the visible entries of a dialog's button list (the data
     /// stores them five rows apart, alternatives on the same row).
-    /// [`Screen::stack_cards`] with the row distance `spacing` grid cells.
-    fn stack_cards_by(&mut self, grid: &str, ids: &[&str], spacing: f32) {
+    fn stack_cards(&mut self, grid: &str, ids: &[&str]) {
         let Some(g) = self.root.find_mut(grid) else { return };
         let Some((c, half)) = crate::scene::geometry(g) else { return };
-        let Some(cell) = g.grid.map(|g| g.cell[1] * spacing) else { return };
+        let Some(cell) = g.grid.map(|g| g.cell[1]) else { return };
         // Menu x is mirrored: the left edge is the larger x.
         let (left, top) = (c[0] + half[0], c[1] + half[1]);
         for (k, id) in ids.iter().enumerate() {
@@ -1688,6 +1996,25 @@ impl Screen {
             self.runtime.grow.insert(format!("{frame}>QuadBg"), extra);
         }
         extra
+    }
+
+    /// A player's picture centred at `at` (menu x runs right to left) on the avatar label `id`, two thirds of the label's height (measured on
+    /// `nacht-2212/hs-06` and `hs-21`).
+    fn picture(&mut self, id: &str, avatar: Option<usize>, at: [f32; 2]) {
+        let Some(t) = avatar else { return self.hide(&[id]) };
+        fn parent<'a>(it: &'a Item, id: &str) -> Option<&'a Item> {
+            if it.children.iter().any(|c| c.id.as_deref() == Some(id)) { Some(it) } else { it.children.iter().find_map(|c| parent(c, id)) }
+        }
+        let holder = parent(&self.root, id).and_then(|p| p.id.clone()).unwrap_or_default();
+        if let Some(i) = self.root.find_mut(id)
+            && let Some((c, half)) = crate::scene::geometry(i)
+        {
+            // `grow` acts on the bottom edge.
+            let less = half[1] * 2.0 / 3.0;
+            i.translate(at[0] - c[0], at[1] - less * 0.5 - c[1]);
+            self.runtime.grow.insert(format!("{holder}>{id}"), -less);
+        }
+        self.runtime.images.insert(format!("/{id}"), t);
     }
 
     /// Moves control `id` so the centre of its boxes lies at `c` (menu space).
@@ -2314,6 +2641,9 @@ pub fn browse_tracks(set: &MenuSet, path: &str, total: usize, rows: &[BrowseRow]
         }
     }
     s.hide(&["ButtonSaveSettings", "EntryComments", "ButtonMoodIcon"]);
+    // Select all belongs to the multi-track choice; the single choice hides it (its visibility flag read in the
+    // running original by TM Horizon's list search, browsersearch.cpp `placeBar`, which uses the free slot).
+    s.hide(&["ButtonSelectAll"]);
     if page.1 <= 1 {
         s.hide(&["PagerGridChallenges"]);
     } else {
@@ -2704,7 +3034,26 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
         "party" => party(set),
         "hotseat-create" => {
             let card = |name| Some(ProfileCard { name, avatar: None, active: false, account: None });
-            hotseat_create(set, &[card("Player 1"), card("Player 2"), None], None)
+            hotseat_create(set, &[card("Player 1"), card("Player 2"), None], &HotSeatLimit::Time("5:00".into()))
+        }
+        "split-create" => {
+            let seat = |name, device| Some(SplitSeat { name, avatar: None, device: Some(device) });
+            let seats = [seat("Player 1", "Tastatur (W A S D)"), seat("Player 2", "Tastatur (Pfeiltasten)"), seat("Player 3", "Gamepad 1"), seat("Player 4", "Gamepad 2")];
+            split_create(set, &seats, &SplitSettings { mode: "Time Attack", time_limit: Some("5:00"), count: None, layout: "Four views", layout_fixed: true })
+        }
+        "split-create-laps" => {
+            let seat = |name, device| Some(SplitSeat { name, avatar: None, device: Some(device) });
+            let seats = [seat("Player 1", "Tastatur (W A S D)"), seat("Player 2", "Tastatur (Pfeiltasten)")];
+            split_create(set, &seats, &SplitSettings { mode: "Laps", time_limit: Some("0:00"), count: Some(("Laps", "5")), layout: "Side by side", layout_fixed: false })
+        }
+        "split-result" => {
+            let icon = set.add_pack_texture(packs, r"Menu\Media\Texture\Image\Hotseat.dds");
+            let v = HotSeatResultValues {
+                headline: tr_name(set, "$<%1$> wins the match!", "Player 2"),
+                ranking: format!("1. Player 2  {}\n2. Player 1  {}\n3. Player 3  --", race_clock(48_690), race_clock(51_020)),
+                last: true,
+            };
+            split_result(set, &v, icon)
         }
         "hotseat-result" => hotseat_result(
             set,
@@ -2844,6 +3193,27 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
             });
             Some(s)
         }
+        "hotseat-message" => message_avatar(set, &tr_name(set, "It's $<%1$> turn to play!", "Player 1"), Some(0)),
+        "hotseat-eliminated" => message_avatar(set, &tr_name(set, "$<%1$> is eliminated!\nTime expired!", "Player 1"), Some(0)),
+        "hotseat-match-result" => {
+            hotseat_match_result(set, &tr_name(set, "$<%1$> wins the match!", "Player 2"), &["Player 2", "Player 1", "Player 3"], Some(0))
+        }
+        "race-hud-hotseat" => {
+            let mut s = race_hud(set)?;
+            s.set_race_hud(&RaceHudValues {
+                time: race_clock(16_180),
+                speed: "0".into(),
+                distance: Some("0".into()),
+                challenge_name: "C15-Speed".into(),
+                author: "Nadeo".into(),
+                hotseat: vec![
+                    HotSeatCard { name: "Player 1".into(), score: race_clock(48_690), left: 0.4 },
+                    HotSeatCard { name: "Player 2".into(), score: String::new(), left: 1.0 },
+                ],
+                ..Default::default()
+            });
+            Some(s)
+        }
         // TMVS reference 426 (A02-Race start against the author medal ghost); the nickname is a stand-in.
         "race-hud-426" => {
             let mut s = race_hud(set)?;
@@ -2880,6 +3250,8 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
                     PositionCard { name: "Author Medal".into(), score: race_clock(48_000), active: false, medal: Some(4), icon: None },
                     PositionCard { name: "Player".into(), score: race_clock(48_690), active: true, medal: None, icon: None },
                 ],
+                hotseat: Vec::new(),
+                time_left: None,
             });
             Some(s)
         }

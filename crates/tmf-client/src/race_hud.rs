@@ -38,7 +38,8 @@ pub struct HudFeed {
 
 /// Tracker values the egui model does not carry.
 pub struct Tracker {
-    pub race_time_ms: u32,
+    /// Time of the newest checkpoint.
+    pub split_ms: u32,
     pub lap: u32,
     pub checkpoints_in_lap: u32,
     pub run_id: u64,
@@ -175,6 +176,8 @@ impl HudFeed {
             best: self.session_best.filter(|_| timed).map(race_clock),
             previous: self.previous.filter(|_| timed).map(race_clock),
             positions: t.cards.clone(),
+            hotseat: Vec::new(),
+            time_left: None,
         }
     }
 
@@ -196,7 +199,7 @@ impl HudFeed {
             let new_cp = key > self.cp_key && !matches!(h.phase, RacePhase::Countdown(_));
             self.cp_key = key;
             if new_cp {
-                self.cp = Some((now, CheckpointHud { time: race_clock(t.race_time_ms), delta: None, lap_time: None }));
+                self.cp = Some((now, CheckpointHud { time: race_clock(t.split_ms), delta: None, lap_time: None }));
             } else {
                 self.cp = None;
             }
@@ -208,7 +211,7 @@ impl HudFeed {
             let delta = Some((race_delta(i64::from(s.diff_ms)), s.diff_ms <= 0));
             match self.cp.as_mut() {
                 Some((at, c)) if now.duration_since(*at) < CHECKPOINT_SHOW => c.delta = delta,
-                _ => self.cp = Some((now, CheckpointHud { time: race_clock(t.race_time_ms), delta, lap_time: None })),
+                _ => self.cp = Some((now, CheckpointHud { time: race_clock(t.split_ms), delta, lap_time: None })),
             }
         }
     }
@@ -261,7 +264,7 @@ mod tests {
     fn three_starts_fresh_after_the_intro() {
         let mut f = HudFeed { waiting: true, ..Default::default() };
         let t0 = Instant::now();
-        let tr = Tracker { race_time_ms: 0, lap: 1, checkpoints_in_lap: 0, run_id: 0, cards: Vec::new() };
+        let tr = Tracker { split_ms: 0, lap: 1, checkpoints_in_lap: 0, run_id: 0, cards: Vec::new() };
         let v = f.values(&hud(RacePhase::Countdown(3), 0), &tr, 0.0, ("", ""), t0);
         assert_eq!(v.countdown, None);
         f.waiting = false;
@@ -273,7 +276,7 @@ mod tests {
     fn clock_distance_checkpoint_and_previous_run() {
         let mut f = HudFeed::default();
         let t0 = Instant::now();
-        let tr = |ms, cps, run| Tracker { race_time_ms: ms, lap: 1, checkpoints_in_lap: cps, run_id: run, cards: Vec::new() };
+        let tr = |ms, cps, run| Tracker { split_ms: ms, lap: 1, checkpoints_in_lap: cps, run_id: run, cards: Vec::new() };
         let v = f.values(&hud(RacePhase::Countdown(2), 0), &tr(0, 0, 0), 0.0, ("C15-Speed", "Nadeo"), t0);
         assert_eq!((v.time.as_str(), v.countdown, v.distance.as_deref()), ("0:00.00", Some(2), Some("0")));
         let v = f.values(&hud(RacePhase::Countdown(3), -1_680), &tr(0, 0, 0), 0.0, ("", ""), t0);
@@ -330,7 +333,7 @@ mod tests {
     fn platform_clock_counts_respawns_and_stunts_counts_down() {
         let mut f = HudFeed::default();
         let t0 = Instant::now();
-        let tr = Tracker { race_time_ms: 0, lap: 1, checkpoints_in_lap: 0, run_id: 0, cards: Vec::new() };
+        let tr = Tracker { split_ms: 0, lap: 1, checkpoints_in_lap: 0, run_id: 0, cards: Vec::new() };
         let h = RaceHud { mode: GameMode::Platform, time_ms: 12_280, respawns: 0, show_respawns: true, ..Default::default() };
         let v = f.values(&h, &tr, 0.0, ("", ""), t0);
         assert_eq!((v.time.as_str(), v.score), ("0", None), "reference abgleich/paare/43");

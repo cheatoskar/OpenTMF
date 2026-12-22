@@ -658,3 +658,18 @@ fn game_autosave_with_trailing_samples_loads() {
     assert_eq!(track.finish_ms, Some(25_760));
     assert_eq!(file.ghost.checkpoints.last().map(|c| c.0), Some(25_760));
 }
+
+/// Replay of exever 0.1.7.x (`TMF_LEGACY_REPLAY`, e.g. a TMr.4 replay of exever 0.1.7.9): FV rejects the
+/// file itself; the rewritten copy simulates to the time in its header.
+#[test]
+#[ignore = "needs packs and TMF_LEGACY_REPLAY"]
+fn legacy_replay_simulates_to_its_time() {
+    let packs = tmf_paths::find_packs(None).expect("packs missing (set TMF_PACKS)");
+    let replay = PathBuf::from(std::env::var_os("TMF_LEGACY_REPLAY").expect("set TMF_LEGACY_REPLAY"));
+    let dir = std::env::temp_dir().join(format!("tmf-replay-legacy-{}", std::process::id()));
+    let fixed = tmf_replay::legacy::write_fv_compatible(&replay, &dir).unwrap().expect("needs a rewrite");
+    let want = ReplayFile::read_path(&fixed).unwrap().ghost.race_time_ms.unwrap();
+    let ghost = GhostTrack::from_replay(&packs, &replay).unwrap();
+    assert_eq!(ghost.finish_ms, Some(want));
+    let _ = std::fs::remove_dir_all(&dir);
+}

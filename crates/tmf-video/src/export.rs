@@ -309,6 +309,8 @@ mod tests {
         let (mut s, dir) = png_settings("fallback");
         s.container = Container::Mp4;
         s.ffmpeg_path = Some(PathBuf::from("no-such-ffmpeg-binary"));
+        // Graphics card encoders refuse pictures this small.
+        s.encoder_choice = crate::EncoderChoice::Auto;
         s.output = dir.with_extension("mp4");
         let mut src = Ramp { times: vec![], f16: false };
         let ctl = ExportControl { fallback_to_png: true, ..Default::default() };

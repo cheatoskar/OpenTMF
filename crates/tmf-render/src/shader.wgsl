@@ -86,6 +86,12 @@ struct Globals {
     imp1: vec4<f32>,
     imp_spot_vp: array<mat4x4<f32>, 4>,
     imp_spot: array<vec4<f32>, 8>,
+    // TMVS engine side while the chain runs: RoadSheenFix on; water calm lod bias (0 off), finest level, ripple share
+    tmvs: vec4<f32>,
+    // TMVS GhostTint: colour (display values), alpha
+    ghost_tint: vec4<f32>,
+    // render scale (fsr.rs): log2 and value, 0 and 1 at full size
+    scale: vec4<f32>,
 };
 
 struct Material {
@@ -178,6 +184,8 @@ const FLAG_ONE_SIDED: u32 = 16384u;
 const FLAG_CAR_GLASS: u32 = 32768u;
 const FLAG_SKY_PANORAMA: u32 = 0x40000000u;
 const FLAG_TRAFFIC_GLOW: u32 = 0x20000000u;
+const FLAG_ROAD_SHEEN: u32 = 0x10000000u;
+const FLAG_ROAD_HORIZON: u32 = 0x08000000u;
 
 // Terrain and grass carry a half-float scale in the upper 16 flag bits, so the upper-half flags
 // (sky panorama, traffic glow) only count for other shading models.
@@ -248,7 +256,6 @@ const BLADE_SLIDE: f32 = 0.4;
 // GbxTreeMip_MinMaxZ.y: strips further than this along their normal collapse. The grass block
 // solid (Zone\Grass\Base) puts the strips into a CPlugTreeVisualMip level that ends at 32 m.
 const FENCE_MAX_Z: f32 = 32.0;
-const FENCE_FADE_START: f32 = 6.0;
 
 const TIE_STEP: f32 = 3e-6;
 
@@ -278,10 +285,11 @@ fn transform(v: VIn) -> VOut {
     }
     let p = vec4<f32>(pos, 1.0);
     o.world = vec3<f32>(dot(v.r0, p), dot(v.r1, p), dot(v.r2, p));
+    let blade_height = dot(v.r1.xyz, pos);
     o.normal = vec3<f32>(dot(v.r0.xyz, n), dot(v.r1.xyz, n), dot(v.r2.xyz, n));
     o.color = v.color;
     o.uv0 = v.uv0;
-    o.uv2 = v.uv2;
+    o.uv2 = select(v.uv2, vec2<f32>(blade_height, 0.0), (v.misc.w & BLADE_INSTANCE) != 0u);
     o.uv_lm = v.uv1 * v.lm.xy + v.lm.zw;
     o.mat = v.misc.x;
     o.fence_uv = vec2<f32>(BLADE_U_PER_M * dot(o.world, vec3<f32>(v.r0.x, v.r1.x, v.r2.x)) + v.uv0.x, v.uv0.y);
@@ -370,6 +378,22 @@ fn fs_shadow_cut(i: VOut) {
     if ((m.flags & FLAG_FENCE) != 0u || a < 0.5) {
         discard;
     }
+}
+
+// TMVS CasterShadows (casters.cpp:212-221): the depth along the light into an R32F map (TMVS: an INTZ depth map).
+@fragment
+fn fs_caster(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(p.z, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_caster_cut(i: VOut) -> @location(0) vec4<f32> {
+    let m = materials[i.mat];
+    let a = tex_level(m.slot, i.uv0).a;
+    if ((m.flags & FLAG_FENCE) != 0u || a < 0.5) {
+        discard;
+    }
+    return vec4<f32>(i.clip.z, 0.0, 0.0, 1.0);
 }
 
 // Tap disc. Written out at each use instead of an array: an array indexed in a loop went to per-pixel local
@@ -618,13 +642,9 @@ fn pos_tc(p: vec2<f32>, s: f32) -> vec2<f32> {
     return vec2<f32>(p.x * abs(s), -p.y * s);
 }
 
-// Fitted to the ground mean of capture 0612b/screen_018 (the original reads a top-down render of
-// the lit ground instead, with the lightmap), not derived [V].
-const FENCE_GAIN: f32 = 0.8;
-
 // Grass blades: colour = ground colour x blade texture x 2, alpha = blade
-// silhouette. The original reads the ground from a top-down render target; here the ground grass
-// material is evaluated at the blade's position instead.
+// silhouette. The original reads the lit ground from a render target seen from the camera; here the ground grass
+// material is evaluated at the point that target would show.
 fn fence_surface(i: VOut, m: Material) -> Surface {
     let blade = albedo_tex(m.slot, i.fence_uv);
     // FadeXZ (FenceShadeXZ, 256 x 1): 255 near the wedge edges, 0 inside; u = 0.5 + x / z
@@ -633,11 +653,23 @@ fn fence_surface(i: VOut, m: Material) -> Surface {
         let u = clamp(0.5 + i.fence_eye.x / select(i.fence_eye.y, 1e-4, abs(i.fence_eye.y) < 1e-4), 0.0, 1.0);
         fade = tex_level(m.light_slot, vec2<f32>(u, 0.5)).r;
     }
-    let alpha = saturate(blade.a - fade) * (1.0 - smoothstep(FENCE_FADE_START, FENCE_MAX_Z, abs(i.fence_eye.y)));
+    let alpha = saturate(blade.a - fade);
     if (alpha <= 0.0) {
         discard;
     }
+    // `PositionOnXZ.y *= saturate(EyeToPosAbsZ - MaxZ / 2)` (VDep Fence PC3.VHlsl): near blades take the ground at their
+    // foot, far ones the ground seen behind them, so they dissolve into it. Above the ground's horizon nothing is
+    // visible (IsVisible, alpha of the ground target).
     var i2 = i;
+    let h = i.uv2.x;
+    let h_sample = h * saturate(abs(i.fence_eye.y) - 0.5 * FENCE_MAX_Z);
+    let eye_h = g.cam_pos.y - (i.world.y - h);
+    if (h_sample >= eye_h && eye_h > 0.0) {
+        discard;
+    }
+    let seen = vec3<f32>(i.world.x, i.world.y - h + h_sample, i.world.z);
+    i2.world = mix(g.cam_pos.xyz, seen, eye_h / max(eye_h - h_sample, 1e-3));
+    i2.uv2 = vec2<f32>(0.0);
     i2.mat = m.normal_slot;
     i2.normal = vec3<f32>(0.0, 1.0, 0.0);
     i2.class_lm.y = 0u;
@@ -646,7 +678,7 @@ fn fence_surface(i: VOut, m: Material) -> Surface {
         i2.class_lm.z = i2.class_lm.z | CLASS_CAR_SHADOW_ONLY;
     }
     var s = surface_plain(i2);
-    // The original reads the lit ground (lightmap included) from a top-down render target; the blades have no lightmap rectangle,
+    // The original reads the lit ground (lightmap included) from its render target; the blades have no lightmap rectangle,
     // so they take the mean lightmap texel of the ground instead (renderer: ground_lightmap_mean).
     if (g.grass_lm.w > 0.5 && g.modes.y == 1u) {
         s.lm = vec4<f32>(g.grass_lm.rgb, 1.0);
@@ -654,7 +686,7 @@ fn fence_surface(i: VOut, m: Material) -> Surface {
     }
     s.albedo = vec4<f32>(grass_planar_tex(i2, gm).rgb * gm.color.rgb, 1.0);
     s.albedo = vec4<f32>(to_work(s.albedo.rgb), 1.0);
-    let ground = grass(s, i2, gm) * FENCE_GAIN;
+    let ground = grass(s, i2, gm);
     s.albedo = vec4<f32>(saturate(ground * to_work(blade.rgb) * 2.0), alpha);
     return s;
 }
@@ -758,7 +790,7 @@ fn surface_plain(i: VOut) -> Surface {
     } else {
         tex = albedo_tex(m.slot, i.uv0);
     }
-    let lmc = textureSample(lm_tex, lm_samp, i.uv_lm).rgb;
+    let lmc = textureSampleBias(lm_tex, lm_samp, i.uv_lm, g.scale.x).rgb;
     var s: Surface;
     let a = select(tex.a * m.color.a, 1.0, (i.class_lm.z & 1u) != 0u);
     s.albedo = vec4<f32>(to_work(tex.rgb * m.color.rgb * i.tint.rgb), a * i.tint.a);
@@ -1010,7 +1042,7 @@ fn lit(s: Surface, i: VOut) -> vec3<f32> {
     let eye_to_pos = normalize(i.world - g.cam_pos.xyz);
     let r = reflect(eye_to_pos, n);
     if (special(m, FLAG_WINDOWS)) {
-        let soft_tex = textureSample(env_reflect, lm_samp, r, m.refl_layer);
+        let soft_tex = textureSampleBias(env_reflect, lm_samp, r, m.refl_layer, g.scale.x);
         let w = windows_terms(i, m, n, s.vis);
         return w.x * to_work(soft_tex.rgb) * pow(g.clouds_gain.rgb, vec3<f32>(g.params.z)) + w.y * g.sun_color.rgb;
     }
@@ -1028,7 +1060,7 @@ fn lit(s: Surface, i: VOut) -> vec3<f32> {
         return grass(s, i, m);
     }
     if (model == SHADING_CAR && (g.modes.w & 4u) == 0u) {
-        let soft_tex = textureSample(env_reflect, lm_samp, r, m.refl_layer);
+        let soft_tex = textureSampleBias(env_reflect, lm_samp, r, m.refl_layer, g.scale.x);
         return car_paint(s, i, m, soft_tex, r, eye_to_pos);
     }
     if (special(m, FLAG_CSPEC)) {
@@ -1050,24 +1082,23 @@ fn lit(s: Surface, i: VOut) -> vec3<f32> {
     // The occlusion map is read only by the RG branch, the lighting map only by the RGB branch (flat and uniform
     // conditions: the quad stays together for the implicit derivatives).
     let spec_tex = aux_tex(m.spec_slot, i.uv0);
-    let amb = to_work(textureSample(env_ambient, lm_samp, n, m.amb_layer).rgb);
-    let soft_tex = textureSample(env_reflect, lm_samp, r, m.refl_layer);
+    let amb = to_work(textureSampleBias(env_ambient, lm_samp, n, m.amb_layer, g.scale.x).rgb);
+    let soft_tex = textureSampleBias(env_reflect, lm_samp, r, m.refl_layer, g.scale.x);
     // Written from a functional specification (clean-room).
     // Diffuse light, soft environment reflection weighted by the fresnel table, and the sun lobe baked into
     // the alpha of the reflection cube. Explicit mip 0 everywhere: this branch is non-uniform.
     let to_eye = -eye_to_pos;
     let gloss_rgb = to_work(spec_tex.rgb);
     let gloss = spec_tex.a;
-    let refl_rgb = to_work(soft_tex.rgb);
+    let sheen = g.tmvs.x > 0.5 && hi_flag(m, FLAG_ROAD_SHEEN);
+    let refl_rgb = to_work(select(soft_tex.rgb, soft_tex.rgb * road_horizon(r), sheen && hi_flag(m, FLAG_ROAD_HORIZON)));
     let sun_lobe = soft_tex.a;
     let view_cos = saturate(dot(to_eye, n));
     // Table rows are stored flipped, hence 1 - gloss.
     let fres_uv = vec2<f32>(view_cos, saturate(1.0 - gloss));
-    var fres_raw: vec4<f32>;
-    if (m.fresnel_slot != 0u) {
-        fres_raw = tex_level(m.fresnel_slot, fres_uv);
-    } else {
-        fres_raw = textureSampleLevel(env_fresnel, lm_samp, fres_uv, 0.0);
+    var fres_raw = block_fresnel(m.fresnel_slot, fres_uv);
+    if (sheen) {
+        fres_raw = road_sheen(m.fresnel_slot, fres_uv, fres_raw);
     }
     // Suppress reflection where the bumped mirror direction dips below the unbumped surface.
     let front = saturate(4.0 * (dot(r, s.n) + 0.3));
@@ -1244,7 +1275,7 @@ fn fs_reflect(i: VOut) -> @location(0) vec4<f32> {
     }
     let s = surface(i);
     let m = materials[i.mat];
-    if (m.kind == CLASS_ALPHATEST && s.albedo.a < m.alpha_ref) {
+    if ((m.kind & 0xffu) == CLASS_ALPHATEST && s.albedo.a < m.alpha_ref) {
         discard;
     }
     return finish(s, i, s.albedo.rgb * s.light, 1.0);
@@ -1268,7 +1299,7 @@ fn fs_refract(i: VOut) -> @location(0) vec4<f32> {
     }
     let s = surface(i);
     let m = materials[i.mat];
-    if (m.kind == CLASS_ALPHATEST && s.albedo.a < m.alpha_ref) {
+    if ((m.kind & 0xffu) == CLASS_ALPHATEST && s.albedo.a < m.alpha_ref) {
         discard;
     }
     // Fogged like every pass of the original: the seabed fades into the fog colour that the water
@@ -1307,7 +1338,12 @@ fn fs_alphatest_a2c(i: VOut, @builtin(front_facing) front: bool) -> @location(0)
     }
     let s = surface(i);
     let r = materials[i.mat].alpha_ref;
-    let a = clamp((s.albedo.a - r) / max(fwidth(s.albedo.a), 1e-4) + 0.5, 0.0, 1.0);
+    var a = clamp((s.albedo.a - r) / max(fwidth(s.albedo.a), 1e-4) + 0.5, 0.0, 1.0);
+    // Blades: the plain alpha is the coverage. Their shader has neither the alpha-test nor the blend bit, and the
+    // original shows them translucent, with less contrast the smaller they get.
+    if ((materials[i.mat].flags & FLAG_FENCE) != 0u) {
+        a = s.albedo.a;
+    }
     if (a <= 0.0) {
         discard;
     }
@@ -1353,6 +1389,15 @@ fn fs_ghost_glass(i: VOut) -> @location(0) vec4<f32> {
     return finish(s, i, c, i.tint.a);
 }
 
+// TMVS GhostTint (plugin.cpp:3350 ghostColourShader): one colour and alpha over the ghost's own draw, unfogged.
+@fragment
+fn fs_ghost_tint(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (!front && (materials[i.mat].flags & FLAG_ONE_SIDED) != 0u) {
+        discard;
+    }
+    return vec4<f32>(to_out(to_work(g.ghost_tint.rgb)), g.ghost_tint.a);
+}
+
 // One/One blending: fades out in fog instead of tinting.
 @fragment
 fn fs_additive(i: VOut) -> @location(0) vec4<f32> {
@@ -1377,6 +1422,30 @@ fn fs_additive(i: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(to_out(s.albedo.rgb * a * fade), 0.0);
 }
 
+fn block_fresnel(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    if (slot != 0u) {
+        return tex_level(slot, uv);
+    }
+    return textureSampleLevel(env_fresnel, lm_samp, uv, 0.0);
+}
+
+// TMVS RoadSheenFix (plugin.cpp:4549-4643, constants :4629): below column 0.6 (x = dot(eye, n)) each texel held at
+// most at that column's and cut towards grazing to a quarter, and below 0.15 faded on to a tenth. Deviation: applied to
+// the filtered read, not to a point-sampled 8-bit copy of the table.
+fn road_sheen(slot: u32, uv: vec2<f32>, v: vec4<f32>) -> vec4<f32> {
+    var o = v;
+    if (uv.x < 0.6) {
+        o = min(o, block_fresnel(slot, vec2<f32>(0.6, uv.y))) * mix(0.25, 1.0, uv.x / 0.6);
+    }
+    return o * mix(0.1, 1.0, smoothstep(0.0, 0.15, uv.x));
+}
+
+// ... and the reflection cube's horizon (plugin.cpp:4723-4732): directions within about 17 degrees of level at 70 %.
+// Deviation: applied at the read's direction, not to the cube's texels.
+fn road_horizon(d: vec3<f32>) -> f32 {
+    return mix(0.7, 1.0, smoothstep(0.05, 0.3, abs(normalize(d).y)));
+}
+
 // Water map texel (512 x 512) and the height-to-normal amplitude of
 // the engine's conversion (CPlugBitmap parameter 4.0; the exact difference scheme is assumed).
 const WATER_TEXEL: f32 = 1.0 / 512.0;
@@ -1390,6 +1459,18 @@ fn water_normal(slot: u32, uv: vec2<f32>) -> vec3<f32> {
     let hx = aux_tex(slot, uv + vec2<f32>(WATER_TEXEL, 0.0)).r;
     let hz = aux_tex(slot, uv + vec2<f32>(0.0, WATER_TEXEL)).r;
     let d = vec2<f32>(hx - h, hz - h) * WATER_AMPLITUDE;
+    return normalize(vec3<f32>(-d.x, 1.0, -d.y));
+}
+
+// TMVS WaterCalm (plugin.cpp:4044-4085): the normal map read g.tmvs.y levels softer, not finer than level g.tmvs.z
+// (lod bias and MAXMIPLEVEL), its slopes drawn towards their mean (0 on a tiling map) by g.tmvs.w (calmNormalCopy). The
+// level is set through the gradients (lin_samp has no anisotropy: the longer one picks it). Deviation: our height map's
+// softer levels instead of the game's normal map's; their slopes agree to first order.
+fn water_normal_calm(slot: u32, uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>) -> vec3<f32> {
+    let h = aux_grad(slot, uv, gx, gy).r;
+    let hx = aux_grad(slot, uv + vec2<f32>(WATER_TEXEL, 0.0), gx, gy).r;
+    let hz = aux_grad(slot, uv + vec2<f32>(0.0, WATER_TEXEL), gx, gy).r;
+    let d = vec2<f32>(hx - h, hz - h) * WATER_AMPLITUDE * g.tmvs.w;
     return normalize(vec3<f32>(-d.x, 1.0, -d.y));
 }
 
@@ -1411,8 +1492,21 @@ fn fs_water(i: VOut) -> @location(0) vec4<f32> {
     let m = materials[i.mat];
     let t = g.wave.y;
     let tc = i.world.xz * 0.05;
-    let n0 = water_normal(m.normal_slot, tc - 0.01 * t * vec2<f32>(1.27389, -0.8975) * 0.5);
-    let n1 = water_normal(m.normal_slot, tc + vec2<f32>(0.01 * t));
+    let uv0 = tc - 0.01 * t * vec2<f32>(1.27389, -0.8975) * 0.5;
+    let uv1 = tc + vec2<f32>(0.01 * t);
+    var n0: vec3<f32>;
+    var n1: vec3<f32>;
+    if (g.tmvs.y > 0.0) {
+        let gx = dpdx(tc);
+        let gy = dpdy(tc);
+        let lod = log2(max(max(length(gx), length(gy)), 1e-8) / WATER_TEXEL);
+        let k = exp2(max(lod + g.tmvs.y, g.tmvs.z) - lod);
+        n0 = water_normal_calm(m.normal_slot, uv0, gx * k, gy * k);
+        n1 = water_normal_calm(m.normal_slot, uv1, gx * k, gy * k);
+    } else {
+        n0 = water_normal(m.normal_slot, uv0);
+        n1 = water_normal(m.normal_slot, uv1);
+    }
     var n = normalize(n0 + n1);
     let e = normalize(g.cam_pos.xyz - i.world);
     if ((m.flags & FLAG_MULTI_Y) != 0u) {
@@ -1503,7 +1597,7 @@ fn fs_background(i: VOut) -> @location(0) vec4<f32> {
         return sky_dome(i);
     }
     let s = surface(i);
-    let cls = materials[i.mat].kind;
+    let cls = materials[i.mat].kind & 0xffu;
     let a = select(1.0, s.albedo.a, cls >= CLASS_WATER || cls == CLASS_ALPHATEST || cls == CLASS_DECAL);
     var c = s.albedo.rgb * to_work(i.color.rgb);
     if (g.modes.x == 3u) {

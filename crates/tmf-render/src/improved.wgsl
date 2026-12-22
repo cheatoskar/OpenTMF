@@ -37,6 +37,13 @@ fn imp_shadow(uv: vec2<f32>, z: f32, world: vec3<f32>) -> f32 {
     let search = 1.8 / metres_per_uv;
     var sum = 0.0;
     var n = 0.0;
+    // The point itself decides with: without it, cells whose four turned taps all hit or all missed came out black or
+    // lit as single dots (Island's carrier walls).
+    let own = shadow_texel(2, uv, dims);
+    if (own < z - 0.00005) {
+        sum = own;
+        n = 1.0;
+    }
     // Four blocker taps and six filter taps (from 6 and 8) for the frame budget.
     for (var k = 0; k < 4; k++) {
         let d = shadow_texel(2, uv + rot * IMP_POISSON[k] * search, dims);
@@ -45,18 +52,35 @@ fn imp_shadow(uv: vec2<f32>, z: f32, world: vec3<f32>) -> f32 {
             n += 1.0;
         }
     }
+    // Up close a cell of the turned pattern covers more than a pixel and its grain shows: twice the taps there.
+    let near = distance(world, g.cam_pos.xyz) < 25.0;
+    if (near) {
+        for (var k = 0; k < 4; k++) {
+            let d = shadow_texel(2, uv - rot * IMP_POISSON[k] * search, dims);
+            if (d < z - 0.00005) {
+                sum += d;
+                n += 1.0;
+            }
+        }
+    }
     if (n == 0.0) {
         return 1.0;
     }
     let metres = (z - sum / n) * g.imp1.y;
     let pen = max(clamp(metres * 0.03 * g.imp.x, 0.08, 2.6) / metres_per_uv, 1.0 / dims.x);
     // Inside the umbra every search tap hit a caster and the filter would stay within them.
-    if (n == 4.0 && pen <= search * 0.5) {
+    if (n == select(5.0, 9.0, near) && pen <= search * 0.5) {
         return 0.0;
     }
     var v = 0.0;
     for (var k = 0; k < 6; k++) {
         v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + rot * IMP_POISSON[k] * pen, 2, z);
+    }
+    if (near) {
+        for (var k = 0; k < 6; k++) {
+            v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv - rot * IMP_POISSON[k] * pen, 2, z);
+        }
+        return v / 12.0;
     }
     return v / 6.0;
 }

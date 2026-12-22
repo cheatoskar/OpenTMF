@@ -113,7 +113,7 @@ fn p_to_out(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn shade(i: POut) -> vec4<f32> {
-    let t = textureSample(tex, samp, i.uv);
+    let t = textureSampleBias(tex, samp, i.uv, g.scale.x);
     return vec4<f32>(p_to_work(t.rgb) * i.color.rgb, t.a * i.color.a);
 }
 

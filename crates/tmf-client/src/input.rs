@@ -391,7 +391,12 @@ impl KeyState {
     /// Free camera keys ([`FREE_CAM_SECONDARY`]): forward/back/left/right on the bindings of Camera Key 8/5/4/6 and,
     /// for a spectator, the driving actions; up/down on CameraUp/CameraDown.
     pub fn free_move(&self, spectator: bool) -> FreeMove {
-        let held = |a: Action| self.map.keys(a).any(|k| self.is_held(k));
+        self.free_move_with(spectator, |_| true)
+    }
+
+    /// [`Self::free_move`] on the keys `usable` lets through.
+    pub fn free_move_with(&self, spectator: bool, usable: impl std::ops::Fn(KeyCode) -> bool) -> FreeMove {
+        let held = |a: Action| self.map.keys(a).any(|k| self.is_held(k) && usable(k));
         let [f, b, l, r] = FREE_CAM_SECONDARY;
         let key = |secondary: Action, primary: Action| held(secondary) || (spectator && held(primary));
         let (fwd, back, left, right) = (key(f, Accelerate), key(b, Brake), key(l, SteerLeft), key(r, SteerRight));
@@ -419,6 +424,11 @@ impl InputDiff {
     pub fn resync(&mut self) {
         self.last = Controls::default();
         self.last_steer_sent = 0.0;
+    }
+
+    /// The controls last sent to the simulation.
+    pub fn last(&self) -> Controls {
+        self.last
     }
 
     /// The respawn input the simulation knows as held.
@@ -609,6 +619,31 @@ pub struct Pad {
     /// 0.75 (the threshold of the original's binding prompt).
     raw: Vec<(String, bool)>,
     axis_held: HashSet<Axis>,
+    /// Each pad on its own (split screen), keyed by gilrs id in the order they were first seen.
+    devices: Vec<(usize, DevicePad)>,
+}
+
+/// One pad's driving state and edge presses, apart from the merged [`Pad::state`] (split screen: one pad per player).
+#[derive(Default, Clone, Debug)]
+pub struct DevicePad {
+    pub state: PadState,
+    held: HashSet<Button>,
+    give_up: bool,
+    camera: bool,
+    any: bool,
+}
+
+impl DevicePad {
+    pub fn take_give_up(&mut self) -> bool {
+        std::mem::take(&mut self.give_up)
+    }
+    pub fn take_camera(&mut self) -> bool {
+        std::mem::take(&mut self.camera)
+    }
+    /// Any button since the last call (joining a split-screen slot).
+    pub fn take_any(&mut self) -> bool {
+        std::mem::take(&mut self.any)
+    }
 }
 
 impl Pad {
@@ -645,7 +680,73 @@ impl Pad {
             connects: 0,
             raw: Vec::new(),
             axis_held: HashSet::new(),
+            devices: Vec::new(),
         }
+    }
+
+    /// Connected pads (gilrs ids) in the order they were seen; also those that sent nothing yet.
+    pub fn device_ids(&mut self) -> Vec<usize> {
+        #[cfg(not(target_os = "android"))]
+        if let Some(g) = self.gilrs.as_ref() {
+            for (id, gp) in g.gamepads() {
+                let id = usize::from(id);
+                if gp.is_connected() && !self.devices.iter().any(|(d, _)| *d == id) {
+                    self.devices.push((id, DevicePad::default()));
+                }
+            }
+        }
+        self.devices.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// The pad `id` on its own; `None` if it never connected.
+    pub fn device(&mut self, id: usize) -> Option<&mut DevicePad> {
+        self.devices.iter_mut().find(|(d, _)| *d == id).map(|(_, p)| p)
+    }
+
+    fn device_entry(&mut self, id: usize) -> &mut DevicePad {
+        if let Some(i) = self.devices.iter().position(|(d, _)| *d == id) {
+            return &mut self.devices[i].1;
+        }
+        self.devices.push((id, DevicePad::default()));
+        &mut self.devices.last_mut().expect("just pushed").1
+    }
+
+    /// The per-pad copy of [`Pad::handle`]: driving buttons, steering axis and the edges a player needs.
+    pub(crate) fn handle_device(&mut self, id: usize, ev: PadEv) {
+        if matches!(ev, PadEv::Disconnected) {
+            self.devices.retain(|(d, _)| *d != id);
+            return;
+        }
+        let (dead_zone, sensitivity) = (self.dead_zone, self.sensitivity);
+        let b = self.bindings.clone();
+        let d = self.device_entry(id);
+        let set = |d: &mut DevicePad, btn: Button, down: bool| {
+            if !down {
+                d.held.remove(&btn);
+            } else if d.held.insert(btn) {
+                d.any = true;
+                d.give_up |= b.give_up.contains(&btn);
+                d.camera |= b.camera.contains(&btn);
+            }
+        };
+        match ev {
+            PadEv::Axis(a, v) if b.steer.contains(&a) => {
+                let v = steer_curve(v.clamp(-1.0, 1.0), dead_zone, sensitivity);
+                d.state.steer = (v != 0.0).then_some(v);
+            }
+            PadEv::Value(btn @ (Button::RightTrigger2 | Button::LeftTrigger2), v) => set(d, btn, v > 0.1),
+            PadEv::Pressed(Button::RightTrigger2 | Button::LeftTrigger2) | PadEv::Released(Button::RightTrigger2 | Button::LeftTrigger2) => {}
+            PadEv::Pressed(btn) => set(d, btn, true),
+            PadEv::Released(btn) => set(d, btn, false),
+            PadEv::Connected => *d = DevicePad::default(),
+            _ => {}
+        }
+        let any = |v: &[Button]| v.iter().any(|x| d.held.contains(x));
+        d.state.gas = any(&b.gas);
+        d.state.brake = any(&b.brake);
+        d.state.respawn = any(&b.respawn);
+        d.state.left = any(&b.left);
+        d.state.right = any(&b.right);
     }
 
     /// Number of `Connected` events seen (start-up devices and pads plugged in later).
@@ -684,9 +785,9 @@ impl Pad {
         let Some(g) = self.gilrs.as_mut() else { return };
         let mut events = Vec::new();
         while let Some(ev) = g.next_event() {
-            events.push(ev.event);
+            events.push((usize::from(ev.id), ev.event));
         }
-        for e in events {
+        for (id, e) in events {
             let ev = match e {
                 EventType::ButtonPressed(b, _) => PadEv::Pressed(b),
                 EventType::ButtonReleased(b, _) => PadEv::Released(b),
@@ -696,6 +797,7 @@ impl Pad {
                 EventType::Disconnected => PadEv::Disconnected,
                 _ => continue,
             };
+            self.handle_device(id, ev);
             self.handle(ev);
         }
         self.refresh();
@@ -797,6 +899,9 @@ impl Pad {
         self.held.clear();
         self.stick = [0; 2];
         self.state = PadState::default();
+        for (_, d) in &mut self.devices {
+            *d = DevicePad::default();
+        }
         self.nav.clear();
         self.any_press = false;
     }

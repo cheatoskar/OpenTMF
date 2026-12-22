@@ -214,6 +214,13 @@ impl Probe<'_> {
         }
     }
 
+    fn plugin_bin_dir(&self) -> Option<PathBuf> {
+        match self.os {
+            Os::Android => self.android_internal().map(|f| f.join("plugins-bin")),
+            _ => None,
+        }
+    }
+
     fn steam_roots(&self) -> Vec<PathBuf> {
         if self.os == Os::Windows {
             return vec![self.program_files_x86().join("Steam")];
@@ -468,6 +475,12 @@ pub fn cache_dir() -> Option<PathBuf> {
     system().cache_dir()
 }
 
+/// Executable copies of native plugin libraries (docs/PLUGIN-API.md 6.10): Android only, `<private files>/plugins-bin`,
+/// because the data folder there is external storage without exec. `None` elsewhere: plugins load from their package.
+pub fn plugin_bin_dir() -> Option<PathBuf> {
+    system().plugin_bin_dir()
+}
+
 pub fn settings_file() -> Option<PathBuf> {
     data_dir().map(|d| d.join("settings.toml"))
 }
@@ -480,6 +493,21 @@ pub fn own_replays_dir() -> Option<PathBuf> {
 /// Performance logs of the sessions (`tmf-client` writes one small text file per race).
 pub fn logs_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("logs"))
+}
+
+/// Native plugins and shader packs, one folder per package (docs/PLUGIN-API.md 3).
+pub fn plugins_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("plugins"))
+}
+
+/// Script packages (docs/PLUGIN-API.md 3, 7).
+pub fn scripts_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("scripts"))
+}
+
+/// `install.json`, read by the TM Horizon launcher to find this install (docs/PLUGIN-API.md 12).
+pub fn install_file() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("install.json"))
 }
 
 pub fn library_cache_file() -> Option<PathBuf> {
@@ -759,7 +787,9 @@ mod tests {
         assert_eq!(a.find_packs(), Some(packs));
         assert_eq!(a.data_dir(), Some(files.join(APP_DIR)));
         assert_eq!(a.cache_dir(), Some(t.0.join("data/app.example/cache").join(APP_DIR)));
+        assert_eq!(a.plugin_bin_dir(), Some(internal.join("plugins-bin")));
         assert_eq!(a.user_dirs(None), vec![user]);
+        assert_eq!(probe_with(Os::Unix, &vars, &cfg).plugin_bin_dir(), None);
 
         // `Packs` copied directly into the files folder.
         let flat = t.mk("flat/Packs");

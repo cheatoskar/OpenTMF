@@ -61,6 +61,12 @@ impl Version {
         };
         Some(Self { major, minor, patch, pre })
     }
+
+    /// `min_host` rule for plugins: the host's pre-release tag is ignored, so a development build `0.4.0-dev`
+    /// already loads packages that need `0.4.0`. The minimum itself is compared with its tag.
+    pub fn satisfies_min(&self, min: &Version) -> bool {
+        Version { pre: Vec::new(), ..self.clone() } >= *min
+    }
 }
 
 impl Ord for Ident {
@@ -153,5 +159,23 @@ mod tests {
         }
         assert_eq!(v("v0.2.0").cmp(&v("0.2.0+meta")), Ordering::Equal);
         assert!(v("0.9.0") < v("0.10.0"));
+    }
+
+    #[test]
+    fn min_host_ignores_the_hosts_pre_release_tag() {
+        assert!(v("0.4.0-dev").satisfies_min(&v("0.4.0")));
+        assert!(v("0.4.0").satisfies_min(&v("0.4.0")));
+        assert!(v("0.4.1-dev").satisfies_min(&v("0.4.0")));
+        assert!(!v("0.4.0-dev").satisfies_min(&v("0.4.1")));
+        assert!(!v("0.3.1").satisfies_min(&v("0.4.0")));
+        assert!(v("0.4.0-dev").satisfies_min(&v("0.4.0-rc.1")));
+    }
+
+    #[test]
+    fn a_development_build_is_not_offered_older_or_equal_releases() {
+        let dev = v("0.4.0-dev");
+        assert!(v("0.3.1") < dev);
+        assert!(v("0.4.0-dev") == dev);
+        assert!(v("0.4.0") > dev, "the release itself replaces the development build");
     }
 }

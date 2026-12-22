@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Minimaler GBX-Leser (Kopf, Referenztabelle, Body mit LZO, Chunks) und Bitmap-Laden aus den TMUF-Paks"
+description = "Minimal GBX reader (header, reference table, LZO body, chunks) and bitmap loading from the TMUF paks"
 
 [dependencies]
 tmf-pak = { path = "../tmf-pak" }

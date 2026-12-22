@@ -20,6 +20,7 @@ pub mod gbx;
 mod library;
 mod model;
 mod scan;
+pub mod search;
 mod text;
 mod tree;
 
@@ -28,11 +29,11 @@ pub use campaign::{
     default_campaign_cache_path, official_campaigns_dir, parse_campaign,
 };
 pub use cache::{FORMAT_VERSION, default_cache_path};
-pub use extract::{file_stem, is_autosave, read_record, record_from_window};
+pub use extract::{challenge_name, file_stem, is_autosave, read_record, record_from_window};
 pub use library::{
     Autosaves, Library, MapQuery, MapSort, OpenOptions, ReplayQuery, ReplaySort, default_roots,
 };
 pub use model::*;
 pub use scan::{CacheStatus, ScanReport};
-pub use text::strip_format_codes;
+pub use text::{strip_format_codes, url_decode};
 pub use tree::{DirListing, FolderEntry, ListOptions, MapRow, display_path};

@@ -1,14 +1,14 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Baut ForeverValidator (schlank, nur CPU) plus den C-Shim libfv_shim.so für Android (NDK-clang, Windows-Host).
+  Builds ForeverValidator (slim, CPU only) plus the C shim libfv_shim.so for Android (NDK clang, Windows host).
 
 .DESCRIPTION
-  Ableitung von scripts/build-fv.ps1 (Patches, FV-Stand) und scripts/build-fv-aarch64.sh (-ffp-contract=off).
-  Voraussetzungen: Android-SDK mit NDK und CMake-Paket (sdkmanager "ndk;<ver>" "cmake;<ver>"), statische
-  OpenSSL-libcrypto je ABI aus scripts/build-openssl-android.sh (zlib liefert das NDK-Sysroot).
-  libc++ wird statisch eingebunden (ANDROID_STL=c++_static), die .so braucht nur Systembibliotheken.
-  Ergebnis (TMF_FV_DIST für cargo --target <abi>-linux-android):
+  Derived from scripts/build-fv.ps1 (patches, FV revision) and scripts/build-fv-aarch64.sh (-ffp-contract=off).
+  Needs: Android SDK with the NDK and CMake packages (sdkmanager "ndk;<ver>" "cmake;<ver>"), static
+  OpenSSL libcrypto per ABI from scripts/build-openssl-android.sh (zlib comes with the NDK sysroot).
+  libc++ is linked statically (ANDROID_STL=c++_static); the .so needs system libraries only.
+  Result (TMF_FV_DIST for cargo --target <abi>-linux-android):
     <BuildDir>\<Abi>\dist\libfv_shim.so, fv_shim.h
 
 .EXAMPLE
@@ -47,7 +47,7 @@ $AbiBuild = Join-Path $BuildDir $Abi
 
 foreach ($p in @($CMake, $Ninja, $Toolchain, (Join-Path $FvSource "CMakeLists.txt"),
                  (Join-Path $Deps "lib\libcrypto.a"), (Join-Path $Deps "include\openssl\evp.h"))) {
-    if (-not (Test-Path -LiteralPath $p)) { throw "Fehlt: $p" }
+    if (-not (Test-Path -LiteralPath $p)) { throw "Missing: $p" }
 }
 
 if ($Clean -and (Test-Path -LiteralPath $AbiBuild)) {
@@ -70,13 +70,13 @@ if ($patches.Count -gt 0) {
     $patchedSrc = Join-Path $BuildDir "fv-src"
     $stampFile = Join-Path $patchedSrc ".tmnf-patched"
     if (-not (Test-Path -LiteralPath $stampFile) -or ((Get-Content -LiteralPath $stampFile -Raw).Trim() -ne $stampText)) {
-        Write-Host "Patche ForeverValidator-Kopie: $patchedSrc"
+        Write-Host "Patching the ForeverValidator copy: $patchedSrc"
         if (Test-Path -LiteralPath $patchedSrc) { Remove-Item -Recurse -Force -LiteralPath $patchedSrc }
         & robocopy $FvSource $patchedSrc /E /XD .git build /NFL /NDL /NJH /NJS /NP | Out-Null
-        if ($LASTEXITCODE -ge 8) { throw "robocopy fehlgeschlagen (Exit $LASTEXITCODE)" }
+        if ($LASTEXITCODE -ge 8) { throw "robocopy failed (exit $LASTEXITCODE)" }
         foreach ($patch in $patches) {
             & git -C $patchedSrc apply --whitespace=nowarn $patch.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Patch nicht anwendbar: $($patch.Name)" }
+            if ($LASTEXITCODE -ne 0) { throw "Patch does not apply: $($patch.Name)" }
         }
         Set-Content -LiteralPath $stampFile -Value $stampText -Encoding ascii
     }

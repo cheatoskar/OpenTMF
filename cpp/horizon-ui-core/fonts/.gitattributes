@@ -1,0 +1,5 @@
+# The checksums in SHA256SUMS are of the LF files: no CRLF on a Windows checkout (sha256sum -c would fail).
+# Here and not in the repo root, so a vendored copy (tools/vendor.py copies this folder) has the rule too.
+.gitattributes text eol=lf
+*.txt text eol=lf
+SHA256SUMS text eol=lf

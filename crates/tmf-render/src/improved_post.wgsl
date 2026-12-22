@@ -28,6 +28,9 @@ struct Params {
     grade: vec4<f32>,
     // shoulder knee (linear), exposure, unused, unused
     grade2: vec4<f32>,
+    // world to car box (-1..1), x: number of cars
+    car_box: array<mat4x4<f32>, 8>,
+    cars: vec4<f32>,
 };
 
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -120,6 +123,17 @@ fn hot_of(c: vec3<f32>) -> f32 {
     return h * h;
 }
 
+// Inside a car: white or blue paint is as bright as a lamp or a neon strip.
+fn on_car(world: vec3<f32>) -> bool {
+    for (var k = 0; k < i32(p.cars.x); k++) {
+        let q = abs((p.car_box[k] * vec4<f32>(world, 1.0)).xyz);
+        if (max(q.x, max(q.y, q.z)) < 1.0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct Prep {
     @location(0) depth: vec4<f32>,
     @location(1) glow: vec4<f32>,
@@ -153,7 +167,10 @@ fn fs_prep(i: VOut) -> Prep {
         }
     }
     var gl = neon_sum * (0.25 * p.k.x);
-    if (hot_n > 0.0 && p.k.y > 0.0) {
+    let car = p.cars.x > 0.0 && (hot_n > 0.0 || gl.b > 0.0) && on_car(world_at(i.uv, max(d0, d3)));
+    if (car) {
+        gl = vec3<f32>(0.0);
+    } else if (hot_n > 0.0 && p.k.y > 0.0) {
         var area = 0.0;
         for (var k = 0; k < 8; k++) {
             let a = f32(k) * 0.7853982;

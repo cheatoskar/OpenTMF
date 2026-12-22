@@ -1,0 +1,17 @@
+{
+  "id": "otmf-example",
+  "name": "Example",
+  "version": "1.0.0",
+  "kind": "native",
+  "abi": 1,
+  "games": ["opentmf"],
+  "binaries": {
+    "windows-x64": "otmf_example.dll",
+    "linux-x64": "libotmf_example.so"
+  },
+  "description": "Speed widget, a toast and checkpoint log lines.",
+  "author": "OpenTMF",
+  "license": "GPL-3.0-or-later",
+  "enabled_by_default": true,
+  "permissions": ["ui", "read-game"]
+}

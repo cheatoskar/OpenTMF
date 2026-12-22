@@ -1,0 +1,4 @@
+horizon-ui-core, copied by ui-core/tools/vendor.py
+from horizon-client commit 11c83a8fc9bb7cdf19d9238b7199f0a38d97e63c
+version 1.0.6
+Do not edit here: change it in horizon-client and copy again.

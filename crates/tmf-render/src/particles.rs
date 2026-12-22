@@ -156,11 +156,25 @@ struct Pipes {
     lamp: wgpu::RenderPipeline,
 }
 
+/// The particle shader: the scene shader's globals block (same uniform buffer) and particles.wgsl.
+pub(crate) fn source() -> String {
+    let scene = include_str!("shader.wgsl");
+    let globals = &scene[..scene.find("struct Material").expect("Globals vor Material")];
+    format!("{globals}\n{}", include_str!("particles.wgsl"))
+}
+
 pub(crate) struct Particles {
     bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     module: wgpu::ShaderModule,
     pipes: Pipes,
+    /// Additive pipelines into the TMVS added-light target (`Rgba16Float`, one sample), made on first use.
+    added: Option<Pipes>,
+    /// The main-pass pipelines while the TMVS chain runs (`set_chain`: float scene, tag target), made on first use
+    /// and swapped with `pipes` while `chain_on`.
+    chain: Option<((wgpu::TextureFormat, bool), Pipes)>,
+    chain_on: bool,
+    target: Target,
     textures: Vec<wgpu::BindGroup>,
     particles: Stream,
     ribbons: Stream,
@@ -174,12 +188,15 @@ pub(crate) struct Particles {
     sun_probe: Stream,
 }
 
+#[derive(Clone)]
 pub(crate) struct Target {
     pub format: wgpu::TextureFormat,
     pub samples: u32,
     pub depth_compare: wgpu::CompareFunction,
     /// Constant depth bias of ribbons towards the camera (sign follows the depth direction).
     pub ribbon_bias: i32,
+    /// The TMVS tag target as a second attachment (`crate::matmask`).
+    pub tag: bool,
 }
 
 impl Particles {
@@ -207,10 +224,7 @@ impl Particles {
             bind_group_layouts: &[Some(bgl0), Some(&bgl)],
             immediate_size: 0,
         });
-        // The globals block is shared with the scene shader (same uniform buffer).
-        let scene = include_str!("shader.wgsl");
-        let globals = &scene[..scene.find("struct Material").expect("Globals vor Material")];
-        let src = format!("{globals}\n{}", include_str!("particles.wgsl"));
+        let src = source();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tmf-render-particles"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -221,6 +235,10 @@ impl Particles {
             layout,
             module,
             pipes,
+            added: None,
+            chain: None,
+            chain_on: false,
+            target: target.clone(),
             textures: Vec::new(),
             particles: Stream::default(),
             ribbons: Stream::default(),
@@ -236,6 +254,70 @@ impl Particles {
 
     pub fn retarget(&mut self, device: &wgpu::Device, target: &Target) {
         self.pipes = Self::pipelines(device, &self.layout, &self.module, target);
+        self.target = target.clone();
+        self.added = None;
+        self.chain = None;
+        self.chain_on = false;
+    }
+
+    /// While the TMVS chain runs: the main pass's format and whether it has the tag target (`crate::matmask`);
+    /// `None`: the frame's pipelines again.
+    pub fn set_chain(&mut self, device: &wgpu::Device, chain: Option<(wgpu::TextureFormat, bool)>) {
+        if self.chain_on {
+            std::mem::swap(&mut self.pipes, &mut self.chain.as_mut().expect("swapped in").1);
+            self.chain_on = false;
+        }
+        let Some(key) = chain else { return };
+        if self.chain.as_ref().is_none_or(|(k, _)| *k != key) {
+            let t = Target { format: key.0, tag: key.1, ..self.target.clone() };
+            let tagged = key.1.then(|| {
+                let src = crate::matmask::tag_source(&source(), &crate::matmask::PARTICLE_TAGS, "");
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("tmf-render-particles-tag"),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                })
+            });
+            self.chain = Some((key, Self::pipelines(device, &self.layout, tagged.as_ref().unwrap_or(&self.module), &t)));
+        }
+        std::mem::swap(&mut self.pipes, &mut self.chain.as_mut().expect("made above").1);
+        self.chain_on = true;
+    }
+
+    /// Makes the pipelines of `encode_added`.
+    pub fn ensure_added(&mut self, device: &wgpu::Device) {
+        if self.added.is_none() {
+            let t = Target { format: crate::added::FORMAT, samples: 1, tag: false, ..self.target.clone() };
+            self.added = Some(Self::pipelines(device, &self.layout, &self.module, &t));
+        }
+    }
+
+    /// The additive ribbons, particles and lamp flares of `encode` again, into the added-light target (after
+    /// `ensure_added`). Returns the number of draw calls.
+    pub fn encode_added(&self, pass: &mut wgpu::RenderPass<'_>, bind0: &wgpu::BindGroup) -> u32 {
+        let Some(p) = &self.added else { return 0 };
+        let streams = [
+            (&self.ribbons, &p.ribbon[..], true),
+            (&self.particles, &p.particle[..], false),
+            (&self.lamps, std::slice::from_ref(&p.lamp), false),
+        ];
+        let mut n = 0;
+        for (stream, pipes, ribbon) in streams {
+            let Some(buf) = &stream.buf else { continue };
+            pass.set_bind_group(0, bind0, &[]);
+            pass.set_vertex_buffer(0, buf.slice(..));
+            for (tex, blend, range) in stream.draws.iter().filter(|d| d.1 == ParticleBlend::Additive) {
+                let _ = blend;
+                pass.set_pipeline(&pipes[pipes.len() - 1]);
+                pass.set_bind_group(1, &self.textures[*tex as usize], &[]);
+                if ribbon {
+                    pass.draw(range.clone(), 0..1);
+                } else {
+                    pass.draw(0..4, range.clone());
+                }
+                n += 1;
+            }
+        }
+        n
     }
 
     fn pipelines(
@@ -288,22 +370,27 @@ impl Particles {
                         "fs_particle"
                     }),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: t.format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::SrcAlpha,
-                                dst_factor: if additive {
-                                    wgpu::BlendFactor::One
-                                } else {
-                                    wgpu::BlendFactor::OneMinusSrcAlpha
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: t.format,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                                    dst_factor: if additive {
+                                        wgpu::BlendFactor::One
+                                    } else {
+                                        wgpu::BlendFactor::OneMinusSrcAlpha
+                                    },
+                                    operation: wgpu::BlendOperation::Add,
                                 },
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent::OVER,
+                                alpha: wgpu::BlendComponent::OVER,
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
                         }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                        // Additive with the depth test marks added light (plugin.cpp:7020); the lens flares
+                        // without it and the blended ones leave the tag.
+                        Some(if additive && !on_top { crate::matmask::Tag::Added } else { crate::matmask::Tag::None }.target()),
+                    ][..if t.tag { 2 } else { 1 }],
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology,

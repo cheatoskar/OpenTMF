@@ -1,0 +1,4 @@
+Dear ImGui 1.91.5 (MIT, LICENSE.txt), core files only, unchanged.
+Copied from horizon-client third_party/imgui at commit 16cc9a34be770333399e7d3eb52735aa283bf542 (tag ui-core-v1.0.0),
+the copy horizon-ui-core is built and tested with. Default imconfig.h (ImTextureID = ImU64, 16-bit indices): plugins
+must use the same (opentmf_imgui.h checks the layout). Do not edit; replace with the files of a new tag.

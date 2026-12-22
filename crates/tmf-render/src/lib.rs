@@ -30,7 +30,16 @@ pub mod media;
 pub mod menu_bg;
 #[cfg(feature = "pak")]
 pub mod pak;
+mod added;
+mod casters;
+mod focus;
+mod photo_dof;
+mod matmask;
 mod improved;
+// Passes of later steps are ported but not run yet (docs/NACHTSCHICHT-NOTIZEN.md, TMVS port).
+#[allow(dead_code)]
+mod tmvs;
+mod pack;
 mod postfx;
 mod renderer;
 mod sprites;
@@ -53,11 +62,16 @@ pub use improved::{
     IMPROVED_ALL, IMPROVED_AO, IMPROVED_DEPTH_ORDER, IMPROVED_GLOW, IMPROVED_GRADE, IMPROVED_HAZE, IMPROVED_NIGHT_SKY,
     IMPROVED_SHADOWS, IMPROVED_SHAFTS, IMPROVED_SPOT_SHADOWS, IMPROVED_WATER, ImprovedStrength,
 };
+pub use pack::ActivePack;
+pub use tmvs::PassTime as TmvsPassTime;
+pub use tmvs::capture::TmvsCapture;
+pub use tmf_shaderpack as shaderpack;
 pub use media::{Grade, MediaFx, MediaOverlay, MediaOverlayKind};
 pub use material::{MaterialClass, MaterialDesc, classify, classify_desc, pick_diffuse};
+pub use photo_dof::PlainPhoto;
 pub use renderer::{
     Camera, Caps, DEPTH_FORMAT, DebugView, DrawMode, DynamicMaterial, DynamicMeshId, DynamicObject,
-    BackdropSwitch, CarLamp, FrameStats, GpuTimings, Headlight, LightmapData, LightmapEncoding, QualityLevel, RenderQuality, SceneExtras, SceneRenderer, Settings, ShadowRoles, StartLights, Viewport, material_setup, read_back,
+    BackdropSwitch, CarLamp, FrameStats, GpuTimings, Headlight, LightmapData, LightmapEncoding, PhotoView, QualityLevel, RenderQuality, SceneExtras, SceneRenderer, Settings, ShadowRoles, StartLights, Viewport, material_setup, read_back,
     wanted_features, wanted_limits,
 };
 pub use texture::{

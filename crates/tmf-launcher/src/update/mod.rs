@@ -62,11 +62,13 @@ enum Msg {
 pub struct Prefs {
     pub check_on_start: bool,
     pub skipped: Option<String>,
+    /// Mods page: update installed plugins and shader packs at start (`mods/auto.rs`).
+    pub mods_auto_update: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { check_on_start: true, skipped: None }
+        Self { check_on_start: true, skipped: None, mods_auto_update: true }
     }
 }
 
@@ -76,12 +78,14 @@ impl Prefs {
         Self {
             check_on_start: cfg.get("check_updates_on_start").is_none_or(|v| v != "false"),
             skipped: cfg.get("skipped_version").and_then(Version::parse).map(|v| v.to_string()),
+            mods_auto_update: cfg.get("mods_auto_update").is_none_or(|v| v != "false"),
         }
     }
 
     pub fn to_text(&self) -> String {
         let mut out = String::from("# OpenTMF launcher\n");
         out.push_str(&format!("check_updates_on_start = {}\n", self.check_on_start));
+        out.push_str(&format!("mods_auto_update = {}\n", self.mods_auto_update));
         if let Some(v) = &self.skipped {
             out.push_str(&format!("skipped_version = \"{v}\"\n"));
         }
@@ -159,7 +163,11 @@ pub struct Updater {
     install_rx: Option<Receiver<Msg>>,
     pub direct: Result<PathBuf, String>,
     offline: bool,
+    /// `install.json` says `updates = "tm-horizon"`: that launcher updates this install, we never look (spec 12).
+    managed: bool,
 }
+
+pub const MANAGED_NOTE: &str = "This install is updated by TM Horizon.";
 
 impl Updater {
     /// `offline` (screenshot and automated runs): no file access, no network.
@@ -170,7 +178,15 @@ impl Updater {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|t| Prefs::parse(&t))
             .unwrap_or_default();
-        let direct = if offline { Err(String::new()) } else { install_dir() };
+        let managed = !offline
+            && tmf_paths::install_file().and_then(|f| crate::mods::auto::updates_value(&f)).as_deref() == Some("tm-horizon");
+        let direct = if offline {
+            Err(String::new())
+        } else if managed {
+            Err(MANAGED_NOTE.to_string())
+        } else {
+            install_dir()
+        };
         if let Ok(dir) = &direct {
             let dir = dir.clone();
             std::thread::spawn(move || {
@@ -195,6 +211,7 @@ impl Updater {
             install_rx: None,
             direct,
             offline,
+            managed,
         };
         if !offline && u.prefs.check_on_start {
             u.start_check(false);
@@ -203,7 +220,7 @@ impl Updater {
     }
 
     pub fn start_check(&mut self, manual: bool) {
-        if self.offline || self.check_rx.is_some() {
+        if self.offline || self.managed || self.check_rx.is_some() {
             return;
         }
         self.manual = manual;
@@ -301,6 +318,11 @@ impl Updater {
         self.save_prefs();
     }
 
+    pub fn set_mods_auto_update(&mut self, on: bool) {
+        self.prefs.mods_auto_update = on;
+        self.save_prefs();
+    }
+
     fn save_prefs(&mut self) {
         if let Some(p) = &self.prefs_path {
             self.prefs_err = self.prefs.save(p).err();
@@ -376,8 +398,10 @@ mod tests {
     fn prefs_roundtrip_and_defaults() {
         assert_eq!(Prefs::parse(""), Prefs::default());
         assert!(Prefs::default().check_on_start);
-        let p = Prefs { check_on_start: false, skipped: Some("0.3.1".into()) };
+        assert!(Prefs::default().mods_auto_update, "mods update by themselves unless turned off");
+        let p = Prefs { check_on_start: false, skipped: Some("0.3.1".into()), mods_auto_update: false };
         assert_eq!(Prefs::parse(&p.to_text()), p);
+        assert!(!Prefs::parse("mods_auto_update = false\n").mods_auto_update, "a switch turned off stays off");
         assert_eq!(Prefs::parse("skipped_version = \"not a version\"\n").skipped, None);
         assert!(current_version() >= Version::parse("0.0.1").unwrap());
     }

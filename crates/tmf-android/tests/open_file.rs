@@ -37,9 +37,9 @@ fn copy_name_follows_the_content_not_the_sender() {
     assert_eq!(file_name(Some("x.Challenge (1).Gbx"), Kind::Replay), "x_Challenge (1).Replay.Gbx");
     assert_eq!(file_name(Some("../../etc/a.gbx"), Kind::Replay), "a.Replay.Gbx");
     assert_eq!(file_name(Some("dir\\b:c?.GBX"), Kind::Challenge), "b_c.Challenge.Gbx");
-    assert_eq!(file_name(None, Kind::Replay), "Datei.Replay.Gbx");
+    assert_eq!(file_name(None, Kind::Replay), "File.Replay.Gbx");
     assert_eq!(file_name(Some("1234"), Kind::Challenge), "1234.Challenge.Gbx");
-    assert_eq!(file_name(Some(".gbx"), Kind::Challenge), "Datei.Challenge.Gbx");
+    assert_eq!(file_name(Some(".gbx"), Kind::Challenge), "File.Challenge.Gbx");
     assert_eq!(file_name(Some("Größe.Replay.Gbx"), Kind::Replay), "Größe.Replay.Gbx");
     assert_eq!(file_name(Some(&"ä".repeat(300)), Kind::Replay).chars().count(), 100 + ".Replay.Gbx".len());
 }

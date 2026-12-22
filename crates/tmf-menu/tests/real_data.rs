@@ -262,6 +262,14 @@ fn screens_fill_and_react() {
         // Official mode and the challenge rankings need a connection: hidden offline (reference shot 14).
         ["ButtonInputSettings", "ButtonQuit", "ButtonResume", "ButtonSelectOpponents", "ButtonStereoscopySettings"]
     );
+    // Button rows of the reference shot 14 (1080x607).
+    let small = scene::draw_over_scene(&race.root, &set.assets, &race.runtime, 1080, 607, &Default::default());
+    for row in [279.0f32, 304.0, 329.0] {
+        assert!(
+            small.quads.iter().any(|q| ((q.rect[1] + q.rect[3]) * 0.5 - row).abs() < 1.5 && q.rect[3] - q.rect[1] > 12.0),
+            "no button centred at y {row}"
+        );
+    }
     let over = scene::draw_over_scene(&race.root, &set.assets, &race.runtime, 1280, 720, &Default::default());
     assert_eq!(over.clear, [0.0; 4]);
     assert!(over.quads.iter().all(|q| q.texture != set.assets.background), "no still background over the race");
@@ -349,6 +357,28 @@ fn screens_fill_and_react() {
     v.sort();
     assert_eq!(v, ["ButtonPause", "ButtonPlay", "ButtonQuit", "ButtonRetry", "ButtonRewind"]);
     assert!(screens::replay_viewer(&set, &rv(true)).unwrap().runtime.disabled.contains("ButtonPause"));
+
+    // The extents plugins get (`get_hud_rects`) come from the drawn list and leave the list as it is.
+    let shown = screens::ReplayViewValues { track: "C15-Speed".into(), author: "Nadeo".into(), ..rv(false) };
+    let viewer = screens::replay_viewer(&set, &shown).unwrap();
+    let none = Default::default();
+    let plain = scene::draw_over_scene(&viewer.root, &set.assets, &viewer.runtime, 1280, 720, &none);
+    let (list, rects) = scene::draw_over_scene_extents(&viewer.root, &set.assets, &viewer.runtime, 1280, 720, &none, &screens::REPLAY_VIEWER_CONTROLS);
+    assert_eq!(format!("{:?}", list.quads), format!("{:?}", plain.quads));
+    println!("replay viewer extents: {rects:?}");
+    assert_eq!(rects.len(), screens::REPLAY_VIEWER_CONTROLS.len());
+    for r in &rects {
+        assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[2] <= 1280.0 && r[3] <= 720.0 && r[2] > r[0] && r[3] > r[1], "{r:?}");
+        assert!(r[3] < 0.15 * 720.0 || r[1] > 0.85 * 720.0, "in the top or bottom band: {r:?}");
+        assert!(r[2] - r[0] < 0.4 * 1280.0, "a control, not the band: {r:?}");
+    }
+    let vp = scene::Viewport::new(1280, 720);
+    let state = tmf_menu::interact::MenuState::with_runtime(&viewer.root, &viewer.runtime);
+    for t in &state.targets {
+        let c = [(t.rect[0] + t.rect[2]) * 0.5, (t.rect[1] + t.rect[3]) * 0.5];
+        let p = vp.px(c[0], c[1]);
+        assert!(rects.iter().any(|r| p[0] > r[0] && p[0] < r[2] && p[1] > r[1] && p[1] < r[3]), "{} not covered", t.id);
+    }
     let mut ops = screens::replays(&set, "", 0, &[screens::FileEntry { name: "R".into(), time: None, selected: false }], (0, 1)).unwrap();
     assert!(screens::replay_operations(&mut ops, &set, "0:48.69"));
     let mut o = ids(&ops);
@@ -357,7 +387,7 @@ fn screens_fill_and_react() {
 
     // Hot seat: one card per seat, the count buttons; the scoreboard's buttons by phase.
     let card = |name| Some(screens::ProfileCard { name, avatar: None, active: false, account: None });
-    let create = ids(&screens::hotseat_create(&set, &[card("Player 1"), card("Player 2"), None], None).unwrap());
+    let create = ids(&screens::hotseat_create(&set, &[card("Player 1"), card("Player 2"), None], &screens::HotSeatLimit::Time("5:00".into())).unwrap());
     assert_eq!(create.iter().filter(|i| i.starts_with("GridPlayerProfiles#") && !i.contains('/')).count(), 3);
     // The player count buttons are hidden as in the original (eight seats).
     assert!(!create.iter().any(|i| i == "ButtonNumber8") && create.iter().any(|i| i == "CardOk"));
@@ -418,6 +448,18 @@ fn dump_icon_names() {
         let a = set.assets.styles.styles.get(n).and_then(|s| s.atlas.clone()).expect(n);
         eprintln!("{n}: {}", a.order.join(" "));
     }
+}
+
+#[test]
+#[ignore]
+fn hot_seat_mode_word() {
+    use tmf_menu::set::MenuSet;
+    let dir = tmf_paths::find_packs(None).expect("Packs folder");
+    let packs = tmf_pak::PackSet::open(&dir).expect("packs");
+    let set = MenuSet::load(&packs, &tmf_paths::game_dir_of(&dir), "de").expect("menu set");
+    // Reference `nacht-2212/vs-01`: the hot seat's mode is "Versuche", the label of its number "Turnier".
+    let tries = tmf_menu::screens::hotseat_create(&set, &[None], &tmf_menu::screens::HotSeatLimit::Tries("5".into())).unwrap();
+    assert_eq!(tries.runtime.texts["/EnumGameMode"], "Versuche");
 }
 
 #[test]
@@ -498,7 +540,7 @@ fn hot_seat_seats_are_clickable_where_they_are_drawn() {
     let packs = tmf_pak::PackSet::open(&dir).expect("packs");
     let set = MenuSet::load(&packs, &tmf_paths::game_dir_of(&dir), "en").expect("menu set");
     let card = ProfileCard { name: "A", avatar: None, active: false, account: None };
-    let s = screens::hotseat_create(&set, &[Some(card), None], None).expect("hot seat");
+    let s = screens::hotseat_create(&set, &[Some(card), None], &screens::HotSeatLimit::Time("5:00".into())).expect("hot seat");
     let t = targets(&s.root, &s.runtime);
     let seat = |i: usize| t.iter().find(|t| t.id == format!("GridPlayerProfiles#{i}")).map(|t| t.rect).expect("seat");
     let (a, b) = (seat(0), seat(1));
@@ -539,4 +581,51 @@ fn popup_list_cards() {
     for it in all {
         assert!(it.pos[2] < window, "{:?} z {} behind the window {window}", it.id, it.pos[2]);
     }
+}
+
+/// Split screen (our addition): its card is a copy of `CardHotSeat` one card pitch below it, the LAN card moves one
+/// pitch down; the setup page is `FrameHotSeatCreate` with one seat per player and the layout row.
+#[test]
+#[ignore]
+fn split_screen_card_and_setup_page() {
+    use tmf_menu::screens;
+    use tmf_menu::set::MenuSet;
+    let dir = tmf_paths::find_packs(None).expect("Packs folder");
+    let packs = tmf_pak::PackSet::open(&dir).expect("packs");
+    let set = MenuSet::load(&packs, &tmf_paths::game_dir_of(&dir), "de").expect("menu set");
+    let party = screens::party(&set).unwrap();
+    let y = |id: &str| party.root.find(id).unwrap_or_else(|| panic!("{id}")).pos[1];
+    let pitch = 0.15625;
+    assert!((y("CardHotSeat") - y(screens::SPLIT_CARD) - pitch).abs() < 1e-4);
+    assert!((y(screens::SPLIT_CARD) - y("CardLan") - pitch).abs() < 1e-4);
+    let seats = [
+        Some(screens::SplitSeat { name: "A", avatar: None, device: Some("Tastatur") }),
+        Some(screens::SplitSeat { name: "B", avatar: None, device: None }),
+        None,
+    ];
+    let v = screens::SplitSettings { mode: "Time Attack", time_limit: Some("5:00"), count: None, layout: "Four views", layout_fixed: true };
+    let s = screens::split_create(&set, &seats, &v).unwrap();
+    assert_eq!(s.root.find("GridPlayerProfiles").unwrap().children.len(), 3);
+    let pos = |id: &str| s.root.find(id).unwrap_or_else(|| panic!("{id}")).pos;
+    assert_eq!(pos("EnumSplitLayout")[1], pos("EnumGameMode")[1], "the layout stands beside the game mode");
+    assert!(pos("EnumSplitLayout")[0] < pos("EnumGameMode")[0] && pos("EnumGameMode")[0] < pos("EnumSplitPlayers")[0]);
+    assert!(pos("EntryTimeLimit")[1] < pos("EnumGameMode")[1] && !s.runtime.hidden.contains("FrameTimeLimit"));
+    assert!(s.runtime.hidden.contains("FrameRounds"), "no count in Time Attack");
+    assert!(s.runtime.disabled.contains("EnumSplitLayout"));
+    // A profile seat: the card (profile choice), its device line and its remove cross are separate targets, the
+    // device line inside the card and on top of it.
+    let t = tmf_menu::interact::targets(&s.root, &s.runtime);
+    let ids: Vec<&str> = t.iter().map(|t| t.id.as_str()).collect();
+    for k in 0..2 {
+        let card = t.iter().position(|t| t.id == format!("GridPlayerProfiles#{k}")).unwrap_or_else(|| panic!("card {k}: {ids:?}"));
+        let line = t.iter().position(|t| t.id == format!("GridPlayerProfiles#{k}/EntryLogin")).unwrap_or_else(|| panic!("line {k}: {ids:?}"));
+        assert!(t.iter().any(|t| t.id == format!("GridPlayerProfiles#{k}/ButtonRemove")));
+        let (c, l) = (t[card].rect, t[line].rect);
+        let centre = [(l[0] + l[2]) * 0.5, (l[1] + l[3]) * 0.5];
+        println!("card {k} {c:?} line {l:?}");
+        assert!(c[0] <= centre[0] && centre[0] <= c[2] && c[1] <= centre[1] && centre[1] <= c[3], "card {c:?} line {l:?}");
+        let top = t.iter().rposition(|t| t.rect[0] <= centre[0] && centre[0] <= t.rect[2] && t.rect[1] <= centre[1] && centre[1] <= t.rect[3]);
+        assert_eq!(top, Some(line), "the device line wins over the card");
+    }
+    assert!(!ids.contains(&"GridPlayerProfiles#2/EntryLogin"), "an empty seat has no device line");
 }

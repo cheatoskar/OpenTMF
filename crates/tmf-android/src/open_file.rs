@@ -58,7 +58,7 @@ pub fn file_name(display: Option<&str>, kind: Kind) -> String {
         .collect();
     clean = clean.trim_matches([' ', '_']).to_string();
     if clean.is_empty() {
-        clean = "Datei".to_string();
+        clean = "File".to_string();
     }
     clean + kind.suffix()
 }

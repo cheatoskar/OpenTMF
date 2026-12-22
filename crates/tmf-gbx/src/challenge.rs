@@ -86,11 +86,11 @@ fn find_custom_music(body: &[u8]) -> Option<CustomMusic> {
         if version >= 3 {
             pos += 32;
         }
-        let Some((path, after)) = read_string(body, pos) else { continue };
+        let Some((path, after)) = read_string(body, pos, 1024) else { continue };
         pos = after;
         let mut url = String::new();
         if (version >= 1 && !path.is_empty()) || version >= 3 {
-            let Some((u, after)) = read_string(body, pos) else { continue };
+            let Some((u, after)) = read_string(body, pos, 1024) else { continue };
             url = u;
             pos = after;
         }
@@ -102,9 +102,34 @@ fn find_custom_music(body: &[u8]) -> Option<CustomMusic> {
     None
 }
 
-fn read_string(body: &[u8], at: usize) -> Option<(String, usize)> {
+/// Chunk 0x03043028: `bool`, with it the thumbnail camera (61 bytes), then the author's comments.
+const COMMENTS_CHUNK: u32 = 0x0304_3028;
+
+/// The comments of a `.Challenge.Gbx`; empty when it has none or no such chunk.
+pub fn challenge_comments(bytes: &[u8]) -> Result<String, Error> {
+    let gbx = Gbx::parse(bytes)?;
+    Ok(find_comments(&gbx.body).unwrap_or_default())
+}
+
+/// Located by its id like the music: the string must end at the id of another challenge chunk or at the end marker.
+fn find_comments(body: &[u8]) -> Option<String> {
+    let word = |at: usize| body.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let id = COMMENTS_CHUNK.to_le_bytes();
+    body.windows(4).enumerate().filter(|(_, w)| **w == id).find_map(|(at, _)| {
+        let text = match word(at + 4)? {
+            0 => at + 8,
+            1 => at + 8 + 1 + 15 * 4,
+            _ => return None,
+        };
+        let (comments, after) = read_string(body, text, 1 << 16)?;
+        let next = word(after)?;
+        (next == 0xFACA_DE01 || next & 0xFFFF_F000 == 0x0304_3000).then_some(comments)
+    })
+}
+
+fn read_string(body: &[u8], at: usize, max: usize) -> Option<(String, usize)> {
     let n = u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?) as usize;
-    if n > 1024 {
+    if n > max {
         return None;
     }
     let raw = body.get(at + 4..at + 4 + n)?;
@@ -131,6 +156,26 @@ mod tests {
         w(&mut body, 1234);
         w(&mut body, 0xFACA_DE01);
         assert_eq!(find_parameters(&body), Some(ChallengeParameters { time_limit_ms: 45_000, author_score: 1234 }));
+    }
+
+    #[test]
+    fn comments_with_and_without_a_thumbnail_camera() {
+        for (camera, next) in [(false, 0x0304_302A), (true, 0xFACA_DE01)] {
+            let mut body = vec![3u8; 5];
+            w(&mut body, COMMENTS_CHUNK); // the id inside other data does not count
+            w(&mut body, 77);
+            w(&mut body, COMMENTS_CHUNK);
+            w(&mut body, u32::from(camera));
+            if camera {
+                body.extend([9u8; 61]);
+            }
+            let text = "[TMVS:abc] für alle";
+            w(&mut body, text.len() as u32);
+            body.extend_from_slice(text.as_bytes());
+            w(&mut body, next);
+            assert_eq!(find_comments(&body).as_deref(), Some(text), "camera {camera}");
+        }
+        assert_eq!(find_comments(&[0; 64]), None);
     }
 
     #[test]

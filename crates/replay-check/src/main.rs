@@ -121,14 +121,14 @@ fn run_replay(packs: &Path, replay: &Path, options: Options) -> Result<bool, Box
         for d in &extras.diagnostics {
             *codes.entry(format!("{:?}", d.code)).or_insert(0usize) += 1;
         }
-        println!("UV1:            {uv1} von {} Meshes", extras.mesh_uv1.len());
+        println!("UV1:            {uv1} of {} meshes", extras.mesh_uv1.len());
         println!("FV diagnostics: {codes:?}");
         for d in extras.diagnostics.iter().filter(|d| d.code == tmf_scene::RenderDiagnosticCode::Other(100)) {
             println!("Shim:           {}", d.message);
         }
     }
     let (min, max) = bounds(&scene);
-    println!("Weltgrenzen:    min {:?}  max {:?}", round3(min), round3(max));
+    println!("World bounds:   min {:?}  max {:?}", round3(min), round3(max));
 
     let start = sim.snapshot()?;
     println!("Start:          Position {:?}, Rotation {:?}", round3(start.car.position), start.car.rotation);

@@ -8,7 +8,7 @@ description = "Sound of the Rust client: engine, surface, events, mixer on its o
 
 [features]
 default = []
-# Replay-Fahrtverlauf ueber ForeverValidator (tmf-physics) fuer `audio-demo --fv`.
+# Replay run through ForeverValidator (tmf-physics) for `audio-demo --fv`.
 fv = ["dep:tmf-physics"]
 
 [lints.rust]
@@ -21,9 +21,13 @@ tmf-gbx = { path = "../tmf-gbx" }
 tmf-media = { path = "../tmf-media" }
 tmf-paths = { path = "../tmf-paths" }
 tmf-physics = { path = "../tmf-physics", optional = true }
+tmf-shaderpack = { path = "../tmf-shaderpack" }
 cpal = "0.16"
 lewton = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+cc = "1"
 
 [[bin]]
 name = "audio-demo"

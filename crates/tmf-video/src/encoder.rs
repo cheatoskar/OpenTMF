@@ -67,7 +67,9 @@ pub fn open_encoder_or_fallback(
 pub struct PngSequenceEncoder {
     dir: PathBuf,
     width: u32,
+    /// Rows written; `skip` bytes of each frame are cropped at the top.
     height: u32,
+    skip: usize,
     format: OutputFormat,
     next: u64,
     bytes: u64,
@@ -84,7 +86,9 @@ impl PngSequenceEncoder {
             BitDepth::Eight => OutputFormat::Rgb8,
             BitDepth::Ten => OutputFormat::Rgb16,
         };
-        Ok(Self { dir, width: settings.width, height: settings.height, format, next: 0, bytes: 0 })
+        let height = settings.output_height();
+        let skip = format.frame_bytes(settings.width, (settings.height - height) / 2);
+        Ok(Self { dir, width: settings.width, height, skip, format, next: 0, bytes: 0 })
     }
 
     pub fn frame_path(dir: &Path, index: u64) -> PathBuf {
@@ -98,6 +102,7 @@ impl VideoEncoder for PngSequenceEncoder {
     }
 
     fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
+        let frame = &frame[self.skip..self.skip + self.format.frame_bytes(self.width, self.height)];
         let path = Self::frame_path(&self.dir, self.next);
         let file = BufWriter::new(File::create(&path)?);
         let mut enc = png::Encoder::new(file, self.width, self.height);
@@ -167,6 +172,22 @@ mod tests {
         let mut buf = vec![0; reader.output_buffer_size().unwrap()];
         reader.next_frame(&mut buf).unwrap();
         assert_eq!(buf, frame);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_leaves_out_the_cropped_rows() {
+        let dir = temp_dir("pngcrop");
+        let s = ExportSettings { width: 64, height: 48, aspect: 1, container: Container::PngSequence, output: dir.clone(), ..Default::default() };
+        let mut enc = Box::new(PngSequenceEncoder::open(&s, None).unwrap());
+        let frame: Vec<u8> = (0..48u8).flat_map(|y| [y; 64 * 3]).collect();
+        enc.write_frame(&frame).unwrap();
+        enc.finish().unwrap();
+        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(dir.join("frame_000001.png")).unwrap()));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        assert_eq!((buf.len(), buf[0], buf[buf.len() - 1]), (64 * 32 * 3, 8, 39));
         let _ = fs::remove_dir_all(&dir);
     }
 

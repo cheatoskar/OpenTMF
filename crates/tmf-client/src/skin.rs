@@ -224,6 +224,8 @@ pub fn ghost_skin<'a>(uid: &str, slot: u8, list: &'a [PathBuf]) -> Option<&'a Pa
 }
 
 const GHOST_TAG: &str = "|ghostskin";
+/// Cars besides the first player's: the four medal ghosts, or players 2..8 of a local match.
+pub const CAR_SLOTS: usize = 7;
 
 /// `car` with its skinned materials renamed for ghost slot `slot`, so that [`GhostSkins`] answers them. The bitmap
 /// list is renamed too: the renderer takes the diffuse texture from it before the material description.
@@ -258,11 +260,11 @@ impl GhostSkin {
 pub struct GhostSkins {
     inner: Arc<dyn TextureSource>,
     stock: Arc<dyn TextureSource>,
-    slots: Arc<[Option<GhostSkin>; 4]>,
+    slots: Arc<[Option<GhostSkin>; CAR_SLOTS]>,
 }
 
 impl GhostSkins {
-    pub fn new(inner: Arc<dyn TextureSource>, stock: Arc<dyn TextureSource>, slots: [Option<GhostSkin>; 4]) -> GhostSkins {
+    pub fn new(inner: Arc<dyn TextureSource>, stock: Arc<dyn TextureSource>, slots: [Option<GhostSkin>; CAR_SLOTS]) -> GhostSkins {
         GhostSkins { inner, stock, slots: Arc::new(slots) }
     }
 }
@@ -270,7 +272,7 @@ impl GhostSkins {
 fn split_ghost(path: &str) -> Option<(&str, usize, &str)> {
     let (base, rest) = path.split_once(GHOST_TAG)?;
     let (slot, entry) = rest.split_once('|').unwrap_or((rest, ""));
-    Some((base, slot.parse().ok().filter(|s| *s < 4)?, entry))
+    Some((base, slot.parse().ok().filter(|s| *s < CAR_SLOTS)?, entry))
 }
 
 impl TextureSource for GhostSkins {
@@ -340,10 +342,10 @@ impl TextureSource for GhostSkins {
     }
 }
 
-/// Skins and car models of the four medal ghost slots of a track ([`ghost_skin_list`]).
+/// Skins and car models of the ghost slots: a track's four medal ghosts ([`ghost_skin_list`]) or a match's players.
 pub struct GhostCars {
-    pub skins: [Option<GhostSkin>; 4],
-    pub models: [Option<CarModel>; 4],
+    pub skins: [Option<GhostSkin>; CAR_SLOTS],
+    pub models: [Option<CarModel>; CAR_SLOTS],
 }
 
 /// `None` when the track has no UID or vehicle folder or no skin is installed. A skin with its own body replaces the
@@ -356,8 +358,8 @@ pub fn ghost_cars(track: &Path, packs: &Path, car: &CarModel, custom_car_models:
     if ident.uid.is_empty() || list.is_empty() {
         return None;
     }
-    let mut skins: [Option<GhostSkin>; 4] = std::array::from_fn(|_| None);
-    let mut models: [Option<CarModel>; 4] = std::array::from_fn(|_| None);
+    let mut skins: [Option<GhostSkin>; CAR_SLOTS] = std::array::from_fn(|_| None);
+    let mut models: [Option<CarModel>; CAR_SLOTS] = std::array::from_fn(|_| None);
     for slot in 0..4 {
         let Some(zip) = ghost_skin(&ident.uid, slot as u8, &list) else { continue };
         // As for the player's car, a skin with its own body is dropped as a whole without that option.
@@ -372,9 +374,77 @@ pub fn ghost_cars(track: &Path, packs: &Path, car: &CarModel, custom_car_models:
     Some(GhostCars { skins, models })
 }
 
+/// Split screen: the cars of players 2..N in the ghost slots 0.. (split screen shows no ghosts). Each player drives
+/// the skin of their profile's garage (`players[k]`: zip and the profile's "custom car models"), as solo with that
+/// profile. A player without one, or with the skin of a player before them (`first` is player 1's), takes the next
+/// of the track's ghost skins ([`ghost_skin`]) no player uses, so the cars look different. A skin with its own
+/// geometry and no body (wheel-only mods) keeps the stock car under its paint. `distinct` false (hot seat): a
+/// profile's skin counts even if another player has the same.
+pub fn player_cars(
+    track: &Path,
+    packs: &Path,
+    car: &CarModel,
+    first: Option<&Path>,
+    players: &[(Option<PathBuf>, bool)],
+    distinct: bool,
+) -> Option<GhostCars> {
+    let ident = tmf_mood::ident::ident_of_file(&std::fs::read(track).ok()?).ok()?;
+    let folder = vehicle_folder(&ident.environment)?;
+    let user_dirs = tmf_paths::user_dirs_for(Some(packs));
+    let list = ghost_skin_list(folder, user_dirs.first().map(PathBuf::as_path), &tmf_paths::game_dir_of(packs));
+    let shown = |zip: &Path, custom: bool| custom || !tmf_skin::body::has_geometry(zip);
+    let mut used: Vec<PathBuf> = first.map(Path::to_path_buf).into_iter().collect();
+    let mut skins: [Option<GhostSkin>; CAR_SLOTS] = std::array::from_fn(|_| None);
+    let mut models: [Option<CarModel>; CAR_SLOTS] = std::array::from_fn(|_| None);
+    for (slot, (own, custom)) in players.iter().enumerate().take(CAR_SLOTS) {
+        let custom = *custom;
+        let free = |z: &PathBuf, used: &[PathBuf]| !used.contains(z) && shown(z, custom);
+        let zip = own.clone().filter(|z| if distinct { free(z, &used) } else { shown(z, custom) }).or_else(|| {
+            (0..list.len()).filter_map(|i| ghost_skin(&ident.uid, (slot + i) as u8, &list)).find(|z| free(z, &used)).cloned()
+        });
+        let Some(zip) = zip else {
+            models[slot] = Some(ghost_model(car, slot));
+            continue;
+        };
+        used.push(zip.clone());
+        let body = (custom && tmf_skin::body::has_geometry(&zip))
+            .then(|| tmf_skin::body::read(&zip).inspect_err(|e| eprintln!("Player skin body {}: {e}", zip.display())).ok().flatten())
+            .flatten()
+            .map(|b| tmf_skin::body::apply(car, &b))
+            .filter(crate::split::has_body);
+        models[slot] = Some(ghost_model(body.as_ref().unwrap_or(car), slot));
+        skins[slot] = Some(GhostSkin::new(zip));
+    }
+    Some(GhostCars { skins, models })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real data: four split-screen players never share a skin; a missing or taken profile skin falls back to the
+    /// track's ghost skins.
+    #[test]
+    #[ignore]
+    fn split_players_drive_their_profile_skins_and_never_the_same() {
+        let packs = tmf_paths::find_packs(None).expect("Packs folder");
+        let game = tmf_paths::game_dir_of(&packs);
+        let track = tmf_paths::resolve_ci(&game, "GameData/Tracks/Campaigns/Nations/White/A01-Race.Challenge.Gbx").expect("A01");
+        let skin = |n: &str| tmf_paths::resolve_ci(&game, &format!("GameData/Skins/Vehicles/StadiumCar/{n}.zip")).expect(n);
+        let car = CarModel::default();
+        let first = skin("CAN");
+        let players = [(Some(skin("BRA")), true), (Some(skin("BRA")), true), (None, true), (Some(skin("CAN")), true)];
+        let cars = player_cars(&track, &packs, &car, Some(&first), &players, true).expect("cars");
+        let zips: Vec<&PathBuf> = cars.skins.iter().take(4).map(|s| &s.as_ref().expect("a skin per player").zip).collect();
+        assert_eq!(zips[0], &skin("BRA"), "a profile's own skin");
+        for (i, z) in zips.iter().enumerate() {
+            assert!(**z != first && !zips[..i].contains(z), "{i}: {z:?}");
+        }
+        assert!(cars.models.iter().take(4).all(Option::is_some));
+        let cars = player_cars(&track, &packs, &car, Some(&first), &players, false).expect("cars");
+        let zip = |i: usize| cars.skins[i].as_ref().unwrap().zip.clone();
+        assert_eq!((zip(0), zip(1), zip(3)), (skin("BRA"), skin("BRA"), first), "hot seat: always the profile's own");
+    }
 
     #[test]
     fn ghost_skin_index_is_zlib_crc_of_the_uid_plus_the_slot() {

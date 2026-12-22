@@ -48,7 +48,9 @@ fn fixed_menu_texts_are_catalogue_msgids() {
             let control = ["Button", "Label", "Entry", "Card"].iter().any(|p| id.starts_with(p));
             // Style names and enum values are data, not texts.
             let data = id.ends_with("/EnumNat1") || text.starts_with("Text") || text.starts_with("Button");
-            if control && !data && !text.is_empty() && !cat.knows(&text) && !DRAFTS.contains(&text.as_str()) {
+            // Own texts are added to the catalogue with their translation (`screens::own_texts`).
+            let own = tmf_menu::screens::own_texts("de").iter().any(|(k, _)| *k == text);
+            if control && !data && !text.is_empty() && !cat.knows(&text) && !own && !DRAFTS.contains(&text.as_str()) {
                 missing.push(format!("{f}:{line} {id} = {text:?}"));
             }
         }

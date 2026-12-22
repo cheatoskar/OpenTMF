@@ -284,6 +284,10 @@ impl Catalog {
     }
 
     /// UID of a track file; campaign tracks under `GameData` are not in the library index, their header is read.
+    pub fn track_by_uid(&self, uid: &str) -> Option<PathBuf> {
+        self.lib.maps_by_uid(uid).first().map(|m| PathBuf::from(&m.file.path))
+    }
+
     fn uid_of(&self, track: &Path) -> Option<String> {
         if let Some(m) = self.map_for(track) {
             return Some(m.uid.clone());
@@ -460,7 +464,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(!c.tracks.is_empty());
-        let c15 = c.tracks.iter().find(|t| t.name.contains("C15-Speed")).expect("C15 in der Bibliothek");
+        let c15 = c.tracks.iter().find(|t| t.name.contains("C15-Speed")).expect("C15 in the library");
         println!("{} tracks, C15: {:?}, ghost {:?}", c.tracks.len(), c15.path, c.own_best_for(&c15.path));
     }
 

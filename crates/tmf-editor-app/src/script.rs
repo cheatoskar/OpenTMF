@@ -264,7 +264,7 @@ fn run(app: &mut App, line: &str) -> Result<Option<Flow>, String> {
         }
         "pointer-cell" => app.pointer_to_cell([num(arg(0), "x")?, num(arg(1), "y")?, num(arg(2), "z")?])?,
         "expect-cursor" => {
-            let c = [num(arg(0), "x")?, num(arg(1), "y")?, num(arg(2), "z")?];
+            let c: [i32; 3] = [num(arg(0), "x")?, num(arg(1), "y")?, num(arg(2), "z")?];
             if app.state.cursor.cell != c {
                 return Err(format!("cursor at {:?}, expected {c:?}", app.state.cursor.cell));
             }

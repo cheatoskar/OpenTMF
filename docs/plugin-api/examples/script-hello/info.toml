@@ -1,0 +1,7 @@
+name = "Hello"
+author = "you"
+version = "1.0.0"
+description = "The smallest script mod: one widget."
+games = ["opentmf"]
+online = "online-ok"
+permissions = ["ui"]

@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use crate::settings::{BitDepth, Codec, EncoderChoice, ExportSettings, RateControl};
+use crate::settings::{BitDepth, Codec, EncoderChoice, ExportSettings, Preset, RateControl};
 
 /// TMVS' presets "for what the file is for" (`kVideoPresets` in its `menu.cpp`). Each uses the graphics card's encoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +216,86 @@ impl VideoPrefs {
     }
 }
 
+/// The export settings of a shader pack that drives TMVS' `Video*` keys; they replace `video.cfg` while it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackVideo {
+    pub prefs: VideoPrefs,
+    /// `VideoFfmpegPreset`, for the software encoders only.
+    pub effort: Option<Preset>,
+    /// `VideoAspect`, see [`ExportSettings::aspect`].
+    pub aspect: u8,
+    /// `VideoExportBest`: the pack's effects at their highest quality.
+    pub best: bool,
+}
+
+impl PackVideo {
+    /// `get`: a key's value in TMVS' range (`VideoCodec` ...).
+    pub fn from_keys(get: impl Fn(&str) -> f32) -> Self {
+        let int = |k: &str| get(k).round() as i32;
+        let hardware = int("VideoEncoder") != 1;
+        PackVideo {
+            prefs: VideoPrefs {
+                preset: None,
+                // 0 is the game's own AVI, which there is not here.
+                codec: match int("VideoCodec") {
+                    2 => Codec::Hevc,
+                    3 => Codec::Av1,
+                    _ => Codec::H264,
+                },
+                quality: int("VideoQuality").clamp(0, 100) as u8,
+                bitrate_mbps: get("VideoBitrate"),
+                ten_bit: int("Video10Bit") != 0,
+                hardware,
+                shutter_deg: int("VideoShutter").clamp(1, 360) as u16,
+                hdr_blend: int("VideoOwnFrames") != 0,
+            },
+            effort: (!hardware).then(|| match int("VideoFfmpegPreset") {
+                0 => Preset::Fast,
+                2 => Preset::Best,
+                _ => Preset::Balanced,
+            }),
+            aspect: int("VideoAspect").clamp(0, 2) as u8,
+            best: int("VideoExportBest") != 0,
+        }
+    }
+
+    /// What the exported pack gets in place of its running values (TMVS plugin.cpp:6246-6297). `samples`: several per
+    /// picture, `sub_frames`: moments blended into motion blur. FXAA and SMAA need nothing: the pack leaves them out itself
+    /// once `frame.mode.y` or `.z` is above 1.
+    pub fn tmvs_overrides(&self, samples: bool, sub_frames: bool) -> Vec<(&'static str, f32)> {
+        if !self.best {
+            return Vec::new();
+        }
+        let mut v = vec![("Quality", 2.0)];
+        // The samples are the anti-aliasing; TAA would smear over the sub-frames.
+        if samples || sub_frames {
+            v.push(("TAA", 0.0));
+        }
+        // The sub-frames are the motion blur.
+        if sub_frames {
+            v.push(("MotionBlur", 0.0));
+        }
+        v
+    }
+
+    /// The `render-bench` arguments `video.cfg` has no value for.
+    pub fn args(&self) -> Vec<String> {
+        let mut a = vec!["--video-codec-fallback".to_string()];
+        if let Some(e) = self.effort {
+            let e = match e {
+                Preset::Fast => "fast",
+                Preset::Balanced => "balanced",
+                Preset::Best => "best",
+            };
+            a.extend(["--video-effort".into(), e.into()]);
+        }
+        if self.aspect > 0 {
+            a.extend(["--video-aspect".into(), self.aspect.to_string()]);
+        }
+        a
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +313,26 @@ mod tests {
         assert_eq!(s.rate_control, RateControl::Bitrate(8_000_000));
         p.next_preset();
         assert_eq!(p.preset, Some(UsePreset::YouTube));
+    }
+
+    #[test]
+    fn pack_keys_become_export_settings() {
+        let keys = |set: &'static [(&'static str, f32)]| {
+            let defaults = [("VideoCodec", 1.0), ("VideoQuality", 80.0), ("VideoFfmpegPreset", 1.0), ("VideoOwnFrames", 1.0), ("VideoShutter", 360.0)];
+            PackVideo::from_keys(move |k| set.iter().chain(&defaults).find(|(n, _)| *n == k).map_or(0.0, |(_, v)| *v))
+        };
+        let d = keys(&[]);
+        assert_eq!(d.prefs, VideoPrefs { preset: None, ..Default::default() });
+        assert_eq!((d.effort, d.aspect, d.args().join(" ").as_str()), (None, 0, "--video-codec-fallback"));
+        assert_eq!(keys(&[("VideoCodec", 0.0)]).prefs.codec, Codec::H264);
+        let s = keys(&[("VideoCodec", 3.0), ("VideoEncoder", 1.0), ("VideoFfmpegPreset", 2.0), ("VideoAspect", 2.0), ("Video10Bit", 1.0), ("VideoBitrate", 8.5), ("VideoOwnFrames", 0.0), ("VideoShutter", 180.0)]);
+        assert_eq!((s.prefs.codec, s.prefs.hardware, s.prefs.ten_bit, s.prefs.bitrate_mbps, s.prefs.hdr_blend, s.prefs.shutter_deg), (Codec::Av1, false, true, 8.5, false, 180));
+        assert_eq!(s.args().join(" "), "--video-codec-fallback --video-effort best --video-aspect 2");
+        assert!(d.tmvs_overrides(true, true).is_empty(), "VideoExportBest 0");
+        let b = keys(&[("VideoExportBest", 1.0)]);
+        assert_eq!(b.tmvs_overrides(false, false), [("Quality", 2.0)]);
+        assert_eq!(b.tmvs_overrides(true, false), [("Quality", 2.0), ("TAA", 0.0)]);
+        assert_eq!(b.tmvs_overrides(true, true), [("Quality", 2.0), ("TAA", 0.0), ("MotionBlur", 0.0)]);
     }
 
     #[test]

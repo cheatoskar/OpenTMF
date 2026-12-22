@@ -7,6 +7,7 @@ mod bindings;
 mod branding;
 mod gfx;
 mod i18n;
+mod mods;
 mod pages;
 mod presets;
 mod strings;
@@ -44,7 +45,12 @@ struct App {
     mods: ModifiersState,
     pointer: Option<egui::Pos2>,
     frames_left: Option<u64>,
+    next_frame: Instant,
 }
+
+/// Longest time between two frames; results of background work show up at this rate.
+const IDLE_FRAME: Duration = Duration::from_millis(250);
+const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
 fn collect_monitors(el: &ActiveEventLoop) -> Vec<MonitorInfo> {
     let mut out = Vec::new();
@@ -128,6 +134,9 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.next_frame = Instant::now();
+        }
         let Some(g) = self.gfx.as_mut() else { return };
         let ppp = g.drv.ppp;
         match event {
@@ -203,7 +212,8 @@ impl ApplicationHandler for App {
                             KeyCode::Digit3 => Some(Page::Audio),
                             KeyCode::Digit4 => Some(Page::Controls),
                             KeyCode::Digit5 => Some(Page::Paths),
-                            KeyCode::Digit6 => Some(Page::Info),
+                            KeyCode::Digit6 => Some(Page::Mods),
+                            KeyCode::Digit7 => Some(Page::Info),
                             _ => None,
                         };
                         if let Some(p) = jumped {
@@ -243,7 +253,8 @@ impl ApplicationHandler for App {
                     }
                 };
                 let state = &mut self.state;
-                g.drv.frame(|ui| state.ui(ui));
+                let repaint = g.drv.frame(|ui| state.ui(ui));
+                self.next_frame = Instant::now() + repaint.clamp(ANIMATION_FRAME, IDLE_FRAME);
                 state.flush(&g.drv.ctx);
                 let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("launcher") });
@@ -266,10 +277,14 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(33)));
-        if let Some(g) = &self.gfx {
-            g.window.request_redraw();
+        let now = Instant::now();
+        if now >= self.next_frame {
+            self.next_frame = now + IDLE_FRAME;
+            if let Some(g) = &self.gfx {
+                g.window.request_redraw();
+            }
         }
+        el.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
@@ -297,12 +312,13 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
     drv.size_px = [w, h];
     let mut state = LauncherState::new(true);
     state.gpu_name = gpu.adapter_name.clone();
-    let shots: [(&str, Page); 6] = [
+    let shots: [(&str, Page); 7] = [
         ("play", Page::Play),
         ("graphics", Page::Graphics),
         ("audio", Page::Audio),
         ("controls", Page::Controls),
         ("paths", Page::Paths),
+        ("mods", Page::Mods),
         ("info", Page::Info),
     ];
     for (name, page) in shots {
@@ -332,8 +348,79 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
             gfx::save_png(&gpu, &tex, w, h, &path)?;
             println!("{}", path.display());
         }
+        // The Mods page once more with the rights confirmation of the first package that is off.
+        if page == Page::Mods
+            && let Some(id) = state.mods.packages.iter().find(|p| state.mods.status(p) == mods::Status::Off).map(|p| p.folder.clone())
+        {
+            state.mods.confirm = Some(mods::Confirm::Enable(id));
+            for _ in 0..4 {
+                drv.frame(|ui| state.ui(ui));
+            }
+            state.mods.confirm = None;
+            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+            drv.render(&mut enc, &view);
+            gpu.queue.submit(Some(enc.finish()));
+            let path = shot_name(base, "mods-confirm");
+            gfx::save_png(&gpu, &tex, w, h, &path)?;
+            println!("{}", path.display());
+        }
+        // The question of an update with new rights, and its banner on the other pages.
+        if page == Page::Mods
+            && let Some((id, name)) = state.mods.packages.first().map(|p| (p.folder.clone(), p.name().to_string()))
+        {
+            let rights = ["game-control", "network", "host:tmnf.exchange"].map(String::from).to_vec();
+            let new = mods::install::NewRights { id, name, version: "9.9.9".into(), rights };
+            state.mods.asks.push(mods::Ask { new, again: mods::Again::Zip(PathBuf::new()) });
+            for (name, p) in [("mods-rights", Page::Mods), ("play-rights", Page::Play)] {
+                state.page = p;
+                for _ in 0..4 {
+                    drv.frame(|ui| state.ui(ui));
+                }
+                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+                drv.render(&mut enc, &view);
+                gpu.queue.submit(Some(enc.finish()));
+                let path = shot_name(base, name);
+                gfx::save_png(&gpu, &tex, w, h, &path)?;
+                println!("{}", path.display());
+            }
+            state.page = Page::Mods;
+            state.mods.asks.clear();
+        }
+        if page == Page::Mods {
+            state.shot_scroll = Some(640.0);
+            for _ in 0..4 {
+                drv.frame(|ui| state.ui(ui));
+            }
+            state.shot_scroll = None;
+            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+            drv.render(&mut enc, &view);
+            gpu.queue.submit(Some(enc.finish()));
+            let path = shot_name(base, "mods-bottom");
+            gfx::save_png(&gpu, &tex, w, h, &path)?;
+            println!("{}", path.display());
+        }
     }
     Ok(())
+}
+
+/// `install.json` for the TM Horizon launcher (docs/PLUGIN-API.md 12): at every start from a real install, written
+/// only when a value differs. Build folders have no `OpenTMF.exe` and are skipped.
+fn write_install_json() {
+    let (Some(dir), Some(data_dir), Some(file)) =
+        (tmf_shell::install::install_dir_of_current_exe(), tmf_paths::data_dir(), tmf_paths::install_file())
+    else {
+        return;
+    };
+    let info = tmf_shell::install::InstallInfo {
+        version: env!("CARGO_PKG_VERSION").into(),
+        dir,
+        data_dir,
+        packs: tmf_paths::find_packs(None),
+        managed_by_horizon: false,
+    };
+    if let Err(e) = tmf_shell::install::refresh(&file, &info, false) {
+        eprintln!("install.json not written: {e}");
+    }
 }
 
 fn main() -> ExitCode {
@@ -386,6 +473,9 @@ fn main() -> ExitCode {
             }
         };
     }
+    if frames.is_none() {
+        write_install_json();
+    }
     let el = EventLoop::new().expect("Ereignisschleife");
     let mut app = App {
         gfx: None,
@@ -393,6 +483,7 @@ fn main() -> ExitCode {
         mods: ModifiersState::empty(),
         pointer: None,
         frames_left: frames,
+        next_frame: Instant::now(),
     };
     if let Err(e) = el.run_app(&mut app) {
         eprintln!("{e}");

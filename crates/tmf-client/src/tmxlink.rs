@@ -215,6 +215,7 @@ impl App {
             mock: self.args.mock,
             autopilot: false,
             record: false,
+            match_run: false,
         };
         self.start_load(req, None, false);
     }

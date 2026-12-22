@@ -1,7 +1,7 @@
 //! Fixed 100 Hz tick clock with an accumulator. Pure integer arithmetic (nanoseconds), so the number of
 //! ticks depends only on the total elapsed time and never on the distribution of frame times.
 
-/// Ein Tick in Nanosekunden (aus `tmf_scene::TICK_MS`).
+/// One tick in nanoseconds (from `tmf_scene::TICK_MS`).
 pub const TICK_NS: u64 = tmf_scene::TICK_MS as u64 * 1_000_000;
 
 #[derive(Debug, Clone)]

@@ -12,6 +12,7 @@ use crate::model::{
 use crate::pcm::Pcm;
 use crate::sync::{AtomicF32, Consumer, Mailbox};
 use crate::tracker::Event;
+use crate::weather::{WeatherShared, WeatherVoices};
 
 const BLOCK: usize = 1024;
 const MAX_SHOTS: usize = 24;
@@ -26,28 +27,19 @@ const SKID_MIN_SPEED_MS: f32 = 1.0;
 const SLOTS: usize = crate::desc::SURFACE_SLOTS;
 const RPM_SMOOTHING_S: f32 = 0.03;
 
+/// Cars whose engine, wind, brake and tyre loops sound at once (split screen: one per player).
+pub const MAX_VEHICLES: usize = 4;
+
 /// Values the game threads write and the audio thread reads.
 #[derive(Debug)]
 pub struct Shared {
-    pub rpm: AtomicF32,
-    pub load: AtomicF32,
-    pub speed_ms: AtomicF32,
-    pub lateral_ms: AtomicF32,
-    pub contact: AtomicF32,
-    pub brake: AtomicF32,
-    pub surface: AtomicU32,
-    /// Per wheel (FL, FR, RR, RL) from the physics: bit `i` = the wheel slips, bit `4 + i` = it touches
-    /// the ground. Only valid while `wheels_known`.
-    pub wheel_bits: AtomicU32,
-    pub wheel_surface: [AtomicU32; 4],
-    pub wheels_known: AtomicBool,
+    /// Car 0 is the player's (and the one the event sounds belong to); cars 1.. sound while `vehicles` counts them.
+    pub car: [VehicleShared; MAX_VEHICLES],
+    pub vehicles: AtomicU32,
     pub media: MediaShared,
+    pub weather: WeatherShared,
     /// A skin's own horn sample (`horn.wav`), picked up with the next `Event::Horn`.
     pub horn: Mailbox<Pcm>,
-    /// Per wheel slip ratio and sideways speed of the contact patch (m/s); valid while `slip_known`.
-    pub wheel_ratio: [AtomicF32; 4],
-    pub wheel_speed: [AtomicF32; 4],
-    pub slip_known: AtomicBool,
     /// 0 = no reference, 1 = ahead of it, 2 = behind it (checkpoint variant).
     pub standing: AtomicU32,
     pub master: AtomicF32,
@@ -60,6 +52,48 @@ pub struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            car: std::array::from_fn(|_| VehicleShared::default()),
+            vehicles: AtomicU32::new(1),
+            media: MediaShared::default(),
+            weather: WeatherShared::default(),
+            horn: Mailbox::default(),
+            standing: AtomicU32::new(0),
+            master: AtomicF32::new(1.0),
+            engine: AtomicF32::new(1.0),
+            effects: AtomicF32::new(1.0),
+            music: AtomicF32::new(0.5),
+            stop_music: AtomicBool::new(false),
+        }
+    }
+}
+
+/// State of one car for its loops.
+#[derive(Debug)]
+pub struct VehicleShared {
+    pub rpm: AtomicF32,
+    pub load: AtomicF32,
+    pub speed_ms: AtomicF32,
+    pub lateral_ms: AtomicF32,
+    pub contact: AtomicF32,
+    pub brake: AtomicF32,
+    pub surface: AtomicU32,
+    /// Per wheel (FL, FR, RR, RL) from the physics: bit `i` = the wheel slips, bit `4 + i` = it touches
+    /// the ground. Only valid while `wheels_known`.
+    pub wheel_bits: AtomicU32,
+    pub wheel_surface: [AtomicU32; 4],
+    pub wheels_known: AtomicBool,
+    /// Per wheel slip ratio and sideways speed of the contact patch (m/s); valid while `slip_known`.
+    pub wheel_ratio: [AtomicF32; 4],
+    pub wheel_speed: [AtomicF32; 4],
+    pub slip_known: AtomicBool,
+    /// Loudness of this car's loops and its place between the speakers (-1 left .. 1 right).
+    pub gain: AtomicF32,
+    pub pan: AtomicF32,
+}
+
+impl Default for VehicleShared {
+    fn default() -> Self {
+        Self {
             rpm: AtomicF32::new(0.0),
             load: AtomicF32::new(0.0),
             speed_ms: AtomicF32::new(0.0),
@@ -70,17 +104,11 @@ impl Default for Shared {
             wheel_bits: AtomicU32::new(0),
             wheel_surface: std::array::from_fn(|_| AtomicU32::new(16)),
             wheels_known: AtomicBool::new(false),
-            media: MediaShared::default(),
-            horn: Mailbox::default(),
             wheel_ratio: std::array::from_fn(|_| AtomicF32::new(0.0)),
             wheel_speed: std::array::from_fn(|_| AtomicF32::new(0.0)),
             slip_known: AtomicBool::new(false),
-            standing: AtomicU32::new(0),
-            master: AtomicF32::new(1.0),
-            engine: AtomicF32::new(1.0),
-            effects: AtomicF32::new(1.0),
-            music: AtomicF32::new(0.5),
-            stop_music: AtomicBool::new(false),
+            gain: AtomicF32::new(1.0),
+            pan: AtomicF32::new(0.0),
         }
     }
 }
@@ -141,6 +169,161 @@ impl LoopVoice {
     }
 }
 
+/// The loops of one car: engine layers, vibration, wind, brakes, rolling and skids.
+struct CarVoices {
+    engine: Vec<LoopVoice>,
+    vibration: Option<LoopVoice>,
+    wind: Option<LoopVoice>,
+    brakes: Option<LoopVoice>,
+    texture: Vec<Option<LoopVoice>>,
+    skid: Vec<Option<LoopVoice>>,
+    skid_front: Vec<Option<LoopVoice>>,
+    wheel_skid: [WheelSkid; 4],
+    rpm: f32,
+}
+
+impl CarVoices {
+    fn new(bank: &SoundBank) -> Self {
+        let voice = |l: &Layer| LoopVoice::new(l.pcm.clone());
+        Self {
+            engine: bank.engine.iter().map(voice).collect(),
+            vibration: bank.vibration.clone().map(LoopVoice::new),
+            wind: bank.wind.clone().map(LoopVoice::new),
+            brakes: bank.brakes.clone().map(LoopVoice::new),
+            texture: bank.surfaces.iter().map(|s| s.texture.as_ref().map(voice)).collect(),
+            skid: bank.surfaces.iter().map(|s| s.skid.as_ref().map(voice)).collect(),
+            skid_front: bank
+                .skid_front
+                .iter()
+                .map(|s| {
+                    s.as_ref().map(|l| {
+                        let mut v = voice(l);
+                        v.pos = l.pcm.frames.len() as f64 / 2.0;
+                        v
+                    })
+                })
+                .collect(),
+            wheel_skid: [WheelSkid::default(); 4],
+            rpm: 0.0,
+        }
+    }
+
+    /// Silent start for a car that joins (no allocation: runs on the audio thread).
+    fn reset(&mut self) {
+        let loops = self.engine.iter_mut().chain(self.texture.iter_mut().flatten()).chain(self.skid.iter_mut().flatten());
+        for v in loops.chain(self.skid_front.iter_mut().flatten()).chain([&mut self.vibration, &mut self.wind, &mut self.brakes].into_iter().flatten()) {
+            v.gain = 0.0;
+        }
+        self.wheel_skid = [WheelSkid::default(); 4];
+        self.rpm = 0.0;
+    }
+
+    /// Adds this car's loops into the engine and effect buses (`eng`, `fx`, both `n` frames long).
+    fn render(&mut self, bank: &SoundBank, sh: &VehicleShared, eng: &mut [[f32; 2]], fx: &mut [[f32; 2]], dt: f32, rate: u32) {
+        let rpm_target = sh.rpm.get();
+        self.rpm += (rpm_target - self.rpm) * (1.0 - (-dt / RPM_SMOOTHING_S).exp());
+        let (rpm, load) = (self.rpm, sh.load.get().clamp(0.0, 1.0));
+        let speed_ms = sh.speed_ms.get();
+        let speed_kmh = speed_ms * 3.6;
+        let contact = sh.contact.get().clamp(0.0, 1.0);
+        let slip = sh.lateral_ms.get() * SLIP_PER_MS;
+        let brake = sh.brake.get();
+        let surface = sh.surface.load(Ordering::Relaxed) as u8;
+
+        let wheels_known = sh.wheels_known.load(Ordering::Relaxed);
+        let (front_n, rear_n) = self.slipping_wheels(bank, sh, dt, wheels_known && speed_ms > SKID_MIN_SPEED_MS);
+        let lv = &bank.levels;
+        for (voice, layer) in self.engine.iter_mut().zip(&bank.engine) {
+            let (g, p) = engine_component(&layer.comp, rpm, load);
+            voice.mix(eng, g * lv.engine, p, rate);
+        }
+        if let Some(v) = &mut self.vibration {
+            // The description's fade and pitch ranges (50..10000, 100..800) match km/h, not rpm.
+            let (g, p) = match &bank.vibration_comp {
+                Some(c) => engine_component(c, speed_kmh, load),
+                None => (0.3 * load * smoothstep(40.0, 250.0, speed_kmh), 0.7 + speed_kmh / 400.0),
+            };
+            v.mix(eng, g * lv.vibration, p, rate);
+        }
+
+        if let Some(v) = &mut self.wind {
+            let (g, p) = match &bank.wind_comp {
+                Some(c) => (trapezoid(c.fade, speed_kmh) * c.volume, lerp_clamped(c.pitch, c.pitch_range, speed_kmh)),
+                None => (0.6 * smoothstep(100.0, 400.0, speed_kmh), 0.8 + 0.4 * smoothstep(100.0, 400.0, speed_kmh)),
+            };
+            v.mix(fx, g * lv.wind * SHOT_SCALE, p, rate);
+        }
+        if let Some(v) = &mut self.brakes {
+            let g = bank.volumes.brakes * brake * smoothstep(3.0, 15.0, speed_ms) * contact;
+            v.mix(fx, g * SHOT_SCALE, 1.0, rate);
+        }
+        let active = surface_slot(surface, |s| self.texture.get(s).is_some_and(Option::is_some));
+        for (s, layer) in bank.surfaces.iter().enumerate() {
+            let on = s == active;
+            if let (Some(v), Some(l)) = (&mut self.texture[s], &layer.texture) {
+                let (g, p) = texture_component(&l.comp, speed_kmh, contact);
+                v.mix(fx, if on { g * lv.wheels * SHOT_SCALE } else { 0.0 }, p, rate);
+            }
+            let rear_layer = layer.skid.as_ref();
+            let front_layer = bank.skid_front.get(s).and_then(Option::as_ref);
+            if wheels_known {
+                // Wheels without a loop of their own group use the other group's.
+                let (nf, nr) = match (front_layer.is_some(), rear_layer.is_some()) {
+                    (true, true) => (front_n[s], rear_n[s]),
+                    (true, false) => (front_n[s] + rear_n[s], 0.0),
+                    _ => (0.0, front_n[s] + rear_n[s]),
+                };
+                let share = |n: f32| (n / 2.0).min(1.0);
+                if let (Some(Some(v)), Some(l)) = (self.skid_front.get_mut(s), front_layer) {
+                    v.mix(fx, l.comp.volume * lv.wheels_front * share(nf) * SHOT_SCALE, 1.0, rate);
+                }
+                if let (Some(v), Some(l)) = (&mut self.skid[s], rear_layer) {
+                    v.mix(fx, l.comp.volume * lv.wheels * share(nr) * SHOT_SCALE, 1.0, rate);
+                }
+            } else if let (Some(v), Some(l)) = (&mut self.skid[s], rear_layer) {
+                let g = skid_component(&l.comp, slip, contact) * lv.wheels * SHOT_SCALE;
+                v.mix(fx, if on { g } else { 0.0 }, 1.0, rate);
+            }
+        }
+    }
+
+    /// Skid level (one per fully squealing wheel) per skid slot, front axle and rear axle. With slip data a
+    /// wheel's level follows its envelope (`WheelSkid`); with only the flag it is 1 while the flag is set.
+    /// `active` is false when the car is too slow; the envelopes then release.
+    fn slipping_wheels(&mut self, bank: &SoundBank, sh: &VehicleShared, dt: f32, active: bool) -> ([f32; SLOTS], [f32; SLOTS]) {
+        let bits = sh.wheel_bits.load(Ordering::Relaxed);
+        let slip_known = sh.slip_known.load(Ordering::Relaxed);
+        let has_skid = |s: usize| self.skid.get(s).is_some_and(Option::is_some) || self.skid_front.get(s).is_some_and(Option::is_some);
+        let (mut front, mut rear) = ([0f32; SLOTS], [0f32; SLOTS]);
+        for w in 0..4 {
+            let touching = active && bits & (1 << (4 + w)) != 0;
+            let id = sh.wheel_surface[w].load(Ordering::Relaxed) as u8;
+            let slot = skid_slot(id, has_skid).min(SLOTS - 1);
+            let level = if slip_known {
+                let layer = if w < 2 {
+                    bank.skid_front.get(slot).and_then(Option::as_ref).or(bank.surfaces[slot].skid.as_ref())
+                } else {
+                    bank.surfaces[slot].skid.as_ref().or(bank.skid_front.get(slot).and_then(Option::as_ref))
+                };
+                let fade = layer.map_or([0.3, 0.9, 2.0, 3.0], |l| l.comp.fade);
+                self.wheel_skid[w].step(dt, touching, sh.wheel_ratio[w].get(), sh.wheel_speed[w].get(), fade)
+            } else if touching && bits & (1 << w) != 0 {
+                1.0
+            } else {
+                0.0
+            };
+            if w < 2 { front[slot] += level } else { rear[slot] += level }
+        }
+        (front, rear)
+    }
+}
+
+/// Left and right gain of a car's loops: `pan` -1 is the left speaker only, 1 the right one, 0 both at `gain`.
+pub fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
+    let pan = pan.clamp(-1.0, 1.0);
+    (gain * (1.0 - pan.max(0.0)), gain * (1.0 + pan.min(0.0)))
+}
+
 struct Shot {
     pcm: Arc<Pcm>,
     pos: f64,
@@ -159,24 +342,22 @@ pub struct Mixer {
     shared: Arc<Shared>,
     events: Consumer<Event>,
     music_box: Arc<Mailbox<Music>>,
-    engine: Vec<LoopVoice>,
-    vibration: Option<LoopVoice>,
-    wind: Option<LoopVoice>,
-    brakes: Option<LoopVoice>,
-    texture: Vec<Option<LoopVoice>>,
-    skid: Vec<Option<LoopVoice>>,
-    skid_front: Vec<Option<LoopVoice>>,
-    wheel_skid: [WheelSkid; 4],
+    cars: Vec<CarVoices>,
+    /// Cars that sounded in the last block (a car joining again starts silent).
+    cars_on: usize,
     custom_horn: Option<Arc<Pcm>>,
     shots: Vec<Shot>,
     music: Option<MusicVoice>,
-    rpm: f32,
     gear_cycle: usize,
     engine_bus: Vec<[f32; 2]>,
     fx_bus: Vec<[f32; 2]>,
     music_bus: Vec<[f32; 2]>,
     media_bus: Vec<[f32; 2]>,
+    /// One car's loops before its gain and pan (all cars but a lone, centred car 0).
+    car_engine_bus: Vec<[f32; 2]>,
+    car_fx_bus: Vec<[f32; 2]>,
     media: MediaVoices,
+    weather: WeatherVoices,
 }
 
 impl Mixer {
@@ -187,44 +368,22 @@ impl Mixer {
         events: Consumer<Event>,
         music_box: Arc<Mailbox<Music>>,
     ) -> Self {
-        let voice = |l: &Layer| LoopVoice::new(l.pcm.clone());
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos());
         Self {
-            engine: bank.engine.iter().map(voice).collect(),
-            vibration: bank.vibration.clone().map(LoopVoice::new),
-            wind: bank.wind.clone().map(LoopVoice::new),
-            brakes: bank.brakes.clone().map(LoopVoice::new),
-            texture: bank
-                .surfaces
-                .iter()
-                .map(|s| s.texture.as_ref().map(voice))
-                .collect(),
-            skid: bank
-                .surfaces
-                .iter()
-                .map(|s| s.skid.as_ref().map(voice))
-                .collect(),
-            skid_front: bank
-                .skid_front
-                .iter()
-                .map(|s| {
-                    s.as_ref().map(|l| {
-                        let mut v = voice(l);
-                        v.pos = l.pcm.frames.len() as f64 / 2.0;
-                        v
-                    })
-                })
-                .collect(),
-            wheel_skid: [WheelSkid::default(); 4],
+            cars: (0..MAX_VEHICLES).map(|_| CarVoices::new(&bank)).collect(),
+            cars_on: 1,
             custom_horn: None,
             shots: Vec::with_capacity(MAX_SHOTS),
             music: None,
-            rpm: 0.0,
             gear_cycle: 0,
             engine_bus: vec![[0.0; 2]; BLOCK],
             fx_bus: vec![[0.0; 2]; BLOCK],
             music_bus: vec![[0.0; 2]; BLOCK],
             media_bus: vec![[0.0; 2]; BLOCK],
+            car_engine_bus: vec![[0.0; 2]; BLOCK],
+            car_fx_bus: vec![[0.0; 2]; BLOCK],
             media: MediaVoices::default(),
+            weather: WeatherVoices::new(seed),
             bank,
             out_rate,
             shared,
@@ -235,6 +394,10 @@ impl Mixer {
 
     pub fn sample_rate(&self) -> u32 {
         self.out_rate
+    }
+
+    pub(crate) fn start_weather_at_volume(&mut self) {
+        self.weather.start_at_volume(&self.shared.weather);
     }
 
     /// Renders interleaved frames of `channels` channels (mono is mixed down, extra channels stay silent).
@@ -256,15 +419,6 @@ impl Mixer {
         }
         let dt = n as f32 / self.out_rate as f32;
         let sh = &*self.shared;
-        let rpm_target = sh.rpm.get();
-        self.rpm += (rpm_target - self.rpm) * (1.0 - (-dt / RPM_SMOOTHING_S).exp());
-        let (rpm, load) = (self.rpm, sh.load.get().clamp(0.0, 1.0));
-        let speed_ms = sh.speed_ms.get();
-        let speed_kmh = speed_ms * 3.6;
-        let contact = sh.contact.get().clamp(0.0, 1.0);
-        let slip = sh.lateral_ms.get() * SLIP_PER_MS;
-        let brake = sh.brake.get();
-        let surface = sh.surface.load(Ordering::Relaxed) as u8;
         // The clip's music effect scales the game's sounds and the music, not the clip's own sound blocks.
         let (clip_music, clip_sound) = (sh.media.music.get().max(0.0), sh.media.sound.get().max(0.0));
         let (master, ve, vf, vm, vmedia) = (
@@ -276,65 +430,32 @@ impl Mixer {
         );
 
         let rate = self.out_rate;
-        let wheels_known = sh.wheels_known.load(Ordering::Relaxed);
-        let (front_n, rear_n) = self.slipping_wheels(dt, wheels_known && speed_ms > SKID_MIN_SPEED_MS);
-        let lv = &self.bank.levels;
-        let eng = &mut self.engine_bus[..n];
-        for (voice, layer) in self.engine.iter_mut().zip(&self.bank.engine) {
-            let (g, p) = engine_component(&layer.comp, rpm, load);
-            voice.mix(eng, g * lv.engine, p, rate);
+        let count = (sh.vehicles.load(Ordering::Relaxed) as usize).clamp(1, MAX_VEHICLES);
+        for k in 0..count {
+            let car = &mut self.cars[k];
+            if k >= self.cars_on {
+                car.reset();
+            }
+            let vs = &sh.car[k];
+            let (gl, gr) = pan_gains(vs.gain.get(), vs.pan.get());
+            if k == 0 && gl == 1.0 && gr == 1.0 {
+                // A lone centred car mixes straight into the buses, exactly as before there were several.
+                car.render(&self.bank, vs, &mut self.engine_bus[..n], &mut self.fx_bus[..n], dt, rate);
+                continue;
+            }
+            let (eng, fx) = (&mut self.car_engine_bus[..n], &mut self.car_fx_bus[..n]);
+            eng.fill([0.0; 2]);
+            fx.fill([0.0; 2]);
+            car.render(&self.bank, vs, eng, fx, dt, rate);
+            for (bus, own) in [(&mut self.engine_bus, &*eng), (&mut self.fx_bus, &*fx)] {
+                for (o, c) in bus[..n].iter_mut().zip(own) {
+                    o[0] += c[0] * gl;
+                    o[1] += c[1] * gr;
+                }
+            }
         }
-        if let Some(v) = &mut self.vibration {
-            // The description's fade and pitch ranges (50..10000, 100..800) match km/h, not rpm.
-            let (g, p) = match &self.bank.vibration_comp {
-                Some(c) => engine_component(c, speed_kmh, load),
-                None => (0.3 * load * smoothstep(40.0, 250.0, speed_kmh), 0.7 + speed_kmh / 400.0),
-            };
-            v.mix(eng, g * lv.vibration, p, rate);
-        }
+        self.cars_on = count;
 
-        let fx = &mut self.fx_bus[..n];
-        if let Some(v) = &mut self.wind {
-            let (g, p) = match &self.bank.wind_comp {
-                Some(c) => (trapezoid(c.fade, speed_kmh) * c.volume, lerp_clamped(c.pitch, c.pitch_range, speed_kmh)),
-                None => (0.6 * smoothstep(100.0, 400.0, speed_kmh), 0.8 + 0.4 * smoothstep(100.0, 400.0, speed_kmh)),
-            };
-            v.mix(fx, g * lv.wind * SHOT_SCALE, p, rate);
-        }
-        if let Some(v) = &mut self.brakes {
-            let g = self.bank.volumes.brakes * brake * smoothstep(3.0, 15.0, speed_ms) * contact;
-            v.mix(fx, g * SHOT_SCALE, 1.0, rate);
-        }
-        let active = surface_slot(surface, |s| {
-            self.texture.get(s).is_some_and(Option::is_some)
-        });
-        for (s, layer) in self.bank.surfaces.iter().enumerate() {
-            let on = s == active;
-            if let (Some(v), Some(l)) = (&mut self.texture[s], &layer.texture) {
-                let (g, p) = texture_component(&l.comp, speed_kmh, contact);
-                v.mix(fx, if on { g * lv.wheels * SHOT_SCALE } else { 0.0 }, p, rate);
-            }
-            let rear_layer = layer.skid.as_ref();
-            let front_layer = self.bank.skid_front.get(s).and_then(Option::as_ref);
-            if wheels_known {
-                // Wheels without a loop of their own group use the other group's.
-                let (nf, nr) = match (front_layer.is_some(), rear_layer.is_some()) {
-                    (true, true) => (front_n[s], rear_n[s]),
-                    (true, false) => (front_n[s] + rear_n[s], 0.0),
-                    _ => (0.0, front_n[s] + rear_n[s]),
-                };
-                let share = |n: f32| (n / 2.0).min(1.0);
-                if let (Some(Some(v)), Some(l)) = (self.skid_front.get_mut(s), front_layer) {
-                    v.mix(fx, l.comp.volume * lv.wheels_front * share(nf) * SHOT_SCALE, 1.0, rate);
-                }
-                if let (Some(v), Some(l)) = (&mut self.skid[s], rear_layer) {
-                    v.mix(fx, l.comp.volume * lv.wheels * share(nr) * SHOT_SCALE, 1.0, rate);
-                }
-            } else if let (Some(v), Some(l)) = (&mut self.skid[s], rear_layer) {
-                let g = skid_component(&l.comp, slip, contact) * lv.wheels * SHOT_SCALE;
-                v.mix(fx, if on { g } else { 0.0 }, 1.0, rate);
-            }
-        }
         self.mix_shots(n);
         self.mix_music(n);
         self.media.mix(&self.shared.media, &mut self.media_bus[..n], rate);
@@ -353,39 +474,8 @@ impl Mixer {
                 frame[2..].fill(0.0);
             }
         }
-    }
-
-    /// Skid level (one per fully squealing wheel) per skid slot, front axle and rear axle. With slip data a
-    /// wheel's level follows its envelope (`WheelSkid`); with only the flag it is 1 while the flag is set.
-    /// `active` is false when the car is too slow; the envelopes then release.
-    fn slipping_wheels(&mut self, dt: f32, active: bool) -> ([f32; SLOTS], [f32; SLOTS]) {
-        let sh = &*self.shared;
-        let bits = sh.wheel_bits.load(Ordering::Relaxed);
-        let slip_known = sh.slip_known.load(Ordering::Relaxed);
-        let has_skid = |s: usize| {
-            self.skid.get(s).is_some_and(Option::is_some) || self.skid_front.get(s).is_some_and(Option::is_some)
-        };
-        let (mut front, mut rear) = ([0f32; SLOTS], [0f32; SLOTS]);
-        for w in 0..4 {
-            let touching = active && bits & (1 << (4 + w)) != 0;
-            let id = sh.wheel_surface[w].load(Ordering::Relaxed) as u8;
-            let slot = skid_slot(id, has_skid).min(SLOTS - 1);
-            let level = if slip_known {
-                let layer = if w < 2 {
-                    self.bank.skid_front.get(slot).and_then(Option::as_ref).or(self.bank.surfaces[slot].skid.as_ref())
-                } else {
-                    self.bank.surfaces[slot].skid.as_ref().or(self.bank.skid_front.get(slot).and_then(Option::as_ref))
-                };
-                let fade = layer.map_or([0.3, 0.9, 2.0, 3.0], |l| l.comp.fade);
-                self.wheel_skid[w].step(dt, touching, sh.wheel_ratio[w].get(), sh.wheel_speed[w].get(), fade)
-            } else if touching && bits & (1 << w) != 0 {
-                1.0
-            } else {
-                0.0
-            };
-            if w < 2 { front[slot] += level } else { rear[slot] += level }
-        }
-        (front, rear)
+        // A sound of its own next to the game's, as TMVS plays it: not through the game's soft limit.
+        self.weather.mix(&self.shared.weather, out, channels, rate, master);
     }
 
     fn mix_shots(&mut self, n: usize) {
@@ -461,7 +551,7 @@ impl Mixer {
     }
 
     fn handle(&mut self, e: Event) {
-        let slot = surface_slot(self.shared.surface.load(Ordering::Relaxed) as u8, |s| {
+        let slot = surface_slot(self.shared.car[0].surface.load(Ordering::Relaxed) as u8, |s| {
             self.bank.impact.get(s).is_some_and(|p| p[0].is_some() || p[1].is_some())
         });
         let b = self.bank.clone();
@@ -583,7 +673,7 @@ mod tests {
     #[test]
     fn engine_makes_sound_and_scales_with_master() {
         let (mut m, shared, _p) = mixer();
-        shared.rpm.set(1000.0);
+        shared.car[0].rpm.set(1000.0);
         let mut out = vec![0.0; 9600];
         m.render(&mut out, 2);
         assert!(peak(&out[2000..]) > 0.05);
@@ -597,7 +687,7 @@ mod tests {
     fn silent_when_everything_is_zero() {
         let (mut m, shared, _p) = mixer();
         shared.engine.set(0.0);
-        shared.rpm.set(1000.0);
+        shared.car[0].rpm.set(1000.0);
         let mut out = vec![0.0; 4800];
         m.render(&mut out, 2);
         assert_eq!(peak(&out), 0.0);
@@ -607,8 +697,8 @@ mod tests {
     fn higher_rpm_shifts_energy_to_the_second_layer() {
         let spectrum = |rpm: f32| {
             let (mut m, shared, _p) = mixer();
-            shared.rpm.set(rpm);
-            shared.load.set(1.0);
+            shared.car[0].rpm.set(rpm);
+            shared.car[0].load.set(1.0);
             let mut out = vec![0.0; 2 * 3 * 48000];
             m.render(&mut out, 2);
             let corr = |hz: f32| {
@@ -687,7 +777,7 @@ mod tests {
         for channels in [2usize, 6] {
             let (_p, c) = spsc(4);
             let shared = Arc::new(Shared::default());
-            shared.rpm.set(1000.0);
+            shared.car[0].rpm.set(1000.0);
             let mut m = Mixer::new(Arc::new(bank.clone()), 48000, shared, c, Arc::new(Mailbox::default()));
             let mut out = vec![0.0; channels * 48000];
             // Device-sized callbacks, as the live stream does.
@@ -714,20 +804,47 @@ mod tests {
         let (_p, c) = spsc(4);
         let shared = Arc::new(Shared::default());
         shared.engine.set(0.0);
-        shared.speed_ms.set(speed_ms);
-        shared.contact.set(1.0);
-        shared.wheels_known.store(true, Ordering::Relaxed);
+        shared.car[0].speed_ms.set(speed_ms);
+        shared.car[0].contact.set(1.0);
+        shared.car[0].wheels_known.store(true, Ordering::Relaxed);
         let mut bits = 0u32;
         for i in 0..4 {
             bits |= u32::from(sliding[i] && contact[i]) << i | u32::from(contact[i]) << (4 + i);
         }
-        shared.wheel_bits.store(bits, Ordering::Relaxed);
+        shared.car[0].wheel_bits.store(bits, Ordering::Relaxed);
         let mut m = Mixer::new(Arc::new(skid_bank()), 48000, shared, c, Arc::new(Mailbox::default()));
         let mut out = vec![0.0; 2 * 24000];
         for chunk in out.chunks_mut(2 * 256) {
             m.render(chunk, 2);
         }
         (out[2 * 12000..].iter().map(|s| f64::from(s * s)).sum::<f64>() / (2 * 12000) as f64).sqrt() as f32
+    }
+
+    #[test]
+    fn a_split_screen_car_skids_on_its_side_from_the_flags() {
+        // Car 1 of two (split screen), panned right, skidding by the flags only; car 0 drives without a skid.
+        let (_p, c) = spsc(4);
+        let shared = Arc::new(Shared::default());
+        shared.engine.set(0.0);
+        shared.vehicles.store(2, Ordering::Relaxed);
+        for (k, bits) in [(0, 0xf0u32), (1, 0xff)] {
+            let car = &shared.car[k];
+            car.speed_ms.set(30.0);
+            car.wheels_known.store(true, Ordering::Relaxed);
+            car.wheel_bits.store(bits, Ordering::Relaxed);
+            car.gain.set(std::f32::consts::FRAC_1_SQRT_2);
+            car.pan.set(if k == 0 { -0.6 } else { 0.6 });
+        }
+        let mut m = Mixer::new(Arc::new(skid_bank()), 48000, shared, c, Arc::new(Mailbox::default()));
+        let mut out = vec![0.0; 2 * 24000];
+        for chunk in out.chunks_mut(2 * 256) {
+            m.render(chunk, 2);
+        }
+        let rms = |ch: usize| (out.chunks(2).skip(12000).map(|f| f64::from(f[ch] * f[ch])).sum::<f64>() / 12000.0).sqrt() as f32;
+        let (left, right) = (rms(0), rms(1));
+        let solo = skid_rms([true; 4], [true; 4], 30.0);
+        assert!(right > 0.5 * solo, "{right} {solo}");
+        assert!(left > 0.0 && left < 0.5 * right, "{left} {right}");
     }
 
     #[test]
@@ -763,14 +880,14 @@ mod tests {
         let (_p, c) = spsc(4);
         let shared = Arc::new(Shared::default());
         shared.engine.set(0.0);
-        shared.speed_ms.set(30.0);
-        shared.wheels_known.store(true, Ordering::Relaxed);
-        shared.wheel_bits.store(0xff, Ordering::Relaxed);
+        shared.car[0].speed_ms.set(30.0);
+        shared.car[0].wheels_known.store(true, Ordering::Relaxed);
+        shared.car[0].wheel_bits.store(0xff, Ordering::Relaxed);
         for i in 0..4 {
-            shared.wheel_ratio[i].set(ratio);
-            shared.wheel_speed[i].set(speed);
+            shared.car[0].wheel_ratio[i].set(ratio);
+            shared.car[0].wheel_speed[i].set(speed);
         }
-        shared.slip_known.store(true, Ordering::Relaxed);
+        shared.car[0].slip_known.store(true, Ordering::Relaxed);
         let mut m = Mixer::new(Arc::new(skid_bank()), 48000, shared, c, Arc::new(Mailbox::default()));
         let mut out = vec![0.0; 2 * 24000];
         for chunk in out.chunks_mut(2 * 256) {
@@ -857,10 +974,58 @@ mod tests {
         assert!(peak(&out) <= 1.0);
     }
 
+    fn render_cars(setup: impl Fn(&Shared)) -> Vec<f32> {
+        let (mut m, shared, _p) = mixer();
+        setup(&shared);
+        let mut out = vec![0.0; 2 * 9600];
+        for chunk in out.chunks_mut(2 * 256) {
+            m.render(chunk, 2);
+        }
+        out
+    }
+
+    #[test]
+    fn two_equal_cars_at_half_gain_sound_like_one_car() {
+        let one = render_cars(|s| s.car[0].rpm.set(1500.0));
+        let two = render_cars(|s| {
+            s.vehicles.store(2, Ordering::Relaxed);
+            for c in &s.car[..2] {
+                c.rpm.set(1500.0);
+                c.gain.set(0.5);
+            }
+        });
+        assert!(peak(&one) > 0.05);
+        assert_eq!(one, two);
+    }
+
+    #[test]
+    fn a_car_panned_left_is_silent_on_the_right() {
+        let out = render_cars(|s| {
+            s.vehicles.store(2, Ordering::Relaxed);
+            s.car[0].gain.set(0.0);
+            s.car[1].rpm.set(1500.0);
+            s.car[1].pan.set(-1.0);
+        });
+        let (left, right): (Vec<f32>, Vec<f32>) = out.chunks(2).map(|f| (f[0], f[1])).unzip();
+        assert!(peak(&left) > 0.05);
+        assert_eq!(peak(&right), 0.0);
+        assert_eq!(pan_gains(1.0, 0.0), (1.0, 1.0));
+        assert_eq!(pan_gains(0.5, 0.5), (0.25, 0.5));
+    }
+
+    #[test]
+    fn cars_beyond_the_count_stay_silent() {
+        let out = render_cars(|s| {
+            s.car[0].gain.set(0.0);
+            s.car[2].rpm.set(1500.0);
+        });
+        assert_eq!(peak(&out), 0.0);
+    }
+
     #[test]
     fn mono_and_surround_layouts() {
         let (mut m, shared, _p) = mixer();
-        shared.rpm.set(1000.0);
+        shared.car[0].rpm.set(1000.0);
         let mut mono = vec![0.0; 2400];
         m.render(&mut mono, 1);
         assert!(peak(&mono[1200..]) > 0.02);

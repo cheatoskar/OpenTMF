@@ -24,6 +24,7 @@ pub(crate) struct Draw {
     pub range: std::ops::Range<u32>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Target {
     pub format: wgpu::TextureFormat,
     pub samples: u32,
@@ -36,6 +37,10 @@ pub(crate) struct Sprites {
     shader: wgpu::ShaderModule,
     cutout: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
+    target: Target,
+    /// `cutout` and `blend` while the TMVS chain runs (`set_chain`), swapped in while `chain_on`.
+    chain: Option<((wgpu::TextureFormat, bool), (wgpu::RenderPipeline, wgpu::RenderPipeline))>,
+    chain_on: bool,
     cam: wgpu::Buffer,
     bind: Option<wgpu::BindGroup>,
     verts: Option<wgpu::Buffer>,
@@ -103,11 +108,64 @@ impl Sprites {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Sprites { bgl, layout, shader: shader.clone(), cutout, blend, cam, bind: None, verts: None, draws: Vec::new() }
+        Sprites {
+            bgl,
+            layout,
+            shader: shader.clone(),
+            cutout,
+            blend,
+            target: t.clone(),
+            chain: None,
+            chain_on: false,
+            cam,
+            bind: None,
+            verts: None,
+            draws: Vec::new(),
+        }
     }
 
     pub fn retarget(&mut self, device: &wgpu::Device, t: &Target) {
         (self.cutout, self.blend) = Self::pipelines(device, &self.layout, &self.shader, t);
+        self.target = t.clone();
+        self.chain = None;
+        self.chain_on = false;
+    }
+
+    /// Drops the chain pipelines (the scene shader changed).
+    pub fn reset_chain(&mut self) {
+        if self.chain_on {
+            self.set_chain_off();
+        }
+        self.chain = None;
+    }
+
+    fn set_chain_off(&mut self) {
+        let h = &mut self.chain.as_mut().expect("swapped in").1;
+        std::mem::swap(&mut self.cutout, &mut h.0);
+        std::mem::swap(&mut self.blend, &mut h.1);
+        self.chain_on = false;
+    }
+
+    /// While the TMVS chain runs: the main pass's format and the scene shader with tags (`crate::matmask`) when
+    /// it has the tag target; `None`: the frame's pipelines again.
+    pub fn set_chain(&mut self, device: &wgpu::Device, chain: Option<(wgpu::TextureFormat, Option<&wgpu::ShaderModule>)>) {
+        if self.chain_on {
+            let h = &mut self.chain.as_mut().expect("swapped in").1;
+            std::mem::swap(&mut self.cutout, &mut h.0);
+            std::mem::swap(&mut self.blend, &mut h.1);
+            self.chain_on = false;
+        }
+        let Some((format, tag)) = chain else { return };
+        let key = (format, tag.is_some());
+        if self.chain.as_ref().is_none_or(|(k, _)| *k != key) {
+            let t = Target { format, ..self.target.clone() };
+            let pipes = Self::pipelines_tagged(device, &self.layout, tag.unwrap_or(&self.shader), &t, key.1);
+            self.chain = Some((key, pipes));
+        }
+        let h = &mut self.chain.as_mut().expect("made above").1;
+        std::mem::swap(&mut self.cutout, &mut h.0);
+        std::mem::swap(&mut self.blend, &mut h.1);
+        self.chain_on = true;
     }
 
     fn pipelines(
@@ -115,6 +173,16 @@ impl Sprites {
         layout: &wgpu::PipelineLayout,
         module: &wgpu::ShaderModule,
         t: &Target,
+    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        Self::pipelines_tagged(device, layout, module, t, false)
+    }
+
+    fn pipelines_tagged(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        t: &Target,
+        tag: bool,
     ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
         let make = |blend: bool| {
             let a2c = t.alpha_to_coverage && t.samples > 1 && !blend;
@@ -142,11 +210,14 @@ impl Sprites {
                     module,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: t.format,
-                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: t.format,
+                            blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(crate::matmask::tag_of(fs).target()),
+                    ][..if tag { 2 } else { 1 }],
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleStrip,

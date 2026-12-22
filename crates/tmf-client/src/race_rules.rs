@@ -1,6 +1,7 @@
 //! Rules of the loaded track on the render thread: header rules, personal best and the finish screen data.
 //! The attempt itself is followed by the `RaceTracker` on the sim thread (`sim_thread::RaceStatus`).
 
+use crate::match_rules::TrackInfo;
 use crate::records::RecordStore;
 use std::path::Path;
 use tmf_rules::{ChallengeRules, GameMode, Improvement, Medal, PersonalBest, RunResult, Score};
@@ -22,6 +23,18 @@ pub struct RaceRules {
 impl RaceRules {
     /// `known_best_ms`: fastest time known before this attempt (library replay or ghost); only used for
     /// Race/Puzzle, where a time alone is a complete result.
+    pub fn track_info(&self) -> TrackInfo {
+        info(&self.rules)
+    }
+
+    /// A race over another number of laps than the track's: its times are none of the track's records or medals.
+    pub fn force_laps(&mut self, laps: u32) {
+        self.rules.header_laps = laps;
+        self.rules.medals = tmf_rules::MedalTargets::from_header(self.rules.mode, [None; 3], None, None);
+        self.uid = None;
+        (self.stored, self.reference) = Default::default();
+    }
+
     pub fn load(track: Option<&Path>, store: RecordStore, known_best_ms: Option<u32>) -> RaceRules {
         let (rules, uid) = match track.map(read_rules) {
             Some(Ok((r, uid))) => (r, uid),
@@ -122,6 +135,15 @@ impl RaceRules {
     }
 }
 
+/// What the match rules need from a track, read from its file.
+pub fn track_info(path: &Path) -> Option<TrackInfo> {
+    read_rules(path).ok().map(|(r, _)| info(&r))
+}
+
+fn info(r: &ChallengeRules) -> TrackInfo {
+    TrackInfo { is_lap_race: r.header_laps > 0, nb_laps: r.header_laps, author_time_ms: r.medals.author.unwrap_or(0) }
+}
+
 fn read_rules(path: &Path) -> Result<(ChallengeRules, Option<String>), String> {
     let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = challenge_bytes(raw)?;
@@ -152,7 +174,34 @@ pub fn track_display_name(path: Option<&Path>, known: Option<String>) -> String 
 /// `<ident name=…>` of the challenge header (of a challenge or of the challenge a replay carries).
 pub fn map_name(path: &Path) -> Option<String> {
     let bytes = challenge_bytes(std::fs::read(path).ok()?).ok()?;
-    ident_attr(&tmf_rules::challenge_header_xml(&bytes).ok()?, "name").filter(|n| !n.is_empty())
+    tmf_library::challenge_name(&bytes).or_else(|| header_name(&tmf_rules::challenge_header_xml(&bytes).ok()?))
+}
+
+/// The author's comments of a track or of the track a replay carries; empty when there are none.
+pub fn map_comments(path: &Path) -> String {
+    #[cfg(feature = "fv")]
+    if let Some(c) = std::fs::read(path).ok().and_then(|raw| challenge_bytes(raw).ok()).and_then(|b| tmf_gbx::challenge_comments(&b).ok()) {
+        return c;
+    }
+    let _ = path;
+    String::new()
+}
+
+/// Header name; old headers (`TMc.1`..`TMc.5`, e.g. TMX downloads) store it URL-encoded.
+fn header_name(xml: &str) -> Option<String> {
+    let name = ident_attr(xml, "name").filter(|n| !n.is_empty())?;
+    let old = ident_attr_of(xml, "<header", "version")
+        .and_then(|v| v.strip_prefix("TMc.").and_then(|n| n.parse::<u32>().ok()))
+        .is_some_and(|n| n < 6);
+    Some(if old { tmf_library::url_decode(&name) } else { name })
+}
+
+fn ident_attr_of(xml: &str, tag: &str, key: &str) -> Option<String> {
+    let t = &xml[xml.find(tag)?..];
+    let t = &t[..t.find('>')?];
+    let pat = format!(" {key}=\"");
+    let start = t.find(&pat)? + pat.len();
+    Some(t[start..start + t[start..].find('"')?].to_string())
 }
 
 fn ident_attr(xml: &str, key: &str) -> Option<String> {
@@ -167,12 +216,12 @@ fn ident_attr(xml: &str, key: &str) -> Option<String> {
 /// A replay carries its map; without the `fv` feature the replay parser is not linked and the
 /// header read fails with "not a challenge", which falls back to plain rules.
 #[cfg(feature = "fv")]
-fn challenge_bytes(raw: Vec<u8>) -> Result<Vec<u8>, String> {
+pub fn challenge_bytes(raw: Vec<u8>) -> Result<Vec<u8>, String> {
     tmf_replay::file::challenge_bytes(&raw).map_err(|e| e.to_string())
 }
 
 #[cfg(not(feature = "fv"))]
-fn challenge_bytes(raw: Vec<u8>) -> Result<Vec<u8>, String> {
+pub fn challenge_bytes(raw: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
@@ -193,6 +242,10 @@ mod tests {
         let xml = r#"<header type="challenge"><ident uid="U1" name="C15 &amp; co" author="someLogin"/><desc/></header>"#;
         assert_eq!(ident_attr(xml, "name").as_deref(), Some("C15 & co"));
         assert_eq!(ident_attr(xml, "uid").as_deref(), Some("U1"));
+        let old = r#"<header type="challenge" version="TMc.5"><ident uid="U1" name="%24f50%24iBonus+A-0" author="x"/></header>"#;
+        assert_eq!(header_name(old).as_deref(), Some("$f50$iBonus A-0"));
+        let new = r#"<header type="challenge" version="TMc.6"><ident uid="U1" name="A+B%" author="x"/></header>"#;
+        assert_eq!(header_name(new).as_deref(), Some("A+B%"));
     }
 
     fn rules(mode: GameMode, medals: MedalTargets) -> RaceRules {

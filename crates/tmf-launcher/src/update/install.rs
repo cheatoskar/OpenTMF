@@ -19,6 +19,16 @@ const MAX_FILE: u64 = 1 << 30;
 const MAX_TOTAL: u64 = 2 << 30;
 const MAX_DEPTH: usize = 8;
 
+/// Size limits of one extraction.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub entries: usize,
+    pub file: u64,
+    pub total: u64,
+}
+
+const RELEASE_LIMITS: Limits = Limits { entries: MAX_ENTRIES, file: MAX_FILE, total: MAX_TOTAL };
+
 fn safe_component(p: &str) -> bool {
     if p.is_empty() || p == "." || p == ".." || p.starts_with(' ') || p.ends_with(['.', ' ']) {
         return false;
@@ -63,15 +73,25 @@ fn root_prefix(names: &[String]) -> Result<String, String> {
     }
 }
 
-/// Extracts the regular files of the ZIP below the new folder `dest`; returns their relative paths.
+/// Extracts the regular files of the release ZIP below the new folder `dest`; returns their relative paths.
 pub fn extract(zip_path: &Path, dest: &Path) -> Result<Vec<PathBuf>, String> {
+    extract_with(zip_path, dest, RELEASE_LIMITS, &root_prefix)
+}
+
+/// As [`extract`], with the limits and the rule that picks the common prefix of the entries (a plugin ZIP has none).
+pub fn extract_with(
+    zip_path: &Path,
+    dest: &Path,
+    limits: Limits,
+    prefix_of: &dyn Fn(&[String]) -> Result<String, String>,
+) -> Result<Vec<PathBuf>, String> {
     let file = File::open(zip_path).map_err(|e| format!("{}: {e}", zip_path.display()))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("the ZIP cannot be read ({e})"))?;
-    if zip.len() > MAX_ENTRIES {
+    if zip.len() > limits.entries {
         return Err("the ZIP has too many entries".into());
     }
     let names: Vec<String> = zip.file_names().map(str::to_string).collect();
-    let prefix = root_prefix(&names)?;
+    let prefix = prefix_of(&names)?;
     fs::create_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     let mut seen = HashSet::new();
     let mut files = Vec::new();
@@ -101,7 +121,7 @@ pub fn extract(zip_path: &Path, dest: &Path) -> Result<Vec<PathBuf>, String> {
         if !seen.insert(comps.join("/").to_lowercase()) {
             return Err(format!("duplicate entry in the ZIP: {name}"));
         }
-        if f.size() > MAX_FILE {
+        if f.size() > limits.file {
             return Err(format!("{rel} is larger than allowed"));
         }
         let target = dest.join(&rel_path);
@@ -110,9 +130,9 @@ pub fn extract(zip_path: &Path, dest: &Path) -> Result<Vec<PathBuf>, String> {
         }
         let mut out = OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| format!("{rel}: {e}"))?;
         // Declared sizes are not trusted; the CRC is checked by the reader at the end of the entry.
-        let written = io::copy(&mut (&mut f).take(MAX_FILE + 1), &mut out).map_err(|e| format!("{rel}: {e}"))?;
+        let written = io::copy(&mut (&mut f).take(limits.file + 1), &mut out).map_err(|e| format!("{rel}: {e}"))?;
         total += written;
-        if written > MAX_FILE || total > MAX_TOTAL {
+        if written > limits.file || total > limits.total {
             return Err("the ZIP unpacks to more data than allowed".into());
         }
         files.push(rel_path);

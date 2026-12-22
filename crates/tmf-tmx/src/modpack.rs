@@ -158,6 +158,10 @@ fn safe_rel(name: &str) -> Option<PathBuf> {
 }
 
 fn unpack(zip_bytes: &[u8], dir: &Path) -> Result<()> {
+    unpack_up_to(zip_bytes, dir, MAX_UNPACKED)
+}
+
+fn unpack_up_to(zip_bytes: &[u8], dir: &Path, max: u64) -> Result<()> {
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|e| Error::Protocol(format!("not a ZIP: {e}")))?;
     if z.len() > MAX_ENTRIES {
         return Err(Error::Protocol(format!("ZIP has too many entries ({})", z.len())));
@@ -169,12 +173,14 @@ fn unpack(zip_bytes: &[u8], dir: &Path) -> Result<()> {
             continue;
         }
         let Some(rel) = safe_rel(f.name()) else { return Err(Error::Protocol(format!("unsafe ZIP path: {}", f.name()))) };
-        total += f.size();
-        if total > MAX_UNPACKED {
+        // The size in the directory may lie: what comes out counts.
+        let left = max - total;
+        let mut buf = Vec::with_capacity(f.size().min(64 << 20) as usize);
+        f.by_ref().take(left + 1).read_to_end(&mut buf)?;
+        if f.size() > left || buf.len() as u64 > left {
             return Err(Error::Protocol("ZIP unpacks too large".into()));
         }
-        let mut buf = Vec::with_capacity(f.size().min(64 << 20) as usize);
-        f.by_ref().take(MAX_UNPACKED).read_to_end(&mut buf)?;
+        total += buf.len() as u64;
         write_atomic(&dir.join(rel), &buf)?;
     }
     Ok(())
@@ -284,6 +290,17 @@ pub fn prepare(http: &dyn Http, dirs: &Dirs, user_roots: &[PathBuf], track: &[u8
         Ok(None) => {}
         Err(e) => out.notes.push(format!("Mod pack reference: {e}")),
     }
+    let music = prepare_music(http, dirs, user_roots, track, download);
+    out.music = music.music;
+    out.notes.extend(music.notes);
+    out
+}
+
+/// The custom music alone, for a track whose mod pack is not used.
+pub fn prepare_music(http: &dyn Http, dirs: &Dirs, user_roots: &[PathBuf], track: &[u8], download: bool) -> Prepared {
+    let mut out = Prepared::default();
+    let mut roots: Vec<PathBuf> = user_roots.to_vec();
+    roots.push(dirs.downloads_root());
     if let Ok(Some(m)) = tmf_gbx::custom_music(track) {
         let is_ogg = m.path.to_ascii_lowercase().ends_with(".ogg");
         if !is_ogg {
@@ -395,6 +412,28 @@ mod tests {
         assert!(safe_rel("a/b/../c").is_none() && safe_rel("C:/x").is_none());
         assert_eq!(safe_rel("/etc/x"), Some(PathBuf::from("etc/x")));
         assert!(f.requests.borrow().is_empty());
+    }
+
+    #[test]
+    fn unpacking_stops_at_the_size_limit_even_when_the_zip_lies_about_it() {
+        let root = temp_root("bomb");
+        let honest = zip_of(&[("Image/a.dds", &[0; 600]), ("Image/b.dds", &[0; 600])]);
+        assert!(unpack_up_to(&honest, &root.join("a"), 1200).is_ok());
+        assert!(unpack_up_to(&honest, &root.join("b"), 1199).is_err());
+        // The uncompressed size in the local (+22) and the central header (+24) says 1 byte.
+        let mut lying = zip_of(&[("Image/a.dds", &[0; 4000])]);
+        let central = lying.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        for at in [22, central + 24] {
+            lying[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        assert!(unpack_up_to(&lying, &root.join("c"), 1000).is_err());
+    }
+
+    #[test]
+    fn music_alone_leaves_the_mod_pack_out() {
+        let root = temp_root("musiconly");
+        let p = prepare_music(&Fake::default(), &Dirs::at(&root), &[], b"no track", true);
+        assert!(p.mod_pack.is_none() && p.music.is_none() && p.notes.is_empty());
     }
 
     #[test]

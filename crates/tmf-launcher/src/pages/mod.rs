@@ -4,6 +4,7 @@ pub mod audio;
 pub mod controls;
 pub mod graphics;
 pub mod info;
+pub mod mods;
 pub mod paths;
 pub mod play;
 

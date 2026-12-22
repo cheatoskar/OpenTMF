@@ -1,0 +1,42 @@
+{
+  "_note": "kind native. Port of WR Hunter (HC/plugins/wr-hunter). TMX record via http_request (worker thread or main thread), record replay downloaded into its data folder and added with play_map_file + OTMF_PLAY_ADD_GHOST (no restart). game-control is needed for that.",
+  "id": "wr-hunter",
+  "name": "WR Hunter",
+  "version": "0.3.0",
+  "kind": "native",
+  "abi": 1,
+  "min_host": "0.5.0",
+  "games": [
+    "opentmf"
+  ],
+  "binaries": {
+    "windows-x64": "wr-hunter.dll",
+    "linux-x64": "libwr-hunter.so",
+    "android-arm64": "libwr-hunter.so"
+  },
+  "online": "online-ok",
+  "description": "Splits against your PB and the TMX record.",
+  "author": "TM Horizon authors",
+  "license": "MIT",
+  "icon": "icon.png",
+  "enabled_by_default": false,
+  "ui": {
+    "min_w": 380,
+    "min_h": 300,
+    "pref_w": 620,
+    "pref_h": 560
+  },
+  "permissions": [
+    "ui",
+    "read-game",
+    "game-control",
+    "network"
+  ],
+  "network": {
+    "hosts": [
+      "tmnf.exchange",
+      "tmuf.exchange"
+    ],
+    "why": "TMX record time and record replay of the current track."
+  }
+}

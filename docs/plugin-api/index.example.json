@@ -1,0 +1,90 @@
+{
+  "_note": "OpenTMF plugin index = TMLoader index api 1 (HC/tools/modloader_index.py) with game \"OpenTMF\" and two added keys per version entry: platform and abi. All five TMLoader version keys stay required. EVERY version key is \"<semver>+<platform>\" (windows-x64, linux-x64, android-arm64, macos-arm64, any), also when only one platform exists. Readers: 1. keep only entries whose `platform` is the host's platform or \"any\" (platform-specific wins over any for the same version), 2. drop entries whose abi the host cannot load, 3. sort the rest by the part before '+' with semver precedence (build metadata ignored), 4. newest wins. The validator rejects a key whose suffix differs from `platform` and two keys with the same version and platform. Why: semver crates sort build metadata (0.3.0+x > 0.3.0), so mixed keys picked the wrong build. TMLoader itself never reads this index (game OpenTMF is not a TMLoader game); a TMLoader-style reader that ignores `platform` still parses it. executable is always \"plugin.json\". Zip root = the package folder content, no wrapper folder. The product key is the plugin id and never changes.",
+  "api": 1,
+  "game": "OpenTMF",
+  "products": {
+    "wr-hunter": {
+      "name": "WR Hunter",
+      "author": "TM Horizon authors",
+      "type": "modification",
+      "kind": "native",
+      "description": "Splits against your PB and the TMX record.",
+      "icon_link": "https://plugins.example.org/horizon-client/opentmf/icons/wr-hunter.png",
+      "homepage": "https://github.com/cheatoskar/horizon-client",
+      "versions": {
+        "0.3.0+windows-x64": {
+          "platform": "windows-x64",
+          "abi": 1,
+          "executable": "plugin.json",
+          "dependencies": [],
+          "download_link": "https://github.com/cheatoskar/horizon-client/releases/download/v0.5.0/wr-hunter-0.3.0-opentmf-windows-x64.zip",
+          "hash_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "changelog": "First OpenTMF build."
+        },
+        "0.3.0+linux-x64": {
+          "platform": "linux-x64",
+          "abi": 1,
+          "executable": "plugin.json",
+          "dependencies": [],
+          "download_link": "https://github.com/cheatoskar/horizon-client/releases/download/v0.5.0/wr-hunter-0.3.0-opentmf-linux-x64.zip",
+          "hash_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "changelog": "First OpenTMF build."
+        },
+        "0.3.0+android-arm64": {
+          "platform": "android-arm64",
+          "abi": 1,
+          "executable": "plugin.json",
+          "dependencies": [],
+          "download_link": "https://github.com/cheatoskar/horizon-client/releases/download/v0.5.0/wr-hunter-0.3.0-opentmf-android-arm64.zip",
+          "hash_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "changelog": "First OpenTMF build."
+        }
+      }
+    },
+    "clock": {
+      "name": "Clock",
+      "author": "TM Horizon authors",
+      "type": "modification",
+      "kind": "script",
+      "description": "Real time and session time in a corner of the screen.",
+      "icon_link": "https://plugins.example.org/horizon-client/opentmf/icons/clock.png",
+      "homepage": "https://github.com/cheatoskar/horizon-client",
+      "versions": {
+        "0.4.0+any": {
+          "platform": "any",
+          "abi": 1,
+          "executable": "plugin.json",
+          "dependencies": [
+            {
+              "id": "scripts",
+              "version": "^0.3.0"
+            }
+          ],
+          "download_link": "https://github.com/cheatoskar/horizon-client/releases/download/v0.5.0/clock-0.4.0-script.zip",
+          "hash_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "changelog": "Script package for OpenTMF."
+        }
+      }
+    },
+    "tmvs-look": {
+      "name": "TM Vibrant Shaders: Look",
+      "author": "TM Horizon authors",
+      "type": "modification",
+      "kind": "shader",
+      "description": "TMVS colour looks and lens effects with the TMVS presets.",
+      "icon_link": "https://plugins.example.org/TM-Vibrant-Shaders/opentmf/icon.png",
+      "homepage": "https://github.com/cheatoskar/TM-Vibrant-Shaders",
+      "versions": {
+        "2.3.0+any": {
+          "platform": "any",
+          "abi": 1,
+          "executable": "plugin.json",
+          "dependencies": [],
+          "download_link": "https://github.com/cheatoskar/TM-Vibrant-Shaders/releases/download/v2.3.0/tmvs-look-2.3.0-opentmf.zip",
+          "hash_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "changelog": "TMVS looks as an OpenTMF shader pack."
+        }
+      }
+    }
+  }
+}
