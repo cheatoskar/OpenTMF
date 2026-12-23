@@ -34,7 +34,9 @@ use crate::texture::{
     PreparedTexture, TexFormat, TextureImage, TextureQuality, TextureSource, prepare, prepare_for_gpu,
 };
 
+mod dynwater;
 mod fsr;
+mod mirror;
 pub mod portal;
 mod warm;
 
@@ -762,7 +764,8 @@ struct Globals {
     car_lamp: [[f32; 4]; CAR_LAMPS],
     // fine static cascade (`FINE_SHADOW_EXTENT`)
     shadow_view_proj3: [[f32; 4]; 4],
-    // light without a lightmap rectangle (`FreeLight`): on, sun term by N.L, unused x2; rows of 4, the general ones first
+    // light without a lightmap rectangle (`FreeLight`): on, sun term by N.L; level of the mirror image that has the
+    // game's size, unused; rows of 4, the general ones first
     free: [f32; 4],
     free_rows: [[f32; 4]; 4 * FREE_ROWS],
 }
@@ -1122,11 +1125,16 @@ impl Pipelines {
 }
 
 struct Reflection {
+    /// The mirror image with its mip chain, as the water reads it.
     view: wgpu::TextureView,
+    levels: Vec<wgpu::TextureView>,
+    halve: Vec<wgpu::BindGroup>,
     /// Refraction target: the scene below the water level from the main camera.
     refr: wgpu::TextureView,
     depth: wgpu::TextureView,
     size: (u32, u32),
+    /// Level whose texels are as large as those of the game's image.
+    game_level: f32,
     bind: wgpu::BindGroup,
 }
 
@@ -1223,9 +1231,11 @@ pub struct SceneRenderer {
     dome_height: f32,
     /// Most common height of the water surfaces; `None`: no water, no reflection pass.
     water_level: Option<f32>,
+    dyn_water: dynwater::DynWater,
     /// Water reflection target (half size) with its depth, recreated with the size, and the
     /// group-0 bindings for drawing into it (without the target itself).
     reflection: Option<Reflection>,
+    mirror_mips: Option<mirror::MirrorMips>,
     clock: Instant,
     /// Animation time set by the caller (video export); otherwise the time since creation.
     time: Option<f64>,
@@ -2176,7 +2186,9 @@ impl SceneRenderer {
             media_overlays: crate::media::Overlays::new(device, queue, format),
             dome_height: 0.0,
             water_level: None,
+            dyn_water: Default::default(),
             reflection: None,
+            mirror_mips: None,
             clock: Instant::now(),
             time: None,
             time_step: None,
@@ -3220,13 +3232,16 @@ impl SceneRenderer {
             return;
         }
         crate::activity::target();
+        if want.is_some() && !self.mirror_mips.as_ref().is_some_and(|m| m.fits(self.format)) {
+            self.mirror_mips = Some(mirror::MirrorMips::new(&self.device, self.format));
+        }
         self.reflection = want.map(|(w, h)| {
-            let color = |label| {
+            let color = |label, levels| {
                 self.device
                     .create_texture(&wgpu::TextureDescriptor {
                         label: Some(label),
                         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                        mip_level_count: 1,
+                        mip_level_count: levels,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: self.format,
@@ -3235,7 +3250,6 @@ impl SceneRenderer {
                         view_formats: &[],
                         texture_binding_view_dimension: None,
                     })
-                    .create_view(&wgpu::TextureViewDescriptor::default())
             };
             let depth = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("tmf-render-water-reflection-depth"),
@@ -3248,11 +3262,16 @@ impl SceneRenderer {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
+            let image = color("tmf-render-water-reflection", mirror::levels((w, h)));
+            let levels = mirror::level_views(&image);
             Reflection {
-                view: color("tmf-render-water-reflection"),
-                refr: color("tmf-render-water-refraction"),
+                view: image.create_view(&Default::default()),
+                halve: self.mirror_mips.as_ref().map(|m| m.binds(&self.device, &levels)).unwrap_or_default(),
+                levels,
+                refr: color("tmf-render-water-refraction", 1).create_view(&Default::default()),
                 depth: depth.create_view(&wgpu::TextureViewDescriptor::default()),
                 size: (w, h),
+                game_level: mirror::game_level((w, h), side),
                 bind: self.bind0.clone(),
             }
         });
@@ -4576,7 +4595,9 @@ impl SceneRenderer {
             &group_cell(!self.indirect_draws()),
         );
         self.dome_height = dome_height(scene, &built.groups, &built.scene_index);
-        self.water_level = water_level(scene, &built.groups, &built.scene_index);
+        let scene_water = water_heights(scene, &built.groups, &built.scene_index);
+        self.water_level = common_height(&scene_water);
+        self.dyn_water = dynwater::DynWater { scene: scene_water, ..Default::default() };
         self.update_reflection();
         self.groups = built.groups;
         if let Some(c) = &mut self.casters {
@@ -5806,7 +5827,12 @@ impl SceneRenderer {
             ],
             shadow_view_projw: self.shadow_vp_wide.map_or(Mat4::IDENTITY, |(vp, _)| vp).to_cols_array_2d(),
             shadow_view_proj3: self.fine.vp.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
-            free: self.free_light.as_ref().map_or([0.0; 4], |f| [1.0, f32::from(u8::from(f.sun_cosine)), 0.0, 0.0]),
+            free: [
+                f32::from(u8::from(self.free_light.is_some())),
+                f32::from(u8::from(self.free_light.as_ref().is_some_and(|f| f.sun_cosine))),
+                self.reflection.as_ref().map_or(0.0, |r| r.game_level),
+                0.0,
+            ],
             free_rows: self.free_rows,
         };
         self.queue
@@ -5916,7 +5942,7 @@ impl SceneRenderer {
     /// visible water groups are never read. `None`: the whole target (a group reaches behind the camera).
     /// Switch 1048576: whole target.
     fn refraction_rect(&self, cam: &Camera, size: (u32, u32)) -> Option<[u32; 4]> {
-        if self.debug_features & 1048576 != 0 {
+        if self.debug_features & 1048576 != 0 || self.dyn_water.on {
             return None;
         }
         let vp = cam.proj * cam.view;
@@ -5949,8 +5975,8 @@ impl SceneRenderer {
     /// lakes no refraction (`fs_water`), so for them the pass is skipped and the stale target is never read.
     /// Switch 0x8000000 draws it anyway.
     fn water_reads_refraction(&self) -> bool {
-        const NO_REFRACTION: u32 = crate::env::MATERIAL_FLAG_MULTI_Y | crate::env::MATERIAL_FLAG_FLAT_LAKE;
         self.debug_features & 0x8000000 != 0
+            || self.dyn_water.on && self.dyn_water.refracts
             || self.visible[class_slot(MaterialClass::Water)].iter().any(|&gi| {
                 let g = &self.groups[gi as usize];
                 self.instances[g.first_instance as usize..(g.first_instance + g.count) as usize]
@@ -6159,6 +6185,7 @@ impl SceneRenderer {
         self.update_spots(camera);
         let uploaded = self.pump_textures();
         self.update_videos();
+        self.sync_dyn_water(dynamic);
         self.update_reflection();
         self.update_texture_filtering();
         if self.caps.bindless && self.bound_len != usize::MAX && self.slots.len() > self.bound_len {
@@ -6169,7 +6196,7 @@ impl SceneRenderer {
         let reflection = self.reflection.is_some()
             && !wire
             && self.debug_features & 64 == 0
-            && !self.visible[class_slot(MaterialClass::Water)].is_empty();
+            && (self.dyn_water.on || !self.visible[class_slot(MaterialClass::Water)].is_empty());
         let roles = self.shadow_roles.clone();
         let car = |i: usize| ShadowRoles::role(roles.as_ref(), i) == ROLE_CAR;
         // The car casts: the first opaque, untinted dynamic object (of the car role) is the focus.
@@ -6442,7 +6469,7 @@ impl SceneRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tmf-render-water-reflection"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &rf.view,
+                    view: &rf.levels[0],
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -6468,8 +6495,12 @@ impl SceneRenderer {
                     continue;
                 }
                 self.encode_water_list(&mut pass, &rf.bind, mode, k, &fixed_runs, [&self.pipes.reflect_solid, p], &mut st);
+                self.encode_dyn_water_list(&mut pass, &rf.bind, k, p, &mut st);
             }
             drop(pass);
+            if let Some(m) = &self.mirror_mips {
+                m.encode(encoder, &rf.levels, &rf.halve);
+            }
         }
         // Refraction: the main camera's view of what lies below the water level; alpha
         // holds the depth below the water (0 = nothing drawn).
@@ -6503,6 +6534,7 @@ impl SceneRenderer {
                 }
                 for (k, p) in [&self.pipes.refract_opaque, &self.pipes.refract_opaque, &self.pipes.refract_cutout].into_iter().enumerate() {
                     self.encode_water_list(&mut pass, &rf.bind, mode, 3 + k, &fixed_runs, [&self.pipes.refract_solid, p], &mut st);
+                    self.encode_dyn_water_list(&mut pass, &rf.bind, 3 + k, p, &mut st);
                 }
             }
         }
@@ -8488,21 +8520,32 @@ fn mirror_y(level: f32) -> glam::Mat4 {
     glam::Mat4::from_translation(Vec3::new(0.0, 2.0 * level, 0.0)) * glam::Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0))
 }
 
-/// Most common height (10 cm steps) of the transformed water vertices: the sea level of the
-/// environments; lakes at other heights reflect the sky as if they were at that level.
-fn water_level(scene: &RenderScene, groups: &[DrawGroup], scene_index: &[u32]) -> Option<f32> {
+/// Water materials that read no refraction (`fs_water`).
+const NO_REFRACTION: u32 = crate::env::MATERIAL_FLAG_MULTI_Y | crate::env::MATERIAL_FLAG_FLAT_LAKE;
+
+/// Most common of the [`water_heights`]: the sea level of the environments; lakes at other heights reflect the sky as
+/// if they were at that level.
+fn common_height(count: &HashMap<i32, u32>) -> Option<f32> {
+    count.iter().max_by_key(|&(&y, &n)| (n, y)).map(|(&y, _)| y as f32 / 10.0)
+}
+
+fn add_height(count: &mut HashMap<i32, u32>, y: f32) {
+    *count.entry((y * 10.0).round() as i32).or_default() += 1;
+}
+
+/// Heights (10 cm steps) of the transformed water vertices.
+fn water_heights(scene: &RenderScene, groups: &[DrawGroup], scene_index: &[u32]) -> HashMap<i32, u32> {
     let mut count: HashMap<i32, u32> = HashMap::new();
     for g in groups.iter().filter(|g| g.class == MaterialClass::Water) {
         let Some(mesh) = scene.meshes.get(g.mesh as usize) else { continue };
         for &si in &scene_index[g.first_instance as usize..(g.first_instance + g.count) as usize] {
             let m = glam::Mat4::from_cols_array_2d(&scene.instances[si as usize].transform);
             for v in &mesh.vertices {
-                let y = m.transform_point3(Vec3::from_array(v.position)).y;
-                *count.entry((y * 10.0).round() as i32).or_default() += 1;
+                add_height(&mut count, m.transform_point3(Vec3::from_array(v.position)).y);
             }
         }
     }
-    count.into_iter().max_by_key(|&(y, n)| (n, y)).map(|(y, _)| y as f32 / 10.0)
+    count
 }
 
 /// Highest transformed vertex of the background (Sky class) meshes.

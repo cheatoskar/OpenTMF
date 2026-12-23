@@ -1615,7 +1615,7 @@ const REFRACTION_FADE: vec4<f32> = vec4<f32>(0.04, 0.12, 1500.0, 3000.0);
 // Sea: two scrolling layers of the bump map, reflection over the mirrored background
 // (Reflect), fresnel from the fresnel table at E.N, output refraction and reflection mixed by fresnel, times the vertex colour.
 // The refraction target is the scene already drawn behind the surface (blended with
-// 1 - fresnel, without the shader's 0.1 perturbation); no distance mip bias on the reflection.
+// 1 - fresnel, without the shader's 0.1 perturbation).
 @fragment
 fn fs_water(i: VOut) -> @location(0) vec4<f32> {
     let s = surface(i);
@@ -1652,8 +1652,15 @@ fn fs_water(i: VOut) -> @location(0) vec4<f32> {
     }
     let r = reflect(-e, n);
     let rc = g.refl_view_proj * vec4<f32>(i.world + r * WATER_REFL_DIST, 1.0);
-    let ruv = clamp(vec2<f32>(0.5, -0.5) * rc.xy / max(rc.w, 1e-3) + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
-    let rt = textureSampleLevel(refl_tex, lin_samp, ruv, 0.0);
+    let ruv = vec2<f32>(0.5, -0.5) * rc.xy / max(rc.w, 1e-3) + 0.5;
+    // The shader's tex2Dbias: the level of the screen derivatives (written out, lm_samp clamps but is anisotropic) plus
+    // MipLodBias = min(0.000003 * distance^2, 2.7), never finer than the game's own 512 x 512 image.
+    let rsize = vec2<f32>(textureDimensions(refl_tex));
+    let rdx = dpdx(ruv) * rsize;
+    let rdy = dpdy(ruv) * rsize;
+    let eye = g.cam_pos.xyz - i.world;
+    let rlod = 0.5 * log2(max(max(dot(rdx, rdx), dot(rdy, rdy)), 1e-8)) + min(0.000003 * dot(eye, eye), 2.7);
+    let rt = textureSampleLevel(refl_tex, lm_samp, ruv, max(rlod, g.free.z));
     let cover = select(0.0, rt.a, g.wave.z > 0.5 && rc.w > 0.0);
     let refl = mix(sky_color(r), from_out(rt.rgb), cover);
     let edn = clamp(dot(e, n), 0.0, 1.0);

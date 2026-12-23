@@ -52,7 +52,7 @@ fn main() {
 
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("plugins");
     std::fs::create_dir_all(&out).unwrap();
-    if let Err(e) = build_test_plugins(&root, &out, msvc) {
+    if let Err(e) = build_test_plugins(&root, &out, msvc, target_os == "macos") {
         println!("cargo:warning=test plugins not built: {e}");
     }
     println!("cargo:rustc-env=OTMF_TEST_PLUGINS={}", out.display());
@@ -60,7 +60,7 @@ fn main() {
 
 /// The example plugin (C++, its own static Dear ImGui as every real plugin has) and two C plugins built against an
 /// older and a newer copy of the header structs.
-fn build_test_plugins(root: &Path, out: &Path, msvc: bool) -> Result<(), String> {
+fn build_test_plugins(root: &Path, out: &Path, msvc: bool, macos: bool) -> Result<(), String> {
     let tool = cc::Build::new().cpp(true).get_compiler();
     let imgui = root.join("cpp/imgui");
     let api = root.join("docs/plugin-api");
@@ -97,14 +97,20 @@ fn build_test_plugins(root: &Path, out: &Path, msvc: bool) -> Result<(), String>
         } else {
             cmd.args(["-shared", "-fPIC", "-O2", "-DNDEBUG", "-DOTMF_PLUGIN_BUILD", "-fvisibility=hidden"]);
             if cpp {
-                cmd.args(["-std=c++17", "-static-libstdc++"]);
+                cmd.arg("-std=c++17");
+                if !macos {
+                    cmd.arg("-static-libstdc++");
+                }
             } else {
                 cmd.args(["-x", "c"]);
             }
             cmd.arg(format!("-I{}", imgui.display())).arg(format!("-I{}", api.display()));
             cmd.args(&files);
-            cmd.args(["-Wl,--exclude-libs,ALL", "-Wl,-Bsymbolic"]);
-            cmd.arg("-o").arg(out.join(format!("lib{name}.so")));
+            // Apple's linker knows neither option; its two-level namespace binds a library to its own symbols anyway.
+            if !macos {
+                cmd.args(["-Wl,--exclude-libs,ALL", "-Wl,-Bsymbolic"]);
+            }
+            cmd.arg("-o").arg(out.join(format!("lib{name}.{}", if macos { "dylib" } else { "so" })));
         }
         let o = cmd.output().map_err(|e| format!("{name}: {e}"))?;
         if !o.status.success() {

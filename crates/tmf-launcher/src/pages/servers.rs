@@ -8,6 +8,7 @@ use tmf_library::cups::{Cup, Folders};
 use tmf_modes::items::Item;
 use tmf_mp::admin::{MAX_PASSWORD_BYTES, MAX_RACES, Reply, Request, Role, Settings, Status, TrackRow};
 use tmf_mp::cup::PointRule;
+use tmf_mp::favourites::{self, Favourite};
 use tmf_mp::flow::{GridOrder, Mode};
 use tmf_mp::game::{Choice, Game, Modes, presets};
 use tmf_mp::invite::Invite;
@@ -18,7 +19,7 @@ use super::tracks;
 use crate::app::LauncherState;
 use crate::cups::{Cups, set_game};
 use crate::router::{Firewall, News, Port, Reach, Router};
-use crate::servers::{Connection, Favourite, Form, ServersState, Step, Tab};
+use crate::servers::{Connection, Form, ServersState, Step, Tab};
 use crate::strings::servers as S;
 use crate::theme::{ACCENT_LIGHT, BAD, BORDER, BORDER_STRONG, CARD_GAP, GOOD, R_ROW, SURFACE_HOVER, SURFACE_ROW, TEXT, TEXT_DIM, WARN, ty};
 use crate::thumbs::Thumbs;
@@ -763,12 +764,13 @@ fn server_tracks(ui: &mut Ui, s: &Settings, c: &mut Connection) {
 // ---------------------------------------------------------------------------------------- join and remote
 
 fn join_page(ui: &mut Ui, s: &mut ServersState, join: &mut Join) {
+    s.look_at_favourites();
     section(ui, S::SEC_FAVOURITES(), S::HELP_FAVOURITES(), |ui| {
         if s.favourites.is_empty() {
             text(ui, S::NO_FAVOURITES(), ty::CONTROL, TEXT_DIM);
         }
         let mut gone = None;
-        for (i, f) in s.favourites.iter().enumerate() {
+        for f in &s.favourites {
             row(ui, |ui, _| {
                 ui.horizontal(|ui| {
                     text(ui, ellipsize_right(&f.name, 32), ty::BODY, TEXT);
@@ -778,15 +780,14 @@ fn join_page(ui: &mut Ui, s: &mut ServersState, join: &mut Join) {
                             *join = Some((f.address.clone(), s.join_password.clone()));
                         }
                         if button(ui, S::REMOVE(), BtnSize::Small, false, true) {
-                            gone = Some(i);
+                            gone = Some(f.address.clone());
                         }
                     });
                 });
             });
         }
-        if let Some(i) = gone {
-            s.favourites.remove(i);
-            s.save();
+        if let Some(address) = gone {
+            s.remove_favourite(&address);
         }
     });
     section(ui, S::SEC_JOIN(), S::HELP_JOIN(), |ui| {
@@ -804,11 +805,10 @@ fn join_page(ui: &mut Ui, s: &mut ServersState, join: &mut Join) {
             if button(ui, S::JOIN(), BtnSize::Regular, true, good) {
                 *join = Some((s.join_address.clone(), s.join_password.clone()));
             }
-            if button(ui, S::ADD_FAVOURITE(), BtnSize::Regular, false, good && s.favourites.len() < 100) {
+            if button(ui, S::ADD_FAVOURITE(), BtnSize::Regular, false, good && s.favourites.len() < favourites::MAX) {
                 let address = s.join_address.trim().to_string();
                 let name = Some(s.join_name.trim()).filter(|n| !n.is_empty()).unwrap_or(&address).to_string();
-                s.favourites.push(Favourite { name, address });
-                s.save();
+                s.add_favourite(Favourite { name, address });
             }
         });
     });

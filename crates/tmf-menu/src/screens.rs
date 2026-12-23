@@ -1885,6 +1885,8 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("|Modes|Gates open for you", "Tore für dich offen"),
             ("|Modes|No gates on this track", "Keine Tore auf dieser Strecke"),
             ("|Modes|Add-ons", "Erweiterungen"),
+            ("|Modes|Add-ons (preview)", "Erweiterungen (Vorschau)"),
+            ("|Modes|OpenTMF (preview)", "OpenTMF (Vorschau)"),
             (NEEDS_OTHERS, "Braucht einen zweiten Spieler"),
             (NOT_TOGETHER, "Jeder startet zu anderer Zeit"),
             (NOT_FOR_POINTS, "Nicht bei Punkten gegeneinander"),
@@ -3264,7 +3266,7 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
             ];
             let about = format!("{}\n{}", tr("Item boxes on the track: boost, shield, traps and things that fly at the others. On every track with checkpoints, alone, in split screen and online."), tr(ONE_RACE));
             let quick = Some(row("|Modes|Quick choice", text("|Modes|Own choice")));
-            picks(set, &Picks { title: "|Modes|Add-ons", quick, picks: picked.into(), about, settings, buttons: ["Ok", "Cancel"] })
+            picks(set, &Picks { title: "|Modes|Add-ons (preview)", quick, picks: picked.into(), about, settings, buttons: ["Ok", "Cancel"] })
         }
         "checklist-solo" => {
             let tr = |m: &str| set.assets.catalog.tr(m).to_string();
@@ -3272,7 +3274,7 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
             let picked = vec![pick("Portals", true, true, None), pick("Co-op", false, false, Some(NEEDS_OTHERS)), pick("Collisions", false, false, Some(NEEDS_OTHERS))];
             let settings = vec![CheckRow { text: tr("|Modes|Reach"), value: CheckValue::Text(tr("|Modes|Unlimited")) }];
             let about = tr("Place two linked gates on road or walls and drive in at one and out at the other, at full speed.");
-            picks(set, &Picks { title: "|Modes|Add-ons", quick: None, picks: picked, about, settings, buttons: ["Start", "Back"] })
+            picks(set, &Picks { title: "|Modes|Add-ons (preview)", quick: None, picks: picked, about, settings, buttons: ["Start", "Back"] })
         }
         "split-create-laps" => {
             let seat = |name, device| Some(SplitSeat { name, avatar: None, device: Some(device) });

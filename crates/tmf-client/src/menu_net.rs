@@ -117,6 +117,22 @@ impl Default for NetMenu {
     }
 }
 
+/// What the lobby waits for, as a msgid.
+fn waits_for(st: &Status) -> &'static str {
+    let l = &st.lobby;
+    if st.track.is_empty() {
+        "The server has no track yet."
+    } else if l.vote_ends_ms.is_some() {
+        "The vote decides what is played"
+    } else if l.ready_needed > 0 {
+        "Starts when %1 players are ready"
+    } else if l.choice != Choice::Host {
+        "The game starts by itself soon"
+    } else {
+        "Waiting for the host to start"
+    }
+}
+
 /// Page of a pager button (`ButtonNextPage`, ...).
 pub(super) fn turn(page: usize, pages: usize, button: &str) -> usize {
     let last = pages.max(1) - 1;
@@ -339,7 +355,7 @@ impl MenuFront {
             (_, false, ..) => self.translate("The connection is lost, trying again..."),
             (_, _, true, _) => self.translate("The race is running"),
             (_, _, _, true) => self.translate("Everybody can join now. Press Start when all are here."),
-            _ => self.translate("Waiting for the host to start"),
+            _ => self.translate(waits_for(st)).replace("%1", &st.lobby.ready_needed.to_string()),
         };
         let mut rows = vec![("Track:", st.track.clone()), ("Game:", self.translate(&game_title(st.session, st.modes)))];
         if matches!(st.session, Mode::Cup | Mode::Coop) && st.races.1 > 0 {
@@ -1092,6 +1108,18 @@ mod tests {
         append(&mut t, "2a3:600", allowed, max);
         append(&mut t, "99", allowed, max);
         assert_eq!(t, "23600");
+    }
+
+    #[test]
+    fn the_lobby_says_what_it_waits_for() {
+        use tmf_mp::game::Lobby;
+        let st = |choice, vote_ends_ms, ready_needed| Status { track: "A".into(), lobby: Lobby { choice, vote_ends_ms, ready_needed, ..Default::default() }, ..Default::default() };
+        assert_eq!(waits_for(&st(Choice::Host, None, 0)), "Waiting for the host to start");
+        assert_eq!(waits_for(&st(Choice::Host, None, 2)), "Starts when %1 players are ready");
+        assert_eq!(waits_for(&st(Choice::Vote, None, 0)), "The game starts by itself soon");
+        assert_eq!(waits_for(&st(Choice::Rotation, None, 0)), "The game starts by itself soon");
+        assert_eq!(waits_for(&st(Choice::Vote, Some(5), 0)), "The vote decides what is played");
+        assert_eq!(waits_for(&Status::default()), "The server has no track yet.");
     }
 
     #[test]

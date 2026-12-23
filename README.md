@@ -48,7 +48,7 @@ Everything here is optional and starts switched off. Tick what you want on the l
 
 ### Game modes
 
-Part of OpenTMF, nothing to download.
+Part of OpenTMF, nothing to download. **Preview:** the game modes, the servers and the *OpenTMF* editor are new and still being built out. Rules, settings and track formats may change between versions.
 
 #### Kart Items
 
@@ -131,7 +131,7 @@ The TM Horizon family already runs on OpenTMF. The launcher's *Mods* page instal
 
 1. Install TrackMania Nations Forever or United Forever, if you have not already.
 2. Download **`opentmf-windows-x64.zip`** from the [latest release](https://github.com/cheatoskar/OpenTMF/releases/latest) and unpack it anywhere (not into the game folder).
-3. Start **`OpenTMF.exe`**: the launcher checks that your game and the physics library are found, holds the settings (graphics, FPS limit, sound, keys and gamepad, paths) and starts the game with **Play**. `tmf-client.exe` starts the game directly with the saved settings. Your game is found on its own in `Program Files (x86)\TmUnitedForever` or `...\TmNationsForever`; anywhere else, set the path on the launcher's *Paths* page or see [Finding your game](#finding-your-game).
+3. Start **`OpenTMF.exe`**: the launcher checks that your game and the physics library are found, holds the settings (graphics, FPS limit, sound, keys and gamepad, paths) and starts the game with **Play**. `tmf-client.exe` starts the game directly with the saved settings. Your game is found on its own where its installer put it, in the usual folders on every internal drive, and in Steam; anywhere else, set the path on the launcher's *Paths* page or see [Finding your game](#finding-your-game).
 
 Needs a graphics card with Direct3D 12 or Vulkan. The Visual C++ runtime is included. Windows SmartScreen may warn because the files are not code-signed: *More info → Run anyway*. For the video export, put your own `ffmpeg` on the `PATH` or into the data folder.
 
@@ -141,7 +141,7 @@ Needs a graphics card with Direct3D 12 or Vulkan. The Visual C++ runtime is incl
 
 <img src="docs/images/android-race.jpg" alt="OpenTMF on an Android phone: Stadium start with touch buttons for steering, gas, brake, respawn and restart" width="100%">
 
-1. Download **`opentmf.apk`** from the [latest release](https://github.com/cheatoskar/OpenTMF/releases/latest) and install it (allow "Install unknown apps" for your browser or file manager). Start it once, then close it.
+1. Download **`opentmf.apk`** from [v0.4.0](https://github.com/cheatoskar/OpenTMF/releases/tag/v0.4.0), the newest version with an app (0.4.1 is Windows only, the app follows), and install it (allow "Install unknown apps" for your browser or file manager). Start it once, then close it.
 2. Copy your game files to the phone. The easy way: connect the phone by USB with USB debugging on and double-click **`Copy-to-Phone.cmd`** in the unpacked Windows zip. It finds your installs, lets you pick one (or type a path), checks it and copies `Packs` and `GameData` to `Android/data/opentmf.app/files/`. Put `opentmf.apk` next to it or in Downloads and it offers to install the app too. USB tethering is not needed; if `adb` is missing, it asks before downloading Google's platform tools.
 3. Start OpenTMF.
 
@@ -161,7 +161,7 @@ Android 9 or newer, Vulkan or OpenGL ES 3. Other ways to copy, the controls and 
 | **Lists** | Search and sorting in the track and replay lists. |
 | **Replays** | Viewer and saving in the original `.Replay.Gbx` format, MediaTracker editor with time line, camera and effect blocks. |
 | **Video** | MP4 export from the replay menu with the options of the original dialog: size, frame rate, Video HQ sample grid, motion blur, and the replay's engine sound and music mixed in. |
-| **Editors** | Track editor (simple and advanced), car painter, track mod packs. |
+| **Editors** | Track editor (simple and advanced), car painter, track mod packs. A third track editor, *OpenTMF* (preview), adds the objects of the game modes. |
 | **TMX** | `tmtp://` links, track and replay downloads by number or page link, also from the share menu on Android. |
 | **Finding the game** | Windows installs, Steam, and on Linux/macOS Wine, Lutris, Bottles, CrossOver and Steam/Proton prefixes. |
 
@@ -216,7 +216,9 @@ Want to build one of these, or have a better idea? [Open an issue](https://githu
 ## Known gaps
 
 - **No connection to the official servers**, no Nadeo login: online races run on [OpenTMF servers](docs/SERVER.md) you or your friends host. Saved replays carry no signature of the original executable and are not meant for official leaderboards.
-- Missing pieces of the original: the colour choice of MediaTracker triangles; the puzzle editor does not save your solution yet.
+- Track editor: at night the lamps of the stadium are too dark, and freshly painted water has fine dark dots at its far edge.
+- Portals: a car changes place as a whole, it cannot stand halfway in one yet.
+- Servers: tested in local networks; opening the port on the router only against simulated routers.
 - Outside Stadium the lighting still differs from the original in places (mainly night scenes and some lamp shadows).
 - Tracks the original game never lit (for example downloaded tracks) use OpenTMF's own lightmap; at sunset it is still brighter than the original.
 - Some tracks made with TMUnlimiter do not load.

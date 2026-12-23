@@ -156,7 +156,7 @@ fn rows(v: &View, changed: Option<&Picker>, tr: &dyn Fn(&str) -> String) -> Vec<
         return out;
     }
 
-    out.push(heading("|Modes|Add-ons"));
+    out.push(heading("|Modes|Add-ons (preview)"));
     if v.added.unlocks(SEAT) {
         out.push(make(tr("|Modes|First Person"), Kind::Switch(v.seat), Act::Seat));
     }

@@ -1,8 +1,8 @@
 # Changelog
 
-## v0.4.1-beta.1 - 2026-12-23
+## v0.4.1 - 2026-12-23
 
-Preview for testing. The updater does not offer it.
+Windows only; the Android app stays at 0.4.0 for now. The game modes, the servers and the "OpenTMF" editor are a preview.
 
 - Game modes as add-ons, all switched off by default: Kart Items, Portals, First Person, Collisions, Co-op and 3D Tracks.
   They can be combined, each has its own settings, and times driven with them never count as normal records.
@@ -16,19 +16,24 @@ Preview for testing. The updater does not offer it.
 - Online menu: "Play Online" lists the OpenTMF servers of the home network and your favourites, with search, filter by game
   mode, details of a server, joining and creating.
 - Insert opens a page with add-ons, improved visuals and shader packs during a race.
-- Music, signs and texture packs that a track names by address are downloaded and shown (#23, #24). Can be turned off.
+- Music, signs and texture packs that a track names by address are downloaded and shown. Can be turned off.
+- The camera changes in loops and at other places where the author of a track set one (#24). Own `.ogg` files in the
+  `Music` folder of the data folder play in random order during races (#23).
 - Track editor: a third editor, "OpenTMF", places objects of the game modes on block tracks; "Simple" and "Advanced"
   stay as in the original.
 - Improved visuals (formerly "Improved look") are off by default and reworked: soft shadows without moving edges, clouds,
   lamp light and light shafts, no grey veil, and no flicker where blocks are built into each other.
 - Block floors that the game's own lightmap shows twice as bright as their neighbours are evened out.
+- The mirror image of water is read as in the original, without black dots; water painted in the editor mirrors too.
 - Own lightmaps at 8k are computed several times faster.
 - Original look: shadows of the car from block lamps at night (#9), a finer sun shadow outside Stadium (#11), ripples of
   the sea (#12).
 - The puzzle editor keeps the solution and offers "Modify Track" (#19). MediaTracker triangles have colour and opacity
   per corner (#4).
-- Fixes: loading could stand still when an overlay such as RivaTuner was running; the menu's trail colour bar was
-  stepped; Linux and macOS: the editor could crash on closing (#21).
+- The launcher finds the game where its installer put it and in the usual folders on every internal drive.
+- Fixes: position of the moon (#10); glow of the car lights on custom cars (#15); ghosts from replays drive with their own
+  skin (#17); loading could stand still when an overlay such as RivaTuner was running; the menu's trail colour bar was
+  stepped; track names with `<`, `>`, quotes or numbered characters were shown wrongly; Linux and macOS: the editor could crash on closing (#21).
 
 ## v0.4.0 - 2026-12-22
 

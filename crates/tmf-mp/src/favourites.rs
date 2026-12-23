@@ -57,21 +57,43 @@ pub fn load(dir: &Path) -> Vec<Favourite> {
     read(&file(dir)).ok().flatten().map(|v| list(&v)).unwrap_or_default()
 }
 
+/// Whole or not at all.
+fn write(dir: &Path, all: &Value) -> Result<(), String> {
+    let path = file(dir);
+    let fail = |e: std::io::Error| format!("{}: {e}", path.file_name().unwrap_or_default().to_string_lossy());
+    std::fs::create_dir_all(dir.join("server")).map_err(fail)?;
+    let part = path.with_extension(format!("{:016x}", crate::crypto::random_id()));
+    std::fs::write(&part, serde_json::to_vec_pretty(all).map_err(|e| e.to_string())?).map_err(fail)?;
+    std::fs::rename(&part, &path).map_err(fail)
+}
+
 /// Changes the list on disk and returns it. A damaged file is not overwritten: it holds more than the favourites.
 fn change(dir: &Path, f: impl FnOnce(&mut Vec<Favourite>)) -> Result<Vec<Favourite>, String> {
-    let path = file(dir);
-    let mut all = read(&path)?.unwrap_or_else(|| Value::Object(Default::default()));
+    let mut all = read(&file(dir))?.unwrap_or_else(|| Value::Object(Default::default()));
     let mut favourites = list(&all);
     f(&mut favourites);
     favourites.truncate(MAX);
     let fields = all.as_object_mut().ok_or("the favourites could not be read: not an object")?;
     fields.insert(KEY.into(), serde_json::to_value(&favourites).map_err(|e| e.to_string())?);
-    let fail = |e: std::io::Error| format!("the favourites could not be saved: {e}");
-    std::fs::create_dir_all(dir.join("server")).map_err(fail)?;
-    let part = path.with_extension(format!("{:016x}", crate::crypto::random_id()));
-    std::fs::write(&part, serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?).map_err(fail)?;
-    std::fs::rename(&part, &path).map_err(fail)?;
+    write(dir, &all)?;
     Ok(favourites)
+}
+
+/// The launcher's other fields, all of them; the favourites in the file stay as they are now.
+pub fn save_others(dir: &Path, others: &impl Serialize) -> Result<(), String> {
+    let mut all = serde_json::to_value(others).map_err(|e| e.to_string())?;
+    let fields = all.as_object_mut().ok_or("not an object")?;
+    let path = file(dir);
+    let old = match read(&path) {
+        Ok(v) => v,
+        Err(_) => {
+            // It may still hold something worth saving by hand.
+            let _ = std::fs::rename(&path, path.with_extension("damaged.json"));
+            None
+        }
+    };
+    fields.insert(KEY.into(), old.and_then(|v| v.get(KEY).cloned()).unwrap_or_else(|| Value::Array(Vec::new())));
+    write(dir, &all)
 }
 
 pub fn add(dir: &Path, new: Favourite) -> Result<Vec<Favourite>, String> {
@@ -107,12 +129,18 @@ mod tests {
         assert_eq!(add(&dir, f("B2", &moved)).unwrap().len(), 2, "the same server at a new address");
         assert_eq!(remove(&dir, "opentmf://192.0.2.1").unwrap(), load(&dir));
         assert_eq!(load(&dir).iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["B2"]);
+        save_others(&dir, &serde_json::json!({ "port": 4001, "favourites": [] })).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(file(&dir)).unwrap()).unwrap();
+        assert_eq!((v["port"].as_u64(), v.get("tracks"), load(&dir)[0].name.as_str()), (Some(4001), None, "B2"));
         for bad in ["", "[]", "{", "{\"favourites\": 5}", "{\"favourites\": [5, {\"address\": \"a b\"}, {}]}"] {
             std::fs::write(file(&dir), bad).unwrap();
             assert!(load(&dir).is_empty(), "{bad}");
         }
         std::fs::write(file(&dir), "{").unwrap();
         assert!(add(&dir, f("C", "192.0.2.3")).is_err() && std::fs::read(file(&dir)).unwrap() == b"{", "a damaged file is not overwritten");
+        save_others(&dir, &serde_json::json!({ "port": 1 })).unwrap();
+        assert_eq!(std::fs::read(file(&dir).with_extension("damaged.json")).unwrap(), b"{");
+        assert_eq!(add(&dir, f("C", "192.0.2.3")).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -20,6 +20,7 @@ use tmf_mp::DEFAULT_PORT;
 use tmf_mp::admin::{MAX_UPLOAD, Reply, Request, Settings, Status, TrackRow};
 use tmf_mp::client::ClientConfig;
 use tmf_mp::cup::PointRule;
+use tmf_mp::favourites::{self, Favourite};
 use tmf_mp::flow::Mode;
 use tmf_mp::game::{Game, Modes, Needs, Pick, obstacle, presets};
 use tmf_mp::invite::Invite;
@@ -40,6 +41,7 @@ const LOG_LINES: usize = 60;
 const GOODBYE: Duration = Duration::from_secs(3);
 const ASK_EVERY: Duration = Duration::from_secs(1);
 const MAX_CHOSEN: usize = 200;
+const FAVOURITES_AGAIN: Duration = Duration::from_secs(2);
 /// Away from the page for so long: the tracks are listed again, a new one may be there.
 const AWAY: Duration = Duration::from_secs(2);
 
@@ -250,7 +252,6 @@ struct Kept {
     tracks: Vec<PathBuf>,
     port: u16,
     address: String,
-    favourites: Vec<Favourite>,
     /// The password itself is not kept: without it such a server must not start by itself.
     needs_password: bool,
     start_with_launcher: bool,
@@ -258,16 +259,8 @@ struct Kept {
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { settings: Form::default().settings, tracks: Vec::new(), port: DEFAULT_PORT, address: String::new(), favourites: Vec::new(), needs_password: false, start_with_launcher: false }
+        Kept { settings: Form::default().settings, tracks: Vec::new(), port: DEFAULT_PORT, address: String::new(), needs_password: false, start_with_launcher: false }
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Favourite {
-    pub name: String,
-    /// An invitation or an address.
-    pub address: String,
 }
 
 enum Job {
@@ -571,7 +564,9 @@ pub struct ServersState {
     /// The last lines of a server that has ended.
     pub last_words: Vec<String>,
     pub message: Option<(bool, String)>,
+    /// As in the file, which the game changes too.
     pub favourites: Vec<Favourite>,
+    favourites_read: Instant,
     pub join_name: String,
     pub join_address: String,
     pub join_password: String,
@@ -621,7 +616,8 @@ impl ServersState {
             firewall: Firewall::Unknown,
             last_words: Vec::new(),
             message: None,
-            favourites: kept.favourites.clone(),
+            favourites: dir.as_deref().and_then(Path::parent).map(favourites::load).unwrap_or_default(),
+            favourites_read: Instant::now(),
             join_name: String::new(),
             join_address: String::new(),
             join_password: String::new(),
@@ -643,6 +639,33 @@ impl ServersState {
     pub fn exe() -> PathBuf {
         let name = format!("{SERVER_EXE}{}", std::env::consts::EXE_SUFFIX);
         std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(&name))).unwrap_or_else(|| PathBuf::from(name))
+    }
+
+    /// Reads the favourites again now and then while they are shown.
+    pub fn look_at_favourites(&mut self) {
+        if self.favourites_read.elapsed() < FAVOURITES_AGAIN {
+            return;
+        }
+        self.favourites_read = Instant::now();
+        if let Some(dir) = self.dir.as_deref().and_then(Path::parent) {
+            self.favourites = favourites::load(dir);
+        }
+    }
+
+    fn change_favourites(&mut self, change: impl FnOnce(&Path) -> Result<Vec<Favourite>, String>) {
+        let Some(dir) = self.dir.as_deref().and_then(Path::parent) else { return };
+        match change(dir) {
+            Ok(all) => self.favourites = all,
+            Err(e) => self.message = Some((false, e)),
+        }
+    }
+
+    pub fn add_favourite(&mut self, new: Favourite) {
+        self.change_favourites(|dir| favourites::add(dir, new));
+    }
+
+    pub fn remove_favourite(&mut self, address: &str) {
+        self.change_favourites(|dir| favourites::remove(dir, address));
     }
 
     pub fn poll(&mut self) {
@@ -974,13 +997,11 @@ impl ServersState {
         let mut settings = self.form.settings.clone();
         (settings.password, settings.has_password) = (None, false);
         settings.game.points = form::parse_points(&self.form.points).unwrap_or_default();
-        let now = Kept { settings, tracks: self.chosen.iter().map(|c| c.path.clone()).collect(), port: self.port, address: self.address.clone(), favourites: self.favourites.clone(), needs_password: self.form.needs_password, start_with_launcher: self.start_with_launcher };
+        let now = Kept { settings, tracks: self.chosen.iter().map(|c| c.path.clone()).collect(), port: self.port, address: self.address.clone(), needs_password: self.form.needs_password, start_with_launcher: self.start_with_launcher };
         if now == self.kept {
             return;
         }
-        let file = dir.join("launcher.json");
-        let text = serde_json::to_string_pretty(&now).unwrap_or_default();
-        if let Err(e) = std::fs::create_dir_all(dir).map_err(|e| e.to_string()).and_then(|()| write(&file, &text)) {
+        if let Err(e) = favourites::save_others(dir.parent().unwrap_or(dir), &now) {
             self.message = Some((false, e));
         }
         self.kept = now;

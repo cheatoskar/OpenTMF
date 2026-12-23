@@ -124,7 +124,32 @@ pub fn header_uid(xml: &str) -> Option<String> {
 
 /// Track name (`<ident name=…>`) as written in the header XML, with format codes.
 pub fn header_name(xml: &str) -> Option<String> {
-    find_tag(xml, "ident").and_then(|t| attr(t, "name")).map(|n| n.replace("&amp;", "&"))
+    find_tag(xml, "ident").and_then(|t| attr(t, "name")).map(unescape)
+}
+
+/// The five names and the numbers of XML, each resolved once; anything else stays as it is.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(p) = rest.find('&') {
+        out.push_str(&rest[..p]);
+        rest = &rest[p + 1..];
+        let code = rest.bytes().take(9).position(|b| b == b';').map(|e| &rest[..e]);
+        let c = code.and_then(|e| match e {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => {
+                let n = e.strip_prefix('#')?;
+                n.strip_prefix(['x', 'X']).map_or_else(|| n.parse().ok(), |h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32)
+            }
+        });
+        out.push(c.unwrap_or('&'));
+        rest = c.map_or(rest, |_| &rest[code.map_or(0, str::len) + 1..]);
+    }
+    out + rest
 }
 
 /// Header XML of a binary GBX challenge, version 6.
@@ -234,6 +259,15 @@ mod tests {
     const STUNTS: &str = r#"<header type="challenge" version="TMc.6" exever="2.11.3"><ident uid="7Owvy" name="StuntA1" author="Nadeo"/><desc envir="Stadium" mood="Sunrise" type="Stunts" nblaps="0" price="1141" /><times bronze="80" silver="140" gold="200" authortime="17160" authorscore="235"/><deps></deps></header>"#;
     const PLATFORM: &str = r#"<header type="challenge"><desc envir="Stadium" type="Platform" nblaps="0" /><times bronze="10" silver="3" gold="0" authortime="23330" authorscore="0"/></header>"#;
     const LAPS: &str = r#"<header type="challenge"><desc envir="Stadium" type="Race" nblaps="3" /><times bronze="106810" silver="84770" gold="74280" authortime="70530" authorscore="12"/></header>"#;
+
+    #[test]
+    fn names_are_read_as_they_were_written() {
+        let named = |n: &str| header_name(&format!(r#"<header type="challenge"><ident uid="U" name="{n}" author="a"/></header>"#)).unwrap();
+        assert_eq!(named("A &amp; B"), "A & B");
+        assert_eq!(named("&lt;b&gt; &quot;x&quot; &apos;y&apos; &#233;&#xE9;"), "<b> \"x\" 'y' éé");
+        assert_eq!(named("&amp;lt;"), "&lt;", "resolved once");
+        assert_eq!(named("a & b; &nope; &#xFFFFFFFF; é&"), "a & b; &nope; &#xFFFFFFFF; é&");
+    }
 
     #[test]
     fn parses_modes_and_laps() {

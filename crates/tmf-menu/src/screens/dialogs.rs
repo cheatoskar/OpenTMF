@@ -683,7 +683,7 @@ fn add_own_editor(s: &mut Screen) {
     own.id = Some("ButtonOpenTmf".into());
     s.root.children.push(own);
     s.center_at("ButtonOpenTmf", [(left[0] + left[2] + e[0] + e[2]) * 0.25, (e[1] + e[3]) * 0.5 - row]);
-    s.runtime.set_literal("ButtonOpenTmf/EntryStrInt1", "OpenTMF");
+    s.runtime.set("ButtonOpenTmf/EntryStrInt1", "|Modes|OpenTMF (preview)");
     s.runtime.grow.insert("FrameDialogChooseEditor>QuadBg".into(), row);
 }
 

@@ -3694,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-android"
-version = "0.4.1-beta.1"
+version = "0.4.1"
 dependencies = [
  "bytemuck",
  "gilrs",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-client"
-version = "0.4.1-beta.1"
+version = "0.4.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -3899,7 +3899,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-launcher"
-version = "0.4.1-beta.1"
+version = "0.4.1"
 dependencies = [
  "base64",
  "ed25519-dalek",

@@ -750,8 +750,8 @@ pub mod info {
 
 pub mod mods {
     text! {
-        SEC_ADDONS = "ADD-ONS";
-        ADDONS_HINT = "Game modes that come with OpenTMF. Adding one puts its tools and choices into the game; normal races and records stay as they are. A track built for a mode runs without adding it. Click a picture for keys, settings and where it works.";
+        SEC_ADDONS = "ADD-ONS (PREVIEW)";
+        ADDONS_HINT = "Game modes that come with OpenTMF, still being built out: rules and track formats may change. Adding one puts its tools and choices into the game; normal races and records stay as they are. A track built for a mode runs without adding it. Click a picture for keys, settings and where it works.";
         ADD = "Add";
         ADDED = "Added";
         EXAMPLE_TRACK = "Example track";

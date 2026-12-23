@@ -20,7 +20,7 @@ This guide installs the OpenTMF app on an Android phone or tablet and copies you
 
 ## 1. Install the app
 
-1. Download `opentmf.apk` from the [GitHub Releases](https://github.com/cheatoskar/OpenTMF/releases) of this project.
+1. Download `opentmf.apk` from [v0.4.0](https://github.com/cheatoskar/OpenTMF/releases/tag/v0.4.0), the newest version with an app.
 2. Copy it to the phone (USB with "File transfer" mode, for example into `Download`) and tap it in your file app.
 3. Android asks about unknown sources: open **Settings** from the prompt and allow **Install unknown apps** for the
    app you opened the file with (file manager or browser). Go back and tap **Install**.

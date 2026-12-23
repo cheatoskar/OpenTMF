@@ -24,6 +24,9 @@
 //! Android: our data in `Android/data/<package>/files/tmnf-rust`, the game copied by the player to
 //! `Android/data/<package>/files/TmUnitedForever` (or its `Packs` folder directly into `files`).
 //!
+//! Windows: `Program Files`, the folder the game's installer noted in the registry, the usual folders on every fixed
+//! drive ([`DRIVE_FOLDERS`]) and Steam libraries.
+//!
 //! Defaults outside Windows: XDG folders on Linux, `~/Library` on macOS; the game is searched in
 //! Wine prefixes (`$WINEPREFIX`, `~/.wine`, Lutris `~/Games/*`, Bottles, PlayOnLinux, CrossOver)
 //! and Steam libraries (native install under `steamapps/common`, Proton prefixes under
@@ -37,6 +40,8 @@ use std::sync::OnceLock;
 pub const APP_DIR: &str = "tmnf-rust";
 const GAME_FOLDERS: [&str; 2] = ["TmUnitedForever", "TmNationsForever"];
 const PROGRAM_FILES: [&str; 2] = ["Program Files (x86)", "Program Files"];
+/// Where players put a game on another drive, "" being the drive itself.
+const DRIVE_FOLDERS: [&str; 5] = ["Program Files (x86)", "Program Files", "Games", "Spiele", ""];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Os {
@@ -130,6 +135,10 @@ struct Probe<'a> {
     os: Os,
     var: VarFn<'a>,
     config: &'a Config,
+    /// Install folder of one of [`GAME_FOLDERS`], as its installer noted it.
+    installed: fn(&str) -> Option<PathBuf>,
+    /// Roots of the fixed drives.
+    drives: fn() -> Vec<PathBuf>,
 }
 
 fn sys_var(key: &str) -> Option<OsString> {
@@ -147,7 +156,7 @@ fn config() -> &'static Config {
 }
 
 fn system() -> Probe<'static> {
-    Probe { os: OS, var: Box::new(sys_var), config: config() }
+    Probe { os: OS, var: Box::new(sys_var), config: config(), installed: installed_dir, drives: fixed_drives }
 }
 
 impl Probe<'_> {
@@ -280,10 +289,19 @@ impl Probe<'_> {
     /// Install folders to try, most likely first. Not filtered for existence.
     fn game_dir_candidates(&self) -> Vec<PathBuf> {
         let mut v = Vec::new();
+        // The installer lets the player name the folder freely.
+        let mut united = None;
         if self.os == Os::Windows {
             let pf = self.var_path("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
             for base in [self.program_files_x86(), pf] {
                 v.extend(GAME_FOLDERS.iter().map(|g| base.join(g)));
+            }
+            v.extend(GAME_FOLDERS.iter().filter_map(|g| (self.installed)(g)));
+            united = (self.installed)(GAME_FOLDERS[0]);
+            for drive in (self.drives)() {
+                for dir in DRIVE_FOLDERS {
+                    v.extend(GAME_FOLDERS.iter().map(|g| drive.join(dir).join(g)));
+                }
             }
         }
         if self.os == Os::Android {
@@ -324,7 +342,7 @@ impl Probe<'_> {
             );
         }
         // TMUF holds all seven environments, TMNF only Stadium: prefer it wherever it was found.
-        v.sort_by_key(|d| !file_name_lower(d).contains("united"));
+        v.sort_by_key(|d| !(file_name_lower(d).contains("united") || united.as_ref() == Some(d)));
         v
     }
 
@@ -537,7 +555,7 @@ pub fn library_cache_file() -> Option<PathBuf> {
 pub fn config_file() -> Option<PathBuf> {
     // Not `system()`: that reads the config, and this runs while the config is being loaded.
     let empty = Config::default();
-    let p = Probe { os: OS, var: Box::new(sys_var), config: &empty };
+    let p = Probe { os: OS, var: Box::new(sys_var), config: &empty, installed: installed_dir, drives: fixed_drives };
     sys_var("TMF_PATHS_CONFIG").map(PathBuf::from).or_else(|| p.data_dir().map(|d| d.join("paths.toml")))
 }
 
@@ -704,6 +722,69 @@ fn dedup_existing(v: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+/// `InstallLocation` that the installer (Inno Setup) wrote for its uninstaller.
+#[cfg(windows)]
+fn installed_dir(game: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(root: isize, key: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut u16, bytes: *mut u32) -> i32;
+    }
+    // HKEY_LOCAL_MACHINE and HKEY_CURRENT_USER, sign-extended as in winreg.h.
+    const ROOTS: [isize; 2] = [0x8000_0002_u32 as i32 as isize, 0x8000_0001_u32 as i32 as isize];
+    const RRF_RT_REG_SZ: u32 = 2;
+    const VIEWS: [u32; 2] = [0x0002_0000, 0x0001_0000]; // RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY
+    let wide = |s: &str| OsString::from(s).encode_wide().chain([0]).collect::<Vec<u16>>();
+    let key = wide(&format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{game}_is1"));
+    let value = wide("InstallLocation");
+    for root in ROOTS {
+        for view in VIEWS {
+            let mut buf = [0u16; 1024];
+            let mut bytes = std::mem::size_of_val(&buf) as u32;
+            // SAFETY: NUL-terminated names; `bytes` is the size of `buf`, which the call does not exceed.
+            let rc = unsafe { RegGetValueW(root, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ | view, std::ptr::null_mut(), buf.as_mut_ptr(), &mut bytes) };
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if rc == 0 && len > 0 {
+                return Some(PathBuf::from(OsString::from_wide(&buf[..len])));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn installed_dir(_game: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Network, removable and optical drives are left out: asking them can take seconds.
+#[cfg(windows)]
+fn fixed_drives() -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: no arguments.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask >> i & 1 == 1)
+        .map(|i| PathBuf::from(format!("{}:\\", char::from(b'A' + i))))
+        .filter(|root| {
+            let w: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: NUL-terminated root path.
+            unsafe { GetDriveTypeW(w.as_ptr()) == DRIVE_FIXED }
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn fixed_drives() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,7 +811,7 @@ mod tests {
     }
 
     fn probe_with<'a>(os: Os, vars: &'a HashMap<&str, OsString>, config: &'a Config) -> Probe<'a> {
-        Probe { os, var: Box::new(move |k: &str| vars.get(k).cloned()), config }
+        Probe { os, var: Box::new(move |k: &str| vars.get(k).cloned()), config, installed: |_| None, drives: Vec::new }
     }
 
     #[test]
@@ -923,6 +1004,32 @@ mod tests {
         assert_eq!(c[2], PathBuf::from(r"C:\Program Files (x86)").join("TmNationsForever"));
         let lm = w.lightmap_cache_dirs(Path::new("G"));
         assert_eq!(lm.last(), Some(&PathBuf::from(r"D:\PD").join("TrackMania").join("Cache")));
+    }
+
+    #[test]
+    fn windows_finds_the_noted_folder_and_other_drives() {
+        let cfg = Config::default();
+        let vars = HashMap::new();
+        let mut w = probe_with(Os::Windows, &vars, &cfg);
+        let own = |g: &str| (g == "TmUnitedForever").then(|| PathBuf::from("R").join("My racing game"));
+        w.installed = own;
+        w.drives = || vec![PathBuf::from("D")];
+        let c = w.game_dir_candidates();
+        let at = |p: PathBuf| c.iter().position(|d| *d == p).unwrap_or_else(|| panic!("{} missing", p.display()));
+        let (noted, nations) = (at(own("TmUnitedForever").unwrap()), at(PathBuf::from("D").join("TmNationsForever")));
+        assert!(noted < nations, "United comes first whatever its folder is called");
+        at(PathBuf::from("D").join("Games").join("TmUnitedForever"));
+        at(PathBuf::from("D").join("Spiele").join("TmNationsForever"));
+        // The other platforms ask neither.
+        w.os = Os::Unix;
+        assert!(!w.game_dir_candidates().iter().any(|d| d.starts_with("D") || d.starts_with("R")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_has_a_fixed_drive() {
+        assert!(fixed_drives().iter().any(|d| d.is_dir()));
+        assert_eq!(installed_dir("no such game"), None);
     }
 
     #[test]

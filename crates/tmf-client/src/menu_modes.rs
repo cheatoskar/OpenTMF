@@ -267,7 +267,7 @@ fn window(p: &Picker, added: &Addons, tr: &dyn Fn(&str) -> String) -> Picks {
         }
     }
     let buttons = if matches!(p.purpose, Purpose::Solo(_)) { ["Start", "Back"] } else { ["Ok", "Cancel"] };
-    Picks { title: "|Modes|Add-ons", quick, picks, about: about(p.chosen, p, tr), settings, buttons }
+    Picks { title: "|Modes|Add-ons (preview)", quick, picks, about: about(p.chosen, p, tr), settings, buttons }
 }
 
 /// The line a key leads to from line `before`, where the nearest one is `near`; `None` leaves the focus where it is.
