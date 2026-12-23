@@ -41,8 +41,11 @@
 #include <utility>
 #include <vector>
 
+#include "engine/game/block_race_role.h"
 #include "engine/game/material_definition.h"
 #include "engine/game/material_render_definition.h"
+#include "engine/physics/geometry/gm_surface.h"
+#include "engine/physics/geometry/plug_surface.h"
 #include "engine/rendering/plug_material.h"
 #include "engine/rendering/plug_tree.h"
 #include "engine/rendering/plug_visual.h"
@@ -217,6 +220,7 @@ private:
     void WalkModel(const StaticSceneModel &model);
     void CollectLinkedSolids(const ReplaySceneBlockPlacements &placements,
                              const StaticSolidArchiveReferenceCatalog *references);
+    void CollectTrigger(const StaticSceneModel &model);
     void WalkDedicatedModel(const StaticSceneModel &model);
     void AppendDedicatedTree(const StaticSceneModel &model, CPlugTree &tree, const GmIso4 &parentIso,
                              const CPlugMaterial *inheritedMaterial, bool inheritedVisibility, std::uint32_t lodLevel,
@@ -1214,6 +1218,66 @@ void OverlayBuilder::CollectLinkedSolids(const ReplaySceneBlockPlacements &place
     }
 }
 
+static_assert(static_cast<int>(BlockRaceRole::StartLine) == FV_ROLE_START &&
+              static_cast<int>(BlockRaceRole::FinishLine) == FV_ROLE_FINISH &&
+              static_cast<int>(BlockRaceRole::Checkpoint) == FV_ROLE_CHECKPOINT &&
+              static_cast<int>(BlockRaceRole::None) == FV_ROLE_NONE &&
+              static_cast<int>(BlockRaceRole::StartFinishLine) == FV_ROLE_START_FINISH);
+
+void AppendSurface(const CPlugSurface &surface, const GmIso4 &iso, std::vector<float> &out) {
+    const auto put = [&](const GmVec3 &p) {
+        const GmMat3 &r = iso.rotation;
+        const GmVec3 &t = iso.translation;
+        out.push_back(t.x + r.basisX.x * p.x + r.basisY.x * p.y + r.basisZ.x * p.z);
+        out.push_back(t.y + r.basisX.y * p.x + r.basisY.y * p.y + r.basisZ.y * p.z);
+        out.push_back(t.z + r.basisX.z * p.x + r.basisY.z * p.y + r.basisZ.z * p.z);
+    };
+    if (const auto *mesh = dynamic_cast<const GmSurfMesh *>(surface.Geometry())) {
+        for (u32 i = 0u; i < mesh->TriangleCount(); ++i) {
+            for (const u32 v : mesh->Triangle(i).vertexIndex) put(mesh->Vertex(v));
+        }
+        return;
+    }
+    if (surface.Geometry() == nullptr) return;
+    const GmBoxAligned &box = surface.GeomBox();
+    const auto corner = [&](unsigned k) {
+        return GmVec3{box.center.x + ((k & 1u) != 0u ? box.halfExtents.x : -box.halfExtents.x),
+                      box.center.y + ((k & 2u) != 0u ? box.halfExtents.y : -box.halfExtents.y),
+                      box.center.z + ((k & 4u) != 0u ? box.halfExtents.z : -box.halfExtents.z)};
+    };
+    constexpr unsigned kFaces[6][4] = {{0, 2, 6, 4}, {1, 5, 7, 3}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 1, 3, 2}, {4, 6, 7, 5}};
+    for (const auto &f : kFaces) {
+        for (const unsigned k : {f[0], f[1], f[2], f[0], f[2], f[3]}) put(corner(k));
+    }
+}
+
+void AppendSurfaces(const CPlugTree &tree, const GmIso4 &parentIso, std::vector<float> &out) {
+    GmIso4 iso;
+    tree.ComposeCollisionIso(parentIso, iso);
+    if (tree.Surface() != nullptr) AppendSurface(*tree.Surface(), iso, out);
+    for (u32 i = 0u; i < tree.GetChildCount(); ++i) {
+        if (const CPlugTree *child = tree.GetChild(i)) AppendSurfaces(*child, iso, out);
+    }
+}
+
+void OverlayBuilder::CollectTrigger(const StaticSceneModel &model) {
+    if (model.Purpose() != StaticScenePurpose::CheckpointTrigger) return;
+    CPlugSolid *solid = model.Prototype().SourceSolid();
+    const CPlugTree *root = solid != nullptr ? solid->CollisionTree() : nullptr;
+    if (root == nullptr) return;
+    fv_shim::Trigger out;
+    AppendSurfaces(*root, model.WorldIso(), out.positions);
+    if (out.positions.empty()) return;
+    out.blockName = model.Provenance().blockName;
+    out.role = static_cast<std::uint32_t>(
+            model.CheckpointIdentity().has_value() ? model.CheckpointIdentity()->raceRole : BlockRaceRole::None);
+    if (model.CheckpointSpawnIso().has_value()) {
+        out.spawn = PublicTransform(*model.CheckpointSpawnIso());
+        out.hasSpawn = true;
+    }
+    out_.triggers.push_back(std::move(out));
+}
+
 bool OverlayBuilder::Prepare(const std::string &packsDir, const std::vector<std::uint8_t> &scenario, bool canonical) {
     ReplayFile replay;
     ReplayFileReadError readError = ReadReplayBytes(scenario.data(), scenario.size(), &replay);
@@ -1320,6 +1384,7 @@ bool OverlayBuilder::Prepare(const std::string &packsDir, const std::vector<std:
     for (const StaticSceneModel &model : mapLoad.sceneModels.Models()) WalkModel(model);
     Lap("walk");
     CollectLinkedSolids(placements, mapLoad.archive.SolidReferences());
+    for (const StaticSceneModel &model : mapLoad.sceneModels.Models()) CollectTrigger(model);
     return true;
 }
 

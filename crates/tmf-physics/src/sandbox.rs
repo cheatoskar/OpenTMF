@@ -221,6 +221,19 @@ impl Sandbox {
         Ok(out)
     }
 
+    /// Replaces pose and speeds between two ticks and returns the state afterwards.
+    pub fn set_motion(&mut self, motion: &sys::FvBodyMotion) -> SimResult<FvStateView> {
+        check("set car motion", unsafe { sys::fv_sandbox_set_motion(self.raw, motion) })?;
+        self.read_state()
+    }
+
+    /// Mass, inertia and centre of mass from the vehicle tuning of the loaded pack.
+    pub fn body_params(&self) -> SimResult<sys::FvBodyParams> {
+        let mut p = sys::FvBodyParams::default();
+        check("read body parameters", unsafe { sys::fv_sandbox_body_params(self.raw, &mut p) })?;
+        Ok(p)
+    }
+
     pub fn collision_triangle_count(&self) -> SimResult<usize> {
         let mut n = 0usize;
         check("count collision triangles", unsafe {
@@ -373,6 +386,24 @@ impl RenderSceneHandle {
         // SAFETY: the strings live in the scene held by this handle.
         let (path, name, block) = unsafe { (cstr(v.solid_path), cstr(v.name), cstr(v.block_name)) };
         Ok((v, path, name, block))
+    }
+
+    /// Race triggers with their block names; none from a library that does not know them.
+    pub fn triggers(&self) -> SimResult<Vec<(sys::FvTriggerView, Vec<[[f32; 3]; 3]>, String)>> {
+        let Some(api) = sys::TriggerApi::load() else { return Ok(Vec::new()) };
+        let mut n = 0usize;
+        check("count triggers", unsafe { (api.count)(self.raw, &mut n) })?;
+        (0..n)
+            .map(|i| {
+                let mut v = std::mem::MaybeUninit::<sys::FvTriggerView>::zeroed();
+                check("read trigger", unsafe { (api.get)(self.raw, i, v.as_mut_ptr()) })?;
+                let v = unsafe { v.assume_init() };
+                // SAFETY: nine floats per triangle, like the name in the scene held by this handle; an empty array may
+                // have no address.
+                let triangles = if v.positions.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(v.positions.cast::<[[f32; 3]; 3]>(), v.triangle_count) }.to_vec() };
+                Ok((v, triangles, unsafe { cstr(v.block_name) }))
+            })
+            .collect()
     }
 
     pub fn corpus_count(&self) -> usize {

@@ -188,7 +188,7 @@ impl App {
             return;
         }
         if !self.original_menu_active() {
-            if matches!(self.phase, Phase::Editor(_)) {
+            if matches!(self.phase, Phase::Editor(_) | Phase::Workshop(_)) {
                 self.leave_editor();
             }
             self.handle_actions(el, vec![UiAction::LeaveTrack]);
@@ -201,7 +201,7 @@ impl App {
     /// A track or replay file from outside the menus, started like `/file=` at the PC shell (`TrackRequest::from_args`
     /// without `--live`: a track is driven live, a replay watched), from wherever the app is.
     pub(crate) fn open_file_now(&mut self, path: PathBuf) {
-        if matches!(self.phase, Phase::Editor(_)) {
+        if matches!(self.phase, Phase::Editor(_) | Phase::Workshop(_)) {
             self.leave_editor();
         }
         self.hotseat = None;

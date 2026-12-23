@@ -5,9 +5,9 @@
 
 #![allow(non_camel_case_types)]
 
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char, c_void};
 
-pub const FV_SHIM_ABI_VERSION: u32 = 8;
+pub const FV_SHIM_ABI_VERSION: u32 = 10;
 
 pub const FV_OK: i32 = 0;
 pub const FV_ERR_INVALID_SANDBOX: i32 = 1;
@@ -66,6 +66,13 @@ pub const FV_STRUCT_CAMERA_POSE: u32 = 16;
 pub const FV_STRUCT_LIGHTMAP_CORPUS_VIEW: u32 = 17;
 pub const FV_STRUCT_SPRITE_VERTEX: u32 = 18;
 pub const FV_STRUCT_SPRITE_BATCH_VIEW: u32 = 19;
+pub const FV_STRUCT_TRIGGER_VIEW: u32 = 20;
+
+pub const FV_ROLE_START: u32 = 0;
+pub const FV_ROLE_FINISH: u32 = 1;
+pub const FV_ROLE_CHECKPOINT: u32 = 2;
+pub const FV_ROLE_NONE: u32 = 3;
+pub const FV_ROLE_START_FINISH: u32 = 4;
 
 /// Body part (not attached to a wheel).
 pub const FV_WHEEL_NONE: i32 = -1;
@@ -330,6 +337,21 @@ pub struct FvLinkedSolidView {
     pub block_name: *const c_char,
 }
 
+/// One race trigger (ABI 10); see `fv_shim.h`. Read through [`TriggerApi`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FvTriggerView {
+    pub positions: *const f32,
+    pub triangle_count: usize,
+    pub block_name: *const c_char,
+    pub spawn_basis_x: [f32; 3],
+    pub spawn_basis_y: [f32; 3],
+    pub spawn_basis_z: [f32; 3],
+    pub spawn_translation: [f32; 3],
+    pub role: u32,
+    pub has_spawn: u32,
+}
+
 /// One placed static solid (TM corpus); see `fv_shim.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -479,6 +501,33 @@ unsafe extern "C" {
     pub fn fv_camera_rig_update(rig: *mut FvCameraRig, state: *const FvStateView, out: *mut FvCameraPose) -> i32;
 }
 
+/// Pose and speeds of the car body; see `fv_shim.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FvBodyMotion {
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub linear_speed: [f32; 3],
+    pub angular_speed: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FvBodyParams {
+    pub mass: f32,
+    pub inverse_inertia: [f32; 3],
+    pub center_of_mass: [f32; 3],
+    pub max_angular_speed: f32,
+}
+
+// Checked against the same numbers in fv_shim_motion.cpp.
+const _: () = assert!(size_of::<FvBodyMotion>() == 52 && size_of::<FvBodyParams>() == 32);
+
+unsafe extern "C" {
+    pub fn fv_sandbox_set_motion(sandbox: *mut FvSandbox, motion: *const FvBodyMotion) -> i32;
+    pub fn fv_sandbox_body_params(sandbox: *const FvSandbox, out: *mut FvBodyParams) -> i32;
+}
+
 unsafe extern "C" {
     pub fn fv_abi_version() -> u32;
     /// NULL or empty turns the decoded-payload cache off.
@@ -571,6 +620,73 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// Own collision mesh for the next `fv_sandbox_open` on this thread; field rules in `fv_shim.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FvStaticMesh {
+    pub positions: *const f32,
+    pub vertex_count: usize,
+    pub indices: *const u32,
+    pub surfaces: *const u8,
+    pub triangle_count: usize,
+    pub chunk_ends: *const u32,
+    pub chunk_count: usize,
+    pub spawn_basis_x: [f32; 3],
+    pub spawn_basis_y: [f32; 3],
+    pub spawn_basis_z: [f32; 3],
+    pub spawn_translation: [f32; 3],
+}
+
+unsafe extern "C" {
+    pub fn fv_set_static_mesh(mesh: *const FvStaticMesh) -> i32;
+}
+
+/// The functions of ABI 10. Looked up at run time: linked like the others, a program would not start with an older
+/// library, which lacks nothing but these.
+#[derive(Clone, Copy)]
+pub struct TriggerApi {
+    pub count: unsafe extern "C" fn(*const FvRenderScene, *mut usize) -> i32,
+    pub get: unsafe extern "C" fn(*const FvRenderScene, usize, *mut FvTriggerView) -> i32,
+}
+
+impl TriggerApi {
+    /// `None`: the loaded library is older.
+    pub fn load() -> Option<TriggerApi> {
+        // SAFETY: the version is read by a linked function; from 10 on the names have these signatures.
+        unsafe {
+            if fv_abi_version() < 10 {
+                return None;
+            }
+            let count = symbol(c"fv_render_scene_trigger_count")?;
+            let get = symbol(c"fv_render_scene_trigger")?;
+            Some(TriggerApi { count: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const FvRenderScene, *mut usize) -> i32>(count), get: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const FvRenderScene, usize, *mut FvTriggerView) -> i32>(get) })
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn symbol(name: &CStr) -> Option<*mut c_void> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    let module = unsafe { GetModuleHandleA(c"fv_shim.dll".as_ptr()) };
+    let found = if module.is_null() { module } else { unsafe { GetProcAddress(module, name.as_ptr()) } };
+    (!found.is_null()).then_some(found)
+}
+
+#[cfg(not(windows))]
+unsafe fn symbol(name: &CStr) -> Option<*mut c_void> {
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    // RTLD_DEFAULT
+    let all = if cfg!(target_vendor = "apple") { -2isize as *mut c_void } else { std::ptr::null_mut() };
+    let found = unsafe { dlsym(all, name.as_ptr()) };
+    (!found.is_null()).then_some(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,10 +717,12 @@ mod tests {
                 (FV_STRUCT_LIGHTMAP_CORPUS_VIEW, size_of::<FvLightmapCorpusView>()),
                 (FV_STRUCT_SPRITE_VERTEX, size_of::<FvSpriteVertex>()),
                 (FV_STRUCT_SPRITE_BATCH_VIEW, size_of::<FvSpriteBatchView>()),
+                (FV_STRUCT_TRIGGER_VIEW, size_of::<FvTriggerView>()),
             ];
             for (id, rust) in cases {
                 assert_eq!(fv_struct_size(id), rust, "structure ID {id}");
             }
         }
+        assert!(TriggerApi::load().is_some());
     }
 }

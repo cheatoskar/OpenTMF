@@ -72,7 +72,7 @@ pub fn load_kit(set: &PackSet, env: &str) -> Kit {
     kit
 }
 
-fn load_solid(set: &PackSet, path: &str) -> Option<Vec<Part>> {
+pub(crate) fn load_solid(set: &PackSet, path: &str) -> Option<Vec<Part>> {
     let r = set.resolve(path)?;
     let a = read_archive_with(set.open_stream_ref(r).ok()?, &Options { keep_skipped: true, ..Options::default() });
     let root = a.root()?;
@@ -86,16 +86,23 @@ fn node(a: &Archive, r: NodeRef) -> Option<&NodeDump> {
     a.nodes.get(&r.index()?)
 }
 
+/// Bit of a tree's state flags; collision trees lack it.
+const VISIBLE: u32 = 8;
+
 fn walk(a: &Archive, path: &str, r: NodeRef, parent: Mat4, out: &mut Vec<Part>, depth: u32) {
     let Some(n) = node(a, r).filter(|_| depth < 16) else { return };
-    let loc = n.chunk(0x0904_f01a).and_then(|c| c.field("location")).and_then(Value::as_floats);
-    // Assumed layout: the images of the x, y and z axes, then the translation.
+    let state = n.chunks.iter().find(|c| matches!(c.id, 0x0904_f010 | 0x0904_f018 | 0x0904_f019 | 0x0904_f01a));
+    if state.and_then(|c| c.field("flags")).and_then(Value::as_u32).is_some_and(|f| f & VISIBLE == 0) {
+        return;
+    }
+    let loc = state.and_then(|c| c.field("location")).and_then(Value::as_floats);
+    // The rows of the matrix, then the translation (`end_pieces_match_fv`: the turned grass of the end pieces).
     let local = match loc {
-        Some(l) if l.len() == 12 => Mat4::from_cols_array(&[l[0], l[1], l[2], 0.0, l[3], l[4], l[5], 0.0, l[6], l[7], l[8], 0.0, l[9], l[10], l[11], 1.0]),
+        Some(l) if l.len() == 12 => Mat4::from_cols_array(&[l[0], l[3], l[6], 0.0, l[1], l[4], l[7], 0.0, l[2], l[5], l[8], 0.0, l[9], l[10], l[11], 1.0]),
         _ => Mat4::IDENTITY,
     };
     let m = parent * local;
-    if let Some(c) = n.chunk(0x0904_f016) {
+    if let Some(c) = [0x0904_f016, 0x0904_f014, 0x0904_f012, 0x0904_f00e].iter().find_map(|id| n.chunk(*id)) {
         let visual = c.field("visual").and_then(Value::as_node).and_then(|v| node(a, v));
         let shader = c.field("shader").and_then(Value::as_node);
         if let (Some(v), Some(NodeRef::External(s))) = (visual, shader)
@@ -114,6 +121,12 @@ fn walk(a: &Archive, path: &str, r: NodeRef, parent: Mat4, out: &mut Vec<Part>, 
         if let Some(cr) = ch.as_node() {
             walk(a, path, cr, m, out, depth + 1);
         }
+    }
+    // A tree with distance levels holds its trees there; the first is the closest.
+    let levels = n.chunk(0x0901_5002).and_then(|c| c.field("levels")).and_then(Value::as_list).unwrap_or(&[]);
+    let first = levels.first().and_then(Value::as_struct).and_then(|s| s.iter().find(|f| f.name == "tree"));
+    if let Some(t) = first.and_then(|f| f.value.as_node()) {
+        walk(a, path, t, m, out, depth + 1);
     }
 }
 

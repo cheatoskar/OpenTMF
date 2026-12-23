@@ -5,6 +5,7 @@
 //! The client owns the state (`UiState`); the UI reports requests as `UiAction`.
 //! Integration: see `UiLayer`.
 
+pub mod addons;
 pub mod colorcode;
 pub mod input;
 pub mod lang;

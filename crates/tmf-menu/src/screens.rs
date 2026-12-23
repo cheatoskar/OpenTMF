@@ -6,8 +6,12 @@ use crate::model::Item;
 use crate::scene::Runtime;
 use crate::set::MenuSet;
 
+mod checklist;
 mod dialogs;
+pub(crate) mod network;
+pub use checklist::*;
 pub use dialogs::*;
+pub use network::*;
 
 /// A frame ready to draw: the tree with its grids filled and the runtime values.
 #[derive(Clone)]
@@ -228,6 +232,29 @@ pub fn solo(set: &MenuSet, group: usize, tracks: &[TrackEntry], medals: u32, zon
             }
         }
     }
+    Some(s)
+}
+
+/// Card on [`cup_next`] that goes on to the next list.
+pub const CUP_LIST_CARD: &str = "CardDifficultyStart";
+
+/// Choice of the next track of a split-screen cup: the solo page with the tracks of one list on its picture cards, that
+/// list on the first card of the difficulties, and none of the player's scores. `race`: "Race 2 / 4". An addition.
+pub fn cup_next(set: &MenuSet, race: &str, list: &str, tracks: &[TrackEntry], page: (usize, usize)) -> Option<Screen> {
+    let mut s = solo(set, usize::MAX, tracks, 0, None, page)?;
+    s.runtime.set("CardHeader/EntryStrInt1", "Choose the next track");
+    s.runtime.set_literal("CardHeader/EntryStrInt2", race);
+    s.runtime.set("CardHeader/EnumNat1", "Inputs");
+    for (card, ..) in GROUPS {
+        if card != CUP_LIST_CARD {
+            s.hide(&[card]);
+        }
+    }
+    s.runtime.set_literal(&format!("{CUP_LIST_CARD}/EntryStrInt1"), list);
+    s.runtime.set(&format!("{CUP_LIST_CARD}/EnumNat1"), "Browse");
+    s.hide(&["FrameScores", "EntryMedals"]);
+    // See the solo page: the second name of the card covers the first one.
+    s.runtime.hide("FrameNone>EntryName");
     Some(s)
 }
 
@@ -791,15 +818,14 @@ pub fn tr_name(set: &MenuSet, msgid: &str, name: &str) -> String {
     set.assets.catalog.tr(msgid).replace("$<%1$>", name).replace("%1", name)
 }
 
-/// Party play (`FrameMultiLocal`): hot seat ("On this computer"), split screen (our addition) and the LAN card,
-/// greyed out (no LAN play).
+/// Party play (`FrameMultiLocal`): hot seat ("On this computer"), split screen (our addition) and the LAN card, which
+/// leads to `FrameNetworkLan`.
 pub fn party(set: &MenuSet) -> Option<Screen> {
     let mut s = Screen::new(set, "FrameMultiLocal")?;
     nav(&mut s, ("Party Play", "Choose a mode", "Hotseat"), "Back");
     card(&mut s, "CardHotSeat", "On this computer", "Hotseat");
     // Exe pairs the icon "Lan" with the text "On a local network" (de.mo: "Im lokalen Netzwerk").
     card(&mut s, "CardLan", "On a local network", "Lan");
-    s.runtime.disabled.insert("CardLan".into());
     add_split_card(&mut s);
     card(&mut s, SPLIT_CARD, "Split screen", "Inputs");
     Some(s)
@@ -842,7 +868,21 @@ pub struct SplitSettings<'a> {
     /// Layout of the views (an own text, see [`own_texts`]); fixed for three and four players.
     pub layout: &'a str,
     pub layout_fixed: bool,
+    /// Add-on modes of the match; `None` hides the row (no add-on that has a choice).
+    pub extra: Option<&'a str>,
+    /// Shown as it is under the seats.
+    pub note: Option<&'a str>,
 }
+
+/// Two players share the keyboard, so only one of them has the mouse, with the driver's view and with portals.
+/// Why an add-on cannot be ticked for a race (`tmf_mp::game::Clash`).
+pub const NEEDS_OTHERS: &str = "|Modes|Needs a second player";
+pub const NOT_TOGETHER: &str = "|Modes|Everybody starts at another time";
+pub const NOT_FOR_POINTS: &str = "|Modes|Not with points against each other";
+/// What items and co-op make of a time attack in split screen.
+pub const ONE_RACE: &str = "|Modes|In a time attack everybody then starts together.";
+pub const SPLIT_NOTE_LOOK: &str = "|Modes|The mouse belongs to player %1. The other one on the keyboard cannot look around; that takes a gamepad.";
+pub const SPLIT_NOTE_AIM: &str = "|Modes|The mouse belongs to player %1. The other one on the keyboard cannot look around and cannot aim portals; that takes a gamepad.";
 
 /// Distance of the added columns of the settings box to the data's column (`FrameGameMode`), to the left and right.
 const SPLIT_COLUMN: f32 = 0.41;
@@ -850,7 +890,8 @@ const SPLIT_COLUMN: f32 = 0.41;
 /// Split screen setup, built from the hot seat page (`FrameHotSeatCreate`): game mode (`EnumGameMode`) and time limit
 /// (`EntryTimeLimit`) in their rows of the settings box; left of them, as a copy of the mode's row, the player count
 /// (`EnumSplitPlayers`, 2 to 4); right of them the screen layout (`EnumSplitLayout`, a copy too) and the mode's count
-/// (`EntryRounds`, the data's "Tries" row with its own label); one seat per player in `GridPlayerProfiles`. As on the
+/// (`EntryRounds`, the data's "Tries" row with its own label); under the player count, only with add-ons, their modes
+/// (`EnumSplitExtra`, a copy of the mode's row at the height of the time limit); one seat per player in `GridPlayerProfiles`. As on the
 /// hot seat page a seat with a profile shows the model `Profile` (name, avatar, remove cross; the card opens the profile
 /// choice), an empty one `ProfileAsk` ("Click to add a player"). Added: the account line reads "Input:" and the seat's
 /// device ("Press a button to join" without one), and is a target of its own (`<card id>/EntryLogin`, the next free
@@ -859,7 +900,8 @@ pub fn split_create(set: &MenuSet, seats: &[Option<SplitSeat>], v: &SplitSetting
     let mut s = Screen::new(set, "FrameHotSeatCreate")?;
     nav(&mut s, ("Split screen", "Register the Players", "Inputs"), "Back");
     let models: Vec<Option<&str>> = seats.iter().map(|c| Some(if c.is_some() { "Profile" } else { "ProfileAsk" })).collect();
-    let ids = s.fill_models("GridPlayerProfiles", &models, 0);
+    // One pitch for both models, only `Profile` is boxed.
+    let ids = s.fill_rows("GridPlayerProfiles", &models);
     s.runtime.inner_buttons.insert("ButtonRemove".into());
     s.runtime.inner_buttons.insert("EntryLogin".into());
     for (id, seat) in ids.iter().zip(seats) {
@@ -884,9 +926,13 @@ pub fn split_create(set: &MenuSet, seats: &[Option<SplitSeat>], v: &SplitSetting
         }
     }
     if let Some(row) = s.root.find("FrameGameMode").cloned() {
-        for (name, dx) in [("SplitPlayers", SPLIT_COLUMN), ("SplitLayout", -SPLIT_COLUMN)] {
+        // Both frames stand at the same place in the data; their rows do not.
+        let height = |id: &str| s.root.find(id).and_then(Item::extent).map_or(0.0, |e| (e[1] + e[3]) * 0.5);
+        let lower = height("EntryTimeLimit") - height("EnumGameMode");
+        let extra = v.extra.map(|_| ("SplitExtra", SPLIT_COLUMN, lower));
+        for (name, dx, dy) in [("SplitPlayers", SPLIT_COLUMN, 0.0), ("SplitLayout", -SPLIT_COLUMN, 0.0)].into_iter().chain(extra) {
             let mut copy = row.clone();
-            copy.translate(dx, 0.0);
+            copy.translate(dx, dy);
             copy.id = Some(format!("Frame{name}"));
             for c in &mut copy.children {
                 c.id = c.id.as_deref().map(|i| i.replace("GameMode", name));
@@ -920,6 +966,24 @@ pub fn split_create(set: &MenuSet, seats: &[Option<SplitSeat>], v: &SplitSetting
         None => s.hide(&["FrameRounds"]),
     }
     s.runtime.set("/LabelSplitLayout", "Layout");
+    if let Some(extra) = v.extra {
+        s.runtime.set("/LabelSplitExtra", "|Modes|Add-ons");
+        s.runtime.set_literal("/EnumSplitExtra", extra);
+        s.runtime.clickable.insert("/EnumSplitExtra".into());
+        s.runtime.editable.insert("/EnumSplitExtra".into());
+    }
+    if let Some(note) = v.note
+        && let Some(mut l) = set.frame("FrameDialogAskIncreaseCacheSize").and_then(|f| f.find("LabelMessage")).cloned()
+        && let Some(p) = s.root.find_mut("FramePlayers")
+        && let Some(grid) = p.find("GridPlayerProfiles").map(|g| g.pos[2])
+    {
+        l.shift_z(grid - l.pos[2]);
+        l.id = Some("LabelSplitNote".into());
+        p.children.push(l);
+        // Free with up to four seats, which take two rows.
+        s.center_at("LabelSplitNote", [-0.234, -0.3]);
+        s.runtime.set_literal("/LabelSplitNote", note);
+    }
     s.runtime.set_literal("/EnumSplitLayout", &set.assets.catalog.tr(v.layout));
     if v.layout_fixed {
         s.runtime.disabled.insert("EnumSplitLayout".into());
@@ -944,6 +1008,26 @@ pub fn split_result(set: &MenuSet, v: &HotSeatResultValues, avatar: Option<usize
         s.runtime.images.insert("/LabelAvatar".into(), t);
     }
     Some(s)
+}
+
+/// "Save Replay" (`ButtonReplay`) on [`split_result`], for races that are recorded: a copy of `ButtonQuit` in its place,
+/// which moves down by the pitch of the two rows. The original has neither split screen nor such races.
+pub fn add_save_replay(s: &mut Screen) {
+    fn beside(it: &mut Item, id: &str, new: &Item) -> bool {
+        if it.children.iter().any(|c| c.id.as_deref() == Some(id)) {
+            it.children.push(new.clone());
+            return true;
+        }
+        it.children.iter_mut().any(|c| beside(c, id, new))
+    }
+    let (Some(quit), Some(row)) = (s.root.find("ButtonQuit").cloned(), s.root.find("ButtonNext").map(|b| b.pos[1])) else { return };
+    let pitch = row - quit.pos[1];
+    let mut save = quit;
+    save.id = Some("ButtonReplay".into());
+    if beside(&mut s.root, "ButtonQuit", &save) {
+        s.shift("ButtonQuit", -pitch);
+        s.texts(&[("ButtonReplay/EntryStrInt1", "Save Replay")]);
+    }
 }
 
 /// Result of a hot seat match (analysis of the original executable, reference `nacht-2212/hs-21`): the winner with picture,
@@ -975,7 +1059,8 @@ pub fn hotseat_create(set: &MenuSet, seats: &[Option<ProfileCard>], limit: &HotS
     let mut s = Screen::new(set, "FrameHotSeatCreate")?;
     nav(&mut s, ("Hot Seat", "Register the Players", "Hotseat"), "Back");
     let models: Vec<Option<&str>> = seats.iter().map(|c| Some(if c.is_some() { "Profile" } else { "ProfileAsk" })).collect();
-    let ids = s.fill_models("GridPlayerProfiles", &models, 0);
+    // One pitch for both models, only `Profile` is boxed.
+    let ids = s.fill_rows("GridPlayerProfiles", &models);
     s.runtime.inner_buttons.insert("ButtonRemove".into());
     for (id, seat) in ids.iter().zip(seats) {
         match seat {
@@ -1279,6 +1364,18 @@ pub struct RaceHudValues {
     pub hotseat: Vec<HotSeatCard>,
     /// Time left in a mode with a time limit ("4:01"), the network interface's `FrameCountDownEndMatch`.
     pub time_left: Option<String>,
+    /// Drawn by the client over the interface.
+    pub crosshair: Option<Crosshair>,
+}
+
+/// Where a player aims with portals: half a ring for each of the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Crosshair {
+    pub colors: [[f32; 3]; 2],
+    /// This one stands somewhere: its half is filled.
+    pub stands: [bool; 2],
+    /// A portal fits where the player looks.
+    pub fits: bool,
 }
 
 /// Card of a hot seat player (`CardHotSeatPlayer<n>`, analysis of the original executable).
@@ -1755,6 +1852,7 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("Small", "Klein"),
             ("PNG + WAV (ffmpeg not found)", "PNG + WAV (ffmpeg fehlt)"),
             ("Split screen", "Split-Screen"),
+            ("Choose the next track", "Nächste Strecke wählen"),
             ("Press a button to join", "Zum Mitspielen eine Taste drücken"),
             ("Layout", "Aufteilung"),
             ("Side by side", "Nebeneinander"),
@@ -1769,9 +1867,86 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("Not enough gamepads: one keyboard serves two players at most!", "Zu wenige Gamepads: Eine Tastatur reicht nur für zwei Spieler!"),
             ("Every player needs an input device!", "Jeder Spieler braucht ein Eingabegerät!"),
             ("Every player needs a profile!", "Jeder Spieler braucht ein Profil!"),
+            ("|Modes|Boost", "Schub"),
+            ("|Modes|Brake trap", "Klemme"),
+            ("|Modes|Shield", "Schild"),
+            ("|Modes|Tracer", "Verfolger"),
+            ("|Modes|Dart", "Pfeil"),
+            ("|Modes|Comet", "Komet"),
+            ("|Modes|Oil slick", "Ölfleck"),
+            ("|Modes|Surge", "Starkstrom"),
+            ("|Modes|Volley", "Salve"),
+            ("|Modes|Recoil", "Rückstoß"),
+            ("|Modes|Winch", "Seilwinde"),
+            ("|Modes|Fence", "Sperre"),
+            ("|Modes|Team", "Team"),
+            ("|Modes|Waiting for the others", "Warten auf die anderen"),
+            ("|Modes|Gate closed", "Tor geschlossen"),
+            ("|Modes|Gates open for you", "Tore für dich offen"),
+            ("|Modes|No gates on this track", "Keine Tore auf dieser Strecke"),
+            ("|Modes|Add-ons", "Erweiterungen"),
+            (NEEDS_OTHERS, "Braucht einen zweiten Spieler"),
+            (NOT_TOGETHER, "Jeder startet zu anderer Zeit"),
+            (NOT_FOR_POINTS, "Nicht bei Punkten gegeneinander"),
+            (ONE_RACE, "Im Zeitrennen starten dann alle zusammen."),
+            // The same words as in the launcher (`assets/addons/addons.json`); a test compares them.
+            ("Item boxes on the track: boost, shield, traps and things that fly at the others. On every track with checkpoints, alone, in split screen and online.", "Item-Boxen auf der Strecke: Schub, Schild, Fallen und Geschosse gegen die anderen. Auf jeder Strecke mit Checkpoints, allein, im Splitscreen und online."),
+            ("Place two linked gates on road or walls and drive in at one and out at the other, at full speed.", "Setz zwei verbundene Tore auf Straße oder Wände, fahr in das eine hinein und mit vollem Tempo aus dem anderen heraus."),
+            ("Tracks for two: some ways only open when both players do their part.", "Strecken für zwei: Manche Wege öffnen sich nur, wenn beide mithelfen."),
+            ("Cars in split screen touch and push each other. They only start to collide once they have driven apart.", "Die Wagen berühren und schieben sich im Splitscreen. Das beginnt erst, wenn sie einmal auseinandergefahren sind."),
+            ("|Modes|%1 active", "%1 aktiv"),
+            ("|Modes|3D Tracks", "3D-Strecken"),
+            ("|Modes|None", "Keine"),
+            ("|Modes|Normal", "Normal"),
+            ("|Modes|Strong", "Stark"),
+            ("|Modes|Never", "Nie"),
+            ("|Modes|Unlimited", "Unbegrenzt"),
+            ("|Modes|Quick choice", "Schnellauswahl"),
+            ("|Modes|Own choice", "Eigene Auswahl"),
+            ("|Modes|Which items", "Welche Items"),
+            ("|Modes|All", "Alle"),
+            ("|Modes|%1 of %2", "%1 von %2"),
+            ("|Modes|Box returns after", "Kiste kommt wieder nach"),
+            ("|Modes|Item boxes at", "Item-Kisten an"),
+            ("|Modes|every checkpoint", "jedem Checkpoint"),
+            ("|Modes|every %1. checkpoint", "jedem %1. Checkpoint"),
+            ("|Modes|Reach", "Reichweite"),
+            ("|Modes|Only own portals", "Nur eigene Portale"),
+            ("|Modes|Fire and water", "Feuer und Wasser"),
+            ("|Modes|Way opens after", "Weg wird frei nach"),
+            ("|Modes|1 respawn", "1 Neustart"),
+            ("|Modes|%1 respawns", "%1 Neustarts"),
+            ("|Modes|Bounce", "Abprall"),
+            (SPLIT_NOTE_LOOK, "Die Maus gehört Spieler %1. Der andere an der Tastatur kann sich nicht umsehen, dafür braucht er einen Controller."),
+            (SPLIT_NOTE_AIM, "Die Maus gehört Spieler %1. Der andere an der Tastatur kann sich nicht umsehen und nicht mit Portalen zielen, dafür braucht er einen Controller."),
+            ("|Modes|Spin", "Drehung"),
+            ("|Modes|Restarts the run", "Startet den Lauf neu"),
+            ("|Modes|The track has it", "Gehört zur Strecke"),
+            ("|Modes|Changed", "Geändert"),
+            ("|Modes|Restart the run", "Lauf neu starten"),
+            ("|Modes|Discard", "Verwerfen"),
+            ("|Modes|Done", "Fertig"),
+            ("|Modes|First Person", "First Person"),
+            ("|Modes|Graphics", "Grafik"),
+            ("|Modes|Improved visuals", "Improved visuals"),
+            ("|Modes|Paused while a shader pack is on", "Ruht, solange ein Shader-Paket an ist"),
+            ("|Modes|Add-ons are added in the launcher.", "Erweiterungen werden im Launcher hinzugefügt."),
+            ("|Modes|What changes the race is chosen before the start, or here while driving.", "Was das Rennen ändert, wählst du vor dem Start oder hier beim Fahren."),
+            ("|Modes|These modes are set by the server.", "Diese Modi bestimmt der Server."),
+            ("|Modes|What changes the race stays as it is during a cup.", "Was das Rennen ändert, bleibt während eines Cups, wie es ist."),
+            ("|Modes|What changes the race cannot be chosen in hot seat.", "Was das Rennen ändert, lässt sich im Hot Seat nicht wählen."),
+            ("|Modes|Fire", "Feuer"),
+            ("|Modes|Water", "Wasser"),
+            ("|Modes|Wrong field!", "Falsches Feld!"),
+            ("|Modes|No fields on this track", "Keine Felder auf dieser Strecke"),
         ],
         _ => &[],
     }
+}
+
+/// Whether an own text has its translation, for tests of texts that are put together elsewhere.
+pub fn has_own_text(lang: &str, msgid: &str) -> bool {
+    own_texts(lang).iter().chain(network::texts(lang)).any(|(m, _)| *m == msgid)
 }
 
 /// Clones template `template` (searched in the screen, then in the other frames) as `id`, centred vertically at `y`
@@ -1900,6 +2075,13 @@ pub fn ask_yes_no(set: &MenuSet, message: &str) -> Option<Screen> {
     let extra = s.fit_lines(set, "FrameAskYesNo", message, 1);
     s.center_at("ButtonYes", [0.23, -0.045 - extra]);
     s.center_at("ButtonNo", [-0.23, -0.045 - extra]);
+    Some(s)
+}
+
+/// Before a co-op track is driven alone, not in the original: `ButtonYes` starts, `ButtonNo` goes back.
+pub fn two_question(set: &MenuSet) -> Option<Screen> {
+    let mut s = ask_yes_no(set, "|Modes|This track is made for two players. Alone, all gates are open.")?;
+    s.texts(&[("ButtonYes/EntryStrInt1", "Start"), ("ButtonNo/EntryStrInt1", "Back")]);
     Some(s)
 }
 
@@ -2136,7 +2318,7 @@ pub fn decoration_icon(set: &mut MenuSet, packs: &tmf_pak::PackSet, collection: 
 /// not have; greyed out (drawn disabled, not focusable) like the original greys what is not
 /// available, instead of reacting with nothing. Inventory in §12.
 pub const UNAVAILABLE: &[(&str, &[&str])] = &[
-    ("FrameMain", &["CardMultiplayer", "ButtonDiscoverUnited", "ButtonDiscoverNations"]),
+    ("FrameMain", &["ButtonDiscoverUnited", "ButtonDiscoverNations"]),
     (
         "FrameSoloCampaign",
         &[
@@ -3039,12 +3221,65 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
         "split-create" => {
             let seat = |name, device| Some(SplitSeat { name, avatar: None, device: Some(device) });
             let seats = [seat("Player 1", "Tastatur (W A S D)"), seat("Player 2", "Tastatur (Pfeiltasten)"), seat("Player 3", "Gamepad 1"), seat("Player 4", "Gamepad 2")];
-            split_create(set, &seats, &SplitSettings { mode: "Time Attack", time_limit: Some("5:00"), count: None, layout: "Four views", layout_fixed: true })
+            split_create(set, &seats, &SplitSettings { mode: "Time Attack", time_limit: Some("5:00"), count: None, layout: "Four views", layout_fixed: true, extra: None, note: None })
+        }
+        "split-cup-next" => {
+            let track = |n: usize| TrackEntry { name: if n <= 2 { format!("{n}. Sample track {n:02}") } else { format!("Sample track {n:02}") }, ..Default::default() };
+            let tr = |m: &str| set.assets.catalog.tr(m).to_string();
+            cup_next(set, &format!("{} 3 / 4", tr("|Net|Race")), &tr("My tracks"), &(1..=15).map(track).collect::<Vec<_>>(), (1, 3))
+        }
+        // As `menu_cup.rs` of the client fills it.
+        "split-cup" => {
+            let tr = |m: &str| set.assets.catalog.tr(m).to_string();
+            let track = |n: usize| format!("Sample track {n:02}");
+            let v = LobbyValues {
+                title: "Split screen",
+                list: "Choose the tracks",
+                server: tr("Tracks of the cup"),
+                rows: vec![("Cup:", tr("Five Lap Cup")), ("List:", tr("My tracks")), ("Tracks:", tr("by hand")), ("Start order:", tr("last one first")), ("Points:", tr("Kart (15, 12, 10 ...)"))],
+                notes: (1..=5).map(|n| format!("{n}. {}", track(n))).chain(["... (8)".into(), format!("{} 5", tr("Laps:")), format!("{} E05-Endurance", tr("Not here:"))]).collect(),
+                players: (1..=PLAYER_PAGE).map(|n| if n <= 8 { format!("{n}. {}", track(n)) } else { track(n) }).collect(),
+                total: 40,
+                page: (1, 4),
+                cards: [Some(("Start", "Launch")), None],
+                more: Vec::new(),
+                back: "Back",
+                targets: ((0..5).collect(), Vec::new(), true),
+            };
+            let mut s = network_lobby(set, &v)?;
+            mode_header(&mut s, "Split screen", "Inputs");
+            s.runtime.set("/LabelTitle", "Cup");
+            Some(s)
+        }
+        "checklist" => {
+            let tr = |m: &str| set.assets.catalog.tr(m).to_string();
+            let row = |text: &str, value| CheckRow { text: tr(text), value };
+            let text = |t: &str| CheckValue::Text(tr(t));
+            let pick = |text: &str, on, chosen, why: Option<&str>| Pick { text: tr(text), on, chosen, why: why.map(tr) };
+            let picked = [pick("Kart Items", true, true, None), pick("Portals", true, false, None), pick("Co-op", false, false, Some(NOT_FOR_POINTS)), pick("Collisions", true, false, None)];
+            let settings = vec![
+                row("|Modes|Which items", text("|Modes|All")),
+                row("|Modes|Box returns after", text("5 s")),
+                row("|Modes|Item boxes at", text("|Modes|every checkpoint")),
+            ];
+            let about = format!("{}\n{}", tr("Item boxes on the track: boost, shield, traps and things that fly at the others. On every track with checkpoints, alone, in split screen and online."), tr(ONE_RACE));
+            let quick = Some(row("|Modes|Quick choice", text("|Modes|Own choice")));
+            picks(set, &Picks { title: "|Modes|Add-ons", quick, picks: picked.into(), about, settings, buttons: ["Ok", "Cancel"] })
+        }
+        "checklist-solo" => {
+            let tr = |m: &str| set.assets.catalog.tr(m).to_string();
+            let pick = |text: &str, on, chosen, why: Option<&str>| Pick { text: tr(text), on, chosen, why: why.map(tr) };
+            let picked = vec![pick("Portals", true, true, None), pick("Co-op", false, false, Some(NEEDS_OTHERS)), pick("Collisions", false, false, Some(NEEDS_OTHERS))];
+            let settings = vec![CheckRow { text: tr("|Modes|Reach"), value: CheckValue::Text(tr("|Modes|Unlimited")) }];
+            let about = tr("Place two linked gates on road or walls and drive in at one and out at the other, at full speed.");
+            picks(set, &Picks { title: "|Modes|Add-ons", quick: None, picks: picked, about, settings, buttons: ["Start", "Back"] })
         }
         "split-create-laps" => {
             let seat = |name, device| Some(SplitSeat { name, avatar: None, device: Some(device) });
             let seats = [seat("Player 1", "Tastatur (W A S D)"), seat("Player 2", "Tastatur (Pfeiltasten)")];
-            split_create(set, &seats, &SplitSettings { mode: "Laps", time_limit: Some("0:00"), count: Some(("Laps", "5")), layout: "Side by side", layout_fixed: false })
+            let note = set.assets.catalog.tr(SPLIT_NOTE_AIM).replace("%1", "1");
+            let v = SplitSettings { mode: "Laps", time_limit: Some("0:00"), count: Some(("Laps", "5")), layout: "Side by side", layout_fixed: false, extra: Some("Kart Items"), note: Some(&note) };
+            split_create(set, &seats, &v)
         }
         "split-result" => {
             let icon = set.add_pack_texture(packs, r"Menu\Media\Texture\Image\Hotseat.dds");
@@ -3252,6 +3487,7 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
                 ],
                 hotseat: Vec::new(),
                 time_left: None,
+                crosshair: None,
             });
             Some(s)
         }
@@ -3310,6 +3546,44 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
         "unlock" => unlock(None, set, "Track unlocked.", "A06-Race", "You need a bronze medal on the previous five tracks to unlock this track"),
         "race-help" => race_help(None, set, "FrameLaps", true),
         "low-fps" => low_fps(None, set, false),
+        "network-online" | "network-favourites" | "network-suggested" | "network-online-join" | "network-online-search" => {
+            let row = |name: &str, players, locked, mode, light| OnlineRow { name: name.into(), players: Some(players), locked, mode: Some(mode), light: Some(light), foreign: false };
+            let mut rows = vec![
+                row("$06fSample$fff $o$f30Server", 12, false, "RT_Cup", Light::Green),
+                row("Server 2", 7, true, "RT_TimeAttack", Light::Green),
+                row("$iThe longest name there is", 4, false, "RT_Rounds", Light::Yellow),
+                row("Server 4", 0, false, "RT_Team", Light::Red),
+            ];
+            let tab = match name {
+                "network-favourites" => OnlineTab::Favourites,
+                "network-suggested" => OnlineTab::Suggested,
+                _ => OnlineTab::All,
+            };
+            match tab {
+                OnlineTab::Suggested => rows.truncate(3),
+                OnlineTab::Favourites => rows.push(OnlineRow { name: "Server 5".into(), ..Default::default() }),
+                OnlineTab::All => {
+                    rows.push(OnlineRow { name: "WIDE NAME WIDE NAME WIDE".into(), foreign: true, ..Default::default() });
+                    rows.extend((7..=9).map(|n| row(&format!("Server {n}"), 0, false, "RT_TimeAttack", Light::Green)));
+                }
+            }
+            let (total, page) = if tab == OnlineTab::All { (83, (2, 11)) } else { (rows.len(), (1, 1)) };
+            let search = if name == "network-online-search" { "Cup" } else { "" };
+            let s = network_online(set, &OnlineValues { tab, rows, total, page, notes: Vec::new(), filter: "All", search: search.into() })?;
+            match name {
+                "network-online-join" => {
+                    let game = set.assets.catalog.tr("Cup").to_string();
+                    network_join(s, set, &JoinValues { name: "Sample Server".into(), game, players: (12, 16), ping_ms: Some(24), track: "Sample track 01".into(), favourite: Some(false) })
+                }
+                "network-online-search" => network_search(s, set, "Cup_"),
+                _ => Some(s),
+            }
+        }
+        "network-online-empty" => network_online(
+            set,
+            &OnlineValues { page: (1, 1), notes: vec!["No server available...", "Create a server, or enter an address."], filter: "All", ..Default::default() },
+        ),
+        "network-address" => network_address(network_lan(set, &[], 0, (1, 1), &[])?, set, "_"),
         "ask-string" => ask_string(None, set, "Enter a name", "My track"),
         "send-score" => send_score(None, set, "", "C15-Speed_0'48''69.Replay.Gbx"),
         "save-as" => {
@@ -3326,6 +3600,8 @@ A02-Race_1'02''11"),
         "quit-editor" => quit_editor(None, set),
         "editor-menu" => editor_menu(None, set, true),
         "editor-help" => editor_help(None, set),
+        "sequences" => sequences(None, set),
+        "choose-music" => choose_music(set, &[None, Some("Trackmania Forever - HeartBeat"), Some("My song"), Some("Another song with a long name")], Some(1), (1, 2)),
         "ask-quit" => {
             let mut s = main_menu(set)?;
             s.overlay_screen(ask_yes_no(set, "Are you sure you want to quit?")?);

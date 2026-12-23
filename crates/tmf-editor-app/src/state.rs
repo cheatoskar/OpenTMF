@@ -11,6 +11,7 @@ use tmf_editor::catalog::{BlockCatalog, BlockInfo, BlockKind, WaypointType};
 use tmf_editor::challenge::{Block, Challenge, Dir, flags};
 use tmf_editor::ids::{Ident, collection_name};
 use tmf_editor::map::{BASE_GROUND_Y, Convention, Issue, Map, placed_units};
+use tmf_editor::terrain::Terrain;
 use tmf_editor::puzzle::Puzzle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +210,10 @@ pub struct AreaDrag {
 }
 
 impl AreaDrag {
+    fn columns(&self) -> Vec<[i32; 2]> {
+        self.cells().into_iter().map(|c| [c[0], c[2]]).collect()
+    }
+
     pub fn cells(&self) -> Vec<[i32; 3]> {
         let (x0, x1) = (self.start[0].min(self.end[0]), self.start[0].max(self.end[0]));
         let (z0, z1) = (self.start[2].min(self.end[2]), self.start[2].max(self.end[2]));
@@ -258,7 +263,6 @@ pub struct EditorState {
     pub toolbar: Toolbar,
     /// Eraser: clicks remove the block under the cursor.
     pub erase: bool,
-    terrain_fresh: bool,
     /// Paint bucket: clicks choose the picture of a sign, building or screen block.
     pub skin_tool: bool,
     /// The block the skin chooser is open for (index into the blocks).
@@ -383,7 +387,6 @@ impl EditorState {
             map,
             toolbar,
             erase: false,
-            terrain_fresh: true,
             skin_tool: false,
             skin_target: None,
             skin_rules: None,
@@ -510,6 +513,50 @@ impl EditorState {
                 .then_some("The block can't be placed\non this terrain"),
             _ => None,
         }
+    }
+
+    /// Sets the blocks of the solution stored in a replay of this puzzle; the number of blocks set.
+    pub fn load_puzzle_solution(&mut self, replay: &Path) -> Result<usize, String> {
+        let bytes = std::fs::read(replay).map_err(|e| format!("cannot read the replay: {e}"))?;
+        let raw = tmf_editor::challenge::challenge_bytes(&bytes).map_err(|e| e.to_string())?;
+        self.set_puzzle_solution(&Challenge::parse(&raw).map_err(|e| e.to_string())?)
+    }
+
+    /// analysis of the original executable: sweeps the player's blocks, then sets those of the
+    /// solution, clips left out; one refused block sweeps everything again. The game tells the player's blocks by flag
+    /// 0x2000, our files by their place behind the puzzle's own.
+    pub fn set_puzzle_solution(&mut self, solution: &Challenge) -> Result<usize, String> {
+        let fixed = self.puzzle.as_ref().ok_or("not a puzzle")?.fixed_blocks();
+        if solution.uid() != self.map.challenge.uid() {
+            return Err("the replay belongs to another track".into());
+        }
+        let own = &self.map.challenge.blocks[..fixed];
+        let same = |a: &Block, b: &Block| a.name == b.name && a.pos == b.pos && a.dir == b.dir;
+        if solution.blocks.len() < fixed || !own.iter().zip(&solution.blocks).all(|(a, b)| same(a, b)) {
+            return Err("the replay's track does not start with the puzzle's blocks".into());
+        }
+        let untouched = own.to_vec();
+        self.map.challenge.blocks.truncate(fixed);
+        self.recount_puzzle();
+        let mut placed = 0;
+        for b in &solution.blocks[fixed..] {
+            if self.cat.get(&b.name).is_some_and(|i| i.kind == BlockKind::Clip) {
+                continue;
+            }
+            let refused = self.placement_problem(b).or_else(|| {
+                self.map.place(&self.cat, b.clone()).err().map(|e| e.iter().map(issue_text).collect::<Vec<_>>().join(", "))
+            });
+            if let Some(why) = refused {
+                self.map.challenge.blocks = untouched;
+                self.recount_puzzle();
+                self.changed();
+                return Err(format!("{}: {why}", b.name));
+            }
+            self.recount_puzzle();
+            placed += 1;
+        }
+        self.changed();
+        Ok(placed)
     }
 
     fn recount_puzzle(&mut self) {
@@ -663,6 +710,7 @@ impl EditorState {
         if self.erase {
             return match self.block_at(self.cursor.cell) {
                 Some(i) => CursorCheck { cells: self.footprint(&self.map.blocks()[i]), valid: true, reason: None },
+                None if self.terrain_below(self.cursor.cell).is_some() => CursorCheck { cells: vec![self.cursor.cell], valid: true, reason: None },
                 None => CursorCheck { cells: vec![self.cursor.cell], valid: false, reason: Some("nothing to erase".into()) },
             };
         }
@@ -709,7 +757,16 @@ impl EditorState {
     }
 
     pub fn remove_at_cursor(&mut self) -> Result<Block, String> {
-        let i = self.block_at(self.cursor.cell).ok_or("nothing to erase")?;
+        let c = self.cursor.cell;
+        let Some(i) = self.block_at(c) else {
+            let b = self.terrain_below(c).map(|i| self.map.blocks()[i].clone()).ok_or("nothing to erase")?;
+            if self.puzzle.is_some() {
+                return Err("this block belongs to the puzzle".into());
+            }
+            let ground = self.terrain().map(|t| t.root_block().to_string()).ok_or("this environment has no terrain zones")?;
+            self.paint_cells(&[[c[0], c[2]]], &ground)?;
+            return Ok(b);
+        };
         // The puzzle editor removes only blocks the player placed (analysis of the original executable,
         // analysis of the original executable: flag 0x2000, which no block shipped with a puzzle carries).
         if self.puzzle.as_ref().is_some_and(|p| p.is_fixed(i)) {
@@ -727,7 +784,7 @@ impl EditorState {
     pub fn erase_all(&mut self) -> usize {
         let fixed = self.puzzle.as_ref().map_or(0, Puzzle::fixed_blocks);
         let doomed: Vec<usize> =
-            (fixed..self.map.blocks().len()).filter(|&i| self.cat.get(&self.map.blocks()[i].name).is_some_and(in_toolbar)).collect();
+            (fixed..self.map.blocks().len()).filter(|&i| self.cat.get(&self.map.blocks()[i].name).is_some_and(|b| in_toolbar(b) || b.kind == BlockKind::Frontier)).collect();
         if doomed.is_empty() {
             return 0;
         }
@@ -758,7 +815,7 @@ impl EditorState {
         Ok(name)
     }
 
-    /// Whether the chosen block is dragged (`Some(rect)`) instead of placed by a click: road blocks (type 3) and
+    /// Whether the chosen block is dragged (`Some(rect)`) instead of placed by a click: road blocks (type 3), terrain and
     /// rectangle blocks (type 7), as `TreatInput` decides on the button press.
     pub fn drag_kind(&self) -> Option<bool> {
         if self.erase || self.skin_tool || self.copy_anchor.is_some() {
@@ -766,7 +823,9 @@ impl EditorState {
         }
         match self.cat.get(self.toolbar.selected()?)?.kind {
             BlockKind::Road => Some(false),
-            BlockKind::RectAsym => Some(true),
+            // The terraformer's rectangle (analysis of the original executable, `PlaceBlocks`); the advanced editor of
+            // the original sets one cell per click.
+            BlockKind::RectAsym | BlockKind::Flat => Some(true),
             _ => None,
         }
     }
@@ -775,7 +834,13 @@ impl EditorState {
     pub fn begin_area(&mut self) -> Result<(), String> {
         let rect = self.drag_kind().ok_or("the chosen block is not dragged")?;
         let c = self.cursor.cell;
-        if !self.same_block_at(c) {
+        if self.terrain_selected().is_some() {
+            let a = AreaDrag { rect, start: c, end: c };
+            if let Some(r) = self.area_problem(&a) {
+                self.status = format!("cannot paint this terrain: {r}");
+                return Err(r);
+            }
+        } else if !self.same_block_at(c) {
             let b = self.candidate().ok_or("no block selected")?;
             if let Some(r) = self.placement_problem(&b) {
                 self.status = format!("cannot place {}: {r}", b.name);
@@ -812,6 +877,10 @@ impl EditorState {
         if let Some(r) = self.area_problem(&a) {
             return Err(r);
         }
+        if self.terrain_selected().is_some() {
+            let name = self.toolbar.selected().unwrap_or_default().to_string();
+            return self.paint_cells(&a.columns(), &name);
+        }
         if a.rect && (a.start[0] == a.end[0] || a.start[2] == a.end[2]) {
             return Ok(0);
         }
@@ -844,6 +913,10 @@ impl EditorState {
 
     /// Every new block of the drag must fit.
     fn area_problem(&self, a: &AreaDrag) -> Option<String> {
+        if self.terrain_selected().is_some() {
+            let Some(t) = self.terrain() else { return Some("this environment has no terrain zones".into()) };
+            return t.paint(&mut self.map.clone(), &a.columns(), self.toolbar.selected()?).err().map(|e| e.to_string());
+        }
         a.cells().into_iter().filter(|&c| !self.same_block_at(c)).find_map(|c| match self.area_block(a, c) {
             Some(b) => self.placement_problem(&b),
             None => Some("no block selected".into()),
@@ -872,8 +945,7 @@ impl EditorState {
     }
 
     /// Flat terrain blocks of the environment in catalog order: the first is the plain ground (grass), which the
-    /// game does not store as a block; the others are painted at height 0 (`docs/befund-blockskin.md` has the survey
-    /// of the game's tracks: Dirt and Water only occur at y = 0, higher Dirt comes with hill blocks).
+    /// game does not store as a block. The others are painted right on it ([`Terrain`]).
     pub fn terrain_types(&self) -> Vec<String> {
         let mut v: Vec<(u32, String)> = self.cat.blocks.iter().filter(|(_, i)| i.kind == BlockKind::Flat).map(|(n, i)| (i.catalog_position, n.clone())).collect();
         v.sort();
@@ -892,38 +964,37 @@ impl EditorState {
         if self.toolbar.select_name(&name) { Ok(()) } else { Err(format!("{name} is not in the strip")) }
     }
 
-    /// A new stroke: the next painted cell makes one undo step.
-    pub fn terrain_stroke(&mut self) {
-        self.terrain_fresh = true;
+    fn terrain(&self) -> Option<Terrain<'_>> {
+        Terrain::new(&self.cat, self.ground_y - 1)
     }
 
-    /// Paints the chosen terrain over the cursor's cell at height 0, replacing the flat terrain block there.
+    /// Paints the chosen terrain over the cursor's cell.
     pub fn paint_terrain(&mut self) -> Result<(), String> {
-        let types = self.terrain_types();
-        let pick = self.terrain_selected().ok_or("no terrain block chosen")?;
-        let name = types[pick].clone();
         let c = self.cursor.cell;
-        if c[0] < 0 || c[2] < 0 || c[0] > 255 || c[2] > 255 {
-            return Err("outside the map".into());
-        }
-        let at = |b: &Block| b.pos[0] as i32 == c[0] && b.pos[1] == 0 && b.pos[2] as i32 == c[2] && !b.is_free();
-        let is_flat = |cat: &BlockCatalog, n: &str| cat.get(n).is_some_and(|i| i.kind == BlockKind::Flat);
-        let existing: Vec<usize> = (0..self.map.blocks().len()).filter(|&i| at(&self.map.blocks()[i]) && is_flat(&self.cat, &self.map.blocks()[i].name)).collect();
-        if existing.len() == 1 && self.map.blocks()[existing[0]].name == name || (existing.is_empty() && pick == 0) {
-            return Ok(());
-        }
-        if std::mem::take(&mut self.terrain_fresh) {
+        let name = self.toolbar.selected().ok_or("no terrain block chosen")?.to_string();
+        self.paint_cells(&[[c[0], c[2]]], &name).map(|_| ())
+    }
+
+    /// Paints `cells` as one undo step; their borders and those of the neighbours follow.
+    fn paint_cells(&mut self, cells: &[[i32; 2]], name: &str) -> Result<usize, String> {
+        let mut map = self.map.clone();
+        let painted = self.terrain().ok_or("this environment has no terrain zones")?.paint(&mut map, cells, name);
+        let n = painted.map_err(|e| {
+            self.status = format!("cannot paint {name}: {e}");
+            e.to_string()
+        })?;
+        if n > 0 {
             self.checkpoint();
+            self.map = map;
+            self.changed();
         }
-        for i in existing.into_iter().rev() {
-            self.map.remove(i);
-        }
-        if pick > 0 {
-            self.map.challenge.blocks.push(Block::new(&name, [c[0] as u8, 0, c[2] as u8], Dir::North, flags::GROUND));
-        }
-        self.changed();
-        self.status = format!("terrain {name} at {}, {}", c[0], c[2]);
-        Ok(())
+        self.status = format!("terrain {name}: {} cells", cells.len());
+        Ok(n)
+    }
+
+    /// The painted terrain whose surface the cursor stands on, for the eraser.
+    fn terrain_below(&self, c: [i32; 3]) -> Option<usize> {
+        self.map.blocks().iter().rposition(|b| b.pos.map(i32::from) == [c[0], c[1] - 1, c[2]] && self.cat.get(&b.name).is_some_and(BlockInfo::is_terrain))
     }
 
     /// Paint bucket click: the block under the cursor gets the skin chooser if the game's tracks show it takes one.
@@ -945,13 +1016,14 @@ impl EditorState {
         if i >= self.map.blocks().len() {
             return Err("block is gone".into());
         }
+        let file = path.and_then(|p| Some(self.skin_rules.as_ref()?.file_ref(p)));
         self.checkpoint();
         let ordinal = 1_000_000 + self.revision as usize;
         let b = &mut self.map.challenge.blocks[i];
-        match path {
-            Some(p) => {
+        match file {
+            Some(f) => {
                 let author = b.skin.as_ref().map_or_else(|| tmf_replay::gbx::Id::Name("Nadeo".into()), |s| s.author.clone());
-                b.skin = Some(crate::skinrules::new_skin(author, p, ordinal));
+                b.skin = Some(crate::skinrules::new_skin(author, f, ordinal));
                 b.flags |= tmf_editor::challenge::flags::SKIN;
             }
             None => {
@@ -1096,7 +1168,7 @@ impl EditorState {
     pub fn file_bytes(&self) -> Result<Vec<u8>, String> {
         let mut m = self.map.clone();
         write_validation(&mut m.challenge, self.is_validated());
-        map_bytes(m, &self.cat)
+        map_bytes(m, &self.cat, self.ground_y, None)
     }
 
     /// Gives the current blocks another revision number (a replaced map continues the app's
@@ -1106,6 +1178,17 @@ impl EditorState {
             self.validated = Some(revision);
         }
         self.revision = revision;
+    }
+
+    /// The text of the added game modes. Another one also ends the validation: the track plays differently.
+    pub fn set_mode_text(&mut self, text: Option<&str>) -> Result<(), String> {
+        let ch = &mut self.map.challenge;
+        if ch.mode_text().is_ok_and(|old| old == text) {
+            return Ok(());
+        }
+        ch.set_mode_text(text).map_err(|e| e.to_string())?;
+        self.validated = None;
+        Ok(())
     }
 
     /// The author time belongs to the blocks as they are now.
@@ -1122,19 +1205,30 @@ impl EditorState {
         let start = self
             .cat
             .get("StadiumRoadMainStartLine")
+            .or_else(|| self.cat.blocks.values().find(|i| i.waypoint == WaypointType::Start && i.has_air()))
             .or_else(|| self.cat.blocks.values().find(|i| i.waypoint == WaypointType::Start && i.has_ground()))
             .ok_or("catalog has no start block")?;
         let s = self.size();
+        // In the air where it can: a ground block takes the terrain below away, and hiding the start left a hole.
+        let air = start.has_air();
+        let up = i32::from(air);
         let free = (0..s[2])
-            .flat_map(|z| (0..s[0]).map(move |x| [x, BASE_GROUND_Y, z]))
-            .map(|c| [c[0], self.terrain_at(c[0], c[2]), c[2]])
-            .map(|c| Block::new(&start.name, c.map(|v| v as u8), Dir::North, flags::GROUND))
-            .find(|b| !self.map.check_block(&self.cat, b, None).iter().any(blocks_editor))
+            .flat_map(|z| (0..s[0]).map(move |x| [x, z]))
+            .map(|c| [c[0], self.terrain_at(c[0], c[1]) + up, c[1]])
+            .map(|c| Block::new(&start.name, c.map(|v| v as u8), Dir::North, if air { 0 } else { flags::GROUND }))
+            .find(|b| {
+                let below = |c: &[i32; 3]| self.block_at([c[0], c[1] - 1, c[2]]).is_none();
+                // The heights are right by construction; `check_block` knows Stadium's ground only.
+                !self.map.check_block(&self.cat, b, None).iter().any(Issue::blocks_placement) && (!air || self.footprint(b).iter().all(below))
+            })
             .ok_or("no free cell for the preview start")?;
-        let cells = self.footprint(&free);
-        let mut m = self.map.clone();
-        m.challenge.blocks.push(free);
-        Ok((map_bytes(m, &self.cat)?, cells))
+        let mut cells = self.footprint(&free);
+        // Its pillars. Where it has none, the plain ground's own corner would count as below.
+        if air && start.air.iter().any(|u| u.head[0] != 0) {
+            let under: Vec<[i32; 3]> = cells.iter().map(|c| [c[0], c[1] - 1, c[2]]).collect();
+            cells.extend(under);
+        }
+        Ok((map_bytes(self.map.clone(), &self.cat, self.ground_y, Some(free))?, cells))
     }
 
     pub fn file_name(&self) -> String {
@@ -1191,10 +1285,21 @@ impl EditorState {
     }
 }
 
-fn map_bytes(mut m: Map, cat: &BlockCatalog) -> Result<Vec<u8>, String> {
+/// `helper` is a block for ForeverValidator only; it gets no end pieces.
+fn map_bytes(mut m: Map, cat: &BlockCatalog, ground_y: i32, helper: Option<Block>) -> Result<Vec<u8>, String> {
+    // The game's files hold the clip blocks that close open sides; without them a race shows the sides open.
+    let mut stored = m.clone();
+    tmf_editor::clips::sync(&mut m, cat, ground_y - 1);
+    stored.challenge.blocks.extend(helper.clone());
+    m.challenge.blocks.extend(helper);
     m.prepare_save(cat);
     match m.to_bytes() {
         Err(tmf_editor::Error::TailInvalidated) => {
+            // A clip block that brings or takes a name must not cost the track its MediaTracker.
+            stored.prepare_save(cat);
+            if let Ok(b) = stored.to_bytes() {
+                return Ok(b);
+            }
             m.challenge.drop_media_tracker();
             m.to_bytes().map_err(|e| e.to_string())
         }
@@ -1327,6 +1432,7 @@ pub(crate) mod tests {
             air,
             ground_variants: 1,
             air_variants: 1,
+            ground_models: vec![1],
             waypoint: wp,
             spawn_ground: None,
             spawn_air: None,
@@ -1348,8 +1454,17 @@ pub(crate) mod tests {
             info("TGroundOnly", "Platform/", 1, Classic, one(), vec![], W::None),
             info("TClip", "RoadMain/", 9, Clip, one(), one(), W::None),
             info("TFlat", "Terrain/", 1, Flat, one(), vec![], W::None),
+            info("TEdge", "Terrain/", 2, Frontier, one(), vec![], W::None),
         ];
-        Arc::new(BlockCatalog { blocks: list.into_iter().map(|b| (b.name.clone(), b)).collect(), failed: vec![] })
+        let zone = |name: &str, block: &str, between: Option<(&str, &str)>| tmf_editor::catalog::Zone {
+            name: name.into(),
+            height: 0,
+            block: block.into(),
+            clip: None,
+            between: between.map(|(a, b)| (a.into(), b.into())),
+        };
+        let zones = vec![zone("Ground", "TGrass", None), zone("Flat", "TFlat", None), zone("Edge", "TEdge", Some(("Ground", "Flat")))];
+        Arc::new(BlockCatalog { blocks: list.into_iter().map(|b| (b.name.clone(), b)).collect(), zones, ..Default::default() })
     }
 
     fn state() -> EditorState {
@@ -1406,6 +1521,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn puzzle_solution_is_set_again_or_swept() {
+        let mut built = puzzle_state();
+        for (slot, cell) in [(0, [10, 1, 10]), (1, [20, 1, 20])] {
+            built.select_puzzle_slot(slot);
+            built.set_cursor(cell);
+            built.place().unwrap();
+        }
+        let solution = built.map.challenge.clone();
+        let mut s = puzzle_state();
+        s.map.challenge.ident = solution.ident.clone();
+        assert_eq!(s.set_puzzle_solution(&solution), Ok(2));
+        assert_eq!(s.map.challenge.blocks, solution.blocks);
+        assert_eq!(s.puzzle_slots(), built.puzzle_slots());
+
+        // One piece too many: nothing stays.
+        let mut greedy = solution.clone();
+        let extra = Block { pos: [15, 1, 15], ..solution.blocks[1].clone() };
+        greedy.blocks.push(extra);
+        assert!(s.set_puzzle_solution(&greedy).is_err());
+        assert_eq!(s.map.blocks().len(), 1);
+        assert_eq!(s.puzzle_slots()[0], ("TLong".to_string(), 1, 1));
+
+        let mut other = solution.clone();
+        other.ident = Ident::named("other", "Stadium", "Nadeo");
+        assert!(s.set_puzzle_solution(&other).is_err());
+        assert!(state().set_puzzle_solution(&solution).is_err(), "not a puzzle");
+    }
+
+    #[test]
     fn plain_overlap_has_no_message() {
         let mut s = state();
         let cat = s.cat.clone();
@@ -1447,7 +1591,7 @@ pub(crate) mod tests {
             info("C", "RoadMain/Main/", 4, Classic, one(), one(), WaypointType::None),
             info("D", "Circuit/FlatBase/", 134, Classic, one(), one(), WaypointType::None),
         ];
-        let cat = Arc::new(BlockCatalog { blocks: list.into_iter().map(|b| (b.name.clone(), b)).collect(), failed: vec![] });
+        let cat = Arc::new(BlockCatalog { blocks: list.into_iter().map(|b| (b.name.clone(), b)).collect(), ..Default::default() });
         let t = Toolbar::from_catalog(&cat);
         let cats: Vec<&str> = t.categories.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(cats, ["RoadMain", "Slope", "Circuit"]);
@@ -1478,7 +1622,7 @@ pub(crate) mod tests {
             info("TRect", "Decors/", 1, RectAsym, one(), one(), WaypointType::None),
             info("TFlat", "Terrain/", 1, Flat, one(), vec![], WaypointType::None),
         ];
-        let cat = Arc::new(BlockCatalog { blocks: list.into_iter().map(|b| (b.name.clone(), b)).collect(), failed: vec![] });
+        let cat = Arc::new(BlockCatalog { blocks: list.into_iter().map(|b| (b.name.clone(), b)).collect(), ..Default::default() });
         EditorState::new(cat, "Stadium", "Test Track")
     }
 
@@ -1544,13 +1688,40 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn terrain_and_other_blocks_are_not_dragged() {
+    fn the_eraser_and_single_blocks_are_not_dragged() {
         let mut s = drag_state();
-        s.toolbar.select_name("TFlat");
+        s.toolbar.select_name("TLong");
         assert_eq!(s.drag_kind(), None);
         s.toolbar.select_name("TRoad");
         s.erase = true;
         assert_eq!(s.drag_kind(), None, "the eraser clicks");
+    }
+
+    #[test]
+    fn terrain_is_dragged_as_one_step_and_the_eraser_takes_a_cell_back() {
+        let mut s = state();
+        s.toolbar.select_name("TFlat");
+        s.cursor.cell = [5, 1, 5];
+        s.begin_area().unwrap();
+        s.drag_area_to([7, 1, 7]);
+        assert_eq!(s.finish_area().unwrap(), 9);
+        let count = |s: &EditorState, n: &str| s.map.blocks().iter().filter(|b| b.name == n).count();
+        assert_eq!((count(&s, "TFlat"), count(&s, "TEdge")), (1, 8));
+        assert!(s.map.blocks().iter().all(|b| b.pos[1] == 0));
+        s.undo();
+        assert!(s.map.blocks().is_empty(), "one undo step");
+        s.redo();
+        s.erase = true;
+        s.cursor.cell = [6, 1, 6];
+        assert!(s.cursor_check().valid);
+        s.remove_at_cursor().unwrap();
+        assert_eq!((count(&s, "TFlat"), count(&s, "TEdge")), (0, 8));
+        s.erase = false;
+        s.cursor.cell = [9, 1, 9];
+        s.begin_area().unwrap();
+        assert_eq!(s.finish_area().unwrap(), 1, "a click paints one cell");
+        s.erase_all();
+        assert!(s.map.blocks().is_empty(), "no border stays behind");
     }
 
     #[test]
@@ -1878,7 +2049,8 @@ pub(crate) mod tests {
         s.set_cursor([0, 1, 0]);
         s.place().unwrap();
         let (bytes, hidden) = s.preview_bytes().unwrap();
-        assert_eq!(hidden, vec![[1, 1, 0]]);
+        // One cell up: on the ground it would take the terrain below away.
+        assert_eq!(hidden, vec![[1, 2, 0]]);
         let c = Challenge::parse(&bytes).unwrap();
         assert_eq!(c.blocks.len(), 2);
         assert_eq!(c.blocks[1].name, "TStart");

@@ -426,6 +426,13 @@ fn run(app: &mut App, line: &str) -> Result<Option<Flow>, String> {
                 return Err("no ask-string dialog open".into());
             }
         }
+        "editor-sequences" => app.ui_flags().ok_or("no window")?.dialog = Some(crate::dialogs::Kind::Sequences),
+        "expect-music" => {
+            let got = app.state.map.challenge.music().map(|m| m.path).unwrap_or_default();
+            if got != rest.join(" ") {
+                return Err(format!("music is {got:?}"));
+            }
+        }
         "expect-comments" => {
             let want = rest.join(" ");
             if app.state.map.challenge.comments != want {

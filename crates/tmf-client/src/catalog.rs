@@ -158,6 +158,22 @@ impl Catalog {
         c
     }
 
+    /// Without tracks, and without a look at the disk.
+    #[cfg(test)]
+    pub fn empty() -> Catalog {
+        Catalog {
+            lib: Library::load_cached(Path::new("")),
+            tracks: Vec::new(),
+            version: 0,
+            scan: None,
+            packs: None,
+            records: RecordStore::disabled(),
+            original_best: HashMap::new(),
+            own_best: HashMap::new(),
+            stored: HashMap::new(),
+        }
+    }
+
     /// The index the menus list tracks from.
     pub fn library(&self) -> &Library {
         &self.lib
@@ -195,7 +211,6 @@ impl Catalog {
         }
     }
 
-    #[cfg(test)]
     pub fn scanning(&self) -> bool {
         self.scan.is_some()
     }
@@ -281,6 +296,11 @@ impl Catalog {
             return ui_env(m.environment);
         }
         ui_env(self.lib.replays().iter().find(|r| r.file.path() == path)?.environment)
+    }
+
+    /// Folder of the game's own campaigns, which the library index does not cover.
+    pub fn campaigns_dir(&self) -> Option<PathBuf> {
+        tmf_library::official_campaigns_dir(self.packs.as_deref()?)
     }
 
     /// UID of a track file; campaign tracks under `GameData` are not in the library index, their header is read.
@@ -401,6 +421,7 @@ mod tests {
             environment: tmf_library::Environment::Stadium,
             map_author: String::new(),
             autosave,
+            mods: None,
         };
         let own = Path::new("C:/x/tmnf-rust/replays");
         let replays = vec![

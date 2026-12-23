@@ -8,6 +8,10 @@
 //! - the ghost list is chunk 0x03093004 version 4 and the inputs live in replay chunk 0x0309300D, not in the
 //!   ghost (`replay_missing_input_stream`).
 //!
+//! Current replays (`version="TMr.7"`), among them some of the game's own campaigns, can differ in two harmless ways:
+//! - the last format byte of the container is `E` instead of `R` (`replay_invalid_container`);
+//! - replay chunks 0x0309300E and 0x03093011 stand before the ghost list (`replay_missing_ghost_buffer`).
+//!
 //! [`fv_compatible`] returns such a file rewritten as a TMr.7-shaped replay (Challenge repaired, one ghost with
 //! the inputs in chunk 0x03092011 and an input-only state chunk), or `None` when the file needs nothing.
 
@@ -16,23 +20,34 @@ use std::io::Write as _;
 use crate::file::{CLASS_GHOST, CLASS_VEHICLE_CAR};
 use crate::gbx::{Container, FACADE, FormatError, Id, IdReader, IdWriter, Ident, Reader, Result, SKIP, Writer, normalize_class};
 
-/// Bytes FV can load, or `None` when `bytes` already has the expected shape (or is not a replay this handles).
+/// Bytes FV can load, or `None` when `bytes` already has the expected shape (or is not a replay or Challenge this
+/// handles). Challenge files of exever 0.1.7.x (TrackMania Nations ESWC) carry the same unread chunks as the tracks
+/// embedded in its replays.
 pub fn fv_compatible(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     let c = Container::parse(bytes)?;
+    if normalize_class(c.class_id) == 0x0304_3000 {
+        return repaired_challenge(bytes);
+    }
     let mut r = Reader::new(&c.body);
     let id = r.u32()?;
-    if replay_chunk(id) != 0x0309_3002 {
+    if normalize_class(id) != 0x0309_3002 {
         return Ok(None);
     }
     let len = r.u32()? as usize;
     let map = r.take(len)?;
     let rest = r.rest();
+    let stripped = without_unread_chunks(rest);
+    let reshaped = stripped.is_some() || c.format[3] != b'R';
+    let rest = stripped.as_deref().unwrap_or(rest);
     let challenge = repaired_challenge(map)?;
     let old_ghosts = rest.len() >= 8
-        && replay_chunk(u32::from_le_bytes(rest[..4].try_into().unwrap())) == 0x0309_3004
+        && normalize_class(u32::from_le_bytes(rest[..4].try_into().unwrap())) == 0x0309_3004
         && u32::from_le_bytes(rest[4..8].try_into().unwrap()) < 6;
     if !old_ghosts {
-        let Some(challenge) = challenge else { return Ok(None) };
+        if challenge.is_none() && !reshaped {
+            return Ok(None);
+        }
+        let challenge = challenge.unwrap_or_else(|| map.to_vec());
         let mut w = Writer::new();
         w.u32(id);
         w.u32(challenge.len() as u32);
@@ -42,6 +57,34 @@ pub fn fv_compatible(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     }
     let challenge = challenge.unwrap_or_else(|| map.to_vec());
     transcode_old(&c, &challenge, rest).map(Some)
+}
+
+/// Everything after the embedded Challenge without chunks 0x0E (one node reference) and 0x11 (empty) before the
+/// ghost list, or `None` when there are none.
+fn without_unread_chunks(rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    loop {
+        let id = normalize_class(u32_at(rest, at)?);
+        let next = u32_at(rest, at + 4)?;
+        let end = match id {
+            0x0309_300E if next == u32::MAX => at + 8,
+            0x0309_3011 => at + 4,
+            0x0309_3004 | 0x0309_3014 => break,
+            _ if next == SKIP => {
+                let end = at + 12 + u32_at(rest, at + 8)? as usize;
+                out.extend_from_slice(rest.get(at..end)?);
+                end
+            }
+            _ => return None,
+        };
+        at = end;
+    }
+    if out.len() == at {
+        return None;
+    }
+    out.extend_from_slice(&rest[at..]);
+    Some(out)
 }
 
 /// The embedded Challenge with an empty header chunk table and without skippable chunks FV does not know, or
@@ -100,13 +143,6 @@ fn drop_unknown_skippables(body: &mut Vec<u8>) -> bool {
     dropped
 }
 
-/// Replay chunk id on the current one. Old replays carry their replay chunks under 0x2403F (the game's
-/// deprecated id of CGameCtnReplayRecord, as FV's analysis of the original executable), which [`normalize_class`] maps to
-/// the ghost class.
-fn replay_chunk(id: u32) -> u32 {
-    if id & 0xFFFF_F000 == 0x2403_F000 { 0x0309_3000 | (id & 0xFFF) } else { normalize_class(id) }
-}
-
 fn ghost_chunk(id: u32) -> u32 {
     if id & 0xFFFF_F000 == 0x2401_B000 { 0x0309_2000 | (id & 0xFFF) } else { id }
 }
@@ -135,7 +171,7 @@ struct OldInputs {
 /// names are the first of the body's lookback table after the ghost's ids, so they are read as new names.
 fn find_inputs(rest: &[u8]) -> Option<OldInputs> {
     (0..rest.len().saturating_sub(16)).find_map(|i| {
-        if u32_at(rest, i).map(replay_chunk) != Some(0x0309_300D) {
+        if u32_at(rest, i).map(normalize_class) != Some(0x0309_300D) {
             return None;
         }
         parse_inputs(&rest[i + 4..]).ok()
@@ -193,7 +229,7 @@ fn old_identity(rest: &[u8]) -> Option<(Ident, String)> {
 }
 
 fn header_map_uid(c: &Container) -> String {
-    let Some(h) = c.header_chunks.iter().find(|h| replay_chunk(h.id) == 0x0309_3000) else { return String::new() };
+    let Some(h) = c.header_chunks.iter().find(|h| normalize_class(h.id) == 0x0309_3000) else { return String::new() };
     let mut r = Reader::new(&h.data);
     let mut ids = IdReader::default();
     if r.u32().is_err() {
@@ -278,7 +314,7 @@ fn transcode_old(c: &Container, challenge: &[u8], rest: &[u8]) -> Result<Vec<u8>
     let header_chunks = c
         .header_chunks
         .iter()
-        .map(|h| crate::gbx::HeaderChunk { id: replay_chunk(h.id), ..h.clone() })
+        .map(|h| crate::gbx::HeaderChunk { id: normalize_class(h.id), ..h.clone() })
         .collect();
     Container { version: 6, format: *b"BUCR", class_id: 0x0309_3000, header_chunks, num_nodes: 2, body: w.out }.write()
 }
@@ -301,20 +337,43 @@ fn input_only_state() -> Result<Vec<u8>> {
     z.finish().map_err(|e| FormatError(format!("zlib: {e}")))
 }
 
-/// Writes [`fv_compatible`] bytes of `replay` into `dir` (created) and returns that path, or `None` when the file
-/// needs no rewrite. The name is derived from the content, so the same replay reuses its copy.
+/// Writes [`fv_compatible`] bytes of the replay or Challenge `replay` into `dir` (created) and returns that path, or
+/// `None` when the file needs no rewrite. The name is derived from the content, so the same file reuses its copy.
 pub fn write_fv_compatible(replay: &std::path::Path, dir: &std::path::Path) -> Result<Option<std::path::PathBuf>> {
-    use std::hash::{Hash, Hasher};
     let bytes = std::fs::read(replay).map_err(|e| FormatError(format!("{}: {e}", replay.display())))?;
     let Some(out) = fv_compatible(&bytes)? else { return Ok(None) };
+    let challenge = Container::parse(&bytes).is_ok_and(|c| normalize_class(c.class_id) == 0x0304_3000);
+    write_named(&bytes, &out, dir, if challenge { "Challenge" } else { "Replay" }).map(Some)
+}
+
+/// `out` in `dir` under a name derived from `key`.
+fn write_named(key: &[u8], out: &[u8], dir: &std::path::Path, kind: &str) -> Result<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    let path = dir.join(format!("{:016x}.Replay.Gbx", h.finish()));
-    if std::fs::read(&path).ok().as_deref() != Some(out.as_slice()) {
+    key.hash(&mut h);
+    let path = dir.join(format!("{:016x}.{kind}.Gbx", h.finish()));
+    if std::fs::read(&path).ok().as_deref() != Some(out) {
         std::fs::create_dir_all(dir).map_err(|e| FormatError(format!("{}: {e}", dir.display())))?;
-        std::fs::write(&path, &out).map_err(|e| FormatError(format!("{}: {e}", path.display())))?;
+        std::fs::write(&path, out).map_err(|e| FormatError(format!("{}: {e}", path.display())))?;
     }
-    Ok(Some(path))
+    Ok(path)
+}
+
+/// Whether the run can only be shown from its recorded samples. The game does not simulate replays of another physics
+/// version either ("Replay version: TMr.6 is not compatible with current game version: TMr.7"), and a few of its own
+/// replays carry no inputs.
+pub fn recorded_only(file: &crate::ReplayFile) -> bool {
+    let ghost = &file.ghost;
+    let version = file.xml.as_deref().and_then(|x| x.split("version=\"TMr.").nth(1)).and_then(|v| v.split('"').next());
+    ghost.samples.as_ref().is_some_and(|s| s.count() > 0)
+        && (version.is_some_and(|v| v != "7") || ghost.inputs.as_ref().is_none_or(|i| i.duration_ms == 0))
+}
+
+/// Writes the replay's embedded Challenge, repaired for FV, into `dir` (created) and returns that path.
+pub fn write_challenge(file: &crate::ReplayFile, dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    let map = &file.embedded_map;
+    let map = repaired_challenge(map)?.unwrap_or_else(|| map.clone());
+    write_named(&map, &map, dir, "Challenge")
 }
 
 #[cfg(test)]
@@ -345,6 +404,15 @@ mod tests {
         c[13..17].copy_from_slice(&0u32.to_le_bytes());
         c.drain(17..21);
         c
+    }
+
+    #[test]
+    fn old_challenge_file_is_repaired_once() {
+        let out = fv_compatible(&old_challenge()).unwrap().expect("needs a rewrite");
+        let c = Container::parse(&out).unwrap();
+        assert!(!c.body.windows(4).any(|w| w == 0x2400_3016u32.to_le_bytes()));
+        assert!(c.body.windows(4).any(|w| w == 0x2400_3018u32.to_le_bytes()));
+        assert_eq!(fv_compatible(&out).unwrap(), None);
     }
 
     fn old_replay() -> Vec<u8> {
@@ -442,6 +510,37 @@ mod tests {
             .write()
             .unwrap();
         assert!(fv_compatible(&bytes).unwrap().is_none());
+    }
+
+    #[test]
+    fn unread_chunks_and_the_format_byte_are_normalised() {
+        let map = Container { version: 6, format: *b"BUCR", class_id: 0x0304_3000, header_chunks: Vec::new(), num_nodes: 1, body: vec![1, 2, 3, 4] }
+            .write()
+            .unwrap();
+        let replay = |extra: bool| {
+            let mut w = Writer::new();
+            w.u32(0x0309_3002);
+            w.u32(map.len() as u32);
+            w.bytes(&map);
+            w.skippable(0x0309_3007, &[0; 4]);
+            if extra {
+                w.u32(0x0309_300E);
+                w.u32(u32::MAX);
+                w.u32(0x0309_3011);
+            }
+            w.u32(0x0309_3014);
+            w.u32(10);
+            w.u32(0);
+            Container { version: 6, format: *b"BUCR", class_id: 0x0309_3000, header_chunks: Vec::new(), num_nodes: 1, body: w.out }
+                .write()
+                .unwrap()
+        };
+        let plain = replay(false);
+        assert!(fv_compatible(&plain).unwrap().is_none());
+        assert_eq!(fv_compatible(&replay(true)).unwrap().unwrap(), plain);
+        let mut e = plain.clone();
+        e[8] = b'E';
+        assert_eq!(fv_compatible(&e).unwrap().unwrap(), plain);
     }
 
     #[test]

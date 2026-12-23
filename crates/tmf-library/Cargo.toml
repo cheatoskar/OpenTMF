@@ -9,6 +9,7 @@ description = "Track and replay library: incremental header index of GBX files w
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
+toml = "1"
 rayon = "1"
 lzokay-native = "0.2"
 tmf-paths = { path = "../tmf-paths" }

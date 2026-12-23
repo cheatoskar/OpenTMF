@@ -35,6 +35,11 @@ impl RaceRules {
         (self.stored, self.reference) = Default::default();
     }
 
+    /// A best time that is kept elsewhere ([`crate::kart_time`]): what "new record" compares with.
+    pub fn know(&mut self, best_ms: u32) {
+        self.reference.best = Some(RunResult { mode: self.rules.mode, finish_time_ms: Some(best_ms), respawns: 0, stunts_score: None, laps: Vec::new(), splits: Vec::new() });
+    }
+
     pub fn load(track: Option<&Path>, store: RecordStore, known_best_ms: Option<u32>) -> RaceRules {
         let (rules, uid) = match track.map(read_rules) {
             Some(Ok((r, uid))) => (r, uid),
@@ -88,7 +93,7 @@ impl RaceRules {
             let imp = self.reference.submit(run, &self.rules);
             let before = (self.stored.score(), self.stored.medal, self.stored.best_lap_ms);
             self.stored.submit(run, &self.rules);
-            changed = before != (self.stored.score(), self.stored.medal, self.stored.best_lap_ms);
+            changed = self.uid.is_some() && before != (self.stored.score(), self.stored.medal, self.stored.best_lap_ms);
             if changed
                 && let Some(uid) = &self.uid
                 && let Err(e) = self.store.save(uid, &self.stored)

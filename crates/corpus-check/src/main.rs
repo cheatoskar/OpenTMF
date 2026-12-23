@@ -429,7 +429,8 @@ fn worker(args: &[String]) -> ExitCode {
 
 fn run_worker(packs: &Path, replay: &Path, scene: bool, kv: &mut Vec<(String, String)>) {
     let mut put = |k: &str, v: String| kv.push((k.to_string(), v));
-    let mut sim = match ForeverSimulation::open(packs, replay, Mode::Replay) {
+    let rewritten = tmf_replay::legacy::write_fv_compatible(replay, &std::env::temp_dir().join("tmf-fv-compat")).ok().flatten();
+    let mut sim = match ForeverSimulation::open(packs, rewritten.as_deref().unwrap_or(replay), Mode::Replay) {
         Ok(s) => s,
         Err(e) => {
             put("status", "loadfail".into());

@@ -27,7 +27,7 @@ fn check(map: &Path, mode: Mode) {
     let scene = sim.render_scene().unwrap();
     let extras = sim.render_scene_extras().unwrap().unwrap();
     drop(sim);
-    let mut p = BakeParams::new(&ident.environment, &ident.decoration, mp.light_dir.value);
+    let mut p = BakeParams::new(&ident.environment, &ident.decoration, mp.bake_light_dir());
     p.sun_rays = 2;
     p.sky_rays = 4;
     p.want_features = true;

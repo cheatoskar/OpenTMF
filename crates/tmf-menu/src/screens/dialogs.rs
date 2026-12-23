@@ -467,10 +467,14 @@ pub fn low_fps(base: Option<Screen>, set: &MenuSet, never_ask: bool) -> Option<S
 /// Text entry (`FrameAskString`): the question, the text typed so far (`Entry`), `ButtonOk` and `ButtonCancel`.
 pub fn ask_string(base: Option<Screen>, set: &MenuSet, message: &str, text: &str) -> Option<Screen> {
     let mut s = open(set, "FrameAskString")?;
-    set_texts(&mut s, &[("LabelMessage", message), ("Entry", text)]);
+    set_texts(&mut s, &[("LabelMessage", message)]);
+    // A lone cursor ("_") would pass for a placeholder.
+    s.runtime.set_literal(&k("Entry"), text);
     buttons(&mut s, &[("ButtonOk", "Ok"), ("ButtonCancel", "Cancel")]);
-    arrange(&mut s, &[("LabelMessage", 0.0, 0.55), ("Entry", 0.0, 0.62), ("FrameButtons", 0.45, 1.12)]);
-    Some(place(base, s))
+    arrange(&mut s, &[("LabelMessage", 0.0, 0.12), ("Entry", 0.0, 0.67), ("FrameButtons", 0.45, 1.27)]);
+    let mut s = place(base, s);
+    s.runtime.editable.insert(k("Entry"));
+    Some(s)
 }
 
 /// "Save" (`FrameDialogSaveAs`) without the folder controls, for callers that draw their own file rows (the car
@@ -521,6 +525,9 @@ pub fn send_score(base: Option<Screen>, set: &MenuSet, link: &str, file: &str) -
 }
 
 /// Waiting message (`FrameWaitMessage`) with an optional abort (`ButtonAbort`) and a progress bar (0..=1).
+/// The frame has its window (`QuadBg`, 0.25 high around the centre) but stores the grid's rows a cell of 0.625 apart; the
+/// original stacks them at run time. The rows with bar and button are measured on the original's shadow computation (1080x607:
+/// 404.7 px per unit down); the arrangements without one of them have no reference image.
 pub fn wait_message(base: Option<Screen>, set: &MenuSet, message: &str, progress: Option<f32>, abortable: bool) -> Option<Screen> {
     let mut s = open(set, "FrameWaitMessage")?;
     set_texts(&mut s, &[("LabelMessage", message)]);
@@ -536,7 +543,22 @@ pub fn wait_message(base: Option<Screen>, set: &MenuSet, message: &str, progress
     } else {
         s.runtime.hide("ButtonAbort");
     }
-    arrange(&mut s, &[("LabelMessage", -0.49, 0.52), ("Progress", -0.49, 1.25), ("ButtonAbort", -0.29, 1.6)]);
+    let rows: &[(&str, f32)] = match (progress.is_some(), abortable) {
+        (true, true) => &[("LabelMessageDlg", 0.083), ("Progress", 0.006), ("ButtonAbort", -0.079)],
+        (true, false) => &[("LabelMessageDlg", 0.04), ("Progress", -0.04)],
+        (false, true) => &[("LabelMessageDlg", 0.045), ("ButtonAbort", -0.06)],
+        (false, false) => &[("LabelMessageDlg", 0.0)],
+    };
+    for (id, y) in rows {
+        s.center_at(id, [0.0, *y]);
+    }
+    // The label writes from the top of its box, which is as high as a grid cell.
+    const HALF_LINE: f32 = 0.018;
+    if let Some(l) = s.root.find_mut("LabelMessageDlg")
+        && let Some(e) = l.extent()
+    {
+        l.translate(0.0, rows[0].1 + HALF_LINE - e[3]);
+    }
     Some(place(base, s))
 }
 
@@ -647,7 +669,22 @@ pub fn choose_editor(base: Option<Screen>, set: &MenuSet, simple: bool, advanced
             grey(&mut s, id);
         }
     }
+    add_own_editor(&mut s);
     Some(place(base, s))
+}
+
+/// `ButtonOpenTmf`: the advanced editor with our additions. A copy of `ButtonAdvanced` in a row of its own below the
+/// original's two, which the window grows by.
+fn add_own_editor(s: &mut Screen) {
+    let (Some(left), Some(right)) = (s.root.find("ButtonSimple").and_then(Item::extent), s.root.find("ButtonAdvanced").cloned()) else { return };
+    let Some(e) = right.extent() else { return };
+    let row = (e[3] - e[1]) * 1.4;
+    let mut own = right;
+    own.id = Some("ButtonOpenTmf".into());
+    s.root.children.push(own);
+    s.center_at("ButtonOpenTmf", [(left[0] + left[2] + e[0] + e[2]) * 0.25, (e[1] + e[3]) * 0.5 - row]);
+    s.runtime.set_literal("ButtonOpenTmf/EntryStrInt1", "OpenTMF");
+    s.runtime.grow.insert("FrameDialogChooseEditor>QuadBg".into(), row);
 }
 
 /// Leaving the editor (`FrameDialogQuitEditor`): `ButtonQuitAndKeep`, `ButtonQuitAndDelete` and, offline
@@ -675,6 +712,114 @@ pub fn editor_menu(base: Option<Screen>, set: &MenuSet, helpers_shown: bool) -> 
         ],
     );
     Some(place(base, s))
+}
+
+/// The track's film sequences (`FrameDialogSequences`, analysis of the original executable), opened by the MediaTracker button of
+/// the editor: rows Intro, In Game, End race with "Edit" and "Remove", "Record MediaTracker ghost", "Choose custom music"
+/// and `ButtonOk`, which closes it. The original greys "Remove" while the clip does not exist; editing clips of
+/// a track is not built, so all but the music and "Ok" are grey here.
+pub fn sequences(base: Option<Screen>, set: &MenuSet) -> Option<Screen> {
+    let mut s = open(set, "FrameDialogSequences")?;
+    buttons(
+        &mut s,
+        &[
+            ("ButtonIntroEdit", "Edit"),
+            ("ButtonIntroRemove", "Remove"),
+            ("ButtonInGameEdit", "Edit"),
+            ("ButtonInGameRemove", "Remove"),
+            ("ButtonEndRaceEdit", "Edit"),
+            ("ButtonEndRaceRemove", "Remove"),
+            ("ButtonRecordMediaTrackerGhost", "Record MediaTracker ghost"),
+            ("ButtonChooseCustomMusic", "Choose custom music"),
+            ("ButtonOk", "Ok"),
+        ],
+    );
+    for id in [
+        "ButtonIntroEdit",
+        "ButtonIntroRemove",
+        "ButtonInGameEdit",
+        "ButtonInGameRemove",
+        "ButtonEndRaceEdit",
+        "ButtonEndRaceRemove",
+        "ButtonRecordMediaTrackerGhost",
+    ] {
+        grey(&mut s, id);
+    }
+    Some(place(base, s))
+}
+
+/// Cards per page of [`choose_music`] (analysis of the original executable: `i & 1` is the column, `i >> 1` the row, eight per page).
+pub const MUSIC_PAGE: usize = 8;
+
+/// Music choice of the editor (analysis of the original executable in `FrameDialogGrid`): title "Select a music", one card per
+/// entry, the page counter with its buttons and `ButtonCancel`. `None` is the card "Default" the original puts before the
+/// first music (no own music). The cards are `GridContainer#<i>`. "Add item" (import with the system's file dialog) and
+/// the text line are hidden.
+///
+/// The original lays the frame out at run time. **Draft**: card, row and column pitch are those measured for
+/// [`popup_list`], which shows the same cards; no capture of this dialog exists.
+pub fn choose_music(set: &MenuSet, entries: &[Option<&str>], chosen: Option<usize>, page: (u32, u32)) -> Option<Screen> {
+    const FRAME: &str = "FrameDialogGrid";
+    const ROW: f32 = 0.07275;
+    const COL: f32 = 0.4454;
+    const TOP_TO_TITLE: f32 = 0.0395;
+    const TITLE_TO_ROW: f32 = 0.0718;
+    const ROW_TO_PAGER: f32 = 0.0642;
+    const PAGER_TO_CANCEL: f32 = 0.0655;
+    const CANCEL_TO_BOTTOM: f32 = 0.0556;
+    const ROWS: usize = MUSIC_PAGE / 2;
+    let mut s = open(set, FRAME)?;
+    set_texts(&mut s, &[("LabelTitle", "Select a music"), ("LabelCurPage", &format!("{}/{}", page.0, page.1))]);
+    buttons(&mut s, &[("ButtonCancel", "Cancel")]);
+    hide_ids(&mut s, &["LabelText", "LegendStyle", "AvatarStyle", "ButtonAddItem"]);
+    if page.0 <= 1 {
+        s.runtime.disabled.insert("ButtonPrev".into());
+    }
+    if page.0 >= page.1 {
+        s.runtime.disabled.insert("ButtonNext".into());
+    }
+    let model = s.root.find("ButtonCancel")?.clone();
+    let height = TOP_TO_TITLE + TITLE_TO_ROW + (ROWS - 1) as f32 * ROW + ROW_TO_PAGER + PAGER_TO_CANCEL + CANCEL_TO_BOTTOM;
+    let title_y = height * 0.5 - TOP_TO_TITLE;
+    let row0 = title_y - TITLE_TO_ROW;
+    let pager_y = row0 - (ROWS - 1) as f32 * ROW - ROW_TO_PAGER;
+    let shown = &entries[..entries.len().min(MUSIC_PAGE)];
+    s.root.find_mut("GridContainer")?.children = (0..shown.len())
+        .map(|i| {
+            let mut c = model.clone();
+            c.id = Some(format!("GridContainer#{i}"));
+            c
+        })
+        .collect();
+    for (i, name) in shown.iter().enumerate() {
+        let id = format!("GridContainer#{i}");
+        let text = format!("{id}/EntryStrInt1");
+        match name {
+            Some(n) => s.runtime.set_literal(&text, n),
+            None => s.runtime.set(&text, "Default"),
+        }
+        if Some(i) == chosen {
+            s.runtime.selected.insert(text);
+        }
+        // Menu x is mirrored: the first column (left on screen) has the larger x.
+        let x = (0.5 - (i % 2) as f32) * COL;
+        s.center_at(&id, [x, row0 - (i / 2) as f32 * ROW]);
+    }
+    s.center_at("QuadBgTitle", [0.0, title_y]);
+    s.center_at("LabelTitleDlg", [0.0, title_y]);
+    s.center_at("FramePrevNext", [0.0, pager_y]);
+    s.center_at("ButtonCancel", [0.0, pager_y - PAGER_TO_CANCEL]);
+    // The window is sized to the content around the centre.
+    let q = s.root.children.iter_mut().find(|c| c.id.as_deref() == Some("QuadBg"))?;
+    let (_, half) = crate::scene::geometry(q)?;
+    let grow = height - half[1] * 2.0;
+    q.translate(0.0, grow * 0.5);
+    let wide = COL + 0.4063 + 0.04;
+    s.runtime.grow.insert(format!("{FRAME}>QuadBg"), grow);
+    s.runtime.widen.insert(format!("{FRAME}>QuadBg"), wide - half[0] * 2.0);
+    s.runtime.widen.insert("Grid>QuadBgTitle".into(), wide - half[0] * 2.0);
+    s.runtime.backdrops.insert(format!("{FRAME}>QuadBg"));
+    Some(s)
 }
 
 /// Editor help (`FrameDialogEditorHelp`): the key table is in the frame; `ButtonOk` closes it.

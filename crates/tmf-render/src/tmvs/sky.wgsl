@@ -947,6 +947,8 @@ fn PS_SkyAverage(i: VOut) -> @location(0) vec4<f32> {
                     let sun = u.SunWorld.xyz;
                     skyCol = max(skyCol + (clearSkyBase(rd, sun, sun.y, false) - clearSkyBase(rd, sun, u.SkyLook.x - 2.0, true)) * u.Sky.w, vec3<f32>(0.0));
                 }
+                // Last frame's clouds: the look hides the game's own, which TMVS averages here.
+                if (realClouds()) { skyCol = overSky(skyCol, tex(s6, suv)); }
                 sum += skyCol * w;
                 wsum += w;
             }

@@ -158,7 +158,7 @@ fn read_image(path: &Path) -> Option<Rgba8> {
     Some(Rgba8 { width: img.width(), height: img.height(), data: img.into_raw() })
 }
 
-fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
+pub(crate) fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
     let h6 = (h.rem_euclid(1.0)) * 6.0;
     let (i, f) = (h6.floor() as i32, h6 - h6.floor());
     let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
@@ -173,7 +173,7 @@ fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
     [(r * 255.0 + 0.5) as u8, (g * 255.0 + 0.5) as u8, (b * 255.0 + 0.5) as u8]
 }
 
-fn to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
+pub(crate) fn to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
     let (r, g, b) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
     let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
     let d = mx - mn;
@@ -187,6 +187,41 @@ fn to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
         ((r - g) / d + 4.0) / 6.0
     };
     (h, if mx == 0.0 { 0.0 } else { d / mx }, mx)
+}
+
+/// Hue bar and saturation/value field of a `CControlColorChooser2`; `unit` is the size of one menu unit.
+pub(crate) fn draw_chooser(p: &egui::Painter, hue: Rect, sv: Rect, unit: Vec2, (h0, s0, v0): (f32, f32, f32)) {
+    let n = 24;
+    for i in 0..n {
+        let t = i as f32 / n as f32;
+        let c = hsv(t, 1.0, 1.0);
+        let x0 = hue.left() + hue.width() * t;
+        p.rect_filled(Rect::from_min_max(Pos2::new(x0, hue.top()), Pos2::new(x0 + hue.width() / n as f32 + 1.0, hue.bottom())), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    let h = hsv(h0, 1.0, 1.0);
+    let corners = [
+        (sv.left_top(), Color32::WHITE),
+        (sv.right_top(), Color32::from_rgb(h[0], h[1], h[2])),
+        (sv.right_bottom(), Color32::BLACK),
+        (sv.left_bottom(), Color32::BLACK),
+    ];
+    for (pos, color) in corners {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    p.add(egui::Shape::mesh(mesh));
+    // Markers as in the reference: a square filled with the hue (black frame) on the bar, a square filled with the
+    // current colour (light frame) on the field; sizes measured there.
+    let c = hsv(h0, s0, v0);
+    let hm = Rect::from_center_size(Pos2::new(hue.left() + hue.width() * h0, hue.center().y), Vec2::new(0.0275 * unit.x, 0.033 * unit.y));
+    p.rect(hm, 0.0, Color32::from_rgb(h[0], h[1], h[2]), (2.5, Color32::BLACK), egui::StrokeKind::Inside);
+    let sm = Rect::from_center_size(
+        Pos2::new(sv.left() + sv.width() * s0, sv.top() + sv.height() * (1.0 - v0)),
+        Vec2::new(0.0338 * unit.x, 0.0296 * unit.y),
+    );
+    p.rect(sm, 0.0, Color32::from_rgb(c[0], c[1], c[2]), (2.5, Color32::from_gray(200)), egui::StrokeKind::Inside);
+    p.rect_stroke(sm, 0.0, (1.0, Color32::BLACK), egui::StrokeKind::Outside);
 }
 
 fn put_texel(dst: &mut Rgba8, x: u32, y: u32, rgb: [u8; 3], a: f32, gloss: f32) {
@@ -1580,39 +1615,9 @@ impl PainterUi {
         let sv = Self::sv_rect(map);
         let hue = Self::hue_rect(map);
         let p = ui.painter();
-        let n = 24;
-        for i in 0..n {
-            let t = i as f32 / n as f32;
-            let c = hsv(t, 1.0, 1.0);
-            let x0 = hue.left() + hue.width() * t;
-            p.rect_filled(Rect::from_min_max(Pos2::new(x0, hue.top()), Pos2::new(x0 + hue.width() / n as f32 + 1.0, hue.bottom())), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
-        }
-        let mut mesh = egui::epaint::Mesh::default();
-        let h = hsv(pm.hue, 1.0, 1.0);
-        let corners = [
-            (sv.left_top(), Color32::WHITE),
-            (sv.right_top(), Color32::from_rgb(h[0], h[1], h[2])),
-            (sv.right_bottom(), Color32::BLACK),
-            (sv.left_bottom(), Color32::BLACK),
-        ];
-        for (pos, color) in corners {
-            mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color });
-        }
-        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-        p.add(egui::Shape::mesh(mesh));
-        // Markers as in the reference: a square filled with the hue (black frame) on the bar, a square filled with the
-        // current colour (light frame) on the field; sizes measured there.
         let c = pm.color();
         let unit = map.menu_rect([0.0, 0.0, 0.01, 0.01]);
-        let (ux, uy) = (unit.width() / 0.01, unit.height() / 0.01);
-        let hm = Rect::from_center_size(Pos2::new(hue.left() + hue.width() * pm.hue, hue.center().y), Vec2::new(0.0275 * ux, 0.033 * uy));
-        p.rect(hm, 0.0, Color32::from_rgb(h[0], h[1], h[2]), (2.5, Color32::BLACK), egui::StrokeKind::Inside);
-        let sm = Rect::from_center_size(
-            Pos2::new(sv.left() + sv.width() * pm.sat, sv.top() + sv.height() * (1.0 - pm.val)),
-            Vec2::new(0.0338 * ux, 0.0296 * uy),
-        );
-        p.rect(sm, 0.0, Color32::from_rgb(c[0], c[1], c[2]), (2.5, Color32::from_gray(200)), egui::StrokeKind::Inside);
-        p.rect_stroke(sm, 0.0, (1.0, Color32::BLACK), egui::StrokeKind::Outside);
+        draw_chooser(p, hue, sv, Vec2::new(unit.width() / 0.01, unit.height() / 0.01), (pm.hue, pm.sat, pm.val));
 
         // Current and personal colours fill their whole box (reference).
         p.rect_filled(Self::current_color_rect(map), 0.0, Color32::from_rgb(c[0], c[1], c[2]));

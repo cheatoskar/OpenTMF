@@ -257,7 +257,7 @@ pub(crate) struct Overlays {
 }
 
 impl Overlays {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &crate::dev::Dev, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tmf-render-media"),
             entries: &[
@@ -347,7 +347,7 @@ impl Overlays {
         Overlays { pipe, layout, sampler, vbuf, white, images: Default::default(), draws: Vec::new() }
     }
 
-    fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn bind(device: &crate::dev::Dev, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, view: &wgpu::TextureView) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tmf-render-media"),
             layout,
@@ -361,7 +361,7 @@ impl Overlays {
     /// Uploads the frame's geometry and loads images not seen before through `load` (`None` = not loadable, remembered).
     pub(crate) fn prepare(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         overlays: &[MediaOverlay],
         aspect: f32,

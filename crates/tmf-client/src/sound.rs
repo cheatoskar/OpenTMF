@@ -22,10 +22,20 @@ pub fn open_bank(bank: tmf_audio::SoundBank, device: Option<&str>) -> Result<Aud
 }
 
 /// The music of a race: the track's own file (`tmf_gbx::custom_music(..).path`, chunk `0x03043024`) when it
-/// exists as an `.ogg`, else one of the environment's race tracks chosen by `seed` (e.g. a hash of the
-/// track UID). Reads the music folders: call it once per race start, not per frame.
-pub fn race_music(set: &tmf_pak::PackSet, env_pack: &str, custom_path: Option<&str>, seed: u64) -> Option<MusicSource> {
-    tmf_audio::music::pick_race_music(set, env_pack, custom_path, &tmf_paths::user_dirs(), seed)
+/// exists as an `.ogg`, else the next of the player's own songs, else one of the environment's race tracks chosen by
+/// `seed` (e.g. a hash of the track UID). Reads the music folders: call it once per song, not per frame.
+pub fn race_music(
+    set: &tmf_pak::PackSet,
+    env_pack: &str,
+    custom_path: Option<&str>,
+    own: &mut tmf_audio::music::OwnMusic,
+    seed: u64,
+) -> Option<MusicSource> {
+    // A track's music downloaded from its address lies in our own folder.
+    let roots: Vec<_> = tmf_paths::user_dirs().into_iter().chain(tmf_paths::downloads_dir()).collect();
+    tmf_audio::music::track_music(set, custom_path, &roots)
+        .or_else(|| own.next())
+        .or_else(|| tmf_audio::music::pick_race_music(set, env_pack, None, &[], seed))
 }
 
 /// Surface under the car for the rolling loops: the one most wheels with contact stand on.
@@ -183,7 +193,9 @@ impl Sound {
         }
         if self.last_tick != Some(snap.tick) {
             self.last_tick = Some(snap.tick);
-            self.engine.update_with_controls(snap, controls);
+            // Checkpoints of 3D tracks are silent, laps are not.
+            let quiet = crate::track3d::running().then(|| SimSnapshot { checkpoints_collected: 0, ..snap.clone() });
+            self.engine.update_with_controls(quiet.as_ref().unwrap_or(snap), controls);
         }
     }
 }

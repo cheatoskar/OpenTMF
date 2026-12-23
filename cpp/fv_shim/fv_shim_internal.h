@@ -112,6 +112,15 @@ struct LinkedSolid {
     forevervalidator::experimental::PhysicsSandboxTransform transform;
 };
 
+// See FvTriggerView.
+struct Trigger {
+    std::vector<float> positions;
+    std::string blockName;
+    forevervalidator::experimental::PhysicsSandboxTransform spawn;
+    bool hasSpawn = false;
+    std::uint32_t role = 0u;
+};
+
 // See FvLightmapCorpusView.
 struct LightmapCorpus {
     float center[3] = {};
@@ -147,6 +156,7 @@ struct MaterialOverlay {
     // CPlugVisualSprite batches; their material indices refer to `materials`.
     std::vector<SpriteBatch> sprites;
     std::vector<LinkedSolid> linkedSolids;
+    std::vector<Trigger> triggers;
 };
 
 // Material overlay in two steps: Prepare reads the packs and rebuilds the track (independent of FV's render

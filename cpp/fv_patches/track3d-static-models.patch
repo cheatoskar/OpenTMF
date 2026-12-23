@@ -1,0 +1,101 @@
+diff --git a/src/simulation/replay/replay_map_scene.cpp b/src/simulation/replay/replay_map_scene.cpp
+index 072c78d..72eca21 100644
+--- a/src/simulation/replay/replay_map_scene.cpp
++++ b/src/simulation/replay/replay_map_scene.cpp
+@@ -15,6 +15,7 @@ void ReplayMapScene::Reset(CTrackManiaRace &race) {
+     dedicatedCollisionCorpuses_.Clear();
+     models_.Clear();
+     blockPlacements_.Clear();
++    spawnOverride_.reset();
+     challenge_.reset();
+     active_ = false;
+     ready_ = false;
+@@ -29,6 +30,7 @@ ReplayMapSceneResult ReplayMapScene::PreloadChallenge(
+     dedicatedCollisionCorpuses_.Clear();
+     models_.Clear();
+     blockPlacements_.Clear();
++    spawnOverride_.reset();
+     challenge_.reset();
+     active_ = false;
+     ready_ = false;
+@@ -57,6 +59,7 @@ bool ReplayMapScene::ClonePreparedFrom(const ReplayMapScene &source) {
+         challenge_ = source.challenge_;
+         blockPlacements_ = source.blockPlacements_;
+         models_ = source.models_;
++        spawnOverride_ = source.spawnOverride_;
+     } catch (const std::bad_alloc &) {
+         challenge_.reset();
+         blockPlacements_.Clear();
+@@ -184,6 +187,10 @@ ReplayMapSceneResult ReplayMapScene::SelectCollisionZone(
+ }
+ 
+ bool ReplayMapScene::FirstStartLineSpawnLocation(GmIso4 &location) const {
++    if (spawnOverride_.has_value()) {
++        location = *spawnOverride_;
++        return true;
++    }
+     std::optional<GmIso4> spawn =
+             blockPlacements_.FirstSurvivingStartLineSpawn();
+     if (!spawn.has_value()) {
+diff --git a/src/simulation/replay/replay_map_scene.h b/src/simulation/replay/replay_map_scene.h
+index ff92bec..6d2128f 100644
+--- a/src/simulation/replay/replay_map_scene.h
++++ b/src/simulation/replay/replay_map_scene.h
+@@ -2,6 +2,7 @@
+ #define TMNF_REPLAY_MAP_SCENE_H
+ 
+ #include <memory>
++#include <optional>
+ 
+ #include "engine/physics/collision/hms_collision_manager.h"
+ #include "engine/scene/replay_scene_placements.h"
+@@ -22,6 +23,14 @@ enum class ReplayMapSceneResult {
+     StationaryCorpusInstallFailed,
+ };
+ 
++// Set by the embedding library on the thread that loads a scenario: these models replace the map's collision and
++// `spawn` its start pose. The render scene still shows the map. Unset (default): nothing changes.
++struct StaticSceneOverride {
++    StaticSceneModelCollection models;
++    GmIso4 spawn{};
++};
++inline thread_local const StaticSceneOverride *t_staticSceneOverride = nullptr;
++
+ class ReplayMapScene {
+ public:
+     ReplayMapScene() = default;
+@@ -45,6 +54,7 @@ public:
+             CTrackManiaRace &race,
+             CHmsCollisionManagerSZone *&selectedZone);
+     bool FirstStartLineSpawnLocation(GmIso4 &location) const;
++    void OverrideSpawn(const GmIso4 &location) { spawnOverride_ = location; }
+     const CHmsCollisionManagerSZone &PersistentCollisionZoneForTesting(
+             void) const noexcept {
+         return persistentCollisionZone_;
+@@ -62,6 +72,7 @@ private:
+     ReplayStaticCorpusCollection staticCorpuses_;
+     ReplayDedicatedCollisionCorpusCollection dedicatedCollisionCorpuses_;
+     CHmsCollisionManagerSZone persistentCollisionZone_{0u, nullptr};
++    std::optional<GmIso4> spawnOverride_;
+     bool active_ = false;
+     bool ready_ = false;
+     bool collisionZoneConstructed_ = false;
+diff --git a/src/simulation/runtime/replay_simulation_session.cpp b/src/simulation/runtime/replay_simulation_session.cpp
+index 8098a41..4bc4e25 100644
+--- a/src/simulation/runtime/replay_simulation_session.cpp
++++ b/src/simulation/runtime/replay_simulation_session.cpp
+@@ -1348,6 +1348,14 @@ bool ReplaySimulationSession::InstallStaticScene(
+     std::vector<ReplayStaticCollisionTriangle> triangles;
+     sandbox::PhysicsSandboxRenderSceneHandle renderScene =
+             BuildStaticRenderScene(models);
++    if (const StaticSceneOverride *replacement = t_staticSceneOverride) {
++        try {
++            models = replacement->models;
++        } catch (const std::bad_alloc &) {
++            return false;
++        }
++        impl->mapScene.OverrideSpawn(replacement->spawn);
++    }
+     forevervalidator::simulation::CudaHostScene cudaScene;
+     if (impl->backend == forevervalidator::SimulationBackend::Cuda ||
+         impl->backend == forevervalidator::SimulationBackend::Vulkan ||

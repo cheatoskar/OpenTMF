@@ -143,6 +143,11 @@ impl GhostTrack {
     /// straight from the file; any other ghost, and files whose sample buffer needs repair, go through a temporary
     /// single-ghost copy ([`crate::extract`]).
     pub fn from_replay_nth(packs: &Path, replay: &Path, n: usize, progress: &Progress) -> SimResult<GhostTrack> {
+        if let Ok(file) = ReplayFile::read_path(replay)
+            && crate::legacy::recorded_only(&file)
+        {
+            return Self::from_file_ghost(&file, n);
+        }
         let legacy_dir = std::env::temp_dir().join(format!("tmf-ghosts-{}", std::process::id()));
         let legacy = crate::legacy::write_fv_compatible(replay, &legacy_dir).ok().flatten();
         let replay = legacy.as_deref().unwrap_or(replay);

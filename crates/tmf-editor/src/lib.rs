@@ -6,15 +6,20 @@
 //! - [`challenge`]: complete file model of a challenge; `parse` / `write`.
 //! - [`map`]: editing model on top of [`challenge::Challenge`]: placement, validation, completeness.
 //! - [`ids`]: lookback strings and file references.
+//! - [`mode_chunk`]: text of the added game modes inside the track file.
+//! - [`terrain`]: painted terrain and its border blocks.
 //! - [`puzzle`]: block stock of Puzzle maps and its counters.
 //! - [`demo`]: tracks built with the API (probe, tests).
 
 pub mod catalog;
 pub mod challenge;
+pub mod clips;
 pub mod demo;
 pub mod ids;
 pub mod map;
+pub mod mode_chunk;
 pub mod puzzle;
+pub mod terrain;
 
 pub use catalog::{BlockCatalog, BlockInfo, WaypointType};
 pub use challenge::{Block, Challenge, Dir};

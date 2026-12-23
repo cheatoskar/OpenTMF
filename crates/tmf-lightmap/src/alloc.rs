@@ -272,7 +272,9 @@ pub fn allocate_in_grid(
     let (row_px, row_h) = cell_edges(rows, size_px);
 
     let fsize = size_px as f32;
-    let pad = PAD_PX as f32;
+    // The game's atlases have 2048 px. Ours keep the border's width in UV when they are larger: with one texel of 8k
+    // the filter footprint of a distant pixel on a tile's edge reached the cell next to it, a dotted line per tile.
+    let pad = (PAD_PX * (size_px / 2048).max(1)) as f32;
     // UV of a block spanning `nx` columns and `ny` rows at cell (x, y).
     let uv = |x: u32, y: u32, nx: u32, ny: u32, outside: bool| -> UvTransform {
         let w: u32 = col_w[x as usize..(x + nx) as usize].iter().sum();
@@ -460,6 +462,11 @@ mod tests {
         assert_eq!(m.cells[idx(0, 0)], Some((6, 0)));
         assert_eq!(m.cells[idx(26, 0)], Some((32, 0)));
         assert_eq!(m.cells[idx(27, 0)], Some((6, 1)));
+        // Larger atlases: the same border in UV.
+        for (size, k) in [(4096, 2.0), (8192, 4.0)] {
+            let b = allocate(&blocks, size, (6, 10)).blocks[0].unwrap();
+            assert_eq!(b.offset, [k / size as f32; 2]);
+        }
         // from row 10 full width: 270 tiles in rows 0..9
         assert_eq!(m.cells[idx(14, 8)], Some((0, 10)));
     }

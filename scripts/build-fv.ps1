@@ -20,6 +20,8 @@ param(
     # OpenSSL (crypto) and zlib, needed by FV; taken from an existing vcpkg tree (read only).
     [string]$DepsRoot = $env:FV_DEPS_ROOT,
     [string]$VsRoot = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools",
+    # Another clang-cl than the one of the Build Tools (a copied LLVM folder).
+    [string]$ClangCl = "",
     [string]$Target = "fv_shim",
     [int]$Jobs = [Environment]::ProcessorCount,
     [switch]$Clean,
@@ -35,7 +37,7 @@ $ShimSource = Join-Path $RepoRoot "cpp\fv_shim"
 $Vcvars = Join-Path $VsRoot "VC\Auxiliary\Build\vcvars64.bat"
 $CMake = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 $Ninja = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
-$ClangCl = Join-Path $VsRoot "VC\Tools\Llvm\x64\bin\clang-cl.exe"
+if (-not $ClangCl) { $ClangCl = Join-Path $VsRoot "VC\Tools\Llvm\x64\bin\clang-cl.exe" }
 
 foreach ($p in @($Vcvars, $CMake, $Ninja, $ClangCl, (Join-Path $FvSource "CMakeLists.txt"),
                  (Join-Path $DepsRoot "lib\libcrypto.lib"), (Join-Path $DepsRoot "lib\z.lib"))) {

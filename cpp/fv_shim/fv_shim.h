@@ -31,7 +31,7 @@
 extern "C" {
 #endif
 
-#define FV_SHIM_ABI_VERSION 8u
+#define FV_SHIM_ABI_VERSION 10u
 
 /* Return codes. 1..8 correspond to PhysicsSandboxErrorCode + 1. */
 enum {
@@ -382,7 +382,8 @@ enum {
     FV_STRUCT_CAMERA_POSE = 16,
     FV_STRUCT_LIGHTMAP_CORPUS_VIEW = 17,
     FV_STRUCT_SPRITE_VERTEX = 18,
-    FV_STRUCT_SPRITE_BATCH_VIEW = 19
+    FV_STRUCT_SPRITE_BATCH_VIEW = 19,
+    FV_STRUCT_TRIGGER_VIEW = 20
 };
 
 FV_API uint32_t fv_abi_version(void);
@@ -582,6 +583,78 @@ typedef struct FvLinkedSolidView {
 
 FV_API int32_t fv_render_scene_linked_solid_count(const FvRenderScene *scene, size_t *out_count);
 FV_API int32_t fv_render_scene_linked_solid(const FvRenderScene *scene, size_t index, FvLinkedSolidView *out);
+
+/* ---- Race triggers (ABI 10) ---------------------------------------------
+ * The bodies FV tests the car against for checkpoints and finishes (StaticScenePurpose::CheckpointTrigger), one entry
+ * per placed block, in FV's order. Read only.
+ *  - positions: three corners per triangle, x, y, z each, in the world. A body that is no mesh comes as its box.
+ *  - role: BlockRaceRole of the block; FV_ROLE_START_FINISH is the multi-lap block.
+ *  - spawn_*: where the block puts a car back (CGameCtnBlock::SpawnLocation): its axes left, up, forward, and origin. */
+enum { FV_ROLE_START = 0, FV_ROLE_FINISH = 1, FV_ROLE_CHECKPOINT = 2, FV_ROLE_NONE = 3, FV_ROLE_START_FINISH = 4 };
+
+typedef struct FvTriggerView {
+    const float *positions;
+    size_t triangle_count;
+    const char *block_name;
+    float spawn_basis_x[3];
+    float spawn_basis_y[3];
+    float spawn_basis_z[3];
+    float spawn_translation[3];
+    uint32_t role;
+    uint32_t has_spawn;
+} FvTriggerView;
+
+FV_API int32_t fv_render_scene_trigger_count(const FvRenderScene *scene, size_t *out_count);
+FV_API int32_t fv_render_scene_trigger(const FvRenderScene *scene, size_t index, FvTriggerView *out);
+
+/* ---- Body motion for game modes (fv_shim_motion.cpp, patch zcar-motion-access) --
+ * fv_sandbox_set_motion replaces pose and speeds between two ticks. linear_speed is the speed of the centre of mass,
+ * position the car origin, both as in FvCarState. A pose equal to the current one bit by bit is left alone, so
+ * writing back what fv_sandbox_read_state returned changes nothing. FV tests triggers by overlap at each substep, not
+ * along the way: a jump collects no checkpoint in between. Kept as they are: wheels, dampers, engine, turbo, inputs;
+ * the ground contacts of the last substep still act for one substep at the new place.
+ * The run no longer matches the original game afterwards. */
+typedef struct FvBodyMotion {
+    float position[3];
+    float rotation[4];        /* x, y, z, w (local -> world); normalised when it differs from the current one */
+    float linear_speed[3];
+    float angular_speed[3];
+} FvBodyMotion;
+
+typedef struct FvBodyParams {
+    float mass;
+    float inverse_inertia[3]; /* car axes, about the centre of mass */
+    float center_of_mass[3];  /* car space */
+    float max_angular_speed;  /* 0 = no limit */
+} FvBodyParams;
+
+FV_API int32_t fv_sandbox_set_motion(FvSandbox *sandbox, const FvBodyMotion *motion);
+FV_API int32_t fv_sandbox_body_params(const FvSandbox *sandbox, FvBodyParams *out);
+
+/* ---- Own collision mesh (fv_shim_mesh.cpp, patch track3d-static-models) -
+ * The next fv_sandbox_open on the calling thread loads its track as usual but collides with this mesh instead of the
+ * track's blocks, ground, decoration and triggers, and starts at the given pose. The render scene stays the track's.
+ * Valid until the next call on this thread; NULL removes it (do so right after the open). The data is copied.
+ *  - contacts are one-sided: the face is the side from which the corners run counter-clockwise.
+ *  - chunk_ends: ascending exclusive triangle ends, at most 1024 triangles per chunk and 8192 chunks; a chunk is one
+ *    static solid with its own octree, so its triangles should lie close together.
+ *  - coordinates finite and within +-8192 m. surfaces: EPlugSurfaceMaterialId per triangle.
+ *  - without triggers FV reports neither checkpoints nor a finish, and its respawn leads to the start pose. */
+typedef struct FvStaticMesh {
+    const float *positions; /* x, y, z per vertex */
+    size_t vertex_count;
+    const uint32_t *indices; /* three per triangle */
+    const uint8_t *surfaces; /* one per triangle */
+    size_t triangle_count;
+    const uint32_t *chunk_ends;
+    size_t chunk_count;
+    float spawn_basis_x[3]; /* car axes in the world: left, up, forward */
+    float spawn_basis_y[3];
+    float spawn_basis_z[3];
+    float spawn_translation[3];
+} FvStaticMesh;
+
+FV_API int32_t fv_set_static_mesh(const FvStaticMesh *mesh);
 
 #ifdef __cplusplus
 }

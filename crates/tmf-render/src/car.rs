@@ -32,6 +32,8 @@ struct PartRef {
     spins: bool,
     body: bool,
     link: Option<Link>,
+    /// The driver's helmet (`1PilHead`; some skins spell it `1PiHead`), in the way of a camera in the seat.
+    head: bool,
     transform: Mat4,
 }
 
@@ -140,36 +142,12 @@ impl SceneRenderer {
                 }
                 _ => None,
             };
-            parts.push(PartRef { mesh: id, wheel: p.wheel, spins: p.spins, body: p.body, link, transform });
+            parts.push(PartRef { mesh: id, wheel: p.wheel, spins: p.spins, body: p.body, link, head: p.name.ends_with("Head"), transform });
         }
-        self.mark_car(model, &parts);
         CarHandle {
             parts,
             pivots: model.wheels.map(|w| Vec3::from_array(w.pivot)),
             body_pivot: Vec3::from_array(model.body_pivot),
-        }
-    }
-}
-
-impl SceneRenderer {
-    /// Remembers how to find the car's box from one of its drawn parts (the improved look keeps its paint out of the glow).
-    fn mark_car(&mut self, model: &CarModel, parts: &[PartRef]) {
-        let once = |p: &&PartRef| p.wheel.is_none() && p.link.is_none() && parts.iter().filter(|q| q.mesh == p.mesh).count() == 1;
-        let Some(part) = parts.iter().find(once) else { return };
-        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        for p in model.parts.iter().filter(|p| p.visible && p.lod_level == 0) {
-            let wheel = p.wheel.map_or(Vec3::ZERO, |w| Vec3::from_array(model.wheels[usize::from(w).min(3)].pivot));
-            let t = Mat4::from_translation(wheel) * Mat4::from_cols_array_2d(&p.transform);
-            for v in model.meshes.get(p.mesh as usize).into_iter().flat_map(|m| &m.vertices) {
-                let q = t.transform_point3(Vec3::from_array(v.position));
-                (lo, hi) = (lo.min(q), hi.max(q));
-            }
-        }
-        // Room for suspension travel and body tilt.
-        let half = (hi - lo) * 0.5 + 0.12;
-        if half.is_finite() {
-            let to_box = part.transform.inverse() * Mat4::from_translation((lo + hi) * 0.5) * Mat4::from_scale(half);
-            self.car_marks.push((part.mesh, to_box));
         }
     }
 }
@@ -206,16 +184,40 @@ impl CarHandle {
         tint: [f32; 4],
         out: &mut Vec<DynamicObject>,
     ) {
+        self.push_parts(car, wheels, tilt, tint, false, out);
+    }
+
+    /// The car seen from the driver's seat: without the driver's head.
+    pub fn objects_inside(&self, car: &CarState, wheels: Option<[WheelState; 4]>, tilt: Option<BodyTilt>, out: &mut Vec<DynamicObject>) {
+        self.push_parts(car, wheels, tilt, [1.0; 4], true, out);
+    }
+
+    /// Motion of the body in car space by the feedback springs.
+    pub fn body_matrix(&self, tilt: Option<BodyTilt>) -> Mat4 {
+        self.tilt_matrix(tilt).unwrap_or(Mat4::IDENTITY)
+    }
+
+    fn tilt_matrix(&self, tilt: Option<BodyTilt>) -> Option<Mat4> {
+        let r = tilt.map(|t| Mat3::from_rotation_x(t.forward) * Mat3::from_rotation_z(t.side))?;
+        Some(Mat4::from_translation(self.body_pivot) * Mat4::from_mat3(r) * Mat4::from_translation(-self.body_pivot))
+    }
+
+    fn push_parts(
+        &self,
+        car: &CarState,
+        wheels: Option<[WheelState; 4]>,
+        tilt: Option<BodyTilt>,
+        tint: [f32; 4],
+        inside: bool,
+        out: &mut Vec<DynamicObject>,
+    ) {
         let auto = Mat4::from_rotation_translation(
             Quat::from_array(car.rotation).normalize(),
             Vec3::from_array(car.position),
         );
         let wheels = wheels.unwrap_or_default();
-        let tilt_rot = tilt.map(|t| Mat3::from_rotation_x(t.forward) * Mat3::from_rotation_z(t.side));
-        let tilt_body = tilt_rot.map(|r| {
-            Mat4::from_translation(self.body_pivot) * Mat4::from_mat3(r) * Mat4::from_translation(-self.body_pivot)
-        });
-        for p in &self.parts {
+        let tilt_body = self.tilt_matrix(tilt);
+        for p in self.parts.iter().filter(|p| !(inside && p.head)) {
             let world = match p.wheel {
                 None if p.link.is_some() => auto * self.link_pose(p, &wheels, tilt_body),
                 None if p.body => auto * tilt_body.unwrap_or(Mat4::IDENTITY) * p.transform,
@@ -273,6 +275,7 @@ mod tests {
                     spins: false,
                     body: false,
                     link: None,
+                    head: false,
                     transform: Mat4::IDENTITY,
                 },
                 PartRef {
@@ -281,6 +284,7 @@ mod tests {
                     spins: true,
                     body: false,
                     link: None,
+                    head: false,
                     transform: Mat4::IDENTITY,
                 },
             ],
@@ -310,8 +314,24 @@ mod tests {
         assert!((fwd - Vec3::X).length() < 1e-5);
     }
 
+    #[test]
+    fn the_seat_view_leaves_out_the_head_only() {
+        let mut head = part(false, None, Mat4::IDENTITY);
+        head.head = true;
+        let h = CarHandle { parts: vec![part(true, None, Mat4::IDENTITY), head], pivots: [Vec3::ZERO; 4], body_pivot: Vec3::Y };
+        let car = CarState { rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
+        let tilt = Some(BodyTilt { side: 0.3, forward: 0.1 });
+        let (mut all, mut seat) = (Vec::new(), Vec::new());
+        h.objects_tilted(&car, None, tilt, [1.0; 4], &mut all);
+        h.objects_inside(&car, None, tilt, &mut seat);
+        assert_eq!((all.len(), seat.len()), (2, 1));
+        assert_eq!(seat[0].transform, all[0].transform);
+        assert_eq!(seat[0].transform, h.body_matrix(tilt));
+        assert_eq!(h.body_matrix(None), Mat4::IDENTITY);
+    }
+
     fn part(body: bool, link: Option<Link>, transform: Mat4) -> PartRef {
-        PartRef { mesh: DynamicMeshId(0), wheel: None, spins: false, body, link, transform }
+        PartRef { mesh: DynamicMeshId(0), wheel: None, spins: false, body, link, head: false, transform }
     }
 
     #[test]

@@ -169,6 +169,10 @@ pub struct MoodParams {
     pub lightmap_scale_ad_trans_da: Val<[f32; 4]>,
     /// `gain` of the mood's `CHmsAmbientOcc` (`TMOAmbOcc<Mood>.AmbientOcc.Gbx`): Day 1.5, Sunrise 1.6, Sunset 2.0.
     pub ambient_occ_gain: Val<f32>,
+    /// `ShadowCountCarHuman`: most lights that throw a shadow of a player's car, and `ShadowCarIntensity`
+    /// (chunk 0x0303a002).
+    pub shadow_count_car: Val<u32>,
+    pub shadow_car_intensity: Val<f32>,
     /// Pack file of the sky dome mesh (not loaded here).
     pub sky_dome: Option<String>,
     /// Remap folder of the mood (`Stadium\Media\Moods\Day\`).
@@ -183,7 +187,11 @@ pub struct MoodParams {
 }
 
 pub const LIGHT_DIR_SOURCE: &str =
-    "sun angle over the day, rotated by -latitude; sunset checked against a reference capture";
+    "sun angle over the day, rotated by -latitude, or the weather manager's fixed moon";
+
+/// Direction towards the moon: the constructor of `CMotionManagerWeathers` fixes its travel direction to
+/// (0.8, -0.4, 0.8), normalised, for every environment and hour.
+pub const MOON_DIR: [f32; 3] = [-2.0 / 3.0, 1.0 / 3.0, -2.0 / 3.0];
 
 const WHY_BUILTIN: &str = "Stadium value from the packs, built in";
 
@@ -234,7 +242,7 @@ pub fn normalize(v: [f32; 3]) -> [f32; 3] {
     [v[0] / l, v[1] / l, v[2] / l]
 }
 
-/// Direction towards the light and whether it is the moon (the brighter one wins).
+/// Direction towards the light and whether it is the moon (the brighter one wins, analysis of the original executable).
 pub fn light_direction(
     sun: [f32; 3],
     moon: [f32; 3],
@@ -246,14 +254,13 @@ pub fn light_direction(
     use std::f32::consts::PI;
     let e = |c: [f32; 3]| c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
     let is_moon = e(moon) > e(sun);
-    let a = if is_moon {
-        if time > (sunrise + sunset) * 0.5 { PI } else { 0.0 }
-    } else {
-        PI * ((time - sunrise) / (sunset - sunrise).max(1e-6)).clamp(0.0, 1.0)
-    };
+    if is_moon {
+        return (MOON_DIR, true);
+    }
+    let a = PI * ((time - sunrise) / (sunset - sunrise).max(1e-6)).clamp(0.0, 1.0);
     let (sl, cl) = latitude_deg.to_radians().sin_cos();
     let travel = [a.cos(), -a.sin() * cl, a.sin() * sl];
-    (normalize([-travel[0], -travel[1], -travel[2]]), is_moon)
+    (normalize([-travel[0], -travel[1], -travel[2]]), false)
 }
 
 fn rgb(c: [u8; 3]) -> [f32; 3] {
@@ -338,6 +345,12 @@ fn builtin(mood: Mood) -> Builtin {
 }
 
 impl MoodParams {
+    /// Light direction for the own lightmap bake. Its Night table was fitted with the moon lying on the horizon
+    ///, so it keeps that one until it is fitted again.
+    pub fn bake_light_dir(&self) -> [f32; 3] {
+        if self.light_is_moon && self.light_dir.value == MOON_DIR { [-1.0, 0.0, 0.0] } else { self.light_dir.value }
+    }
+
     /// Built-in values (Stadium) for any environment, every value marked as default.
     pub fn defaults(environment: &str, mood: Mood) -> Self {
         let b = builtin(mood);
@@ -387,6 +400,12 @@ impl MoodParams {
                 Mood::Sunrise => 1.6,
                 Mood::Sunset => 2.0,
                 Mood::Night => 1.0,
+            }),
+            shadow_count_car: d(if matches!(mood, Mood::Sunset | Mood::Night) { 4 } else { 1 }),
+            shadow_car_intensity: d(match mood {
+                Mood::Sunrise => 0.75,
+                Mood::Sunset => 0.5,
+                _ => 1.0,
             }),
             sky_dome: None,
             remap_folder: None,
@@ -473,7 +492,9 @@ mod tests {
             assert!((a - b).abs() < 2e-4, "{d:?}");
         }
         let (d, moon) = light_direction([0.0; 3], [0.3; 3], 0.05, 0.25, 0.75, 48.0);
-        assert!(moon && (d[0] + 1.0).abs() < 1e-6);
+        assert!(moon && d == MOON_DIR);
+        let l = normalize([-0.8, 0.4, -0.8]);
+        assert!(l.iter().zip(MOON_DIR).all(|(a, b)| (a - b).abs() < 1e-6));
     }
 
     #[test]

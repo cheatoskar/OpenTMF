@@ -15,6 +15,7 @@
 
 mod cache;
 mod campaign;
+pub mod cups;
 mod extract;
 pub mod gbx;
 mod library;

@@ -178,6 +178,7 @@ impl HudFeed {
             positions: t.cards.clone(),
             hotseat: Vec::new(),
             time_left: None,
+            crosshair: None,
         }
     }
 
@@ -196,7 +197,9 @@ impl HudFeed {
     fn track_checkpoint(&mut self, h: &RaceHud, t: &Tracker, now: Instant) {
         let key = (t.lap, t.checkpoints_in_lap);
         if key != self.cp_key {
-            let new_cp = key > self.cp_key && !matches!(h.phase, RacePhase::Countdown(_));
+            // On 3D tracks checkpoints only keep the cars on the way; the laps are what is timed.
+            let shown = !crate::track3d::running() || key.0 > self.cp_key.0;
+            let new_cp = shown && key > self.cp_key && !matches!(h.phase, RacePhase::Countdown(_));
             self.cp_key = key;
             if new_cp {
                 self.cp = Some((now, CheckpointHud { time: race_clock(t.split_ms), delta: None, lap_time: None }));
@@ -211,6 +214,7 @@ impl HudFeed {
             let delta = Some((race_delta(i64::from(s.diff_ms)), s.diff_ms <= 0));
             match self.cp.as_mut() {
                 Some((at, c)) if now.duration_since(*at) < CHECKPOINT_SHOW => c.delta = delta,
+                _ if crate::track3d::running() => {}
                 _ => self.cp = Some((now, CheckpointHud { time: race_clock(t.split_ms), delta, lap_time: None })),
             }
         }

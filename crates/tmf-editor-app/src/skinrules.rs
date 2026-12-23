@@ -13,7 +13,7 @@ const SEP: char = '\u{5c}';
 
 pub struct SkinRules {
     folders: HashMap<String, String>,
-    root: PathBuf,
+    roots: Vec<PathBuf>,
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -29,8 +29,9 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 impl SkinRules {
-    /// Reads the tracks below `<install>/GameData/Tracks` (about a second).
-    pub fn scan(game_dir: &Path) -> SkinRules {
+    /// Reads the tracks below `<install>/GameData/Tracks` (about a second). `roots`: where the pictures lie
+    /// ([`crate::trackfiles::roots`]).
+    pub fn scan(game_dir: &Path, roots: Vec<PathBuf>) -> SkinRules {
         let mut files = Vec::new();
         let data = game_dir.join("GameData");
         walk(&data.join("Tracks"), &mut files);
@@ -46,7 +47,7 @@ impl SkinRules {
             }
         }
         let folders = counts.into_iter().filter_map(|(n, c)| Some((n, c.into_iter().max_by_key(|(f, k)| (*k, std::cmp::Reverse(f.clone())))?.0))).collect();
-        SkinRules { folders, root: data.join("Skins") }
+        SkinRules { folders, roots }
     }
 
     pub fn skinnable(&self, block: &str) -> bool {
@@ -61,12 +62,19 @@ impl SkinRules {
         self.folders.is_empty()
     }
 
-    /// Pictures a block offers: files of its folder below `GameData\Skins`, as the paths a track stores.
+    /// Reference to the picture `path` with the address other players load it from.
+    pub fn file_ref(&self, path: &str) -> tmf_editor::ids::FileRef {
+        crate::trackfiles::file_ref(path, &self.roots)
+    }
+
+    /// Pictures a block offers: files of its folder in the game, the player's folder and our downloads, as the paths a track
+    /// stores.
     pub fn choices(&self, block: &str) -> Vec<String> {
         let Some(folder) = self.folders.get(block) else { return Vec::new() };
-        let dir = folder.split(SEP).skip(1).fold(self.root.clone(), |p, c| p.join(c));
-        let mut out: Vec<String> = std::fs::read_dir(dir)
-            .into_iter()
+        let mut out: Vec<String> = self
+            .roots
+            .iter()
+            .filter_map(|r| std::fs::read_dir(tmf_paths::resolve_ci(r, folder)?).ok())
             .flatten()
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
@@ -77,18 +85,19 @@ impl SkinRules {
             .map(|n| format!("{folder}{SEP}{n}"))
             .collect();
         out.sort();
+        out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         out
     }
 }
 
-/// A new skin node for a block: the picture `path`, no parent picture.
-pub fn new_skin(author: tmf_replay::gbx::Id, path: &str, ordinal: usize) -> BlockSkin {
+/// A new skin node for a block: the picture `file`, no parent picture.
+pub fn new_skin(author: tmf_replay::gbx::Id, file: tmf_editor::ids::FileRef, ordinal: usize) -> BlockSkin {
     use tmf_editor::ids::FileRef;
     BlockSkin {
         author,
         author_plain: false,
         text: String::new(),
-        pack_desc: Some(FileRef { version: 2, checksum: None, path: path.to_string(), locator: Some(String::new()) }),
+        pack_desc: Some(file),
         parent_pack_desc: Some(FileRef { version: 2, checksum: None, path: String::new(), locator: None }),
         chunk: 0x0305_9002,
         class_id: 0x0305_9000,

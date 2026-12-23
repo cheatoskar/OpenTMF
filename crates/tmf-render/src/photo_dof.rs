@@ -49,7 +49,7 @@ pub(crate) struct PhotoDof {
 }
 
 impl PhotoDof {
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> PhotoDof {
+    pub(crate) fn new(device: &crate::dev::Dev, format: wgpu::TextureFormat, samples: u32) -> PhotoDof {
         let texture = |binding, sample_type, multisampled| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -159,7 +159,7 @@ impl PhotoDof {
     }
 
     /// Where the host chain draws the game's image.
-    pub(crate) fn image(&mut self, device: &wgpu::Device, size: (u32, u32)) -> &wgpu::TextureView {
+    pub(crate) fn image(&mut self, device: &crate::dev::Dev, size: (u32, u32)) -> &wgpu::TextureView {
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             let raw = self.format.remove_srgb_suffix();
             let make = |label, format, usage, view_formats: &[wgpu::TextureFormat]| {
@@ -200,7 +200,7 @@ impl PhotoDof {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         depth: &wgpu::TextureView,

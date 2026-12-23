@@ -17,14 +17,14 @@ fn state(state: u32) {
 fn set_map_comments() {
     let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("otmf-comments-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
-    let lib = if cfg!(windows) { "otmf_mapcomments.dll" } else { "libotmf_mapcomments.so" };
+    let lib = if cfg!(windows) { "otmf_mapcomments.dll" } else if cfg!(target_os = "macos") { "libotmf_mapcomments.dylib" } else { "libotmf_mapcomments.so" };
     let dir = data.join("plugins").join("mapcomments");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(PathBuf::from(env!("OTMF_TEST_PLUGINS")).join(lib), dir.join(lib)).unwrap();
     std::fs::write(
         dir.join("plugin.json"),
         r#"{"id":"mapcomments","name":"Map comments","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],
-            "binaries":{"windows-x64":"otmf_mapcomments.dll","linux-x64":"libotmf_mapcomments.so"},
+            "binaries":{"windows-x64":"otmf_mapcomments.dll","linux-x64":"libotmf_mapcomments.so","macos":"libotmf_mapcomments.dylib"},
             "permissions":["read-game","game-control"]}"#,
     )
     .unwrap();

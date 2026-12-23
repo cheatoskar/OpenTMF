@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "addons": [
+    {
+      "id": "kart",
+      "name": {
+        "en": "Kart Items",
+        "de": "Kart-Items"
+      },
+      "text": {
+        "en": "Item boxes on the track: boost, shield, traps and things that fly at the others. On every track with checkpoints, alone, in split screen and online.",
+        "de": "Item-Boxen auf der Strecke: Schub, Schild, Fallen und Geschosse gegen die anderen. Auf jeder Strecke mit Checkpoints, allein, im Splitscreen und online."
+      },
+      "modes": [
+        "items"
+      ],
+      "picture": "addons/kart.jpg"
+    },
+    {
+      "id": "portal",
+      "name": {
+        "en": "Portals",
+        "de": "Portale"
+      },
+      "text": {
+        "en": "Place two linked gates on road or walls and drive in at one and out at the other, at full speed.",
+        "de": "Setz zwei verbundene Tore auf Straße oder Wände, fahr in das eine hinein und mit vollem Tempo aus dem anderen heraus."
+      },
+      "modes": [
+        "portal"
+      ],
+      "picture": "addons/portal.jpg"
+    },
+    {
+      "id": "coop",
+      "name": {
+        "en": "Co-op",
+        "de": "Co-op"
+      },
+      "text": {
+        "en": "Tracks for two: some ways only open when both players do their part.",
+        "de": "Strecken für zwei: Manche Wege öffnen sich nur, wenn beide mithelfen."
+      },
+      "modes": [
+        "coop",
+        "firewater"
+      ],
+      "picture": "addons/coop.jpg"
+    },
+    {
+      "id": "firstperson",
+      "name": {
+        "en": "First Person",
+        "de": "First Person"
+      },
+      "text": {
+        "en": "Replaces camera 3 with the view from the driver's seat. Look around with the right stick or the mouse.",
+        "de": "Ersetzt Kamera 3 durch die Sicht vom Fahrersitz. Umsehen mit dem rechten Stick oder der Maus."
+      },
+      "modes": [
+        "firstperson"
+      ],
+      "picture": "addons/firstperson.jpg"
+    },
+    {
+      "id": "track3d",
+      "name": {
+        "en": "3D Tracks",
+        "de": "3D-Strecken"
+      },
+      "text": {
+        "en": "Drive on your own 3D models (.glb) instead of tracks made of blocks.",
+        "de": "Fahr auf eigenen 3D-Modellen (.glb) statt auf Strecken aus Blöcken."
+      },
+      "modes": [
+        "track3d"
+      ],
+      "picture": "addons/track3d.jpg"
+    },
+    {
+      "id": "collision",
+      "name": {
+        "en": "Collisions",
+        "de": "Kollisionen"
+      },
+      "text": {
+        "en": "Cars in split screen touch and push each other. They only start to collide once they have driven apart.",
+        "de": "Die Wagen berühren und schieben sich im Splitscreen. Das beginnt erst, wenn sie einmal auseinandergefahren sind."
+      },
+      "modes": [
+        "collision"
+      ],
+      "picture": "addons/collision.jpg"
+    }
+  ]
+}

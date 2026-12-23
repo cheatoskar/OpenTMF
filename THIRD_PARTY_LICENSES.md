@@ -12,11 +12,14 @@ them in the Windows package. Full license texts are in [`LICENSES/`](LICENSES/).
   Some Rust files are ports of ForeverValidator code
   (for example the pack key catalog in `crates/tmf-pak/src/keys.rs`); they say so in their header.
 
-## TMVS (night sky of the improved look)
+## TMVS (improved look)
 
-- Source: the TMVS shader `shaders/tmvs.hlsl` (functions `hash13`, `noise3`, `fbm`, `stars`, `galaxy`).
+- Source: the TMVS shader `shaders/tmvs.hlsl` (night sky: `hash13`, `noise3`, `fbm`, `stars`, `galaxy`; clouds and sky by day:
+  `cloudShape`, `cloudDensity`, `PS_Clouds`, `clearSkyBase`; light shafts and glow: `PS_RayMask`, `PS_RayBlur`,
+  `PS_BloomDown`, `PS_BloomUp`, `tonemap`).
 - License: **MIT**, "Copyright (c) 2026 The TM Vibrant Shaders authors (https://github.com/cheatoskar/TM-Vibrant-Shaders)" - [`LICENSES/TMVS-MIT.txt`](LICENSES/TMVS-MIT.txt).
-- Ported to WGSL in `crates/tmf-render/src/improved.wgsl` (only compiled in when the improved look is on).
+- Ported to WGSL in `crates/tmf-render/src/improved.wgsl`, `improved_sky.wgsl` and `improved_post.wgsl` (only compiled in
+  when the improved look is on).
 
 ## AMD FidelityFX Super Resolution 1 (render scale)
 
@@ -90,9 +93,25 @@ The game's menus and HUD use the fonts of your installed game at runtime; they a
 | Hack Regular | MIT / Bitstream Vera - [`LICENSES/fonts/Hack-Regular.txt`](LICENSES/fonts/Hack-Regular.txt) |
 | Noto Emoji | SIL Open Font License 1.1 - [`LICENSES/fonts/OFL.txt`](LICENSES/fonts/OFL.txt) |
 | emoji-icon-font, egui-icons | MIT - [`LICENSES/fonts/emoji-icon-font-mit-license.txt`](LICENSES/fonts/emoji-icon-font-mit-license.txt), [`LICENSES/fonts/egui-icons.txt`](LICENSES/fonts/egui-icons.txt) |
-| Barlow (Regular, Medium, SemiBold, Condensed Bold, Condensed ExtraBold Italic), plugin menu | SIL Open Font License 1.1 - [`LICENSES/fonts/Barlow-OFL.txt`](LICENSES/fonts/Barlow-OFL.txt) |
+| Barlow (Regular, Medium, SemiBold, Condensed Bold, Condensed ExtraBold Italic), plugin menu; the finish banner of 3D tracks is a picture made with it | SIL Open Font License 1.1 - [`LICENSES/fonts/Barlow-OFL.txt`](LICENSES/fonts/Barlow-OFL.txt) |
 | Lucide icon subset (`lucide-subset.ttf`), plugin menu | ISC - [`LICENSES/fonts/Lucide-ISC.txt`](LICENSES/fonts/Lucide-ISC.txt) |
 | Noto fallback subset (`NotoFallback-Subset.ttf`: Greek, Cyrillic, Hebrew, Thai, Devanagari, phonetic letters, symbols and kana from Noto Sans, Noto Sans Symbols, Noto Sans Symbols 2, Noto Sans JP, Noto Sans Hebrew, Noto Sans Thai and Noto Sans Devanagari), player names in the plugin menu | SIL Open Font License 1.1 - [`LICENSES/fonts/NotoFallback-OFL.txt`](LICENSES/fonts/NotoFallback-OFL.txt) |
+
+## Launcher on the cars of the portal add-on
+
+- "Futuristic gun Low poly game-ready model" by Zwycienzca1 (https://sketchfab.com/Zwycienzca1).
+- Source: https://sketchfab.com/3d-models/futuristic-gun-low-poly-game-ready-model-774d45d918b4496984a0ac0d4326ed63
+- License: **CC BY 4.0**, http://creativecommons.org/licenses/by/4.0/
+- Changes: smaller textures, the lights as a mesh of their own, their colour set by the game.
+
+## Example track "South Garda" (separate download; also in the pictures of four add-ons)
+
+- "Race track/Karting Track based on South Garda" by Mauro3D (https://sketchfab.com/maurogsw).
+- Source: https://sketchfab.com/3d-models/race-trackkarting-track-based-on-south-garda-32c21042ba144ce9bd2822a88d5b54ec
+- License: **CC BY 4.0**, http://creativecommons.org/licenses/by/4.0/
+- Changed: start, checkpoints, item boxes and surfaces added; scaled.
+- Neither in the source code nor in the package: the launcher fetches it from a release of this project when the player
+  asks for it.
 
 ## Rust crates
 

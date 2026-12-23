@@ -10,3 +10,4 @@ description = "M1: recompute a replay through ForeverValidator and print finish 
 tmf-scene = { path = "../tmf-scene" }
 tmf-physics = { path = "../tmf-physics" }
 tmf-paths = { path = "../tmf-paths" }
+tmf-replay = { path = "../tmf-replay" }

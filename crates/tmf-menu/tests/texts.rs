@@ -14,7 +14,8 @@ const DRAFTS: &[&str] = &[
 
 fn pairs(src: &str) -> Vec<(String, String, usize)> {
     let mut out = Vec::new();
-    for (n, line) in src.lines().enumerate() {
+    // Values typed in the tests of a file are no texts of the menu.
+    for (n, line) in src.lines().take_while(|l| !l.starts_with("mod tests")).enumerate() {
         let mut rest = line;
         while let Some(i) = rest.find("(\"") {
             let after = &rest[i + 2..];
@@ -40,17 +41,18 @@ fn fixed_menu_texts_are_catalogue_msgids() {
     let mo = tmf_paths::resolve_ci(&game, "GameData/Translations/de/de.mo");
     let cat = Catalog::load(&mo.expect("de.mo path")).expect("de.mo");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = ["src/screens.rs", "src/screens/dialogs.rs", "../tmf-client/src/menu.rs"];
+    let files = ["src/screens.rs", "src/screens/dialogs.rs", "src/screens/network.rs", "../tmf-client/src/menu.rs", "../tmf-client/src/menu_net.rs"];
     let mut missing = Vec::new();
     for f in files {
         let src = std::fs::read_to_string(root.join(f)).expect(f);
         for (id, text, line) in pairs(&src) {
             let control = ["Button", "Label", "Entry", "Card"].iter().any(|p| id.starts_with(p));
-            // Style names and enum values are data, not texts.
-            let data = id.ends_with("/EnumNat1") || text.starts_with("Text") || text.starts_with("Button");
+            // Style names, enum values and the ids of other controls are data, not texts.
+            let data = id.ends_with("/EnumNat1") || ["Text", "Button", "Label", "Entry", "Enum"].iter().any(|p| text.starts_with(p));
             // Own texts are added to the catalogue with their translation (`screens::own_texts`).
             let own = tmf_menu::screens::own_texts("de").iter().any(|(k, _)| *k == text);
-            if control && !data && !text.is_empty() && !cat.knows(&text) && !own && !DRAFTS.contains(&text.as_str()) {
+            // Our name is the same in every language.
+            if control && !data && text != "OpenTMF" && !text.is_empty() && !cat.knows(&text) && !own && !DRAFTS.contains(&text.as_str()) {
                 missing.push(format!("{f}:{line} {id} = {text:?}"));
             }
         }

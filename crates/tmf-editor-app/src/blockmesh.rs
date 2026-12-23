@@ -170,6 +170,35 @@ impl BlockMeshes {
         s
     }
 
+    /// The real worker, but nothing read from or written to the disk cache.
+    #[cfg(test)]
+    pub(crate) fn start_uncached(cat: Arc<BlockCatalog>, environment: &str, packs: Option<PathBuf>) -> BlockMeshes {
+        let mut s = Self::start(cat, environment, packs);
+        s.models.clear();
+        s.cache_file = None;
+        s
+    }
+
+    /// A cache whose models the test delivers itself.
+    #[cfg(test)]
+    pub(crate) fn manual() -> (BlockMeshes, Answers) {
+        let (tx, requests) = mpsc::channel::<Vec<Key>>();
+        let (answers, rx) = mpsc::channel::<Msg>();
+        let s = BlockMeshes {
+            models: HashMap::new(),
+            pending: HashSet::new(),
+            failed: HashSet::new(),
+            tx,
+            rx,
+            decoration: None,
+            cache_file: None,
+            dirty: false,
+            generation: 0,
+            log: Vec::new(),
+        };
+        (s, Answers { requests, answers })
+    }
+
     pub fn get(&self, k: &Key) -> State<'_> {
         match self.models.get(k) {
             Some(m) => State::Ready(m),
@@ -240,6 +269,8 @@ impl BlockMeshes {
                         self.pending.remove(&k);
                         self.failed.insert(k);
                     }
+                    self.generation += 1;
+                    changed = true;
                 }
                 Msg::Log(l) => self.log.push(l),
                 Msg::Decoration(s) => {
@@ -260,6 +291,26 @@ impl BlockMeshes {
         if let Err(e) = write_cache(f, &self.models) {
             self.log.push(format!("block mesh cache not written: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct Answers {
+    requests: Receiver<Vec<Key>>,
+    answers: Sender<Msg>,
+}
+
+#[cfg(test)]
+impl Answers {
+    pub(crate) fn requested(&self) -> Vec<Key> {
+        self.requests.try_iter().flatten().collect()
+    }
+
+    pub(crate) fn deliver(&self, k: Key, m: Option<BlockModel>) {
+        let _ = self.answers.send(match m {
+            Some(m) => Msg::Models(vec![(k, m)]),
+            None => Msg::Failed(vec![k], "test".into()),
+        });
     }
 }
 
@@ -289,7 +340,7 @@ fn worker(cat: Arc<BlockCatalog>, env: &str, packs: Option<PathBuf>, rx: Receive
     };
     let start = start_block(&cat);
     let t0 = std::time::Instant::now();
-    let (baseline, base_extras) = match (&start, probe_scene(&packs, env, &[], start.as_ref())) {
+    let (baseline, mut base_extras) = match (&start, probe_scene(&packs, env, &[], start.as_ref())) {
         (Some(_), Ok(s)) => s,
         (None, _) => {
             fail_all(&rx, &tx, "catalog has no start block");
@@ -304,7 +355,11 @@ fn worker(cat: Arc<BlockCatalog>, env: &str, packs: Option<PathBuf>, rx: Receive
     let base = Baseline::of(&baseline);
     let mut deco = baseline.clone();
     let gy = crate::state::default_ground_y(env);
-    crate::preview::hide_cells(&mut deco, &[start_cell(&grid, gy).map(i32::from)], &grid);
+    let stays = crate::preview::hide_cells(&mut deco, &[start_cell(&grid, gy).map(i32::from)], &grid);
+    if let Some(e) = &mut base_extras {
+        let mut k = stays.iter();
+        e.instance_corpus.retain(|_| k.next() == Some(&true));
+    }
     let _ = tx.send(Msg::Log(format!("decoration: empty map from ForeverValidator in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3)));
     let _ = tx.send(Msg::Decoration(Box::new((deco, base_extras))));
 
@@ -355,11 +410,20 @@ fn is_start_like(w: &WaypointType) -> bool {
     matches!(w, WaypointType::Start | WaypointType::StartFinish)
 }
 
-fn start_block(cat: &BlockCatalog) -> Option<Key> {
+pub(crate) fn start_block(cat: &BlockCatalog) -> Option<Key> {
     let info = cat
         .get("StadiumRoadMainStartLine")
         .or_else(|| cat.blocks.values().find(|i| i.waypoint == WaypointType::Start && i.has_ground()))?;
     Some(Key { name: info.name.clone(), variant: 0, ground: info.has_ground() })
+}
+
+/// Height at which a terrain block lies right on the plain ground.
+fn terrain_y(cat: &BlockCatalog, name: &str, ground_y: i32) -> i32 {
+    let height = tmf_editor::terrain::Terrain::new(cat, ground_y - 1)
+        .and_then(|t| t.level_of_flat(name).ok()?)
+        .map(|l| l.1 - (ground_y - 1))
+        .or_else(|| cat.zones.iter().find(|z| z.block == name).map(|z| z.height));
+    ground_y - 1 + height.unwrap_or(0)
 }
 
 /// Shelf packing of block footprints (direction North) with one free cell around each.
@@ -395,7 +459,11 @@ fn pack_batches(cat: &BlockCatalog, grid: &Grid, ground_y: i32, keys: Vec<Key>, 
             batches.push(std::mem::take(&mut cur));
             (x, z, row_depth) = (0, 0, 0);
         }
-        let y = if k.ground { ground_y } else { ground_y + 1 };
+        let y = match k.ground {
+            _ if info.is_terrain() => terrain_y(cat, &k.name, ground_y),
+            true => ground_y,
+            false => ground_y + 1,
+        };
         cur.push((k, [x as u8, y as u8, z as u8]));
         x += size[0] + 1;
         row_depth = row_depth.max(size[2]);
@@ -420,7 +488,7 @@ fn probe_map(env: &str, blocks: &[Block], start: Option<&Key>) -> Map {
 }
 
 #[cfg(feature = "fv")]
-fn probe_scene(packs: &Path, env: &str, blocks: &[Block], start: Option<&Key>) -> Result<(RenderScene, Option<RenderSceneExtras>), String> {
+pub(crate) fn probe_scene(packs: &Path, env: &str, blocks: &[Block], start: Option<&Key>) -> Result<(RenderScene, Option<RenderSceneExtras>), String> {
     use tmf_scene::Simulation;
     let m = probe_map(env, blocks, start);
     let bytes = m.to_bytes().map_err(|e| e.to_string())?;
@@ -434,7 +502,7 @@ fn probe_scene(packs: &Path, env: &str, blocks: &[Block], start: Option<&Key>) -
 }
 
 #[cfg(not(feature = "fv"))]
-fn probe_scene(_packs: &Path, _env: &str, _blocks: &[Block], _start: Option<&Key>) -> Result<(RenderScene, Option<RenderSceneExtras>), String> {
+pub(crate) fn probe_scene(_packs: &Path, _env: &str, _blocks: &[Block], _start: Option<&Key>) -> Result<(RenderScene, Option<RenderSceneExtras>), String> {
     let _ = probe_map;
     Err("built without the `fv` feature".into())
 }
@@ -497,15 +565,21 @@ fn probe_batch(
         let p = batch[slot].1;
         Vec3::new(f32::from(p[0]) * grid.square_size, f32::from(p[1]) * grid.square_height, f32::from(p[2]) * grid.square_size)
     };
+    let root = tmf_editor::terrain::Terrain::new(cat, 0).map(|t| t.root_block().to_string());
+    let plain: Vec<[i32; 2]> = batch.iter().filter(|(k, _)| Some(&k.name) == root.as_ref()).map(|(_, p)| [i32::from(p[0]), i32::from(p[2])]).collect();
     let mut present = HashSet::with_capacity(scene.instances.len());
     for inst in &scene.instances {
         let key = instance_key(&scene, inst);
         present.insert(key);
-        if inst.lod_level != 0 || !inst.visible || base.keys.contains(&key) {
+        if inst.lod_level != 0 || !inst.visible {
             continue;
         }
         let Some(mesh) = meshes.get(inst.mesh as usize) else { continue };
         let t = Mat4::from_cols_array_2d(&inst.transform);
+        // The plain ground's own block looks like the empty map here, but raised it is a part like any other.
+        if base.keys.contains(&key) && !plain.iter().any(|c| crate::compose::column_of(mesh, &t, grid) == Some(*c)) {
+            continue;
+        }
         let Some(c) = mesh_center(mesh, &t) else { continue };
         let Some(slot) = slot_of(c) else { continue };
         let origin = origin_of(slot);
@@ -528,7 +602,7 @@ fn probe_batch(
 
 // ------------------------------------------------------------------ disk cache
 
-const MAGIC: &[u8; 8] = b"TMFBLK02";
+const MAGIC: &[u8; 8] = b"TMFBLK05";
 
 struct W(Vec<u8>);
 
@@ -741,7 +815,17 @@ fn read_cache(path: &Path) -> Result<HashMap<Key, BlockModel>, String> {
     Ok(out)
 }
 
-/// Every block form of the catalog that the editor can place (prefetch list).
+/// Every terrain block with all interchangeable models: painting shows them at once.
+pub fn terrain_keys(cat: &BlockCatalog) -> Vec<Key> {
+    let forms = |info: &tmf_editor::BlockInfo| {
+        let models = info.ground_models.clone();
+        models.into_iter().enumerate().flat_map(|(v, n)| (0..n.min(64) as u32).map(move |m| v as u32 | m << 6)).collect::<Vec<_>>()
+    };
+    let terrain = cat.blocks.values().filter(|i| i.is_terrain() && i.has_ground());
+    terrain.flat_map(|i| forms(i).into_iter().map(|variant| Key { name: i.name.clone(), variant, ground: true })).collect()
+}
+
+/// Every block form of the catalog that the editor can place (prefetch list), terrain aside.
 pub fn all_keys(cat: &BlockCatalog) -> Vec<Key> {
     let mut out = Vec::new();
     for info in cat.blocks.values() {

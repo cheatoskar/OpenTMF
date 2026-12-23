@@ -9,7 +9,7 @@ use tmf_menu::archive::Value;
 use tmf_menu::scene;
 
 use crate::orig::{self, Map, OrigUi, Panel};
-use crate::mt_timeline;
+use crate::{mt_timeline, mt_triangles};
 use crate::replay::{ReplayMode, paint_overlays};
 
 /// Inspector frames of the MediaTracker frame; only the one of the selected block is shown.
@@ -53,6 +53,13 @@ const HIDDEN_IN_REPLAY: [&str; 9] = [
     "LabelPan",
     "SliderPan",
 ];
+
+const TRIANGLE_MODES: [(&str, mt_triangles::Mode); 3] = [
+    ("ButtonMoveVertexs", mt_triangles::Mode::Move),
+    ("ButtonCreateTriangles", mt_triangles::Mode::Create),
+    ("ButtonDeleteVertexs", mt_triangles::Mode::Delete),
+];
+const TRIANGLE_POS: [&str; 3] = ["EntryPosX", "EntryPosY", "EntryPosZ"];
 
 /// Numbers as the inspector shows them, without trailing zeros (references 11, 14, 17: "1", "1.5", "0.05").
 fn fmt_num(v: f32) -> String {
@@ -312,6 +319,7 @@ pub struct MtScreen {
     advanced: bool,
     /// An open `FrameMessage` (`ReplayMode::notice`).
     message: Option<(Panel, Map)>,
+    tri: mt_triangles::View,
 }
 
 impl MtScreen {
@@ -324,7 +332,7 @@ impl MtScreen {
         for id in ["ListButtonPrev", "ListButtonNext"] {
             panel.runtime.hidden.insert(id.into());
         }
-        Ok(MtScreen { panel, edit: None, menu: None, menu_panel: None, menu_pick: None, live: Vec::new(), tl: mt_timeline::View::default(), ask: None, confirm: None, track_chosen: false, advanced: false, message: None })
+        Ok(MtScreen { panel, edit: None, menu: None, menu_panel: None, menu_pick: None, live: Vec::new(), tl: mt_timeline::View::default(), ask: None, confirm: None, track_chosen: false, advanced: false, message: None, tri: mt_triangles::View::default() })
     }
 
     fn rect_in(&self, map: &Map, frame: &str, id: &str) -> Option<Rect> {
@@ -341,6 +349,12 @@ impl MtScreen {
         }
     }
 
+    /// The key of the chosen 2D triangle block that its editor changes; the original needs a chosen key.
+    fn triangle_key(&self, rm: &ReplayMode) -> Option<mt_triangles::At> {
+        let at = self.tl.key.filter(|(t, b, _)| Some((*t, *b)) == rm.selected)?;
+        matches!(rm.clip.tracks.get(at.0)?.blocks.get(at.1)?, Block::Triangles2D(_)).then_some(at)
+    }
+
     /// Runtime values of this frame of the screen: visible inspector, key values, tooltip, pressed toggles, and the
     /// controls the original hides or disables.
     fn sync(&mut self, rm: &mut ReplayMode, tr: &tmf_menu::scene::Catalog) {
@@ -350,6 +364,8 @@ impl MtScreen {
         if rm.selected.is_none() || self.tl.key.is_some_and(|(t, b, _)| Some((t, b)) != rm.selected) {
             self.tl.key = None;
         }
+        self.tri.follow(rm.selected);
+        let tri_key = self.triangle_key(rm);
         let shown = rm.selected.and_then(|(ti, bi)| rm.clip.tracks.get(ti)?.blocks.get(bi).map(|b| self.shown_key((ti, bi), b, rm.t)));
         let rt = &mut self.panel.runtime;
         rt.hidden.retain(|h| h.starts_with("List"));
@@ -450,6 +466,32 @@ impl MtScreen {
                     if s.looping() {
                         rt.selected.insert("ButtonLooping".into());
                     }
+                }
+                Block::Triangles2D(t) => {
+                    self.tri.trim(t.vertices_per_key);
+                    // `EditModeSet`: the button of the current mode is dead, without a key all three are.
+                    for (id, mode) in TRIANGLE_MODES {
+                        if tri_key.is_none() || self.tri.mode == mode {
+                            rt.disabled.insert(id.into());
+                        }
+                    }
+                    if tri_key.is_none() || self.tri.selected.is_empty() {
+                        rt.hidden.extend(["FrameColor".to_string(), "FramePos".to_string()]);
+                    } else if let Some(c) = self.tri.selected.first().and_then(|&i| t.colors.get(i)) {
+                        rt.sliders.insert("/SliderOpacity".into(), c[3].clamp(0.0, 1.0));
+                    }
+                    if self.advanced
+                        && let Some(p) = self.tri.position(t, shown.unwrap_or(0))
+                    {
+                        for (id, v) in TRIANGLE_POS.into_iter().zip(*p) {
+                            rt.texts.insert(format!("/{id}"), fmt_num(v));
+                            self.live.push((frame.into(), id.into()));
+                        }
+                    }
+                }
+                Block::Triangles3D(_) => {
+                    rt.hidden.extend(["FrameColor".to_string(), "FramePos".to_string()]);
+                    rt.disabled.extend(TRIANGLE_MODES.map(|(id, _)| id.to_string()));
                 }
                 Block::FxColors { .. } => {
                     // Only the near settings are shown (reference 16: "Nah").
@@ -563,6 +605,13 @@ impl MtScreen {
             // ButResetRoll/ButResetDir act on the free camera, which has no roll here.
             "ButtonCamResetRoll" | "ButtonCamResetDir" => {}
             "ButtonAdvanced" => self.advanced ^= true,
+            "ButtonMoveVertexs" | "ButtonCreateTriangles" | "ButtonDeleteVertexs" => {
+                if self.triangle_key(rm).is_some()
+                    && let Some((_, mode)) = TRIANGLE_MODES.into_iter().find(|(b, _)| *b == id)
+                {
+                    self.tri.set_mode(mode);
+                }
+            }
             "ButtonForceZ" => {
                 if let Some((ti, bi)) = rm.selected {
                     let ki = rm.clip.tracks.get(ti).and_then(|t| t.blocks.get(bi)).map(|b| self.shown_key((ti, bi), b, rm.t));
@@ -752,6 +801,16 @@ impl MtScreen {
         let scale = KEY_FIELDS.iter().find(|(k, _)| *k == id).map_or(1.0, |(_, s)| *s);
         rm.checkpoint();
         let tl_key = self.tl.key;
+        if let Some(k) = TRIANGLE_POS.iter().position(|p| *p == id)
+            && let Some(at) = self.triangle_key(rm)
+        {
+            if let Some(Block::Triangles2D(t)) = rm.clip.tracks.get_mut(ti).and_then(|x| x.blocks.get_mut(bi))
+                && let Some(p) = self.tri.position(t, at.2)
+            {
+                p[k] = v;
+            }
+            return;
+        }
         if let Some(b) = rm.clip.tracks.get_mut(ti).and_then(|x| x.blocks.get_mut(bi)) {
             let ki = match tl_key {
                 Some((kt, kb, k)) if (kt, kb) == (ti, bi) => k,
@@ -787,6 +846,13 @@ impl MtScreen {
             }
         }
         self.panel.paint(orig, ui.painter(), &map);
+        if let Some(at) = self.triangle_key(rm)
+            && let Some(v) = vr
+        {
+            self.triangles(ui, rm, at, v, &map);
+            // Clicks in the view belong to the corners, not to the free camera.
+            panels.push(v);
+        }
 
         let (pos, down, up) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed(), i.pointer.primary_released()));
         if let Some(p) = pos
@@ -809,6 +875,25 @@ impl MtScreen {
         self.message_ui(orig, ui, rm, panels);
         rm.escape = false;
         rm.modal = self.menu.is_some() || self.ask.is_some() || self.confirm.is_some() || self.message.is_some() || self.edit.is_some();
+    }
+
+    fn triangles(&mut self, ui: &mut egui::Ui, rm: &mut ReplayMode, at: mt_triangles::At, view: Rect, map: &Map) {
+        if self.menu.is_some() || self.confirm.is_some() || self.message.is_some() || self.edit.is_some() || rm.playing {
+            return;
+        }
+        self.tri.view_ui(ui, rm, at, view);
+        // The chooser's two parts are centred on their position; their sizes come from chunk 0x0701e002.
+        let part = |id: &str, w: f32, h: f32| {
+            let p = self.panel.root.find(mt_triangles::FRAME)?.find(id)?.pos;
+            Some(map.menu_rect([p[0] - w * 0.5, p[1] - h * 0.5, p[0] + w * 0.5, p[1] + h * 0.5]))
+        };
+        let (hue, sv) = (part("ColorChooserHue", 0.25, 0.025), part("ColorChooserSV", 0.25, 0.175));
+        if let (Some(hue), Some(sv)) = (hue, sv) {
+            self.tri.chooser_ui(ui, rm, at, hue, sv);
+        }
+        if let Some(r) = self.rect_in(map, mt_triangles::FRAME, "SliderOpacity") {
+            self.tri.opacity_ui(ui, rm, at, r);
+        }
     }
 
     fn timeline(&mut self, ui: &mut egui::Ui, rm: &mut ReplayMode, map: &Map) {

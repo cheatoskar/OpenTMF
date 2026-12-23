@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenTMF server</title>
+<link rel="stylesheet" href="page.css">
+<script src="page.js" defer></script>
+</head>
+<body>
+<header>
+  <h1 id="title">OpenTMF server</h1>
+  <p id="state" role="status"></p>
+  <button id="logout" type="button" hidden>Log out</button>
+</header>
+<p id="note" role="alert" hidden></p>
+
+<main id="login" hidden>
+  <section>
+    <h2>Log in</h2>
+    <p>Enter the code the server printed when it started. It works once; docs/SERVER.md says how to get a new one.</p>
+    <form id="login-form">
+      <label>Code <input id="code" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" required></label>
+      <button class="main">Log in</button>
+    </form>
+  </section>
+</main>
+
+<main id="manage" hidden>
+  <section>
+    <h2>1. What do you want to play?</h2>
+    <p class="line"><span>Load a template:</span> <span id="cards" class="line"></span></p>
+    <label class="kind">Kind <select data-key="game.session">
+      <option value="timeattack">Time attack</option><option value="rounds">Rounds</option>
+      <option value="cup">Cup</option><option value="coop">Co-op</option></select></label>
+    <h3>Add-ons, in any combination</h3>
+    <div id="addons"></div>
+  </section>
+
+  <section>
+    <h2>2. Tracks</h2>
+    <p id="tracks-hint"></p>
+    <ul id="tracks" class="rows"></ul>
+    <label class="file">Add tracks (*.Challenge.Gbx, *.otm3d) <input id="files" type="file" multiple accept=".gbx,.otm3d"></label>
+    <progress id="progress" max="1" value="0" hidden></progress>
+  </section>
+
+  <section>
+    <h2>3. Start</h2>
+    <p id="problem" class="warn" hidden></p>
+    <button id="start" class="main" type="button">Save and start</button>
+    <button id="save" type="button">Save only</button>
+    <button id="next" type="button">Next track</button>
+    <button id="end" type="button">End this race</button>
+  </section>
+
+  <section>
+    <h2>Players</h2>
+    <ul id="players" class="rows"></ul>
+  </section>
+
+  <details>
+    <summary>Allowed on this server</summary>
+    <p>What others may choose on this server, and what its tracks may use.</p>
+    <div id="modes" class="fields"></div>
+    <label><input type="checkbox" data-key="track3d"> 3D Tracks</label>
+  </details>
+
+  <details>
+    <summary>Race conditions</summary>
+    <div class="fields">
+      <label>Races in a cup <input type="number" min="1" max="32" data-key="game.races"></label>
+      <label>Laps (empty: as the track says) <input type="number" min="1" max="100" data-key="game.laps"></label>
+      <label>Time attack, minutes per track <input type="number" min="1" max="1440" data-key="game.time_limit_minutes"></label>
+      <label>Rounds, points that win (0: no end) <input type="number" min="0" max="100000" data-key="game.points_limit"></label>
+      <label>Points by place (empty: 15, 12, 10 ... with items, else 10, 6, 4 ...) <input id="points" placeholder="10, 8, 6, 5, 4"></label>
+      <label>Start order in a cup <select data-key="game.start_order">
+        <option value="reverse">Last of the race before starts first</option>
+        <option value="standings">Leader starts first</option><option value="joined">Who joined first</option></select></label>
+    </div>
+  </details>
+
+  <details>
+    <summary>Who chooses in the lobby</summary>
+    <div class="fields">
+      <label>Choice <select data-key="choice">
+        <option value="host">Owner and admins</option><option value="vote">Everybody votes</option>
+        <option value="rotation">Nobody, always this game</option></select></label>
+      <label>Seconds to vote <input type="number" min="5" max="600" data-key="vote_seconds"></label>
+      <label>Start when so many are ready (0: off) <input type="number" min="0" max="32" data-key="start_when_ready"></label>
+      <label>Start after so many seconds (0: off) <input type="number" min="0" max="3600" data-key="start_after_seconds"></label>
+    </div>
+  </details>
+
+  <details>
+    <summary>Name and access</summary>
+    <div class="fields">
+      <label>Name <input maxlength="64" data-key="name"></label>
+      <label>Players at most <input type="number" min="1" max="32" data-key="max_players"></label>
+      <label>New password (empty: keep) <input id="password" type="password" autocomplete="new-password" maxlength="64"></label>
+      <label><input id="no-password" type="checkbox"> No password</label>
+      <label><input type="checkbox" data-key="friends_only"> Friends only</label>
+      <label><input type="checkbox" data-key="visible_in_lan"> Shown in the local network</label>
+      <label><input type="checkbox" data-key="share_tracks"> Send tracks to players who lack them</label>
+    </div>
+    <h3>Known players</h3>
+    <ul id="people" class="rows"></ul>
+  </details>
+
+  <details>
+    <summary>Log</summary>
+    <pre id="log"></pre>
+    <button id="stop" type="button">Stop the server</button>
+  </details>
+</main>
+</body>
+</html>

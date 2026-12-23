@@ -142,6 +142,27 @@ impl std::error::Error for SimError {}
 
 pub type SimResult<T> = Result<T, SimError>;
 
+/// Rigid motion of the car body in world space (right-handed, metres, `[x, y, z, w]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CarMotion {
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub velocity: [f32; 3],
+    /// Radians per second.
+    pub angular_velocity: [f32; 3],
+}
+
+/// Mass properties of the car body in car axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarBody {
+    pub mass: f32,
+    /// Diagonal of the inverse inertia about the centre of mass.
+    pub inverse_inertia: [f32; 3],
+    pub center_of_mass: [f32; 3],
+    /// Radians per second, 0 = no limit.
+    pub max_angular_speed: f32,
+}
+
 /// Deterministic simulation of a track. Runs on its own thread
 /// (hence `Send`); the renderer only receives `SimSnapshot`s.
 pub trait Simulation: Send {
@@ -154,6 +175,10 @@ pub trait Simulation: Send {
     fn push_input(&mut self, input: Input) -> SimResult<()>;
     /// Back to the start (replay from the beginning or a new live attempt).
     fn restart(&mut self) -> SimResult<SimSnapshot>;
+    /// Goes to a tick of a recorded run, forwards or back. `Ok(None)`: not possible.
+    fn seek(&mut self, _tick: u64) -> SimResult<Option<SimSnapshot>> {
+        Ok(None)
+    }
 
     /// Visible car model of the loaded replay; read once after loading. `Ok(None)`: not available.
     fn car_model(&self) -> SimResult<Option<CarModel>> {
@@ -205,6 +230,23 @@ pub trait Simulation: Send {
     fn instance_block_names(&self) -> SimResult<Option<Vec<String>>> {
         Ok(None)
     }
+
+    /// Body motion after the last computed tick; `None` when the simulation does not know.
+    fn motion(&self) -> Option<CarMotion> {
+        None
+    }
+
+    /// Replaces the body motion before the next tick (game modes: portals, collisions, items). The run no longer
+    /// matches the original physics from then on, so its time must not count as a record.
+    fn set_motion(&mut self, motion: &CarMotion) -> SimResult<()> {
+        let _ = motion;
+        Err(SimError("this simulation cannot move the car".into()))
+    }
+
+    /// Mass and inertia behind [`Self::motion`] (its velocity is that of the centre of mass); `None`: not known.
+    fn car_body(&self) -> Option<CarBody> {
+        None
+    }
 }
 
 /// Skin picture of a placed block shown on one render instance. `path` as the map stores it
@@ -233,6 +275,30 @@ pub struct RenderSceneExtras {
     /// Mobils linked into a block's main mobil (`CSceneObjectLink`, e.g. the Rally windmill blades) that the
     /// source does not draw; `RenderScene::instances` has none of them.
     pub linked_solids: Vec<LinkedSolid>,
+    /// Bodies of the checkpoints, finishes and multi-lap blocks; empty if the source does not know them.
+    pub triggers: Vec<RaceTrigger>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RaceRole {
+    Start,
+    Finish,
+    Checkpoint,
+    /// Start and finish in one, of a multi-lap track.
+    StartFinish,
+    #[default]
+    None,
+}
+
+/// What a car has to touch for a checkpoint or the finish.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RaceTrigger {
+    pub role: RaceRole,
+    pub block_name: String,
+    /// In the world.
+    pub triangles: Vec<[[f32; 3]; 3]>,
+    /// Where the block puts a car back: directions of its left, up and forward, and its place.
+    pub spawn: Option<[[f32; 3]; 4]>,
 }
 
 /// One linked mobil: the solid to load and where it stands.

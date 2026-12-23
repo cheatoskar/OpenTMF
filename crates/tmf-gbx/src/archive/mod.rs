@@ -681,7 +681,9 @@ impl<'s, 'a> Reader<'s, 'a> {
             self.frames.last_mut().unwrap().2 = Some(chunk);
             let start = self.s.offset() - 4;
             let mut skip_len = None;
-            if self.can_peek() && self.peek_u32()? == SKIP {
+            // An embedded node reports its class before the next read. Looking ahead over a page boundary would fetch the
+            // page without that value and garble its first eight bytes.
+            if !matches!(chunk, 0x0a01_1005 | classes::ids::CSCENE_LIGHT | 0x0503_1000) && self.can_peek() && self.peek_u32()? == SKIP {
                 self.read_u32()?;
                 skip_len = Some(self.read_u32()?);
             }

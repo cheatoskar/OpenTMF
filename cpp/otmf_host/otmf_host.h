@@ -78,6 +78,24 @@ typedef struct OtmfUiPluginRow {
     int32_t enabled, has_menu, live_toggle;
 } OtmfUiPluginRow;
 void otmf_ui_set_plugins(const OtmfUiPluginRow* rows, uint32_t count);
+/* the client's own page of the plugin menu (tab before the plugins); an empty name takes it away */
+#define OTMF_HOST_ROW_HEADING 0
+#define OTMF_HOST_ROW_SWITCH  1 /* on */
+#define OTMF_HOST_ROW_CHOICE  2 /* value between two arrows */
+#define OTMF_HOST_ROW_BUTTON  3 /* value is the button's text */
+#define OTMF_HOST_ROW_NOTE    4 /* label only */
+typedef struct OtmfUiHostRow {
+    const char* label;
+    const char* value;
+    const char* status;         /* dim line under the label */
+    int32_t kind, on, enabled;
+    int32_t sub;                /* a setting of the row above: indented */
+    int32_t focus;              /* the row the controller is on */
+} OtmfUiHostRow;
+void otmf_ui_set_host_page(const char* name, const OtmfUiHostRow* rows, uint32_t count);
+/* the next click on that page: 1 and the row with the direction (-1 left arrow, else 1) */
+int32_t otmf_ui_take_host_click(uint32_t* row, int32_t* step);
+void otmf_ui_show_host_page(void);
 void otmf_ui_set_info(const char* host_version, const char* menu_key, const char* log_path, int32_t safe_mode);
 
 /* frame */
@@ -103,6 +121,7 @@ typedef struct OtmfUiFrameIn {
 #define OTMF_UI_DRAWN        0x20u /* the last frame produced draw data */
 #define OTMF_UI_OWN_CURSOR   0x40u /* ImGui draws the pointer (menu, layout, bar, a free plugin window, capture_keyboard) */
 #define OTMF_UI_BAR          0x80u
+#define OTMF_UI_HOST_PAGE    0x200u /* the open menu shows the client's own page */
 
 /* 1 when an ImGui frame runs (NewFrame done; plugins may draw until otmf_ui_frame_end) */
 int32_t otmf_ui_frame_begin(const OtmfUiFrameIn* in);

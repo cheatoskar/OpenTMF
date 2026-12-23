@@ -128,6 +128,7 @@ impl MenuSet {
             .and_then(|p| Catalog::load(&p))
             .unwrap_or_default();
         catalog.add_missing(crate::screens::own_texts(lang));
+        catalog.add_missing(crate::screens::network::texts(lang));
         warnings.extend(tex.errors.iter().cloned());
         let read = (menu.parsed, menu.size);
         Ok(MenuSet {

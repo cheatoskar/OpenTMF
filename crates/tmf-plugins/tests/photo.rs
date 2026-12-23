@@ -12,13 +12,13 @@ type Set = unsafe extern "C" fn(u32, f32, *const c_char) -> OtmfResult;
 fn install(plugins: &Path) {
     let dir = plugins.join("photoctl");
     std::fs::create_dir_all(dir.join("looks")).unwrap();
-    let lib = if cfg!(windows) { "otmf_photoctl.dll" } else { "libotmf_photoctl.so" };
+    let lib = if cfg!(windows) { "otmf_photoctl.dll" } else if cfg!(target_os = "macos") { "libotmf_photoctl.dylib" } else { "libotmf_photoctl.so" };
     std::fs::copy(PathBuf::from(env!("OTMF_TEST_PLUGINS")).join(lib), dir.join(lib)).unwrap();
     std::fs::write(dir.join("looks/dusk.ini"), "[Preset]\nGain=0.5\n").unwrap();
     std::fs::write(dir.join("g.wgsl"), "@group(1) @binding(0) var scene_tex: texture_2d<f32>;\n@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n    return textureSampleLevel(scene_tex, samp, in.uv, 0.0) * params.Gain;\n}\n").unwrap();
     let json = format!(
         r#"{{"id":"photoctl","name":"photoctl","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],"permissions":["shader"],
-        "binaries":{{"windows-x64":"{lib}","linux-x64":"{lib}"}},
+        "binaries":{{"windows-x64":"{lib}","linux-x64":"{lib}","macos":"{lib}"}},
         "shader":{{"slot":"after-scene","passes":[{{"name":"g","shader":"g.wgsl","inputs":["scene"],"output":"scene"}}],
         "params":[{{"name":"Gain","type":"float","default":1,"min":0,"max":2}}],"looks":{{"folder":"looks"}}}}}}"#
     );

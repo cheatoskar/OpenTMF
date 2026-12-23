@@ -6,7 +6,7 @@ struct Params {
     texel: vec4<f32>,
     // x: 1 = scene/target store linear light (sRGB or float formats), y: high-pass exponent, z: FakeHdrExponent
     misc: vec4<f32>,
-    // x: RemapS, y: RemapT, w: half width of the backdrop blur kernel ((taps - 1) / 2)
+    // x: RemapS, y: RemapT, z: 1 = the composite keeps the scene's alpha (improved look), w: half width of the backdrop blur kernel ((taps - 1) / 2)
     remap: vec4<f32>,
     // MediaTracker FxColors: rows of rgb' = M * (c', 1); contrast exponent in x, y = 1 when on
     grade0: vec4<f32>,
@@ -151,5 +151,6 @@ fn fs_composite(i: VOut) -> @location(0) vec4<f32> {
         o = colors(o);
     }
     o = mix(o, p.fade.rgb, p.fade.a);
-    return vec4<f32>(select(o, srgb_decode(o), p.misc.x > 0.5), 1.0);
+    let alpha = select(1.0, textureSampleLevel(src, samp, i.uv, 0.0).a, p.remap.z > 0.5);
+    return vec4<f32>(select(o, srgb_decode(o), p.misc.x > 0.5), alpha);
 }

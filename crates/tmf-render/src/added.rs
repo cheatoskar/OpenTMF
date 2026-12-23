@@ -6,7 +6,8 @@ pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(crate) struct AddedLight {
     size: (u32, u32),
     samples: u32,
-    /// Sample 0 of the main depth (as the packs' depth copy), the depth test of the second draw.
+    /// The farthest sample of the main depth, the depth test of the second draw: against a single sample, light just in
+    /// front of a slanted surface (the roof lamps far away) failed the test and flickered.
     depth: wgpu::TextureView,
     pub color: wgpu::TextureView,
     bgl: wgpu::BindGroupLayout,
@@ -14,8 +15,9 @@ pub(crate) struct AddedLight {
 }
 
 impl AddedLight {
-    pub(crate) fn new(device: &wgpu::Device, size: (u32, u32), samples: u32) -> Self {
+    pub(crate) fn new(device: &crate::dev::Dev, size: (u32, u32), samples: u32) -> Self {
         let ty = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
+        let count = samples.max(1);
         let src = format!(
             "@group(0) @binding(0) var depth: {ty};\n\
              @vertex fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
@@ -23,7 +25,9 @@ impl AddedLight {
                  return vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);\n\
              }}\n\
              @fragment fn fs_depth(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {{\n\
-                 return textureLoad(depth, vec2<i32>(pos.xy), 0);\n\
+                 var d = 1.0;\n\
+                 for (var k = 0; k < {count}; k++) {{ d = min(d, textureLoad(depth, vec2<i32>(pos.xy), k)); }}\n\
+                 return d;\n\
              }}\n"
         );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tmf-render-added-depth"), source: wgpu::ShaderSource::Wgsl(src.into()) });
@@ -92,7 +96,7 @@ impl AddedLight {
     }
 
     /// Copies the main depth and opens the pass that draws the added light (cleared to black).
-    pub(crate) fn begin<'e>(&'e self, device: &wgpu::Device, encoder: &'e mut wgpu::CommandEncoder, main_depth: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
+    pub(crate) fn begin<'e>(&'e self, device: &crate::dev::Dev, encoder: &'e mut wgpu::CommandEncoder, main_depth: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tmf-render-added-depth"),
             layout: &self.bgl,

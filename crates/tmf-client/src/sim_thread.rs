@@ -186,6 +186,8 @@ fn rest_pose(start: &Frame, settled: &Frame) -> Frame {
 pub enum Cmd {
     Input(Input),
     Restart,
+    /// A new attempt whose start signal is given at this moment (network play: the same for all players).
+    StartAt(Instant),
     /// Plays the inputs of the run just driven again from the start, without countdown; live input is
     /// ignored until the next `Restart`.
     PlayRun,
@@ -194,6 +196,8 @@ pub enum Cmd {
     Pause(bool),
     /// Playback speed (replays): scales the wall clock, the ticks stay 10 ms of game time.
     Speed(f32),
+    /// Shows a recorded race from this tick on, also while paused (`Simulation::seek`).
+    Seek(u64),
     Quit,
 }
 
@@ -588,9 +592,11 @@ fn run(
             Err(TryRecvError::Disconnected) => break,
         };
         let mut restart = false;
+        let mut start_at: Option<Instant> = None;
         let mut play_run = false;
         let mut begin = false;
         let mut pause: Option<bool> = None;
+        let mut seek: Option<u64> = None;
         if std::mem::take(&mut loop_run) {
             restart = true;
             play_run = true;
@@ -604,7 +610,8 @@ fn run(
         let mut handle =|c: Cmd, sim: &mut dyn Simulation, stats: &mut SimStats| -> bool {
             match c {
                 Cmd::Quit => return false,
-                Cmd::Restart => {
+                Cmd::Restart | Cmd::StartAt(_) => {
+                    start_at = if let Cmd::StartAt(at) = c { Some(at) } else { None };
                     restart = true;
                     buffered.clear();
                     run_log.clear();
@@ -619,6 +626,7 @@ fn run(
                 }
                 Cmd::Begin => begin = true,
                 Cmd::Pause(p) => pause = Some(p),
+                Cmd::Seek(t) => seek = Some(t),
                 Cmd::Speed(s) => {
                     let s = if s.is_finite() { s.clamp(0.1, 8.0) } else { 1.0 };
                     speed = f64::from(s);
@@ -673,7 +681,7 @@ fn run(
                     feed_all(sim, &mut buffered, &mut stats);
                 }
                 clock.reset();
-                last = Instant::now();
+                last = crate::collision::clock_start(Instant::now());
             }
             _ => {}
         }
@@ -683,7 +691,7 @@ fn run(
             begin_countdown(&mut go_at, &mut running);
             if running {
                 clock.reset();
-                last = Instant::now();
+                last = crate::collision::clock_start(Instant::now());
             }
         }
 
@@ -704,6 +712,9 @@ fn run(
                         running = true;
                         go_at = None;
                         sh.set_go(None);
+                    } else if start_at.is_some() {
+                        (go_at, running) = (start_at, false);
+                        sh.set_go(start_at);
                     } else {
                         begin_countdown(&mut go_at, &mut running);
                     }
@@ -713,7 +724,7 @@ fn run(
                         // Same start state every attempt, so the same resting pose.
                         curr = r.clone();
                     }
-                    last = Instant::now();
+                    last = crate::collision::clock_start(Instant::now());
                     publish_restart(sh, curr.clone(), last, RaceStatus { hud: tracker.hud(), result: None });
                 }
                 Err(e) => {
@@ -722,6 +733,25 @@ fn run(
                 }
             }
             continue;
+        }
+
+        if let Some(t) = seek {
+            match sim.seek(t) {
+                Ok(Some(s)) => {
+                    curr = Arc::new(Frame::capture(sim, s));
+                    tracker = RaceTracker::new(rules.clone());
+                    result = None;
+                    observe(&mut tracker, &curr.snap, &mut result);
+                    clock.reset();
+                    last = Instant::now();
+                    publish_restart(sh, curr.clone(), last, RaceStatus { hud: tracker.hud(), result: result.clone() });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    fail(sh, e.to_string());
+                    return stats;
+                }
+            }
         }
 
         if paused {
@@ -733,7 +763,7 @@ fn run(
             sh.set_go(None);
             feed_all(sim, &mut buffered, &mut stats);
             clock.reset();
-            last = Instant::now();
+            last = crate::collision::clock_start(Instant::now());
             continue;
         }
         if !running {
@@ -741,6 +771,10 @@ fn run(
         }
 
         let now = Instant::now();
+        if let Some(at) = crate::collision::clock_restart(last, now, MAX_LAG_NS) {
+            clock.reset();
+            last = at;
+        }
         let dt = (now.duration_since(last).as_nanos() as f64 * speed).min(u64::MAX as f64) as u64;
         last = now;
         stats.running += Duration::from_nanos(dt);
@@ -753,6 +787,7 @@ fn run(
         if n >= 2 {
             stats.catch_up_wakes += 1;
         }
+        crate::collision::announce_ticks(now, clock.leftover_ns(), n);
 
         let time_before = curr.snap.race_time_ms;
         // At most two snapshots are published: the second to last (only if n >= 2) and the last. Every tick is
@@ -1003,6 +1038,21 @@ mod tests {
             ),
             "car does not move"
         );
+        st.stop();
+    }
+
+    #[test]
+    fn a_given_start_signal_replaces_begin_and_countdown() {
+        let cfg = SimConfig { countdown: Duration::from_secs(60), wait_for_begin: true, loop_at_ms: None };
+        let mut st = SimThread::spawn_with(Box::new(MockSimulation::new(true)), cfg).unwrap();
+        let at = Instant::now() + Duration::from_millis(400);
+        st.send(Cmd::StartAt(at));
+        assert!(wait_until(|| st.shared.ticks.load(Ordering::Relaxed) > 0, 10));
+        assert!(Instant::now() >= at);
+        // Too late for the common start: at once.
+        st.send(Cmd::StartAt(at));
+        let run = |st: &SimThread| (SimView::new(&st.shared).run_id, st.shared.start_phase(Instant::now()));
+        assert!(wait_until(|| run(&st) == (1 + 1, StartPhase::Running), 10));
         st.stop();
     }
 

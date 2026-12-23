@@ -207,6 +207,10 @@ fn read_mood_at(set: &PackSet, environment: &str, mood: Mood, at: Option<f32>) -
         if let Some(g) = m.ambient_occ_gain(set) {
             p.ambient_occ_gain = Val::new(g, Source::File(m.ambient_occ.clone().unwrap_or_default()));
         }
+        if let (Some(n), Some(i)) = (m.shadow_count_car, m.shadow_car_intensity) {
+            p.shadow_count_car = Val::new(n, src(&mood_path));
+            p.shadow_car_intensity = Val::new(i, src(&mood_path));
+        }
     }
     if let Some(x) = at {
         p.day_x = Val::new(x, Source::Formula("TMVS GameNight"));

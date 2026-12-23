@@ -60,11 +60,12 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// File of a block skin path as maps store it (`Skins\Any\Advertisement\SignUp.bik`): the install's
-/// `GameData` first, then the game's user folders (`Documents\TrackMania`), each case-insensitive.
+/// `GameData` first, then the game's user folders (`Documents\TrackMania`) and our downloads, each case-insensitive.
 pub fn resolve_skin(packs: &Path, skin_path: &str) -> Option<PathBuf> {
     let game_data = tmf_paths::child_ci(&tmf_paths::game_dir_of(packs), "GameData");
     std::iter::once(game_data)
         .chain(tmf_paths::user_dirs_for(Some(packs)))
+        .chain(tmf_paths::downloads_dir())
         .find_map(|root| tmf_paths::resolve_ci(&root, skin_path))
 }
 

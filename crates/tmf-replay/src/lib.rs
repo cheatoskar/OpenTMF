@@ -19,8 +19,11 @@ pub mod file;
 pub mod gbx;
 pub mod ghost;
 pub mod legacy;
+pub mod mod_run;
 #[cfg(feature = "physics")]
 pub mod recorder;
+#[cfg(feature = "physics")]
+pub mod recorded;
 pub mod records;
 #[cfg(feature = "physics")]
 pub mod roundtrip;
@@ -40,5 +43,5 @@ pub use splits::{SplitComparer, SplitDelta};
 #[cfg(feature = "physics")]
 pub use writer::{
     GAME_EXE_VERSION, Player, ReplayOrigin, RunData, TOOL_NAME, TOOL_VERSION, WriteOptions,
-    default_vehicle, write_replay, write_replay_with, write_replay_with_checkpoint_stunts,
+    default_vehicle, write_mod_replay, write_replay, write_replay_with, write_replay_with_checkpoint_stunts,
 };

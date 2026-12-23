@@ -14,8 +14,8 @@ use std::time::Instant;
 use tmf_mood::MoodParams;
 use tmf_scene::{RenderScene, RenderSceneExtras};
 
-/// Texts of the wait message, as in the original.
-pub const COMPUTING: &str = "Computing shadows...";
+/// Texts of the wait message (msgids), as in the original, which appends "..." to the translated first one.
+pub const COMPUTING: &str = "Computing shadows";
 pub const ABORT: &str = "Abort";
 pub const DISABLED: &str = "Shadow computation disabled";
 
@@ -43,6 +43,7 @@ impl Job {
         extras: RenderSceneExtras,
         challenge: Vec<u8>,
         mood: Option<MoodParams>,
+        textures: Arc<dyn tmf_render::TextureSource>,
     ) -> Result<Job, String> {
         let progress = Arc::new(AtomicU32::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -50,7 +51,7 @@ impl Job {
         std::thread::Builder::new()
             .name("editor-shadows".into())
             .spawn(move || {
-                let _ = tx.send(run(scene, extras, &challenge, mood, &p));
+                let _ = tx.send(run(scene, extras, &challenge, mood, textures.as_ref(), &p));
             })
             .map_err(|e| e.to_string())?;
         Ok(Job { rx, progress, revision, started: Instant::now() })
@@ -80,14 +81,32 @@ fn run(
     extras: RenderSceneExtras,
     challenge: &[u8],
     mood: Option<MoodParams>,
+    textures: &dyn tmf_render::TextureSource,
     progress: &Arc<AtomicU32>,
 ) -> Result<Done, String> {
     use std::sync::atomic::Ordering;
     println!("shadows: bake starts ({} instances)", scene.instances.len());
     let ident = tmf_lightmap::map_ident(challenge).map_err(|e| e.0)?;
-    let light_dir = mood.as_ref().map_or([0.0, 1.0, 0.0], |m| m.light_dir.value);
+    let light_dir = mood.as_ref().map_or([0.0, 1.0, 0.0], |m| m.bake_light_dir());
     let mut params = tmf_lightmap::BakeParams::new(&ident.environment, &ident.decoration, light_dir);
     params.progress_permille = Some(progress.clone());
+    // At sunset and night the lamps light the field, as in the client's bake (`tmf-client` `bake::block_lights`).
+    if params.uses_lights() {
+        let (lights, _) = tmf_render::blocklight::place(&scene, &extras, &|p| textures.solid_lights(p));
+        println!("shadows: {} lamps", lights.len());
+        params.lights = lights
+            .iter()
+            .map(|l| tmf_lightmap::BakeLight {
+                pos: l.pos.to_array(),
+                dir: l.dir.to_array(),
+                color: l.diffuse,
+                radius: l.radius,
+                cos_inner: l.cos_inner,
+                cos_outer: l.cos_outer,
+                source_size: l.source_size,
+            })
+            .collect();
+    }
     let out = tmf_lightmap::bake_scene(&scene, &extras, &ident.uid, &ident.decoration, &params)?;
     if out.stats.texels == 0 {
         return Err("no lightmap receivers in this map".into());
@@ -110,6 +129,7 @@ fn run(
     _: RenderSceneExtras,
     _: &[u8],
     _: Option<MoodParams>,
+    _: &dyn tmf_render::TextureSource,
     _: &Arc<AtomicU32>,
 ) -> Result<Done, String> {
     Err("built without the `fv` feature".into())

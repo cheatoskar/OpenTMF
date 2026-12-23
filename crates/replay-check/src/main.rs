@@ -44,7 +44,16 @@ fn main() -> ExitCode {
         eprintln!("Packs folder not found (pass as first argument or set TMF_PACKS)");
         return ExitCode::from(2);
     };
-    let (packs, replay) = (&packs, replay);
+    // As the client does: replays ForeverValidator does not read as they are go through a rewritten copy.
+    let dir = std::env::temp_dir().join("tmf-fv-compat");
+    let rewritten = tmf_replay::legacy::write_fv_compatible(replay, &dir).unwrap_or_else(|e| {
+        eprintln!("Replay not rewritten: {e}");
+        None
+    });
+    if rewritten.is_some() {
+        println!("Replay format:  rewritten for ForeverValidator");
+    }
+    let (packs, replay) = (&packs, rewritten.as_ref().unwrap_or(replay));
     let result = if live_smoke { run_live_smoke(packs, replay, options) } else { run_replay(packs, replay, options) };
     match result {
         Ok(true) => ExitCode::SUCCESS,

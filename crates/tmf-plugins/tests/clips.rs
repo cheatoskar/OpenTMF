@@ -13,12 +13,12 @@ type Last = unsafe extern "C" fn(*mut OtmfClipSaved) -> i32;
 fn install(plugins: &Path) {
     let dir = plugins.join("clipctl");
     std::fs::create_dir_all(&dir).unwrap();
-    let lib = if cfg!(windows) { "otmf_clipctl.dll" } else { "libotmf_clipctl.so" };
+    let lib = if cfg!(windows) { "otmf_clipctl.dll" } else if cfg!(target_os = "macos") { "libotmf_clipctl.dylib" } else { "libotmf_clipctl.so" };
     std::fs::copy(PathBuf::from(env!("OTMF_TEST_PLUGINS")).join(lib), dir.join(lib)).unwrap();
     std::fs::write(dir.join("g.wgsl"), "@group(1) @binding(0) var scene_tex: texture_2d<f32>;\n@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n    return textureSampleLevel(scene_tex, samp, in.uv, 0.0);\n}\n").unwrap();
     let json = format!(
         r#"{{"id":"clipctl","name":"clipctl","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],"permissions":["shader"],
-        "binaries":{{"windows-x64":"{lib}","linux-x64":"{lib}"}},
+        "binaries":{{"windows-x64":"{lib}","linux-x64":"{lib}","macos":"{lib}"}},
         "shader":{{"slot":"after-scene","passes":[{{"name":"g","shader":"g.wgsl","inputs":["scene"],"output":"scene"}}],"params":[]}}}}"#
     );
     std::fs::write(dir.join("plugin.json"), json).unwrap();

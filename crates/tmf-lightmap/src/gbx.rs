@@ -278,9 +278,12 @@ pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Largest unpacked body; a prepared file could otherwise fill the memory.
+const MAX_BODY: usize = 256 << 20;
+
 /// LZO1X decompression.
 pub fn lzo_decompress(data: &[u8], expected: usize) -> Result<Vec<u8>> {
-    let out = lzokay_native::decompress_all(data, Some(expected))
+    let out = lzokay_native::decompress_all_bounded(data, expected.min(MAX_BODY))
         .map_err(|e| Error(format!("LZO: {e:?}")))?;
     if out.len() != expected {
         return err(format!("LZO: {} instead of {expected} bytes", out.len()));
@@ -293,7 +296,11 @@ pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::new();
     flate2::read::ZlibDecoder::new(data)
+        .take(MAX_BODY as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| Error(format!("zlib: {e}")))?;
+    if out.len() > MAX_BODY {
+        return err("zlib: too large");
+    }
     Ok(out)
 }

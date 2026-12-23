@@ -26,10 +26,10 @@ fn a_plugin_window_lies_on_the_blurred_frame() {
     let _ = std::fs::remove_dir_all(&data);
     let dir = data.join("plugins/glasswindow");
     std::fs::create_dir_all(&dir).unwrap();
-    let lib = if cfg!(windows) { "otmf_glasswindow.dll" } else { "libotmf_glasswindow.so" };
+    let lib = if cfg!(windows) { "otmf_glasswindow.dll" } else if cfg!(target_os = "macos") { "libotmf_glasswindow.dylib" } else { "libotmf_glasswindow.so" };
     std::fs::copy(PathBuf::from(env!("OTMF_TEST_PLUGINS")).join(lib), dir.join(lib)).unwrap();
     let json = r#"{"id":"glasswindow","name":"Glass window","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],"permissions":["ui"],
-        "binaries":{"windows-x64":"otmf_glasswindow.dll","linux-x64":"libotmf_glasswindow.so"}}"#;
+        "binaries":{"windows-x64":"otmf_glasswindow.dll","linux-x64":"libotmf_glasswindow.so","macos":"libotmf_glasswindow.dylib"}}"#;
     std::fs::write(dir.join("plugin.json"), json).unwrap();
     std::fs::create_dir_all(data.join("plugins/settings")).unwrap();
     std::fs::write(data.join("plugins/settings/host.json"), r#"{"ui.welcomeDone":1,"ui.welcomeVersion":2}"#).unwrap();

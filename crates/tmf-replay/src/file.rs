@@ -178,7 +178,7 @@ impl ReplayFile {
             if id == 0x0309_3002 {
                 let n = r.u32()? as usize;
                 embedded_map = Some(r.take(n)?.to_vec());
-            } else if id == 0x0309_3014 {
+            } else if matches!(id, 0x0309_3004 | 0x0309_3014) {
                 break;
             } else if matches!(id, 0x0309_300B | 0x0309_300C | 0x0309_300E | 0x0309_3010) {
                 // Node references of old (2.11.4 and earlier) files; always null in the campaign replays.
@@ -196,7 +196,14 @@ impl ReplayFile {
             }
         }
         let embedded_map = embedded_map.ok_or_else(|| crate::gbx::FormatError("no embedded track".into()))?;
-        let _version = r.u32()?;
+        let version = r.u32()?;
+        if body_chunk_ids.last() == Some(&0x0309_3004) {
+            // `TMr.6`; the lists before version 6 hold no current ghosts (`crate::legacy`).
+            if version < 6 {
+                return err(format!("ghost list version {version}"));
+            }
+            r.u32()?;
+        }
         let count = r.u32()?;
         if count == 0 {
             return err("replay without ghost");
@@ -325,12 +332,16 @@ pub(crate) fn parse_ghost(r: &mut Reader<'_>, ids: &mut IdReader) -> Result<Ghos
                     g.avatar = avatar;
                 }
             }
-            0x0309_2004 | 0x0309_2009 | 0x0309_200D | 0x0309_2013 | 0x0309_2014 | 0x0309_2016 | 0x0309_201A => {
-                if id == 0x0309_200D {
-                    return err("ghost chunk 0x0309200D is not supported");
-                }
+            0x0309_2004 | 0x0309_2009 | 0x0309_2013 | 0x0309_2014 | 0x0309_2016 | 0x0309_201A => {
                 let p = skip_payload(r)?;
                 g.raw_chunks.push((id, p.to_vec()));
+            }
+            0x0309_200D => {
+                g.vehicle = Some(Ident::read(ids, r)?);
+                let skin = r.string()?;
+                r.take(16)?; // checksum of the skin file
+                g.nickname = r.string()?;
+                g.skins.extend(Some(skin).filter(|s| !s.is_empty()));
             }
             0x0309_200C => {
                 g.raw_chunks.push((id, r.take(4)?.to_vec()));

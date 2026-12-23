@@ -77,7 +77,7 @@ pub(super) struct Height {
     photo: bool,
 }
 
-fn depth_view(device: &wgpu::Device) -> wgpu::TextureView {
+fn depth_view(device: &crate::dev::Dev) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("tmvs-height-depth"),
@@ -210,7 +210,7 @@ impl Height {
 
     /// Splat and merge (pipeline.cpp:1023-1119), the light grid (1124-1195), the shadow heights (3601-3606).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn encode(&mut self, g: &mut Gpu, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, plan: &Plan, lin_z: &wgpu::TextureView, size: (u32, u32), regs: &Regs) {
+    pub(super) fn encode(&mut self, g: &mut Gpu, device: &crate::dev::Dev, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, plan: &Plan, lin_z: &wgpu::TextureView, size: (u32, u32), regs: &Regs) {
         if plan.update.is_none() && !plan.grid_redo && !plan.shadow_redo {
             return;
         }
@@ -300,7 +300,7 @@ fn grid_constants(sun: [f32; 3], origin: [f32; 2], range: f32, world: f32) -> [[
 }
 
 /// pipeline.cpp:997-1010: a point per 5 x 5 pixels, at its centre.
-fn points(device: &wgpu::Device, (w, h): (u32, u32)) -> (wgpu::Buffer, u32, (u32, u32)) {
+fn points(device: &crate::dev::Dev, (w, h): (u32, u32)) -> (wgpu::Buffer, u32, (u32, u32)) {
     use wgpu::util::DeviceExt;
     let (cols, rows) = (w / 5, h / 5);
     let mut data = Vec::with_capacity((cols * rows * 2) as usize);
@@ -322,7 +322,7 @@ fn points(device: &wgpu::Device, (w, h): (u32, u32)) -> (wgpu::Buffer, u32, (u32
 }
 
 impl Maps {
-    fn new(device: &wgpu::Device, g: &Gpu) -> Maps {
+    fn new(device: &crate::dev::Dev, g: &Gpu) -> Maps {
         let mk = |l, s, f| super::make_view(device, l, s, f);
         let full = (SIZE, SIZE);
         let splat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -391,7 +391,7 @@ impl Maps {
 
 impl Gpu {
     /// kSplatVS + PS_HeightSplat: this frame's depth as points into the map's frame target (pipeline.cpp:1046-1098).
-    fn splat(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, m: &Maps, pass: usize, lin_z: &wgpu::TextureView) {
+    fn splat(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, m: &Maps, pass: usize, lin_z: &wgpu::TextureView) {
         let Some((points, count, _)) = &m.points else { return };
         let (b0, b1) = self.bind_groups(device, queue, &Pass::new("PS_HeightSplat", &m.frame, R32).s(super::S_LIN_Z, lin_z));
         let b2 = device.create_bind_group(&wgpu::BindGroupDescriptor {

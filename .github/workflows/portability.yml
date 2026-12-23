@@ -190,6 +190,9 @@ jobs:
           cp "$rel/tmf-client" "$rel/render-bench" "$STAGE/"
           cp "$rel/tmf-launcher" "$STAGE/opentmf"
           cp "fv-dist/${{ matrix.shim }}" "$STAGE/"
+          mkdir -p "$STAGE/addons"
+          cp crates/tmf-launcher/assets/addons/addons.json "$STAGE/"
+          cp crates/tmf-launcher/assets/addons/*.jpg "$STAGE/addons/"
           # License texts: repository root in the public tree, docs/release/public in the development repository.
           for d in . docs/release/public; do
             for f in LICENSE THIRD_PARTY_LICENSES.md CHANGELOG.md; do

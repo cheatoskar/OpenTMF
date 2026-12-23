@@ -57,6 +57,8 @@ pub struct Args {
     pub shader_pack: Option<String>,
     /// `--managed-by tm-horizon`: TM Horizon updates this install (install.json `updates`).
     pub managed_by: Option<String>,
+    /// `--host`, `--join` and the `--net-...` options (experiment `net`).
+    pub net: crate::net_play::NetArgs,
 }
 
 pub const MENU_SCREENS: [&str; 4] = ["main", "tracks", "replays", "settings"];
@@ -77,6 +79,11 @@ tmf-client [--replay <path>] [--live] [--packs <path>] [--frames N] [--mock] [--
   --managed-by tm-horizon   TM Horizon updates this install (recorded in install.json)
   --split N        local split screen, N = 2..4 players on the track (input: one gamepad each, otherwise keyboard
                    WASD and arrows); with --split-layout vertical (side by side, default) or horizontal
+  --host | --join <address or invitation>
+                   network play: open a session on the --track, or join one
+                   (host, host:port, [IPv6]:port); with --net-mode timeattack|rounds|cup|coop,
+                   --net-modes items,collision,portal,coop, --net-port N (UDP, default 23600),
+                   --net-password-stdin (first line of the standard input), --net-name <name>, --net-check (the host drives every finish again)
   --tmx <id|link>  load a track from TMX (cached), with --tmx-site tmnf|tmuf|nations|sunrise|original (default tmnf)
   --tmx-replay [n] with --tmx: also fetch the n-th best replay of the track (default 1) and watch it
   --tmx-search <text> [--tmx-author <name>] [--tmx-env <environment>] [--tmx-count N]   search TMX and print the hits
@@ -94,7 +101,7 @@ tmf-client [--replay <path>] [--live] [--packs <path>] [--frames N] [--mock] [--
   --menu-script <steps>
                    operate the original menus by script, one step per frame, comma separated: up, down,
                    left, right, activate, back, wait, pause (also while racing), go:<card-id>, focus:<card-id>,
-                   shot:<file> (image of the next frame, .png or .jpg), type:<text>, confirm, backspace,
+                   shot:<file> (image of the next frame, .png or .jpg), page:<frame>, type:<text>, confirm, backspace,
                    slash (the cursor into a list's search field)
                    (e.g. go:CardSolo,go:GridCampaigns#1,go:CardDifficultyNormal); --frames counts only afterwards
   --camera <name>  start camera: close (race camera 1), far (2), cockpit (3), chase (own chase camera)
@@ -264,6 +271,9 @@ impl Args {
                 }
                 "--unregister" => a.unregister = true,
                 "--association-status" => a.association_status = true,
+                "--host" | "--join" | "--net-mode" | "--net-modes" | "--net-port" | "--net-password-stdin" | "--net-name" | "--net-check" => {
+                    a.net.option(&arg, || value(&mut it, &arg))?;
+                }
                 "-h" | "--help" => return Err(USAGE.to_string()),
                 other => {
                     // A path or link from the shell, or one of the original's `/switch[=value]` parameters.
@@ -292,6 +302,7 @@ impl Args {
         if a.split.is_some() && a.replay.as_deref().is_none_or(|p| !crate::sim_factory::is_challenge(p)) {
             return Err("--split needs a track (--track <file.Challenge.Gbx>)".to_string());
         }
+        a.net.check(a.replay.as_deref(), a.split.is_some() || a.mock)?;
         Ok(a)
     }
 

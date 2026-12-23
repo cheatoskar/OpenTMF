@@ -350,7 +350,7 @@ mod tests {
     fn manifest_rules() {
         let dir = Path::new("x/wr-hunter");
         let ok = r#"{"id":"wr-hunter","name":"WR","version":"0.3.0","kind":"native","abi":1,"games":["opentmf"],
-            "binaries":{"windows-x64":"wr.dll","linux-x64":"libwr.so"},"permissions":["ui","network"],"enabled_by_default":"paired"}"#;
+            "binaries":{"windows-x64":"wr.dll","linux-x64":"libwr.so","macos":"libwr.dylib"},"permissions":["ui","network"],"enabled_by_default":"paired"}"#;
         let m = parse_manifest(dir, ok).unwrap();
         assert!(m.games_ok);
         assert!(!m.enabled_by_default);
@@ -358,7 +358,7 @@ mod tests {
         assert!(parse_manifest(Path::new("x/other"), ok).is_err(), "folder must equal id");
         let forever = ok.replace("\"opentmf\"", "\"forever\"");
         assert!(!parse_manifest(dir, &forever).unwrap().games_ok, "Horizon's forever family is not OpenTMF");
-        let bad = ok.replace("wr.dll", "../wr.dll").replace("libwr.so", "../libwr.so");
+        let bad = ok.replace("wr.dll", "../wr.dll").replace("libwr.", "../libwr.");
         assert!(parse_manifest(dir, &bad).is_err());
     }
 

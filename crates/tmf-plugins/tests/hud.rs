@@ -11,11 +11,11 @@ type Get = unsafe extern "C" fn(*mut OtmfHudRect, i32) -> i32;
 fn install(plugins: &Path, id: &str, perms: &str) {
     let dir = plugins.join(id);
     std::fs::create_dir_all(&dir).unwrap();
-    let lib = if cfg!(windows) { "otmf_hudrects.dll" } else { "libotmf_hudrects.so" };
+    let lib = if cfg!(windows) { "otmf_hudrects.dll" } else if cfg!(target_os = "macos") { "libotmf_hudrects.dylib" } else { "libotmf_hudrects.so" };
     std::fs::copy(PathBuf::from(env!("OTMF_TEST_PLUGINS")).join(lib), dir.join(lib)).unwrap();
     let json = format!(
         r#"{{"id":"{id}","name":"{id}","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],
-            "binaries":{{"windows-x64":"otmf_hudrects.dll","linux-x64":"libotmf_hudrects.so"}},"permissions":[{perms}]}}"#
+            "binaries":{{"windows-x64":"otmf_hudrects.dll","linux-x64":"libotmf_hudrects.so","macos":"libotmf_hudrects.dylib"}},"permissions":[{perms}]}}"#
     );
     std::fs::write(dir.join("plugin.json"), json).unwrap();
 }

@@ -470,6 +470,11 @@ pub fn data_dir() -> Option<PathBuf> {
     system().data_dir()
 }
 
+/// Our downloads (`<data dir>/downloads`), laid out like the game's user folder (`Skins`, `ChallengeMusics`, `Tracks`).
+pub fn downloads_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("downloads"))
+}
+
 /// Our cache: on Windows the data folder, else `$XDG_CACHE_HOME/tmnf-rust` or `~/Library/Caches/tmnf-rust`.
 pub fn cache_dir() -> Option<PathBuf> {
     system().cache_dir()
@@ -503,6 +508,21 @@ pub fn plugins_dir() -> Option<PathBuf> {
 /// Script packages (docs/PLUGIN-API.md 3, 7).
 pub fn scripts_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("scripts"))
+}
+
+/// Modes and objects of tracks that are not saved yet, one text file per track uid (`tmf_modes::objects`).
+pub fn modes_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("modes"))
+}
+
+/// Tracks made of 3D models, one folder per track (`tmf_track3d::library`).
+pub fn tracks3d_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("tracks3d"))
+}
+
+/// Cups put together by the player, one folder per cup (`tmf_library::cups`).
+pub fn cups_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("cups"))
 }
 
 /// `install.json`, read by the TM Horizon launcher to find this install (docs/PLUGIN-API.md 12).

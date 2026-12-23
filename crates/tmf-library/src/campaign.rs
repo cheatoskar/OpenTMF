@@ -398,12 +398,15 @@ pub fn parse_campaign(bytes: &[u8]) -> Result<CampaignFile, String> {
         let unpacked = u32_at(o)? as usize;
         let packed = u32_at(o + 4)? as usize;
         let data = bytes.get(o + 8..o + 8 + packed).ok_or("truncated body")?;
-        lzokay_native::decompress_all(data, Some(unpacked)).map_err(|e| format!("LZO: {e:?}"))?
+        lzokay_native::decompress_all_bounded(data, unpacked.min(MAX_BODY)).map_err(|e| format!("LZO: {e:?}"))?
     } else {
         bytes[o..].to_vec()
     };
     parse_body(&body).ok_or_else(|| "unexpected campaign body".into())
 }
+
+/// Largest unpacked body; a prepared file could otherwise fill the memory.
+const MAX_BODY: usize = 256 << 20;
 
 fn parse_body(body: &[u8]) -> Option<CampaignFile> {
     let mut c = Cursor::new(body);

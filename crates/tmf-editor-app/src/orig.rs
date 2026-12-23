@@ -71,6 +71,13 @@ impl OrigUi {
 
     /// Styles of the painter screen (`Menu\Media\ControlStyle`), which the game's exe assigns to its buttons;
     /// every cell of their icon grids becomes an icon `#<cell>`. Returns the style names found.
+    /// Stored paths of the musics a track can carry (see [`crate::trackfiles::musics`]).
+    pub fn musics(&self) -> Vec<String> {
+        let packs = tmf_pak::PackSet::open(&self.packs_dir).ok();
+        let stock: Vec<String> = packs.iter().flat_map(|p| p.list()).map(|e| e.path.to_string()).collect();
+        crate::trackfiles::musics(stock.into_iter(), &crate::trackfiles::roots(Some(&self.packs_dir)))
+    }
+
     pub fn load_painter_styles(&mut self) -> Result<Vec<String>, String> {
         let packs = tmf_pak::PackSet::open(&self.packs_dir).map_err(|e| e.to_string())?;
         let mut lib = Library::new(&packs, Options::default());

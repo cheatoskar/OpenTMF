@@ -1,0 +1,99 @@
+# OpenTMF server. Every line may be left out; the values here are the defaults. What is not marked "file only" can also
+# be changed while the server runs: in the lobby, the launcher or on the web page. The server then writes it here.
+
+# File only: listen on this IP address of the computer only, for example "127.0.0.1" for a try. Empty: on all of them.
+address = ""
+# File only: UDP. For players on the internet this port has to be opened in the router.
+port = 23600
+# File only: players from one address; a household counts as one.
+max_players_per_address = 8
+# File only: folder with the tracks (*.Challenge.Gbx, *.otm3d), relative to this file.
+tracks_folder = "tracks"
+# UIDs in the order to play, shown by `opentmf-server --list <folder>`. Empty: all tracks of the folder by name.
+tracks = []
+# File only: car positions passed on per second.
+updates_per_second = 30
+# File only: the game's Packs folder. With it (and a server built with the feature `fv`) finishes in time attack and
+# rounds without modes that move cars are driven again and wrong times are refused. Empty: times are only compared with
+# the server's clock.
+packs = ""
+# File only: IP addresses in the log.
+log_addresses = false
+# File only: the id of the player who owns the server, shown in the game under Network play. Empty: whoever enters the
+# one-time code the server prints on its first start.
+owner = ""
+
+name = "OpenTMF"
+# Empty: everybody may join. Do not use a password you also use elsewhere.
+password = ""
+# Only players the owner has put on the list.
+friends_only = false
+max_players = 8
+# Listed when somebody in the same network searches for games. Searches from the internet are never answered.
+visible_in_lan = true
+# Sends a track to players who do not have it. Only for tracks you may pass on; 3D models without a named author stay here.
+share_tracks = false
+# Tracks made of a 3D model.
+track3d = true
+# Who chooses the game in the lobby: "host" (owner and admins), "vote", or "rotation" (always the game below).
+choice = "vote"
+vote_seconds = 30
+# Longest round trip of a player in ms, 0 = no limit.
+max_ping_ms = 0
+# The lobby starts by itself with so many ready players, or so many seconds after the first one came; 0 = not this way.
+# With "vote" and "rotation" and both at 0 it starts after 30 seconds.
+start_when_ready = 0
+start_after_seconds = 0
+# Own presets for the lobby: [[presets]] with a name and [presets.game] like [game] below.
+presets = []
+
+# What may be chosen.
+[sessions]
+timeattack = true
+rounds = true
+cup = true
+coop = true
+
+[modes]
+items = true
+collision = true
+portal = true
+coop = true
+
+# The game the server starts with.
+[game]
+# "timeattack", "rounds", "cup" (races from start places, points add up) or "coop" (solving tracks together)
+session = "timeattack"
+# "in_turn", "random" or "listed" (`tracks` below)
+pick = "in_turn"
+# SHA-256 checksums, for "listed".
+tracks = []
+# Tracks of the game: the races of a cup.
+races = 4
+# Time attack: minutes per track.
+time_limit_minutes = 5
+# Rounds: points that end the track; 0 = no end.
+points_limit = 50
+# Cup: points by place, for example [10, 7, 5, 3, 1]; empty = those of rounds.
+points = []
+# Cup: who starts in front after the first race: "reverse" (the last one), "standings" or "joined".
+start_order = "reverse"
+# laps = 3                       # instead of the track's own
+# items = "boost dart oil"       # only these; without the line all
+
+# Added to what the track itself needs.
+[game.modes]
+items = false
+collision = false
+portal = false
+coop = false
+
+# File only: a page to manage the server from a browser (docs/SERVER.md). The login is a one-time code the server prints.
+[web]
+enabled = false
+# This computer only; reach it from elsewhere through an SSH tunnel. Any other address needs the two files below.
+address = "127.0.0.1"
+port = 23680
+# PEM files, relative to this file. With them the page only speaks TLS.
+certificate = ""
+key = ""

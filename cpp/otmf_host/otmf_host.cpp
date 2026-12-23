@@ -21,6 +21,7 @@
 #include "horizon_ui/scale.h"
 #include "horizon_ui/toast_queue.h"
 #include "horizon_ui/ui.h"
+#include "horizon_ui/ui_common.h"
 #include "otmf_host.h"
 
 using namespace horizon;
@@ -74,6 +75,16 @@ struct Row {
     bool enabled = false, hasMenu = false, live = false;
 };
 std::vector<Row> g_rows;
+struct HostRow {
+    std::string label, value, status;
+    int kind = 0;
+    bool on = false, enabled = false, sub = false, focus = false;
+};
+std::string g_hostPage;
+std::vector<HostRow> g_hostRows;
+std::deque<std::pair<uint32_t, int32_t>> g_hostClicks;
+int g_hostFocus = -1;
+bool g_hostDrawn = false; // this frame
 std::string g_hostVersion, g_menuKey = "Insert", g_logPath;
 bool g_safeMode = false;
 
@@ -217,6 +228,67 @@ void applyScale(float w, float h, bool force) {
     fillStyle();
 }
 
+// The first-start screen is about how the mods look; without any it would only stand before the one page.
+bool welcomeShown() { return g_welcome && !g_rows.empty(); }
+
+// The client's own page: rows as on the module pages (ckui.h, "settings pages"), one centred column.
+void drawHostPage() {
+    g_hostDrawn = true;
+    const ck::Look& L = ui::detail::look();
+    const float s = L.scale;
+    const bool rounded = ck::exchange(L) || L.legacy;
+    const float room = ImGui::GetContentRegionAvail().x;
+    const float w = std::min(room, (rounded ? 640.0f : 860.0f) * s);
+    const float x0 = ImGui::GetCursorPosX() + std::floor((room - w) * 0.5f);
+    const float rowH = ImGui::GetFrameHeight() + 12.0f * s;
+    for (size_t i = 0; i < g_hostRows.size(); i++) {
+        const HostRow& r = g_hostRows[i];
+        const float in = r.sub ? 24.0f * s : 0.0f;
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::SetCursorPosX(x0 + in);
+        if (r.kind == OTMF_HOST_ROW_HEADING) {
+            ImGui::Dummy(ImVec2(0.0f, (i ? 10.0f : 0.0f) * s));
+            ImGui::SetCursorPosX(x0);
+            const float h = ck::drawSectionHeader(L, ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(), w, r.label.c_str(), ImGui::GetFontSize());
+            ImGui::Dummy(ImVec2(w, h + 4.0f * s));
+        } else if (r.kind == OTMF_HOST_ROW_NOTE) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ck::palette(L).muted);
+            ImGui::PushTextWrapPos(x0 + w);
+            ImGui::TextUnformatted(r.label.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+        } else {
+            ck::rowBeginL(L, w - in, rowH, r.label.c_str(), nullptr, r.status.c_str(), r.enabled);
+            if (r.focus) {
+                const ImVec2 o = ck::rowState().origin;
+                ImGui::GetWindowDrawList()->AddRectFilled(o, ImVec2(o.x + 3.0f * s, o.y + rowH), ck::col(L.accent));
+                ImGui::GetWindowDrawList()->AddRect(o, ImVec2(o.x + w - in, o.y + rowH), ck::col(L.accent));
+                if (g_hostFocus != static_cast<int>(i)) ImGui::SetScrollHereY(0.5f);
+                g_hostFocus = static_cast<int>(i);
+            }
+            int step = 0;
+            ImGui::BeginDisabled(!r.enabled);
+            if (r.kind == OTMF_HOST_ROW_SWITCH) {
+                const ImVec2 size = rounded ? ImVec2(42.0f * s, 24.0f * s) : ImVec2(44.0f * s, 22.0f * s);
+                ck::rowControl(size.x, size.y);
+                if (ck::toggle(L, "##on", size, r.on, r.enabled)) step = 1;
+            } else if (r.kind == OTMF_HOST_ROW_CHOICE) {
+                const float cw = std::min(260.0f * s, ck::rowControlRoom());
+                ck::rowControl(cw, ImGui::GetFrameHeight());
+                step = ck::cycler(L, "##value", nullptr, 3, 1, cw, 0.0f, r.enabled, r.value.c_str()) - 1;
+            } else {
+                const float bw = ck::buttonSize(L, r.value.c_str()).x + 8.0f * s;
+                ck::rowControl(bw, ImGui::GetFrameHeight());
+                if (ck::button(L, r.value.c_str(), ImVec2(bw, 0.0f), true)) step = 1;
+            }
+            ImGui::EndDisabled();
+            ck::rowEndL(L);
+            if (step) g_hostClicks.emplace_back(static_cast<uint32_t>(i), step);
+        }
+        ImGui::PopID();
+    }
+}
+
 ui::Model buildModel(int gameState) {
     ui::Model m;
     m.hostVersion = g_hostVersion;
@@ -292,7 +364,8 @@ ui::Model buildModel(int gameState) {
     m.blur = hostInt(ui::keys::kBlur, 1) != 0;
     m.background = ui::backgroundFromSetting(hostInt(ui::keys::kBackground, ui::kBackgroundMedium));
     m.blurTex = blurOn() ? OTMF_TEX_MENU_BLUR : 0;
-    m.welcome = g_menu && g_welcome;
+    m.welcome = g_menu && welcomeShown();
+    m.hostPage = g_hostPage;
     return m;
 }
 
@@ -314,6 +387,7 @@ ui::Actions makeActions() {
         else if (r && r->status == static_cast<uint32_t>(ui::PluginStatus::On)) ImGui::TextDisabled("This mod has no settings.");
         else ImGui::TextDisabled("This mod is off (%s).", r && !r->statusText.empty() ? r->statusText.c_str() : "off");
     };
+    a.drawHostPage = &drawHostPage;
     a.closeMenu = []() { g_menu = false; };
     a.drawPanelTab = [](const std::string& pluginId, const std::string& key) { ui::panelDrawTab(pluginId, key); };
     a.setDnd = [](bool on) { hostSetInt(ui::keys::kToastsDnd, on ? 1 : 0); };
@@ -629,6 +703,37 @@ void otmf_ui_set_plugins(const OtmfUiPluginRow* rows, uint32_t count) {
     }
 }
 
+void otmf_ui_set_host_page(const char* name, const OtmfUiHostRow* rows, uint32_t count) {
+    g_hostPage = name ? name : "";
+    g_hostRows.clear();
+    int focus = -1;
+    for (uint32_t i = 0; rows && i < count; i++) {
+        const OtmfUiHostRow& r = rows[i];
+        HostRow w;
+        w.label = r.label ? r.label : "";
+        w.value = r.value ? r.value : "";
+        w.status = r.status ? r.status : "";
+        w.kind = r.kind;
+        w.on = r.on != 0;
+        w.enabled = r.enabled != 0;
+        w.sub = r.sub != 0;
+        w.focus = r.focus != 0;
+        if (w.focus) focus = static_cast<int>(i);
+        g_hostRows.push_back(w);
+    }
+    if (focus < 0) g_hostFocus = -1;
+}
+int32_t otmf_ui_take_host_click(uint32_t* row, int32_t* step) {
+    if (g_hostClicks.empty()) return 0;
+    *row = g_hostClicks.front().first;
+    *step = g_hostClicks.front().second;
+    g_hostClicks.pop_front();
+    return 1;
+}
+void otmf_ui_show_host_page(void) {
+    if (!g_hostPage.empty()) ui::showPage("host");
+}
+
 void otmf_ui_set_info(const char* host_version, const char* menu_key, const char* log_path, int32_t safe_mode) {
     g_hostVersion = host_version ? host_version : "";
     g_menuKey = menu_key ? menu_key : "";
@@ -742,6 +847,7 @@ void otmf_ui_frame_end(void) {
     const ui::Model model = buildModel(gameState);
     static const ui::Actions actions = makeActions();
     bool openMenu = false;
+    g_hostDrawn = false;
     const bool barEnabled = hostInt(ui::keys::kBar, 1) != 0;
     g_barShown = barEnabled && !capture && !g_layout ? ui::drawBar(model, actions, top, g_menu, &openMenu) : false;
     if (openMenu) g_menu = true;
@@ -750,7 +856,7 @@ void otmf_ui_frame_end(void) {
         ui::drawMenu(model, actions, &open);
         if (!open) g_menu = false;
         pf.menuOpen = true;
-        if (!g_welcome) panels = ui::panelsDrawWindows(pf) || panels;
+        if (!welcomeShown()) panels = ui::panelsDrawWindows(pf) || panels;
     }
     g_pluginWinShown = capture ? false : ui::drawPluginWindows(model, actions);
     if (!g_photoStatus.empty()) {
@@ -783,7 +889,7 @@ void otmf_ui_frame_end(void) {
     g_drawn = ImGui::GetDrawData() && ImGui::GetDrawData()->TotalVtxCount > 0;
     g_flags = (g_menu ? OTMF_UI_MENU : 0u) | (g_layout ? OTMF_UI_LAYOUT : 0u) | (io.WantCaptureMouse ? OTMF_UI_WANT_MOUSE : 0u) |
               (io.WantCaptureKeyboard ? OTMF_UI_WANT_KEYS : 0u) | (io.WantTextInput ? OTMF_UI_WANT_TEXT : 0u) |
-              (g_drawn ? OTMF_UI_DRAWN : 0u) | (g_barShown ? OTMF_UI_BAR : 0u) |
+              (g_menu && g_hostDrawn ? OTMF_UI_HOST_PAGE : 0u) | (g_drawn ? OTMF_UI_DRAWN : 0u) | (g_barShown ? OTMF_UI_BAR : 0u) |
               ((g_menu || g_layout || g_barShown || g_pluginWinShown || g_captureKeys) ? OTMF_UI_OWN_CURSOR : 0u);
     g_frameRan = false;
 }

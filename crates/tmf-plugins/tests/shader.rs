@@ -31,14 +31,14 @@ fn install(plugins: &Path, id: &str, wgsl: &str) {
 fn install_hybrid(plugins: &Path) {
     let dir = plugins.join("hybrid");
     std::fs::create_dir_all(dir.join("looks")).unwrap();
-    let lib = if cfg!(windows) { "otmf_shaderlook.dll" } else { "libotmf_shaderlook.so" };
+    let lib = if cfg!(windows) { "otmf_shaderlook.dll" } else if cfg!(target_os = "macos") { "libotmf_shaderlook.dylib" } else { "libotmf_shaderlook.so" };
     std::fs::copy(std::path::PathBuf::from(env!("OTMF_TEST_PLUGINS")).join(lib), dir.join(lib)).unwrap();
     std::fs::write(dir.join("grade.wgsl"), WGSL).unwrap();
     for (file, gain) in [("day-low", 0.1), ("day-medium", 0.2), ("night-low", 0.3), ("night-medium", 0.4), ("vivid-low", 0.5), ("vivid-medium", 0.6)] {
         std::fs::write(dir.join(format!("looks/{file}.ini")), format!("[Look]\nGain={gain}\n")).unwrap();
     }
     let json = r#"{"id":"hybrid","name":"hybrid","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],"permissions":["shader"],
-        "binaries":{"windows-x64":"otmf_shaderlook.dll","linux-x64":"libotmf_shaderlook.so"},
+        "binaries":{"windows-x64":"otmf_shaderlook.dll","linux-x64":"libotmf_shaderlook.so","macos":"libotmf_shaderlook.dylib"},
         "shader":{"slot":"after-scene","passes":[{"name":"grade","shader":"grade.wgsl","inputs":["scene"],"output":"scene"}],
         "params":[{"name":"Gain","type":"float","default":1,"min":0,"max":2}],
         "looks":{"default":"day","per_mood":{"Night":"night"},"levels":["low","medium"]}}}"#;

@@ -18,18 +18,29 @@ pub fn map_blocks(file: &[u8]) -> Result<(String, Vec<PlacedBlock>), String> {
         .blocks
         .iter()
         .filter(|b| !b.is_free())
-        .map(|b| PlacedBlock {
-            name: b.name.clone(),
-            pos: b.pos,
-            skin: b
-                .skin
-                .as_ref()
-                .and_then(|s| s.pack_desc.as_ref())
-                .map(|f| f.path.clone())
-                .filter(|p| !p.is_empty()),
+        .map(|b| {
+            let file = b.skin.as_ref().and_then(|s| s.pack_desc.as_ref()).filter(|f| !f.path.is_empty());
+            PlacedBlock {
+                name: b.name.clone(),
+                pos: b.pos,
+                skin: file.map(|f| f.path.clone()),
+                url: file.and_then(|f| f.locator.clone()).unwrap_or_default(),
+            }
         })
         .collect();
     Ok((c.environment(), blocks))
+}
+
+/// `(path, address)` of every skin file the blocks name with an address and that is on no known folder.
+pub fn missing_skins(blocks: &[PlacedBlock], packs: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for b in blocks.iter().filter(|b| !b.url.is_empty()) {
+        let Some(path) = &b.skin else { continue };
+        if !out.iter().any(|(p, _)| p.eq_ignore_ascii_case(path)) && resolve_skin(packs, path).is_none() {
+            out.push((path.clone(), b.url.clone()));
+        }
+    }
+    out
 }
 
 /// `names`: [`tmf_scene::Simulation::instance_block_names`] of `scene`; `packs`: the install's `Packs` folder.

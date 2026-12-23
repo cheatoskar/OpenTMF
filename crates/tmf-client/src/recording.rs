@@ -4,7 +4,7 @@
 //! track is left).
 
 use crate::sim_factory::{OutcomeSlot, RunOutcome};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tmf_physics::ForeverSimulation;
 use tmf_replay::{Player, ReplayOrigin, ReplayStore, RunRecorder, WriteOptions};
@@ -113,6 +113,30 @@ impl RecordingSim {
     }
 }
 
+/// The autosave of a track, if there is one.
+pub fn autosave_of(track: &Path) -> Option<PathBuf> {
+    let challenge = tmf_replay::file::challenge_bytes(&std::fs::read(track).ok()?).ok()?;
+    let map = tmf_replay::MapInfo::from_challenge(&challenge).ok()?;
+    let path = ReplayStore::open_default().ok()?.autosave_path(&map);
+    path.is_file().then_some(path)
+}
+
+/// Records the runs of the puzzle `track` as built in the editor: the autosave holds the built track, from which the
+/// editor restores the solution.
+pub fn puzzle_recorder(packs: PathBuf, track: PathBuf) -> tmf_editor_app::Recorder {
+    let player = std::sync::OnceLock::new();
+    tmf_editor_app::Recorder(Arc::new(move |sim, built: &Path| -> Box<dyn Simulation> {
+        let player: &Player = player.get_or_init(|| crate::player::current(&packs, &track));
+        match RecordingSim::new(sim, built, player.clone()) {
+            Ok((rec, _)) => Box::new(rec),
+            Err((sim, e)) => {
+                eprintln!("puzzle run is not recorded: {e}");
+                Box::new(sim)
+            }
+        }
+    }))
+}
+
 impl Drop for RecordingSim {
     /// Leaving the track: the post-finish samples recorded so far go into the autosave.
     fn drop(&mut self) {
@@ -169,12 +193,20 @@ impl Simulation for RecordingSim {
     fn instance_block_names(&self) -> SimResult<Option<Vec<String>>> {
         self.inner.instance_block_names()
     }
+    fn motion(&self) -> Option<tmf_scene::CarMotion> {
+        self.inner.motion()
+    }
+    fn set_motion(&mut self, motion: &tmf_scene::CarMotion) -> SimResult<()> {
+        self.inner.set_motion(motion)
+    }
+    fn car_body(&self) -> Option<tmf_scene::CarBody> {
+        self.inner.car_body()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use tmf_replay::ReplayFile;
 
     /// The C15 test replay's inputs driven through the recorder like a live run; leaving the

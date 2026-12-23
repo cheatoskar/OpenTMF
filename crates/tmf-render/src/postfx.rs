@@ -91,10 +91,12 @@ pub(crate) struct Bloom {
     media: MediaParams,
     /// The post chain only runs for the media effects, bloom stays off.
     bloom_off: bool,
+    /// The composite passes the scene's alpha on (the improved look's light mask) instead of writing 1.
+    keep_alpha: bool,
 }
 
 impl Bloom {
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &crate::dev::Dev, format: wgpu::TextureFormat) -> Self {
         let tex = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -231,6 +233,7 @@ impl Bloom {
             targets: None,
             media: MediaParams::default(),
             bloom_off: false,
+            keep_alpha: false,
             pipe_layout: pl,
             shader,
         }
@@ -239,7 +242,7 @@ impl Bloom {
     /// The view the main pass renders (or resolves) into while bloom is on.
     pub(crate) fn scene_view(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         size: (u32, u32),
     ) -> &wgpu::TextureView {
@@ -252,7 +255,7 @@ impl Bloom {
 
     /// Reads the scene from `src` (float, `GAME_HDR_FORMAT`) and writes the composite in that format; `None`: the own
     /// scene target as before. Call after `scene_view`.
-    pub(crate) fn set_hdr_source(&mut self, device: &wgpu::Device, src: Option<&wgpu::TextureView>) {
+    pub(crate) fn set_hdr_source(&mut self, device: &crate::dev::Dev, src: Option<&wgpu::TextureView>) {
         self.hdr_on = src.is_some();
         let (Some(src), Some(t)) = (src, self.targets.as_ref()) else { return };
         let h = self.hdr.get_or_insert_with(|| {
@@ -310,7 +313,7 @@ impl Bloom {
         }
     }
 
-    fn make_targets(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Targets {
+    fn make_targets(&self, device: &crate::dev::Dev, queue: &wgpu::Queue) -> Targets {
         let (w, h) = self.size;
         let (gw, gh) = (w.div_ceil(4).max(1), h.div_ceil(4).max(1));
         let mk = |label, w, h, format| {
@@ -370,7 +373,7 @@ impl Bloom {
                 FAKE_HDR_EXPONENT,
                 0.0,
             ],
-            remap: [i - m, m, 0.0, f32::from((OVERLAY_BLUR_SIZE - 1) as u16) * 0.5],
+            remap: [i - m, m, f32::from(u8::from(self.keep_alpha)), f32::from((OVERLAY_BLUR_SIZE - 1) as u16) * 0.5],
             grade: grade.rows,
             grade_on: [grade.power, f32::from(u8::from(self.media.grade.is_some())), 0.0, 0.0],
             fade: [fade_rgb[0], fade_rgb[1], fade_rgb[2], fade_a],
@@ -400,7 +403,7 @@ impl Bloom {
     /// The backdrop blur of a frame made of several finished views, each `(view, [x, y, w, h])` in fractions of the frame.
     pub(crate) fn encode_views(
         &self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         views: &[(&wgpu::TextureView, [f32; 4])],
@@ -450,13 +453,15 @@ impl Bloom {
         run(&self.ov_blur_v, &self.ov_a, &[(&self.ov_binds[1], FULL)]);
     }
 
-    /// MediaTracker effects of the frame; `bloom_off`: the chain runs without bloom (setting off).
-    pub(crate) fn set_media(&mut self, queue: &wgpu::Queue, media: MediaParams, bloom_off: bool) {
-        if media == self.media && bloom_off == self.bloom_off {
+    /// MediaTracker effects of the frame; `bloom_off`: the chain runs without bloom (setting off);
+    /// `keep_alpha`: the composite passes the scene's alpha on.
+    pub(crate) fn set_media(&mut self, queue: &wgpu::Queue, media: MediaParams, bloom_off: bool, keep_alpha: bool) {
+        if (&media, bloom_off, keep_alpha) == (&self.media, self.bloom_off, self.keep_alpha) {
             return;
         }
         self.media = media;
         self.bloom_off = bloom_off;
+        self.keep_alpha = keep_alpha;
         self.upload(queue);
     }
 

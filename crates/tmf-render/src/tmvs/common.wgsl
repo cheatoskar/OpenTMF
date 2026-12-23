@@ -20,6 +20,8 @@ struct Regs {
     FarD: vec4<f32>, Far: vec4<f32>, Neon: vec4<f32>, Wave: vec4<f32>,
     ShadowFilter: vec4<f32>, SkyLook: vec4<f32>, R62: vec4<f32>, R63: vec4<f32>,
     Head0: vec4<f32>, Head1: vec4<f32>, Head2: vec4<f32>, Head3: vec4<f32>,
+    // Not TMVS's: the last picture of the same split screen view (clouds.wgsl)
+    CloudView0: vec4<f32>, CloudView1: vec4<f32>, CloudView2: vec4<f32>, CloudProj: vec4<f32>,
 }
 
 struct PassRegs {

@@ -91,6 +91,7 @@ pub enum Icon {
     Controls,
     Paths,
     Mods,
+    Servers,
     Info,
     Power,
     Search,
@@ -147,6 +148,12 @@ pub fn icon(p: &Painter, kind: Icon, c: Pos2, s: f32, color: Color32) {
             }
             p.circle_filled(pt(0.5, 0.5), s * 0.34, color);
         }
+        Icon::Servers => {
+            for y in [-0.45, 0.45] {
+                p.rect_stroke(Rect::from_center_size(pt(0.0, y), vec2(s * 1.8, s * 0.7)), r(2), st, StrokeKind::Inside);
+                p.circle_filled(pt(-0.55, y), s * 0.13, color);
+            }
+        }
         Icon::Info => {
             p.circle_stroke(c, s * 0.9, st);
             p.circle_filled(pt(0.0, -0.42), s * 0.12, color);
@@ -193,7 +200,7 @@ pub fn logo(p: &Painter, rect: Rect) {
     }
 }
 
-fn activated(ui: &Ui, resp: &Response) -> bool {
+pub fn activated(ui: &Ui, resp: &Response) -> bool {
     resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)))
 }
 
@@ -351,8 +358,13 @@ pub fn play_button(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     enabled && activated(ui, &resp)
 }
 
-/// Selectable option; a selected chip uses the primary colours.
+/// Selectable option of several; a selected chip uses the primary colours and cannot be chosen again.
 pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    tick(ui, label, selected) && !selected
+}
+
+/// Looks like [`chip`], goes on and off by itself.
+pub fn tick(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font(ty::CONTROL), TEXT);
     let size = vec2(galley.size().x + 24.0, H_SMALL);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -368,7 +380,7 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
     p.rect_stroke(rect, r(R_CONTROL), Stroke::new(1.0, border), StrokeKind::Inside);
     draw_focus_ring(p, rect, R_CONTROL, resp.has_focus());
     p.galley(rect.center() - galley.size() / 2.0, galley, tc);
-    activated(ui, &resp) && !selected
+    activated(ui, &resp)
 }
 
 pub fn toggle(ui: &mut Ui, value: &mut bool) -> bool {

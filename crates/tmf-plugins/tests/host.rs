@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tmf_plugins::abi::*;
 
 fn lib_name(stem: &str) -> String {
-    if cfg!(windows) { format!("{stem}.dll") } else { format!("lib{stem}.so") }
+    if cfg!(windows) { format!("{stem}.dll") } else if cfg!(target_os = "macos") { format!("lib{stem}.dylib") } else { format!("lib{stem}.so") }
 }
 
 fn install(plugins: &Path, id: &str, stem: &str, perms: &[&str], games: &str) {
@@ -18,7 +18,7 @@ fn install(plugins: &Path, id: &str, stem: &str, perms: &[&str], games: &str) {
     let perms: Vec<String> = perms.iter().map(|p| format!("\"{p}\"")).collect();
     let json = format!(
         r#"{{"id":"{id}","name":"{id}","version":"1.0.0","kind":"native","abi":1,"games":["{games}"],
-            "binaries":{{"windows-x64":"{stem}.dll","linux-x64":"lib{stem}.so"}},"permissions":[{}]}}"#,
+            "binaries":{{"windows-x64":"{stem}.dll","linux-x64":"lib{stem}.so","macos":"lib{stem}.dylib"}},"permissions":[{}]}}"#,
         perms.join(",")
     );
     std::fs::write(dir.join("plugin.json"), json).unwrap();

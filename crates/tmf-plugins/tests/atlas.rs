@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 fn lib_name(stem: &str) -> String {
-    if cfg!(windows) { format!("{stem}.dll") } else { format!("lib{stem}.so") }
+    if cfg!(windows) { format!("{stem}.dll") } else if cfg!(target_os = "macos") { format!("lib{stem}.dylib") } else { format!("lib{stem}.so") }
 }
 
 fn config(data: &Path) -> tmf_plugins::Config {

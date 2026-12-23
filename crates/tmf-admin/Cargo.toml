@@ -1,0 +1,13 @@
+[package]
+name = "tmf-admin"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The ways from a page to the administration of an OpenTMF server (tmf_mp::admin), and what the forms of launcher and web page share"
+
+[dependencies]
+tmf-modes = { path = "../tmf-modes" }
+tmf-mp = { path = "../tmf-mp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -24,7 +24,7 @@ OpenTMF is a new client for TrackMania Nations/United Forever, written in Rust. 
 
 | | |
 |---|---|
-| **Moddable** | Native plugins (C++ or any language with a C ABI), scripts and shader packs, each with declared rights. The launcher installs and updates plugins and shader packs; a script is a folder you drop in. The interface headers are MIT, so your mod keeps its own license. |
+| **Moddable** | Game modes (kart items, portals, collisions, co-op, 3D tracks), native plugins (C++ or any language with a C ABI), scripts and shader packs, each with declared rights. The launcher installs and updates plugins and shader packs; a script is a folder you drop in. The interface headers are MIT, so your mod keeps its own license. |
 | **Split-screen** | 2 to 4 players on one PC, each with a keyboard or gamepad: Time Attack, Laps and Rounds with the original rules. |
 | **8 to 10 times the frame rate** | ~750 FPS at 1440p on C15-Speed at full settings, over 1000 at 1080p, where the original manages 81 to 97 on the same PC ([details](#compared-with-the-original)). |
 | **Multithreaded** | The original engine runs its main loop on one CPU thread. Here physics runs on its own thread at a fixed 100 Hz whatever the frame rate; track loading, sound and lightmaps have theirs. |
@@ -44,13 +44,79 @@ OpenTMF is a new client for TrackMania Nations/United Forever, written in Rust. 
 
 ## Mods
 
+Everything here is optional and starts switched off. Tick what you want on the launcher's *Mods* page, for a split-screen race or for your own server; most mods can be combined, each has its own settings. Normal races always run on the untouched original physics, and times driven with a game-mode mod never count as normal records.
+
+### Game modes
+
+Part of OpenTMF, nothing to download.
+
+#### Kart Items
+
+![Kart Items: a row of item boxes across a kart circuit at sunset](docs/images/mod-kart.jpg)
+
+- Item boxes on the track, back a few seconds after they were taken
+- Twelve items: Boost, Brake trap, Shield, Tracer, Dart, Comet, Oil slick, Surge, Volley, Recoil, Winch and Fence; the further back you are, the stronger the items
+- Works on ordinary tracks too: there a row of boxes hangs at every checkpoint
+- Single races or a cup of four races with points, start order by the last race and a podium, in split-screen or on a server; alone it is a time trial
+- Settings: which items are allowed, how fast the boxes come back
+- Use an item: `LB` on a controller, `Q` or `-` on the keyboard
+
+#### Portals
+
+![Portals: a car with the portal gun passing a blue and an orange portal on a wall](docs/images/mod-portals.jpg)
+
+- Shoot two linked portals onto road, walls or ceilings, drive in at one and come out at the other at full speed
+- You see through them, and they turn the car the way it has to come out
+- Every player has an own pair in own colours; everybody can drive through all of them, or only through their own
+- Settings: how far you can shoot (no limit by default), own portals only
+- Aim with the right stick or the mouse, shoot with `LB`/`RB` or the mouse buttons, zoom with `C`
+
+#### First Person
+
+![First Person: view from the driver's seat with the portal gun at the side](docs/images/mod-first-person.jpg)
+
+- Camera 3 becomes the view from the driver's seat
+- Look around with the right stick or the mouse
+- Works on every track and together with the other mods
+
+#### Collisions
+
+![Collisions: two cars bumper to bumper on the way to a jump](docs/images/mod-collisions.jpg)
+
+- Cars touch, push and spin each other, in split-screen and on servers
+- They start one after the other and only collide once they have driven apart, so nobody is stuck at the start
+- Settings: how hard cars bounce off and how much a hit turns them
+
+#### Co-op
+
+![Co-op: the start of C15-Speed, the road ahead split into a fire field and a water field](docs/images/mod-co-op.jpg)
+
+- Tracks for two: fire and water fields that only one of the two cars may touch
+- Pressure plates that open gates for the other player; both have to reach the finish
+- Stuck? After a few respawns the way opens by itself (can be changed or turned off)
+
+#### 3D Tracks
+
+![3D Tracks: two cars at the start of a kart circuit loaded from a 3D model](docs/images/mod-3d-tracks.jpg)
+
+- Drive on your own 3D models (`.glb`) instead of tracks made of blocks
+- The track workshop places start, finish, checkpoints, item boxes and portals
+- Only use models you made yourself or that are freely licensed. The track in the pictures: "Race track/Karting Track based on South Garda" by Mauro3D, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+
+### Shader pack: TM Vibrant Shaders
+
 ![C15-Speed with TM Vibrant Shaders, look Golden Hour](docs/images/tmvs-golden-hour.jpg)
 
-The launcher's *Mods* page installs mods from the [TM Horizon](https://github.com/cheatoskar/horizon-client) Hub or from a ZIP file. New mods start switched off and list the rights they ask for. In the game, **Insert** opens the plugin menu. The TM Horizon family already runs on OpenTMF:
+- Looks from natural to cinematic, each in several quality levels
+- Weather, night sky, volumetric light and reflections
+- Photo mode, and video export with the chosen look
 
-| Mod | What it does |
+### Plugins
+
+The TM Horizon family already runs on OpenTMF. The launcher's *Mods* page installs plugins and shader packs from the [TM Horizon](https://github.com/cheatoskar/horizon-client) Hub or from a ZIP file. They list the rights they ask for before you switch them on. In the game, **Insert** opens their menu.
+
+| Plugin | What it does |
 |---|---|
-| TM Vibrant Shaders | Looks, weather, night sky, photo mode and video export with the chosen look |
 | WR Hunter | Splits against your best and the TMX record, record ghosts to race against |
 | Legacy Randomizer | Random TMX tracks against the clock |
 | TMX Browser | Search TMX and play tracks without leaving the game |
@@ -90,7 +156,7 @@ Android 9 or newer, Vulkan or OpenGL ES 3. Other ways to copy, the controls and 
 | **Environments** | All seven: Stadium, Island, Desert, Rally, Coast, Bay, Snow. The original lightmaps, sky domes and clouds, water, particles, sun shadows, bloom, day, sunset and night moods. |
 | **Menus** | The original menus, read from the game's menu files: profiles with statistics, campaigns with medals, race, platform, stunts and puzzle modes, hot seat, options. In the language of your install (`Language=` in `Nadeo.ini`, 16 languages from the game's own translations), English otherwise. |
 | **Split-screen** | 2 to 4 players on one PC: Time Attack, Laps and Rounds with the original rules, keyboard or gamepad per player. |
-| **Mods** | Native plugins, scripts and shader packs, see [Mods](#mods). Interface: [docs/plugin-api](docs/plugin-api). |
+| **Mods** | Game modes, native plugins, scripts and shader packs, see [Mods](#mods). Interface: [docs/plugin-api](docs/plugin-api). |
 | **Racing** | Original HUD, ghosts, medals and records, keyboard and gamepad with rebindable keys, the original cameras. |
 | **Lists** | Search and sorting in the track and replay lists. |
 | **Replays** | Viewer and saving in the original `.Replay.Gbx` format, MediaTracker editor with time line, camera and effect blocks. |
@@ -115,7 +181,7 @@ Same PC for both columns: Ryzen 7 5700X, GTX 1080 Ti.
 | Platforms | Windows (Linux through Wine) | Windows and Android; Linux and macOS build |
 | Video export | AVI | H.264/AAC MP4 with sound, motion blur, any resolution |
 | TMX "Play" button | Resolved by Nadeo's ManiaLink service | Paste or share the TMX page link instead |
-| Online play | Yes | No |
+| Online play | Official and community servers | Own servers only, see [docs/SERVER.md](docs/SERVER.md) |
 
 **Benchmark details.** `render-bench` at 2560x1440, MSAA 8x, anisotropic 16x, post effects on, Vulkan, a fixed camera path, median of three runs: ~750 FPS on Stadium (C15-Speed replay), ~670 on Island (IslandA1). The original was measured in the game itself on C15-Speed over 60 s. On the phone (Snapdragon 8 Gen 3, full settings): ~100 FPS on C15-Speed, ~66 on BayA1.
 
@@ -135,14 +201,13 @@ All images rendered by OpenTMF from a local install. Game content © Nadeo/Ubiso
 
 ## Ideas wanted
 
-With the whole client open, things become possible that the original never allowed. **None of the following exists yet**; it is where help and ideas are most welcome:
+With the whole client open, things become possible that the original never allowed. This is where help and ideas are most welcome:
 
-- **Fire and water co-op** in split-screen: each car may only touch its own surfaces, and both have to reach the finish.
-- **Car collisions** as a switch for split-screen: bump each other off the line, or get a boost by driving into or onto another car.
-- **Item races** in kart style: boosts, traps and shields picked up along the track.
-- **New kinds of tracks:** circuits and free-form tracks from 3D models, beyond the original blocks. Only models you made yourself or that are freely licensed.
+- **More tracks for the [game modes](#game-modes):** co-op puzzles, portal courses, kart circuits. The game-mode interface and the track workshop are there, tracks are what is missing.
+- **More items and rules:** what should an item do that none of the twelve does yet?
+- **New kinds of races** beyond the ones above.
 
-The first step for all of them is a game-mode interface, because today's mods can draw, read the race and load tracks, but not change the rules or push a car. One thing stays fixed: normal races always run on the untouched original physics, and times from other modes never count as normal records.
+One thing stays fixed: normal races always run on the untouched original physics, and times from other modes never count as normal records.
 
 Want to build one of these, or have a better idea? [Open an issue](https://github.com/cheatoskar/OpenTMF/issues/new/choose).
 
@@ -150,7 +215,7 @@ Want to build one of these, or have a better idea? [Open an issue](https://githu
 
 ## Known gaps
 
-- **No online play**, no Nadeo login. Saved replays carry no signature of the original executable and are not meant for official leaderboards.
+- **No connection to the official servers**, no Nadeo login: online races run on [OpenTMF servers](docs/SERVER.md) you or your friends host. Saved replays carry no signature of the original executable and are not meant for official leaderboards.
 - Missing pieces of the original: the colour choice of MediaTracker triangles; the puzzle editor does not save your solution yet.
 - Outside Stadium the lighting still differs from the original in places (mainly night scenes and some lamp shadows).
 - Tracks the original game never lit (for example downloaded tracks) use OpenTMF's own lightmap; at sunset it is still brighter than the original.

@@ -158,11 +158,20 @@ pub struct MapEntry {
     pub thumbnail: Option<Thumbnail>,
 }
 
+/// A race with game modes (`<opentmf>` in the header, `tmf_replay::mod_run`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModRun {
+    /// Names of the modes with spaces between them.
+    pub modes: String,
+    /// To show only: it compares with no other time.
+    pub time_ms: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayEntry {
     pub file: FileMeta,
     pub map_uid: String,
-    /// Time in ms; `None` for replays without a finish.
+    /// Time in ms; `None` for replays without a finish and for all with `mods`.
     pub time_ms: Option<u32>,
     /// Player name with format codes (nickname), empty if unknown.
     pub player_raw: String,
@@ -172,6 +181,7 @@ pub struct ReplayEntry {
     pub map_author: String,
     /// Lies in an `Autosaves` folder.
     pub autosave: bool,
+    pub mods: Option<ModRun>,
 }
 
 /// Valid GBX file of another class (ghost, clip, campaign ...); not indexed.

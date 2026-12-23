@@ -264,6 +264,8 @@ pub const MATERIAL_FLAG_TRAFFIC_GLOW: u32 = 0x2000_0000;
 pub const MATERIAL_FLAG_ROAD_SHEEN: u32 = 0x1000_0000;
 /// GPU material flag: ... and its reflection cube's horizon (DefaultCubeReflectSoft).
 pub const MATERIAL_FLAG_ROAD_HORIZON: u32 = 0x0800_0000;
+/// Own shapes only: the vertex colours carry the opacity.
+pub const MATERIAL_FLAG_VERTEX_ALPHA: u32 = 0x0400_0000;
 
 /// Sky dome materials whose colour comes from the gradient (`Sky\Media\Material\SkyDay`, shader
 /// `SkyDayPC2`: `TcGradientV = Position * GbxVPositionToTexCoord0`).

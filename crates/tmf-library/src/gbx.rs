@@ -35,18 +35,10 @@ const MAX_CHUNKS: usize = 256;
 pub fn normalize_id(id: u32) -> u32 {
     match id & 0xFFFF_F000 {
         0x2400_3000 => 0x0304_3000 | (id & 0xFFF),
-        0x2407_E000 => 0x0309_3000 | (id & 0xFFF),
+        // Replays of TMU 0.1.x: class 0x2407E000 or 0x2403F000, chunks always 0x2403F00x.
+        0x2407_E000 | 0x2403_F000 => 0x0309_3000 | (id & 0xFFF),
         _ => id,
     }
-}
-
-/// Chunk IDs: like [`normalize_id`]; in addition, old replays (class 0x2407E000, e.g. from
-/// TMU 0.1.x) carry their header chunks under the old ghost ID 0x2403F00x instead of 0x0309300x.
-fn normalize_chunk_id(class_id: u32, id: u32) -> u32 {
-    if class_id == CLASS_REPLAY && id & 0xFFFF_F000 == 0x2403_F000 {
-        return 0x0309_3000 | (id & 0xFFF);
-    }
-    normalize_id(id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,7 +143,7 @@ pub fn parse_layout(buf: &[u8]) -> Result<HeaderLayout, ParseError> {
         let id = u32_at(buf, o + i * 8).unwrap();
         let raw = u32_at(buf, o + i * 8 + 4).unwrap();
         let size = raw & 0x7FFF_FFFF;
-        chunks.push(ChunkInfo { id: normalize_chunk_id(class_id, id), heavy: raw >> 31 != 0, offset: data_off, size });
+        chunks.push(ChunkInfo { id: normalize_id(id), heavy: raw >> 31 != 0, offset: data_off, size });
         data_off += size as u64;
     }
     if data_off > ud_end as u64 {
@@ -430,9 +422,9 @@ mod tests {
         let l = parse_layout(&f).unwrap();
         assert_eq!(l.chunks[0].id, CHUNK_REPLAY_INFO);
         assert_eq!(l.chunks[1].id, CHUNK_REPLAY_XML);
-        // The same chunk IDs in a ghost file stay untouched.
         let g = build_gbx(0x2403_F000, &[(0x2403_F000, false, vec![1; 4])]);
-        assert_eq!(parse_layout(&g).unwrap().chunks[0].id, 0x2403_F000);
+        let l = parse_layout(&g).unwrap();
+        assert_eq!((l.class_id, l.chunks[0].id), (CLASS_REPLAY, CHUNK_REPLAY_INFO));
         let mut v = 6u32.to_le_bytes().to_vec();
         v.extend_from_slice(b"\xEF\xBB\xBFabc");
         assert_eq!(Cursor::new(&v).string().as_deref(), Some("abc"));

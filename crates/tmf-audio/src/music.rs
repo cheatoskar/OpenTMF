@@ -92,10 +92,79 @@ pub fn pick_race_music(
     user_dirs: &[PathBuf],
     seed: u64,
 ) -> Option<MusicSource> {
+    track_music(set, custom, user_dirs).or_else(|| pick(&race_music(set, environment), seed).cloned())
+}
+
+/// A track's own music if its file exists and is an `.ogg`.
+pub fn track_music(set: &PackSet, custom: Option<&str>, user_dirs: &[PathBuf]) -> Option<MusicSource> {
     custom
         .filter(|p| p.trim().to_ascii_lowercase().ends_with(".ogg"))
         .and_then(|p| challenge_music(set, p.trim(), user_dirs))
-        .or_else(|| pick(&race_music(set, environment), seed).cloned())
+}
+
+/// Songs are decoded as a whole (about ten times the file size).
+const OWN_SONG_MAX_BYTES: u64 = 24 << 20;
+
+/// The player's own race songs: every `.ogg` of one folder, shuffled, none again before all others have played.
+/// An addition to the original.
+pub struct OwnMusic {
+    dir: Option<PathBuf>,
+    /// Songs left in this round, next one last.
+    queue: Vec<PathBuf>,
+    last: Option<PathBuf>,
+    broken: Vec<PathBuf>,
+    seed: u64,
+}
+
+impl OwnMusic {
+    pub fn new(dir: Option<PathBuf>) -> OwnMusic {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        OwnMusic { dir, queue: Vec::new(), last: None, broken: Vec::new(), seed: now.map_or(1, |d| d.as_nanos() as u64) }
+    }
+
+    fn songs(&self) -> Vec<PathBuf> {
+        let Some(entries) = self.dir.as_ref().and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
+        let mut songs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ogg")) && !self.broken.contains(p))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= OWN_SONG_MAX_BYTES))
+            .collect();
+        songs.sort();
+        songs
+    }
+
+    /// The next song; reads the folder, so files added meanwhile join the next round.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<MusicSource> {
+        let songs = self.songs();
+        self.queue.retain(|p| songs.contains(p));
+        if self.queue.is_empty() {
+            self.queue = songs;
+            for i in (1..self.queue.len()).rev() {
+                self.seed = self.seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                self.queue.swap(i, ((self.seed >> 33) % (i as u64 + 1)) as usize);
+            }
+            if self.queue.len() > 1 && self.queue.last() == self.last.as_ref() {
+                self.queue.rotate_right(1);
+            }
+        }
+        self.last = self.queue.pop();
+        self.last.clone().map(MusicSource::File)
+    }
+
+    /// `playing` is an own song that is about to end or cannot be played: time for [`OwnMusic::next`].
+    pub fn advance(&mut self, playing: &MusicSource, music: &MusicControl) -> bool {
+        let MusicSource::File(path) = playing else { return false };
+        if self.last.as_ref() != Some(path) || music.current() != Some(playing) {
+            return false;
+        }
+        if music.failed() {
+            self.broken.push(path.clone());
+            return true;
+        }
+        music.ending()
+    }
 }
 
 /// Menu tracks: `GameData\MenuMusics` plus the user's `MenuMusics` folders (the game lists
@@ -166,7 +235,12 @@ fn to_i16(v: f32) -> i16 {
 pub struct Cue {
     pub track: Option<Arc<MusicTrack>>,
     pub fade_s: f32,
+    /// Request number of [`MusicControl`].
+    generation: u64,
 }
+
+/// A song counts as ending this long before its end, so that the next one can be decoded.
+const ENDING_S: f64 = 3.0;
 
 const OUTGOING: usize = 2;
 const RETIRE_QUEUE: usize = 16;
@@ -188,6 +262,10 @@ pub struct MusicControl {
     volume: Arc<crate::sync::AtomicF32>,
     /// Bumped by every request; a background decode only posts if it is still the latest.
     generation: Arc<AtomicU64>,
+    /// Request whose track is about to end, set by the deck.
+    ending: Arc<AtomicU64>,
+    /// Request whose file could not be decoded.
+    failed: Arc<AtomicU64>,
     current: Option<MusicSource>,
 }
 
@@ -195,9 +273,9 @@ impl MusicControl {
     /// Crossfades to `track` over `fade_s` seconds (0 = cut).
     pub fn play(&mut self, track: Arc<MusicTrack>, fade_s: f32) {
         self.collect();
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.current = None;
-        self.cues.post(Arc::new(Cue { track: Some(track), fade_s }));
+        self.cues.post(Arc::new(Cue { track: Some(track), fade_s, generation }));
     }
 
     /// Reads `src` now (fast), decodes it on a worker thread (about a second for a menu track)
@@ -208,22 +286,26 @@ impl MusicControl {
         if self.current.as_ref() == Some(src) {
             return Ok(());
         }
-        let bytes = src.read(set)?;
+        let bytes = src.read(set);
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.current = Some(src.clone());
+        let bytes = bytes.inspect_err(|_| self.failed.store(generation, Ordering::Release))?;
         let hint = match src {
             MusicSource::Game(p) => p.clone(),
             MusicSource::File(p) => p.to_string_lossy().into_owned(),
         };
-        let (cues, latest) = (self.cues.clone(), self.generation.clone());
+        let (cues, latest, failed) = (self.cues.clone(), self.generation.clone(), self.failed.clone());
         std::thread::Builder::new()
             .name("tmf-music-decode".into())
             .spawn(move || match MusicTrack::decode(&hint, &bytes) {
                 Ok(t) if latest.load(Ordering::Acquire) == generation => {
-                    cues.post(Arc::new(Cue { track: Some(Arc::new(t)), fade_s }));
+                    cues.post(Arc::new(Cue { track: Some(Arc::new(t)), fade_s, generation }));
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("music {hint}: {e}"),
+                Err(e) => {
+                    failed.store(generation, Ordering::Release);
+                    eprintln!("music {hint}: {e}");
+                }
             })
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -234,11 +316,21 @@ impl MusicControl {
         self.current.as_ref()
     }
 
+    /// The track last asked for is in its last seconds.
+    pub fn ending(&self) -> bool {
+        self.current.is_some() && self.ending.load(Ordering::Acquire) == self.generation.load(Ordering::Acquire)
+    }
+
+    /// The source last asked for could not be read or decoded; the previous music plays on.
+    pub fn failed(&self) -> bool {
+        self.current.is_some() && self.failed.load(Ordering::Acquire) == self.generation.load(Ordering::Acquire)
+    }
+
     pub fn stop(&mut self, fade_s: f32) {
         self.collect();
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.current = None;
-        self.cues.post(Arc::new(Cue { track: None, fade_s }));
+        self.cues.post(Arc::new(Cue { track: None, fade_s, generation }));
     }
 
     /// 0..1, normally master × music volume; ramped on the audio thread.
@@ -266,6 +358,7 @@ pub struct MusicDeck {
     gain: f32,
     current: Option<Voice>,
     outgoing: [Option<Voice>; OUTGOING],
+    ending: Arc<AtomicU64>,
     rate: u32,
 }
 
@@ -273,9 +366,10 @@ pub fn deck(out_rate: u32) -> (MusicControl, MusicDeck) {
     let cues = Arc::new(Mailbox::default());
     let (tx, rx) = spsc(RETIRE_QUEUE);
     let volume = Arc::new(crate::sync::AtomicF32::new(0.5));
+    let ending = Arc::new(AtomicU64::new(0));
     (
-        MusicControl { cues: cues.clone(), retired: rx, volume: volume.clone(), generation: Arc::new(AtomicU64::new(0)), current: None },
-        MusicDeck { cues, retire: tx, gain: volume.get(), volume, current: None, outgoing: [None, None], rate: out_rate.max(1) },
+        MusicControl { cues: cues.clone(), retired: rx, volume: volume.clone(), generation: Arc::new(AtomicU64::new(0)), ending: ending.clone(), failed: Arc::new(AtomicU64::new(0)), current: None },
+        MusicDeck { cues, retire: tx, gain: volume.get(), volume, current: None, outgoing: [None, None], ending, rate: out_rate.max(1) },
     )
 }
 
@@ -345,6 +439,12 @@ impl MusicDeck {
         for (slot, voice) in std::iter::once(&mut self.current).chain(self.outgoing.iter_mut()).enumerate() {
             let Some(v) = voice.as_mut() else { continue };
             done[slot] = mix_voice(v, out, channels, frames, rate, g0, g1);
+        }
+        if let Some(v) = &self.current
+            && let Some(t) = &v.cue.track
+            && t.duration_s() - v.pos / f64::from(t.rate.max(1)) < ENDING_S.min(t.duration_s() * 0.5)
+        {
+            self.ending.store(v.cue.generation, Ordering::Release);
         }
         if done[0]
             && let Some(v) = self.current.take()
@@ -455,6 +555,43 @@ mod tests {
         render(&mut d, 200);
         assert!(!d.is_playing());
         assert!(render(&mut d, 10).iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn own_songs_shuffle_without_repeats_and_skip_broken_files() {
+        let dir = std::env::temp_dir().join(format!("tmf-own-music-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.ogg", "b.OGG", "c.ogg", "note.txt"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let mut own = OwnMusic::new(Some(dir.clone()));
+        let mut before = None;
+        for _ in 0..20 {
+            let round: Vec<_> = (0..3).map(|_| own.next().unwrap()).collect();
+            assert!(round.iter().all(|s| s.name() != "note.txt"));
+            assert!(round[0] != round[1] && round[1] != round[2] && round[0] != round[2], "{round:?}");
+            assert_ne!(before.as_ref(), Some(&round[0]), "no song twice in a row");
+            before = Some(round[2].clone());
+        }
+        let (mut c, mut d) = deck(1000);
+        let song = own.next().unwrap();
+        c.current = Some(song.clone());
+        c.generation.store(7, Ordering::Release);
+        assert!(!own.advance(&song, &c));
+        c.failed.store(7, Ordering::Release);
+        assert!(own.advance(&song, &c), "a broken file is skipped");
+        assert!((0..9).all(|_| own.next().unwrap() != song));
+        assert!(!own.advance(&song, &c), "only the song handed out last");
+
+        c.play(tone(1000, 10.0, 0.5), 0.0);
+        c.current = own.next();
+        let song = c.current.clone().unwrap();
+        render(&mut d, 6900);
+        assert!(!own.advance(&song, &c));
+        render(&mut d, 200);
+        assert!(own.advance(&song, &c), "three seconds before the end");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(own.next().is_none());
     }
 
     #[test]

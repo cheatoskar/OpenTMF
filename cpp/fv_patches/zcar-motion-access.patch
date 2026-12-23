@@ -1,0 +1,68 @@
+diff --git a/include/forevervalidator/experimental/physics_sandbox.h b/include/forevervalidator/experimental/physics_sandbox.h
+index 6a6dae1..603db81 100644
+--- a/include/forevervalidator/experimental/physics_sandbox.h
++++ b/include/forevervalidator/experimental/physics_sandbox.h
+@@ -25,6 +25,7 @@ namespace cuda_test {
+ struct PhysicsSandboxCudaTestAccess;
+ }
+ 
++struct PhysicsSandboxSessionAccess;
+ class PhysicsSandboxCudaSearchSession;
+ 
+ enum class PhysicsSandboxErrorCode : std::uint8_t {
+@@ -772,6 +773,7 @@ private:
+                     const std::vector<PhysicsSandbox *> &sandboxes,
+                     std::uint32_t count) noexcept;
+     friend struct static_scene_test::PhysicsSandboxStaticSceneTestAccess;
++    friend struct PhysicsSandboxSessionAccess;
+     friend struct cuda_test::PhysicsSandboxCudaTestAccess;
+     friend class PhysicsSandboxCudaSearchSession;
+     friend PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>
+diff --git a/src/validation/api/physics_sandbox_session_access.h b/src/validation/api/physics_sandbox_session_access.h
+new file mode 100644
+index 0000000..5c3498d
+--- /dev/null
++++ b/src/validation/api/physics_sandbox_session_access.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <forevervalidator/experimental/physics_sandbox.h>
++
++class ReplaySimulationSession;
++
++namespace forevervalidator::experimental {
++
++// For the C shim of TMNF-Rust (fv_shim_motion.cpp): game modes move the car between two ticks. Reaching the session
++// changes no result by itself.
++struct PhysicsSandboxSessionAccess {
++    // nullptr when the sandbox is moved-from or has no scenario loaded.
++    static ReplaySimulationSession *Session(PhysicsSandbox &sandbox) noexcept;
++};
++
++}  // namespace forevervalidator::experimental
+diff --git a/src/validation/api/validation_api.cpp b/src/validation/api/validation_api.cpp
+index 2835020..994a202 100644
+--- a/src/validation/api/validation_api.cpp
++++ b/src/validation/api/validation_api.cpp
+@@ -29,6 +29,7 @@
+ #endif
+ #include "simulation/control/replay_control_plan.h"
+ #include "validation/evaluation/replay_validation_session.h"
++#include "validation/api/physics_sandbox_session_access.h"
+ #include "validation/api/physics_sandbox_static_scene_test_access.h"
+ #include "validation/api/physics_sandbox_cuda_test_access.h"
+ #include "validation/planning/replay_asset_route.h"
+@@ -4122,6 +4123,13 @@ std::size_t cuda_test::PhysicsSandboxCudaTestAccess::Cursor(
+             : 0u;
+ }
+ 
++ReplaySimulationSession *PhysicsSandboxSessionAccess::Session(
++        PhysicsSandbox &sandbox) noexcept {
++    return sandbox.impl_ && sandbox.impl_->loaded
++            ? sandbox.impl_->session.get()
++            : nullptr;
++}
++
+ std::optional<OptimizedCpuStaticSceneFingerprint>
+ static_scene_test::PhysicsSandboxStaticSceneTestAccess::
+         CaptureStaticSceneFingerprint(

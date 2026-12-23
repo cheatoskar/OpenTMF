@@ -12,26 +12,32 @@ pub const IMPROVED_SHADOWS: u32 = 1;
 pub const IMPROVED_SHAFTS: u32 = 2;
 /// Water: clearer mirror (physical Fresnel, less blur of the reflection), sun glint.
 pub const IMPROVED_WATER: u32 = 4;
-/// Wide glow of lamps, floodlights and neon strips (screen pass).
+/// Glow of the neon strips and lamp lenses (screen pass); replaces the original's bloom, which veils every bright wall.
 pub const IMPROVED_GLOW: u32 = 8;
 /// The night sky of TMVS (stars, milky way, Orion, moon, night clouds) instead of the original's (dome; over the
 /// dark parts of a panorama).
 pub const IMPROVED_NIGHT_SKY: u32 = 16;
 /// Ambient occlusion from the depth buffer (contact shadows; screen pass).
 pub const IMPROVED_AO: u32 = 32;
-/// Colour grade: contrast, soft highlights, warm light against cool shadows, vignette (screen pass).
+/// The night a little darker than the original's, lights and sky left alone (screen pass).
 pub const IMPROVED_GRADE: u32 = 64;
-/// Sun haze and the glow around the sun on the horizon (screen pass).
-pub const IMPROVED_HAZE: u32 = 128;
+/// Volumetric clouds and a clear sky by day, at sunrise and sunset instead of the cloud sprites (`crate::improved_sky`).
+pub const IMPROVED_CLOUDS: u32 = 128;
 /// Shadows of the floodlights at night (shadow maps of the strongest spots near the camera).
 pub const IMPROVED_SPOT_SHADOWS: u32 = 256;
-/// Overlapping coplanar blocks: the later placed block wins instead of a position hash (z-fighting).
+/// Blocks built into each other: of two faces in one plane the later placed block's wins (`crate::tie`, z-fighting).
 pub const IMPROVED_DEPTH_ORDER: u32 = 512;
-pub const IMPROVED_ALL: u32 = 1023;
+/// Light beams of the lamps and floodlights (screen pass).
+pub const IMPROVED_BEAMS: u32 = 1024;
+/// Grass blades beyond the original's 32 m, growing shorter towards the end.
+pub const IMPROVED_GRASS: u32 = 2048;
+/// Without the floodlights' shadow maps: the Stadium's lightmap has these shadows already, and with four maps for all
+/// the lamps of a hall whole patches of the road changed when another lamp came nearer.
+pub const IMPROVED_ALL: u32 = 4095 & !IMPROVED_SPOT_SHADOWS;
 const SCENE_EFFECTS: u32 =
-    IMPROVED_SHADOWS | IMPROVED_WATER | IMPROVED_NIGHT_SKY | IMPROVED_SPOT_SHADOWS | IMPROVED_DEPTH_ORDER | IMPROVED_HAZE;
-const POST_EFFECTS: u32 = IMPROVED_SHAFTS | IMPROVED_GLOW | IMPROVED_AO | IMPROVED_GRADE | IMPROVED_HAZE;
-const DEPTH_EFFECTS: u32 = IMPROVED_SHAFTS | IMPROVED_GLOW | IMPROVED_AO | IMPROVED_HAZE;
+    IMPROVED_SHADOWS | IMPROVED_WATER | IMPROVED_GLOW | IMPROVED_NIGHT_SKY | IMPROVED_SPOT_SHADOWS | IMPROVED_DEPTH_ORDER | IMPROVED_GRASS;
+const POST_EFFECTS: u32 = IMPROVED_SHAFTS | IMPROVED_GLOW | IMPROVED_AO | IMPROVED_GRADE | IMPROVED_BEAMS;
+const DEPTH_EFFECTS: u32 = POST_EFFECTS;
 
 /// Strength of each effect of the improved look in percent: 100 = the tuned default, 0 = off, 200 = twice as strong.
 /// Kept separate so that single effects can be turned up or down later; the menu has one switch.
@@ -44,8 +50,9 @@ pub struct ImprovedStrength {
     pub night_sky: u16,
     pub ao: u16,
     pub grade: u16,
-    pub haze: u16,
     pub spot_shadows: u16,
+    pub clouds: u16,
+    pub beams: u16,
 }
 
 impl Default for ImprovedStrength {
@@ -58,8 +65,9 @@ impl Default for ImprovedStrength {
             night_sky: 100,
             ao: 100,
             grade: 100,
-            haze: 100,
             spot_shadows: 100,
+            clouds: 100,
+            beams: 100,
         }
     }
 }
@@ -80,12 +88,12 @@ pub(crate) fn apply(src: String, effects: u32) -> String {
     }
     let mut s = src;
     if effects & IMPROVED_SHADOWS != 0 {
-        s = s.replace("//#HOOK shadow", "if (true) { return imp_shadow(uv, p.z, world); }");
+        s = s.replace("//#HOOK shadow", "if (true) { return imp_shadow(layer, metres_per_uv, uv, z, world); }");
     }
     if effects & IMPROVED_NIGHT_SKY != 0 {
         s = s.replace(
             "//#HOOK dome",
-            "if (g.sky.z > 0.5) { c = mix(c, imp_night_sky(normalize(i.world - g.cam_pos.xyz), i.fence_eye.y > 0.0), saturate(g.imp.z)); }",
+            "if (g.sky.z > 0.5 && g.imp.z > 0.0) { c = mix(c, imp_night_sky(normalize(i.world - g.cam_pos.xyz), i.fence_eye.y > 0.0), saturate(g.imp.z)); }",
         );
         s = s.replace(
             "//#HOOK pano",
@@ -96,20 +104,28 @@ pub(crate) fn apply(src: String, effects: u32) -> String {
         s = s.replace("//#HOOK refl_bg", "o.fence_eye = vec2<f32>(0.0, -1.0);");
     }
     if effects & IMPROVED_WATER != 0 {
+        // Its own mix of calm mirror and glints is matched to the smooth ripples.
+        s = s.replace("//#HOOK sea", "n0 = water_normal(m.normal_slot, uv0); n1 = water_normal(m.normal_slot, uv1);");
         s = s.replace("//#HOOK water", "if (true) { return imp_water(s, i, refr, refl, fr, vc, r, n, e); }");
     }
-    if effects & IMPROVED_SPOT_SHADOWS != 0 {
-        s = s.replace(
-            "//#HOOK spots",
-            // One `finish` only: a second inlined copy behind a branch cost more than the spots themselves.
-            "if (true) { return finish(s, i, lit(s, i) * imp_spot_shadow(i.world, s.n), 1.0); }",
-        );
-    }
-    if effects & IMPROVED_HAZE != 0 {
-        s = s.replace("//#HOOK haze", "if (g.imp1.z > 0.0) { return imp_fog(d); }");
+    // One `finish` only: a second inlined copy behind a branch cost more than the spots themselves.
+    let spots = if effects & IMPROVED_SPOT_SHADOWS != 0 { "lit(s, i) * imp_spot_shadow(i.world, s.n)" } else { "lit(s, i)" };
+    let glow = effects & IMPROVED_GLOW != 0;
+    if glow {
+        let emit = |light: &str| format!("if (true) {{ let imp_c = imp_emit(s, i, {light}); return finish(s, i, imp_c, 1.0 - imp_em); }}");
+        s = s.replace("//#HOOK spots", &emit(spots)).replace("//#HOOK cutout", &emit("lit(s, i)"));
+        // The alpha is the coverage here and never reaches the target.
+        s = s.replace("//#HOOK coverage", "if (true) { return finish(s, i, imp_emit(s, i, lit(s, i)), a); }");
+    } else if effects & IMPROVED_SPOT_SHADOWS != 0 {
+        s = s.replace("//#HOOK spots", &format!("if (true) {{ return finish(s, i, {spots}, 1.0); }}"));
     }
     if effects & IMPROVED_DEPTH_ORDER != 0 {
-        s = s.replace("//#HOOK tie", "o.clip.z *= 1.0 + f32(((v.misc.w >> 24u) & 7u) * 8u) * TIE_STEP;");
+        s = s.replace("//#HOOK tie", "o.clip.z *= imp_tie(v.misc.w, o, g.cam_pos.xyz);");
+        s = s.replace("//#HOOK mirror_tie", "o.clip.z *= imp_tie(v.misc.w, o, vec3<f32>(g.cam_pos.x, 2.0 * g.wave.x - g.cam_pos.y, g.cam_pos.z));");
+    }
+    if effects & IMPROVED_GRASS != 0 {
+        s = s.replace("depth > FENCE_MAX_Z);", "depth > IMP_BLADES);\n        pos.y *= 1.0 - smoothstep(0.4 * IMP_BLADES, IMP_BLADES, depth);");
+        s.push_str(&format!("const IMP_BLADES: f32 = {BLADE_REACH:?};\n"));
     }
     s.push_str(include_str!("improved.wgsl"));
     s
@@ -128,9 +144,20 @@ pub(crate) fn needs_depth(effects: u32) -> bool {
     effects & DEPTH_EFFECTS != 0
 }
 
+/// Reach of the grass blades (m), 3 x the original's (the highest step of TMVS's GrassReach).
+const BLADE_REACH: f32 = 96.0;
+
+/// Class bit (`crate::matmask::SHIFT`, one TMVS leaves free) of the materials with lamp lenses (glossy discs in `Specular`).
+const LENS: u32 = 0x20;
+
+pub(crate) fn light_class(d: &crate::material::MaterialDesc) -> u32 {
+    let lens = d.bitmap("Diffuse").is_some_and(|p| p.rsplit(['\\', '/']).next().is_some_and(|f| f.starts_with("StadiumWarpSpotsD")));
+    if lens && d.bitmap("Specular").is_some() { LENS << crate::matmask::SHIFT } else { 0 }
+}
+
 /// Parameters of the improved look in the scene globals (`Globals::imp*`).
-/// `night`: the haze is thinner in the dark.
-pub(crate) fn scene_params(effects: u32, s: &ImprovedStrength, spots: usize, night: bool) -> [[f32; 4]; 2] {
+/// `lights`: the lamps are on (sunset, night).
+pub(crate) fn scene_params(effects: u32, s: &ImprovedStrength, spots: usize, lights: bool, night: bool) -> [[f32; 4]; 2] {
     let on = |bit: u32, v: u16| if effects & bit != 0 { pct(v) } else { 0.0 };
     [
         [
@@ -139,7 +166,7 @@ pub(crate) fn scene_params(effects: u32, s: &ImprovedStrength, spots: usize, nig
             on(IMPROVED_NIGHT_SKY, s.night_sky),
             on(IMPROVED_SPOT_SHADOWS, s.spot_shadows),
         ],
-        [spots as f32, 0.0, on(IMPROVED_HAZE, s.haze) * if night { 0.5 } else { 1.0 }, 0.0],
+        [spots as f32, 0.0, f32::from(u8::from(lights)), f32::from(u8::from(night))],
     ]
 }
 
@@ -154,17 +181,11 @@ struct Params {
     vp: [[f32; 4]; 4],
     cam: [f32; 4],
     sun_dir: [f32; 4],
-    haze: [f32; 4],
     ao: [f32; 4],
     grade: [f32; 4],
-    grade2: [f32; 4],
-    /// World to car box (-1..1) of the cars nearest to the camera; `cars[0]` = count.
-    car_box: [[[f32; 4]; 4]; GLOW_CARS],
-    cars: [f32; 4],
+    grass: [f32; 4],
+    beam: [f32; 4],
 }
-
-/// Cars whose paint is kept out of the glow at a time.
-const GLOW_CARS: usize = 8;
 
 /// What the screen passes need of the frame.
 pub(crate) struct Frame {
@@ -176,19 +197,30 @@ pub(crate) struct Frame {
     pub sun_dir: Vec3,
     pub night: bool,
     pub sunset: bool,
-    pub fog_color: [f32; 3],
     /// Reversed-depth view projection of the main camera.
     pub view_proj: Mat4,
     pub proj: Mat4,
     pub cam: Vec3,
-    /// Box (-1..1) to world of every car in the frame.
-    pub cars: Vec<Mat4>,
+    /// Ground height under the grass blades and their length (m); length 0 without blades.
+    pub grass: [f32; 2],
     pub effects: u32,
     pub strength: ImprovedStrength,
     /// Host effects an active shader pack drives (tmvs-needs H8); `None` without a pack.
     pub pack: Option<tmf_shaderpack::HostParams>,
     /// A pack owns the hdr slot: the composite writes its light into an `Rgba16Float` target without tone curve.
     pub hdr_out: bool,
+    pub beams: Vec<Beam>,
+}
+
+/// A lamp's visible beam, an instance of `vs_beam`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct Beam {
+    /// Lamp (m) and length of the beam.
+    pos: [f32; 4],
+    /// Along the beam, cosine of its half angle.
+    dir: [f32; 4],
+    color: [f32; 4],
 }
 
 /// Pipelines that only run while a shader pack is active (the shaft decay as a parameter, the hdr composite).
@@ -229,6 +261,7 @@ struct Targets {
     bind_ao_v: wgpu::BindGroup,
     bind_composite: wgpu::BindGroup,
     half_depth: wgpu::TextureView,
+    beams: wgpu::TextureView,
 }
 
 pub(crate) struct ImprovedPost {
@@ -243,6 +276,8 @@ pub(crate) struct ImprovedPost {
     ao_h: wgpu::RenderPipeline,
     ao_v: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
+    beam: wgpu::RenderPipeline,
+    beam_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
     format: wgpu::TextureFormat,
@@ -257,7 +292,7 @@ pub(crate) struct ImprovedPost {
 }
 
 impl ImprovedPost {
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
+    pub(crate) fn new(device: &crate::dev::Dev, format: wgpu::TextureFormat, samples: u32) -> Self {
         let tex = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -281,7 +316,7 @@ impl ImprovedPost {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -311,6 +346,7 @@ impl ImprovedPost {
                     },
                     count: None,
                 },
+                tex(8),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -348,6 +384,43 @@ impl ImprovedPost {
             })
         };
         let plain = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
+        let beam = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tmf-render-improved-beams"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_beam"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Beam>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_beam"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: GLOW_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::REPLACE,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            // The far side of the cone only: it is there from inside, too.
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Front), ..Default::default() },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("tmf-render-improved"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -382,6 +455,13 @@ impl ImprovedPost {
             ao_h: pipe("tmf-render-improved-ao-h", "fs_ao_h", &[plain(AO_FORMAT)]),
             ao_v: pipe("tmf-render-improved-ao-v", "fs_ao_v", &[plain(AO_FORMAT)]),
             composite: pipe("tmf-render-improved-composite", "fs_composite", &[plain(format)]),
+            beam,
+            beam_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tmf-render-improved-beams"),
+                size: (MAX_BEAMS * std::mem::size_of::<Beam>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             layout,
             sampler,
             params: device.create_buffer(&wgpu::BufferDescriptor {
@@ -407,12 +487,12 @@ impl ImprovedPost {
     }
 
     /// Builds the pipelines a shader pack needs (once, the first time a pack is active).
-    pub(crate) fn ensure_pack_pipes(&mut self, device: &wgpu::Device) {
+    pub(crate) fn ensure_pack_pipes(&mut self, device: &crate::dev::Dev) {
         if self.pack_pipes.is_some() {
             return;
         }
         let depth_ty = if self.samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
-        let src = include_str!("improved_post.wgsl").replace("DEPTH_TEXTURE", depth_ty).replace("w *= 0.985;", "w *= p.grade2.z;")
+        let src = include_str!("improved_post.wgsl").replace("DEPTH_TEXTURE", depth_ty).replace("w *= 0.985;", "w *= p.grade.z;")
             + include_str!("improved_hdr.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tmf-render-improved-pack"),
@@ -455,7 +535,7 @@ impl ImprovedPost {
 
     /// Makes the targets for `size` and the main pass's depth view (or the stand-in without depth). `hdr_base`: `base`
     /// holds the float scene (`crate::renderer::GAME_HDR_FORMAT`).
-    pub(crate) fn ensure(&mut self, device: &wgpu::Device, depth: Option<&wgpu::TextureView>, size: (u32, u32), hdr_base: bool) {
+    pub(crate) fn ensure(&mut self, device: &crate::dev::Dev, depth: Option<&wgpu::TextureView>, size: (u32, u32), hdr_base: bool) {
         let depth = depth.unwrap_or(&self.dummy_depth).clone();
         if self.targets.as_ref().is_some_and(|t| t.size == size && t.depth == depth && t.hdr_base == hdr_base) {
             return;
@@ -491,7 +571,8 @@ impl ImprovedPost {
         let ao_a = mk("tmf-render-ao-a", qw, qh, AO_FORMAT);
         let ao_b = mk("tmf-render-ao-b", qw, qh, AO_FORMAT);
         let half_depth = mk("tmf-render-half-depth", hw, hh, HALF_DEPTH_FORMAT);
-        let bind_with = |a: &wgpu::TextureView, b: &wgpu::TextureView, ao: &wgpu::TextureView, hd: &wgpu::TextureView| {
+        let beams = mk("tmf-render-beams", hw, hh, GLOW_FORMAT);
+        let bind_with = |a: &wgpu::TextureView, b: &wgpu::TextureView, ao: &wgpu::TextureView, hd: &wgpu::TextureView, bm: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("tmf-render-improved"),
                 layout: &self.layout,
@@ -504,10 +585,11 @@ impl ImprovedPost {
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&depth) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ao) },
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(hd) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(bm) },
                 ],
             })
         };
-        let bind = |a: &wgpu::TextureView, b: &wgpu::TextureView, ao: &wgpu::TextureView| bind_with(a, b, ao, &half_depth);
+        let bind = |a: &wgpu::TextureView, b: &wgpu::TextureView, ao: &wgpu::TextureView| bind_with(a, b, ao, &half_depth, &self.dummy);
         let d = &self.dummy;
         let bind_down = (0..GLOW_LEVELS).map(|k| bind(if k == 0 { &glow_src } else { &down[k - 1] }, d, d)).collect();
         // up[k] = down[k] + tent(up[k + 1], or the last down level).
@@ -515,7 +597,7 @@ impl ImprovedPost {
             .map(|k| bind(if k + 1 == GLOW_LEVELS - 1 { &down[k + 1] } else { &up[k + 1] }, &down[k], d))
             .collect();
         let targets = Targets {
-            bind_prep: bind_with(d, d, d, &self.dummy_half_depth),
+            bind_prep: bind_with(d, d, d, &self.dummy_half_depth, d),
             bind_plain: bind(d, d, d),
             bind_rays: bind(&shafts_a, d, d),
             bind_rays2: bind(&shafts_b, d, d),
@@ -523,7 +605,7 @@ impl ImprovedPost {
             bind_up,
             bind_ao_h: bind(&ao_a, d, d),
             bind_ao_v: bind(&ao_b, d, d),
-            bind_composite: bind(&shafts_a, &up[0], &ao_a),
+            bind_composite: bind_with(&shafts_a, &up[0], &ao_a, &half_depth, &beams),
             size,
             depth,
             hdr_base,
@@ -536,6 +618,7 @@ impl ImprovedPost {
             ao_a,
             ao_b,
             half_depth,
+            beams,
         };
         self.targets = Some(targets);
     }
@@ -552,7 +635,7 @@ impl ImprovedPost {
         let Some(t) = &self.targets else { return };
         let params = params(f, t.size, self.linear);
         let shafts = params.sun[2] > 0.0;
-        let glow = params.k[0] > 0.0 || params.k[1] > 0.0;
+        let glow = params.k[0] > 0.0;
         let ao = params.ao[0] > 0.0;
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let run = |encoder: &mut wgpu::CommandEncoder,
@@ -586,7 +669,8 @@ impl ImprovedPost {
             pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
         };
-        if shafts || glow || ao {
+        let beams = if params.beam[0] > 0.0 { &f.beams[..f.beams.len().min(MAX_BEAMS)] } else { &[] };
+        if shafts || glow || ao || !beams.is_empty() {
             run(encoder, &self.prep, &[&t.half_depth, &t.glow_src], &t.bind_prep, None);
         }
         let pp = self.pack_pipes.as_ref().filter(|_| f.pack.is_some());
@@ -611,6 +695,26 @@ impl ImprovedPost {
             run(encoder, &self.ao_h, &[&t.ao_b], &t.bind_ao_h, None);
             run(encoder, &self.ao_v, &[&t.ao_a], &t.bind_ao_v, None);
         }
+        if !beams.is_empty() {
+            queue.write_buffer(&self.beam_buf, 0, bytemuck::cast_slice(beams));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tmf-render-improved-beams"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.beams,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.beam);
+            pass.set_bind_group(0, &t.bind_plain, &[]);
+            pass.set_vertex_buffer(0, self.beam_buf.slice(..));
+            pass.draw(0..BEAM_VERTICES, 0..beams.len() as u32);
+        }
         let composite = match pp {
             Some(p) if f.hdr_out => &p.compose_hdr,
             _ => &self.composite,
@@ -619,63 +723,59 @@ impl ImprovedPost {
     }
 }
 
+const MAX_BEAMS: usize = 192;
+/// 16 sides and the end of the cone.
+const BEAM_VERTICES: u32 = 16 * 6;
+/// Longest visible beam (m).
+const BEAM_REACH: f32 = 260.0;
+/// Beams show up to this distance (m).
+const BEAM_VIEW: f32 = 900.0;
+const BEAM: f32 = 0.25;
+/// Share of the lamp's cone a beam takes.
+const BEAM_WIDTH: f32 = 0.38;
+/// Lamps side by side (the stands): each more takes this share from the beams, which would run together into a haze.
+const BEAM_CROWD: f32 = 0.5;
+const BEAM_NEAR: f32 = 48.0;
+/// Light the glow adds next to a strip, as a share of the strip's own.
+const GLOW: f32 = 1.1;
+/// How far the glow reaches (weight of the wider pyramid levels) at night and otherwise.
+const SPREAD: (f32, f32) = (0.8, 0.6);
+/// Lift of sunlit surfaces.
+const LIFT: f32 = 0.2;
+/// Occlusion: with TMVS's 0.85 whole track pieces under an arch lost their light.
+const AO: f32 = 0.35;
+/// The night's exposure (linear light) away from lamps, strips and sky.
+const NIGHT_EXPOSURE: f32 = 0.72;
+
 /// The screen passes' parameters for a frame. Levels after TMVS's Realistic and Replay Cinema presets (config.cpp):
-/// shafts 0.85 x 0.3, sun glow 0.35, haze sun scatter 0.7 x 0.6, contrast 1.04, vignette 0.09, split toning 0.3.
+/// shafts 0.85 x 0.3.
 fn params(f: &Frame, size: (u32, u32), linear: bool) -> Params {
     let st = &f.strength;
     let e = f.effects;
     let on = |bit: u32, v: u16| if e & bit != 0 { pct(v) } else { 0.0 };
     let (w, h) = size;
     let (qw, qh) = (w.div_ceil(4), h.div_ceil(4));
-    // A low sun in view already fills the original's sunset sky: its added light (shafts, scattering) at 40 %, so the
-    // sunset stays the original's (TMVS has no such step).
-    let low = if f.sunset { 0.4 } else { 1.0 };
+    // A low sun already fills the sunset sky with light.
+    let low = if f.sunset { 0.8 } else { 1.0 };
     let shafts = if !f.night && f.sun_weight > 0.0 { 0.85 * 0.3 * low * f.sun_weight * on(IMPROVED_SHAFTS, st.shafts) } else { 0.0 };
     let glow = on(IMPROVED_GLOW, st.glow);
-    let (neon, lamp) = if f.night {
-        (0.8, 0.6)
-    } else if f.sunset {
-        (0.45, 0.25)
-    } else {
-        (0.3, 0.0)
-    };
-    // A pack scales TMVS's own levels; ours are weaker.
-    let glow = if f.pack.as_ref().is_some_and(|h| h.glow.is_some()) { glow } else { glow * 0.55 };
-    let mut near = f.cars.clone();
-    near.sort_by(|a, b| {
-        let d = |m: &Mat4| m.w_axis.truncate().distance_squared(f.cam);
-        d(a).total_cmp(&d(b))
-    });
-    near.truncate(GLOW_CARS);
-    let mut car_box = [[[0.0; 4]; 4]; GLOW_CARS];
-    for (out, m) in car_box.iter_mut().zip(&near) {
-        *out = m.inverse().to_cols_array_2d();
-    }
-    let haze = on(IMPROVED_HAZE, st.haze);
-    let grade = on(IMPROVED_GRADE, st.grade);
-    let night = |n: f32, d: f32| if f.night { n } else { d };
-    // Cool side of the split toning: half a fixed sky blue, half the mood's fog colour (its brightness taken out).
-    let fog = Vec3::from_array(f.fog_color);
-    let fog = fog / fog.dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(1e-3);
-    let cool = (Vec3::new(0.9, 0.97, 1.1) * 0.5 + fog.min(Vec3::splat(1.5)) * 0.5).to_array();
+    let exposure = if f.night { 1.0 - (1.0 - NIGHT_EXPOSURE) * on(IMPROVED_GRADE, st.grade).min(2.0) } else { 1.0 };
     let mut p = Params {
         texel: [1.0 / w as f32, 1.0 / h as f32, 1.0 / qw as f32, 1.0 / qh as f32],
         sun: [f.sun_uv[0], f.sun_uv[1], shafts, f32::from(u8::from(f.night))],
         sun_color: [f.sun_color[0], f.sun_color[1], f.sun_color[2], f32::from(u8::from(linear))],
-        k: [neon * glow, lamp * glow, 0.85, w as f32 / h.max(1) as f32],
+        k: [GLOW * glow, if f.night { 0.0 } else { LIFT * glow }, if f.night { SPREAD.0 } else { SPREAD.1 }, w as f32 / h.max(1) as f32],
         inv_vp: f.view_proj.inverse().to_cols_array_2d(),
         vp: f.view_proj.to_cols_array_2d(),
         cam: f.cam.extend(f.proj.w_axis.z).to_array(),
         sun_dir: f.sun_dir.normalize_or_zero().extend(f.proj.z_axis.z).to_array(),
-        haze: [cool[0], cool[1], cool[2], 0.7 * 0.6 * low * haze],
-        ao: [0.85 * on(IMPROVED_AO, st.ao), 0.9, 0.35 * 0.5 * 0.2 * low * haze, f32::from(u8::from(f.sunset))],
-        grade: [1.0 + night(0.06, 0.04) * grade, 1.0, night(0.15, 0.09) * grade, 0.3 * grade],
-        grade2: [0.8, 1.0, 0.0, 0.0],
-        car_box,
-        cars: [near.len() as f32, 0.0, 0.0, 0.0],
+        ao: [AO * on(IMPROVED_AO, st.ao), 0.9, 0.0, 0.0],
+        grade: [0.8, exposure, 0.0, 0.0],
+        grass: [f.grass[0], f.grass[1], if e & IMPROVED_GRASS != 0 { 1.5 * BLADE_REACH } else { 50.0 }, 0.0],
+        beam: [if f.beams.is_empty() { 0.0 } else { BEAM * on(IMPROVED_BEAMS, st.beams) }, 0.0, 0.0, 0.0],
     };
     // A shader pack's host params in TMVS scale (tmvs-needs H8): shafts = GodRays x 0.3 x sun weight (no sunset step),
-    // ray-blur decay per tap, AOStrength as is, glow as a factor. Only the pack pipelines read grade2.z.
+    // ray-blur decay per tap, AOStrength as is, glow as a factor. Only the pack pipelines read grade.z.
     if let Some(h) = f.pack {
         if let Some(g) = h.shafts {
             p.sun[2] = if !f.night && f.sun_weight > 0.0 && e & IMPROVED_SHAFTS != 0 { g * 0.3 * f.sun_weight } else { 0.0 };
@@ -685,20 +785,74 @@ fn params(f: &Frame, size: (u32, u32), linear: bool) -> Params {
         }
         if let Some(g) = h.glow {
             p.k[0] *= g;
-            p.k[1] *= g;
         }
-        p.grade2[2] = h.shaft_decay.unwrap_or(0.985);
-        // The TMVS chain brings its own AO (PS_OcclusionShadow), glow (emissive x HighlightBoost in PS_Lighting), haze
-        // (PS_LightSurface) and sun (sky pass): ours step aside so nothing is added twice.
+        p.grade[2] = h.shaft_decay.unwrap_or(0.985);
+        // The TMVS chain brings its own AO (PS_OcclusionShadow), glow (emissive x HighlightBoost in PS_Lighting)
+        // and sun (sky pass): ours step aside so nothing is added twice.
         if f.hdr_out && h.tmvs.any() {
             p.ao[0] = 0.0;
-            p.k = [0.0, 0.0, p.k[2], p.k[3]];
-            p.haze[3] = 0.0;
-            p.ao[2] = 0.0;
-            p.grade2[3] = 1.0;
+            p.k[0] = 0.0;
+            p.grade[1] = 1.0;
+            p.grade[3] = 1.0;
         }
     }
     p
+}
+
+/// A lamp with a visible beam.
+pub(crate) struct BeamLamp {
+    pos: Vec3,
+    len: f32,
+    dir: Vec3,
+    cos: f32,
+    color: Vec3,
+}
+
+/// The track's lamps with a visible beam. The original's cones (30 to 45 degrees half angle) would be a haze, so a beam
+/// takes the bright middle; the floodlights high above the stadium (large sources) and the light of screens are not lamps one sees.
+pub(crate) fn beam_lamps(lights: &[crate::blocklight::BlockLight]) -> Vec<BeamLamp> {
+    let mut out: Vec<BeamLamp> = Vec::new();
+    for l in lights.iter().filter(|l| l.cos_outer > -1.5 && l.source_size < 20.0 && l.radius > 4.0 && !l.surface) {
+        let dir = l.dir.normalize_or_zero();
+        // Several solids can carry the same lamp.
+        if dir == Vec3::ZERO || out.iter().any(|b| b.pos.distance(l.pos) < 0.5 && b.dir.dot(dir) > 0.999) {
+            continue;
+        }
+        let lin = Vec3::from_array(l.diffuse.map(|v| v.max(0.0).powf(2.2)));
+        out.push(BeamLamp {
+            pos: l.pos,
+            len: l.radius.min(BEAM_REACH) * 0.9,
+            dir,
+            cos: (l.cos_outer.clamp(-0.5, 0.999).acos() * BEAM_WIDTH).cos(),
+            // The lamps shine whiter than their light is set.
+            color: lin.lerp(Vec3::splat(lin.max_element()), 0.5),
+        });
+    }
+    let alone: Vec<f32> = out
+        .iter()
+        .map(|l| 1.0 / (1.0 + BEAM_CROWD * (out.iter().filter(|o| o.pos.distance(l.pos) < BEAM_NEAR).count().saturating_sub(4)) as f32))
+        .collect();
+    for (l, k) in out.iter_mut().zip(alone) {
+        l.color *= k;
+        l.len *= k.sqrt();
+    }
+    out
+}
+
+/// The nearest beams in linear light. They fade out towards the first lamp that no longer has a place in the list, so
+/// none appears or goes at once.
+pub(crate) fn beams(lamps: &[BeamLamp], cam: Vec3, level: f32) -> Vec<Beam> {
+    let mut near: Vec<(f32, usize)> = lamps.iter().enumerate().map(|(k, l)| (l.pos.distance(cam), k)).filter(|(d, _)| *d < BEAM_VIEW).collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let end = near.get(MAX_BEAMS).map_or(BEAM_VIEW, |n| n.0);
+    near.truncate(MAX_BEAMS);
+    near.into_iter()
+        .map(|(d, k)| {
+            let l = &lamps[k];
+            let c = l.color * level * ((1.0 - d / end) / 0.6).clamp(0.0, 1.0);
+            Beam { pos: l.pos.extend(l.len).to_array(), dir: l.dir.extend(l.cos).to_array(), color: c.extend(0.0).to_array() }
+        })
+        .collect()
 }
 
 /// Spot shadow selection: the strongest lit spots whose cone reaches near the camera. Returns the light indices and
@@ -747,6 +901,31 @@ pub(crate) fn pick_spots(lights: &[crate::blocklight::BlockLight], cam: Vec3, li
 mod tests {
     use super::*;
 
+    #[test]
+    fn screens_have_no_beam() {
+        use crate::blocklight::{BlockLight, is_surface_light};
+        let light = |file: &str, x: f32| BlockLight {
+            pos: Vec3::new(x, 8.0, 0.0),
+            dir: Vec3::NEG_Y,
+            diffuse: [1.0; 3],
+            radius: 48.0,
+            k1: 0.0,
+            k2: 0.0035,
+            one_minus_d2: false,
+            cos_inner: 0.7,
+            cos_outer: 0.5,
+            falloff: 1.0,
+            night_only: true,
+            source_size: 0.0,
+            shadow: 0.0,
+            shadow_range: 0.0,
+            surface: is_surface_light(&format!(r"Stadium\Media\Light\{file}.Light.Gbx")),
+        };
+        let files = ["StadiumSpotAdvert", "StadiumspotCP", "StadiumspotScreenInflatable", "StadiumspotGlass", "StadiumSpotLight2", "StadiumspotFabric"];
+        let lights: Vec<_> = files.iter().enumerate().map(|(k, f)| light(f, 10.0 * k as f32)).collect();
+        assert_eq!(beam_lamps(&lights).iter().map(|l| l.pos.x).collect::<Vec<_>>(), [10.0, 40.0, 50.0]);
+    }
+
     fn validate(src: &str) {
         let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
@@ -759,8 +938,9 @@ mod tests {
         for bindless in [true, false] {
             let src = apply(crate::renderer::shader_source(bindless, 1024), IMPROVED_ALL);
             assert!(!src.contains("//#HOOK shadow") && !src.contains("//#HOOK water") && !src.contains("//#HOOK spots"));
-            assert!(!src.contains("//#HOOK tie") && !src.contains("//#HOOK dome") && !src.contains("//#HOOK pano"));
-            assert!(!src.contains("//#HOOK haze"));
+            assert!(!src.contains("//#HOOK tie") && !src.contains("//#HOOK mirror_tie") && !src.contains("//#HOOK dome") && !src.contains("//#HOOK pano"));
+            assert!(!src.contains("//#HOOK cutout") && !src.contains("//#HOOK coverage") && !src.contains("//#HOOK sea"));
+            assert!(src.contains("depth > IMP_BLADES);"));
             validate(&src);
         }
     }
@@ -776,8 +956,8 @@ mod tests {
     fn screen_passes_validate() {
         for depth in ["texture_depth_multisampled_2d", "texture_depth_2d"] {
             validate(&include_str!("improved_post.wgsl").replace("DEPTH_TEXTURE", depth));
-            let pack = include_str!("improved_post.wgsl").replace("DEPTH_TEXTURE", depth).replace("w *= 0.985;", "w *= p.grade2.z;");
-            assert!(pack.contains("w *= p.grade2.z;"), "shaft decay hook gone");
+            let pack = include_str!("improved_post.wgsl").replace("DEPTH_TEXTURE", depth).replace("w *= 0.985;", "w *= p.grade.z;");
+            assert!(pack.contains("w *= p.grade.z;"), "shaft decay hook gone");
             validate(&(pack + include_str!("improved_hdr.wgsl")));
         }
         validate(include_str!("pack_host.wgsl"));
@@ -786,10 +966,10 @@ mod tests {
     #[test]
     fn strengths_reach_the_scene_globals() {
         let s = ImprovedStrength { shadows: 50, water: 200, ..Default::default() };
-        let p = scene_params(IMPROVED_ALL, &s, 2, false);
+        let p = scene_params(IMPROVED_ALL | IMPROVED_SPOT_SHADOWS, &s, 2, false, false);
         assert_eq!(p[0], [0.5, 2.0, 1.0, 1.0]);
         assert_eq!(p[1][0], 2.0);
-        assert!(scene_params(IMPROVED_ALL, &s, 0, true)[1][2] < p[1][2]);
-        assert_eq!(scene_params(0, &s, 0, false), [[0.0; 4]; 2]);
+        assert_eq!((p[1][2], scene_params(IMPROVED_ALL, &s, 0, true, true)[1][2]), (0.0, 1.0));
+        assert_eq!(scene_params(0, &s, 0, false, false), [[0.0; 4]; 2]);
     }
 }

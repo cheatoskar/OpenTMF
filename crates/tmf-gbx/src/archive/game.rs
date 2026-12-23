@@ -6,6 +6,9 @@ use super::classes::ids::*;
 use super::{F, Reader};
 use crate::Result;
 
+const CGAME_CTN_ZONE_FLAT: u32 = 0x0305_d000;
+const CGAME_CTN_ZONE_FRONTIER: u32 = 0x0305_e000;
+
 fn is_block_info(class: u32) -> bool {
     matches!(
         class,
@@ -35,6 +38,8 @@ pub(super) fn has_parser(class: u32) -> bool {
                 | CGAME_CTN_DECORATION_AUDIO
                 | CGAME_CTN_DECORATION_MOOD
                 | CGAME_CTN_DECORATION_SIZE
+                | CGAME_CTN_ZONE_FLAT
+                | CGAME_CTN_ZONE_FRONTIER
                 | CSCENE_LIGHT
                 | CHMS_LIGHT
         )
@@ -59,6 +64,9 @@ pub(super) fn known_chunk(class: u32, c: u32) -> bool {
         CGAME_CTN_DECORATION_SIZE => (0x0303_b000..=0x0303_b001).contains(&c),
         CGAME_CTN_DECORATION_MOOD => (0x0303_a000..=0x0303_a005).contains(&c),
         CGAME_CTN_DECORATION_AUDIO => (0x0303_9000..=0x0303_9002).contains(&c),
+        CGAME_CTN_ZONE_FLAT | CGAME_CTN_ZONE_FRONTIER if matches!(c, 0x0305_c001..=0x0305_c003 | 0x0305_c005) => true,
+        CGAME_CTN_ZONE_FLAT => matches!(c, CGAME_CTN_ZONE_FLAT | 0x0305_d001),
+        CGAME_CTN_ZONE_FRONTIER => matches!(c, CGAME_CTN_ZONE_FRONTIER | 0x0305_e001),
         CSCENE_LIGHT => matches!(c, 0x0a00_5001 | 0x0a00_5003 | 0x0a00_9000 | CSCENE_LIGHT),
         CHMS_LIGHT => c == 0x0600_c003,
         _ => false,
@@ -79,8 +87,46 @@ pub(super) fn parse_chunk(r: &mut Reader, f: &mut F, class: u32, c: u32) -> Resu
         CGAME_CTN_DECORATION_SIZE => decoration_size(r, f, c),
         CGAME_CTN_DECORATION_MOOD => decoration_mood(r, f, c),
         CGAME_CTN_DECORATION_AUDIO => decoration_audio(r, f, c),
+        CGAME_CTN_ZONE_FLAT | CGAME_CTN_ZONE_FRONTIER => zone(r, f, c),
         CSCENE_LIGHT | CHMS_LIGHT => scene_light(r, f, c),
         _ => Err(r.err(format!("no parser for chunk {c:08x}"))),
+    }
+}
+
+/// Terrain zones (ForeverValidator `replay_collection_zone_sources.cpp`).
+fn zone(r: &mut Reader, f: &mut F, c: u32) -> Result<()> {
+    match c {
+        0x0305_c001 | 0x0305_c002 => {
+            r.u32(f, "a")?;
+            r.id(f, "name")?;
+            r.u32(f, "type")?;
+            if c == 0x0305_c001 {
+                r.nodes(f, "nodes")?;
+            }
+            Ok(())
+        }
+        0x0305_c003 => {
+            r.u32(f, "height")?;
+            r.id(f, "name")?;
+            r.id(f, "basic_zone")?;
+            r.u32(f, "type").map(|_| ())
+        }
+        0x0305_c005 => r.u32(f, "has_water").map(|_| ()),
+        CGAME_CTN_ZONE_FLAT | 0x0305_d001 => {
+            r.node(f, "block")?;
+            r.node(f, "clip")?;
+            r.node(f, "road")?;
+            if c == 0x0305_d001 {
+                r.node(f, "pylon")?;
+            }
+            Ok(())
+        }
+        CGAME_CTN_ZONE_FRONTIER | 0x0305_e001 => {
+            r.node(f, "block")?;
+            r.id(f, "parent")?;
+            r.id(f, "child").map(|_| ())
+        }
+        _ => Err(r.err("zone chunk")),
     }
 }
 

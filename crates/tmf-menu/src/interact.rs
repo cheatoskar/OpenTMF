@@ -104,7 +104,7 @@ fn collect<'a>(
     let key = format!("{}/{}", card.unwrap_or(""), it.id.as_deref().unwrap_or(""));
     let slider = (classes::is_kind_of(it.class, classes::CCONTROL_SLIDER) || classes::is_kind_of(it.class, classes::CCONTROL_QUAD))
         && runtime.sliders.contains_key(&key)
-        || (classes::is_kind_of(it.class, classes::CCONTROL_ENTRY) || classes::is_kind_of(it.class, classes::CCONTROL_ENUM)) && runtime.clickable.contains(&key);
+        || [classes::CCONTROL_ENTRY, classes::CCONTROL_ENUM, classes::CCONTROL_LABEL].iter().any(|c| classes::is_kind_of(it.class, *c)) && runtime.clickable.contains(&key);
     // Rows of a list the screen made clickable ([`Runtime::clickable`] `/<list id>`): one target `<list id>#<row>`
     // each (the original selects an action of `ListInputs` by clicking its row).
     if it.class == classes::CCONTROL_LIST
@@ -133,12 +133,13 @@ fn collect<'a>(
                 _ => (path.clone(), button.clone()),
             };
             // One target per card: the first button wins (cards have one selection button).
+            let text = classes::is_kind_of(it.class, classes::CCONTROL_LABEL);
             if !out.iter().any(|t: &Target| t.path == unit) {
                 let enabled = !(runtime.disabled.contains(&id)
                     || card.is_none()
                         && (runtime.disabled.contains(&button)
                             || parent.is_some_and(|p| runtime.disabled.contains(&format!("{p}>{button}")))));
-                out.push(Target { path: unit, id, button, rect, enabled, pointer_only: false });
+                out.push(Target { path: unit, id, button, rect, enabled, pointer_only: text });
             }
         }
     }

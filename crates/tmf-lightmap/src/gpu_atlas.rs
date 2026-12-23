@@ -26,6 +26,9 @@ const LIGHT_JOB_VISITS: u32 = 300;
 /// Texels of the first job, and the size below which jobs only shrink while one of this size takes longer than
 /// 3x LIGHT_JOB_TARGET: smaller jobs leave a fast GPU half idle and run several times longer in all.
 const LIGHT_JOB_TEXELS: u32 = 1 << 17;
+/// Jobs of the block light pass on the queue at once: the next one is there when a job ends, also while a running
+/// game puts its frames in between. Each stays a submission of its own for the driver's watchdog.
+const LIGHT_JOBS_AHEAD: usize = 3;
 const DILATE_PASSES: u32 = 64;
 /// Depth array layers per chunk of sky slabs: two (nearest and farthest hit) for each slab map.
 const SLAB_LAYERS: usize = 16;
@@ -310,7 +313,8 @@ const RASTER: &str = r#"
 @group(0) @binding(1) var<storage, read> insts: array<Inst>;
 @group(0) @binding(2) var<storage, read> verts: array<f32>;
 @group(0) @binding(3) var<storage, read> idx: array<u32>;
-// x = 1: walk the triangles backwards (first writer wins), y = triangle count
+// x = 1: walk the triangles backwards (first writer wins), y = triangle count, z = leading triangles of shared sets:
+// backwards they still come first, any other writer wins over them
 @group(0) @binding(4) var<uniform> rf: vec4<u32>;
 
 struct VOut {
@@ -333,7 +337,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     o.ids = vec2<u32>(0u);
     var tri = vi / 3u;
     if (rf.x == 1u) {
-        tri = rf.y - 1u - tri;
+        tri = select(rf.y - 1u - (tri - rf.z), rf.z - 1u - tri, tri < rf.z);
     }
     let corner = vi % 3u;
     let ins = insts[find_inst(tri, rp.w)];
@@ -402,7 +406,8 @@ fn fs(v: VOut) -> FOut {
 }
 
 // The material of a texel is the one of the first instance that wrote it (the allocation of
-// the fitted per-material encodings did the same); position and normal come from the last one.
+// the fitted per-material encodings did the same), those with a shared set only where no other
+// writes; position and normal come from the last one.
 @fragment
 fn fs_ids(v: VOut) -> @location(0) vec2<u32> {
     if (!covers(v, normal_of(v))) {
@@ -634,6 +639,12 @@ struct LP {
     // 0: the texels of a tile (columns e.z..e.w), first visit; 1: entries e.z..e.w of `list_in`, go on from the
     // progress in lmp.w. Ray budget per texel.
     e: vec4<u32>,
+    // offsets in `lgt`: per material whether its encoding reads lamps, count (0: all do); sight masks, sight entries
+    f: vec4<u32>,
+    // sight grid: x and z of the first cell, cell size, height of the ray origins
+    g: vec4<f32>,
+    // sight grid: cells in x and z (0: none), targets, cells per side of a coarse one
+    h: vec4<u32>,
 };
 @group(0) @binding(0) var<uniform> lp: LP;
 @group(0) @binding(1) var postex: texture_2d<f32>;
@@ -646,6 +657,7 @@ struct LP {
 // texels that still have lights to go
 @group(0) @binding(7) var<storage, read> list_in: array<u32>;
 @group(0) @binding(8) var<storage, read_write> list_out: array<u32>;
+@group(0) @binding(9) var idtex: texture_2d<u32>;
 // BVH nodes visited by this thread in this job
 var<private> rays: u32;
 
@@ -664,7 +676,7 @@ fn bv3(i: u32) -> vec3<f32> {
     return vec3<f32>(bitcast<f32>(bvh[i]), bitcast<f32>(bvh[i + 1u]), bitcast<f32>(bvh[i + 2u]));
 }
 
-fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
+fn occluded(start: u32, o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
     if (lp.d.y == 0u) {
         return false;
     }
@@ -672,7 +684,7 @@ fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
     let tri0 = lp.d.y * 8u;
     var stack: array<u32, 64>;
     var sp = 1u;
-    stack[0] = 0u;
+    stack[0] = start;
     while (sp > 0u) {
         sp -= 1u;
         rays++;
@@ -745,6 +757,36 @@ fn light_at(l: vec3<f32>, d2: f32, r: f32, n: vec3<f32>, ldir: vec3<f32>, co: f3
     return max((1.0 - d2 / (r * r)) * ndl * cone, 0.0);
 }
 
+// Where the mask of a ray origin's cell and the entries of its coarse cell start in `lgt` (`sight::SightGrid`), 0: it
+// has none.
+fn sight_cell(o: vec3<f32>) -> vec2<u32> {
+    if (lp.h.x == 0u || abs(o.y - lp.g.w) > SIGHT_LAYER) {
+        return vec2<u32>(0u);
+    }
+    let f = floor((o.xz - lp.g.xy) / lp.g.z);
+    if (any(f < vec2<f32>(0.0)) || any(f >= vec2<f32>(lp.h.xy))) {
+        return vec2<u32>(0u);
+    }
+    let c = vec2<u32>(f);
+    let k = c / lp.h.w;
+    return vec2<u32>(
+        lp.f.z + (c.y * lp.h.x + c.x) * ((lp.h.z + 31u) / 32u),
+        lp.f.w + (k.y * ((lp.h.x + lp.h.w - 1u) / lp.h.w) + k.x) * lp.h.z,
+    );
+}
+
+// BVH node a ray to target `q` of the lamp with this slot (its first target + 1, 0: none) starts at, or SIGHT_CLEAR.
+fn entry_to(cell: vec2<u32>, slot: u32, q: u32) -> u32 {
+    if (cell.x == 0u || slot == 0u) {
+        return 0u;
+    }
+    let t = slot - 1u + q;
+    if (((lgt[cell.x + t / 32u] >> (t % 32u)) & 1u) != 0u) {
+        return SIGHT_CLEAR;
+    }
+    return lgt[cell.y + t];
+}
+
 @compute @workgroup_size(8, 8)
 fn cs_lights(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
     let w = lp.a.x;
@@ -778,7 +820,7 @@ fn cs_lights(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
     }
     let c = vec2<i32>(i32(x), i32(y));
     let pk = textureLoad(postex, c, 0);
-    if (pk.w < 0.5) {
+    if (pk.w < 0.5 || (lp.f.y != 0u && lgt[lp.f.x + min(textureLoad(idtex, c, 0).x, lp.f.y - 1u)] == 0u)) {
         lmp[i] = vec4<f32>(0.0);
         return;
     }
@@ -786,6 +828,7 @@ fn cs_lights(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
     let pos = pk.xyz;
     let n = textureLoad(nrmtex, c, 0).xyz;
     let o = pos + n * 0.03;
+    let sight = sight_cell(o);
     let g = floor((pos - lp.b.xyz) / lp.b.w);
     let dims = vec3<f32>(lp.c.xyz);
     if (all(g >= vec3<f32>(0.0)) && all(g < dims)) {
@@ -800,7 +843,10 @@ fn cs_lights(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
                 probe = probe0;
                 mask = mask0;
             }
-            let li = lgt[lp.d.x + k] * 16u;
+            // light index, above it its first target in the sight grid + 1
+            let item = lgt[lp.d.x + k];
+            let li = (item & 0xffffffu) * 16u;
+            let slot = item >> 24u;
             let lpos0 = vec3<f32>(lf(li), lf(li + 1u), lf(li + 2u));
             let r = lf(li + 3u);
             let ldir = vec3<f32>(lf(li + 4u), lf(li + 5u), lf(li + 6u));
@@ -823,11 +869,16 @@ fn cs_lights(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
                 if (a <= 0.0) {
                     continue;
                 }
+                let entry = entry_to(sight, slot, 0u);
+                if (entry == SIGHT_CLEAR) {
+                    sum += col * a;
+                    continue;
+                }
                 if (rays >= lp.e.y) {
                     park(i, sum, k - first, 0u, 0u);
                     return;
                 }
-                if (!occluded(o, (lpos0 - o) / dist, max(dist - 0.05, 0.0))) {
+                if (!occluded(entry, o, (lpos0 - o) / dist, max(dist - 0.05, 0.0))) {
                     sum += col * a;
                 }
                 continue;
@@ -888,14 +939,19 @@ fn cs_lights(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
                     }
                     break;
                 }
+                let q = (array<u32, 9>(0u, 2u, 6u, 8u, 4u, 1u, 3u, 5u, 7u))[j];
+                let entry = entry_to(sight, slot, q);
+                if (entry == SIGHT_CLEAR) {
+                    mask |= 1u << q;
+                    continue;
+                }
                 if (rays >= lp.e.y) {
                     park(i, sum, k - first, j, mask);
                     return;
                 }
-                let q = (array<u32, 9>(0u, 2u, 6u, 8u, 4u, 1u, 3u, 5u, 7u))[j];
                 let qp = lpos0 + t * ((f32(q % 3u) - 1.0) * m * step) + b * ((f32(q / 3u) - 1.0) * m * step);
                 let qd = length(qp - o);
-                if (qd > 1e-4 && !occluded(o, (qp - o) / qd, max(qd - 0.05, 0.0))) {
+                if (qd > 1e-4 && !occluded(entry, o, (qp - o) / qd, max(qd - 0.05, 0.0))) {
                     mask |= 1u << q;
                 }
             }
@@ -1252,9 +1308,11 @@ impl AtlasPipes {
                 buf_entry(6, cs, false),
                 buf_entry(7, cs, true),
                 buf_entry(8, cs, false),
+                tex_entry(9, wgpu::TextureSampleType::Uint),
             ],
         );
-        let m = module("lm-lights", format!("const SPOT_GRID: u32 = {}u;\n{LIGHTS}", crate::bake::SPOT_GRID));
+        let consts = format!("const SPOT_GRID: u32 = {}u;\nconst SIGHT_LAYER: f32 = {:?};\nconst SIGHT_CLEAR: u32 = {}u;\n", crate::bake::SPOT_GRID, crate::sight::LAYER, crate::sight::CLEAR);
+        let m = module("lm-lights", consts + LIGHTS);
         let lights = compute("lm-lights", &m, "cs_lights", &[&bgl_lights]);
 
         let bgl_dilate = bgl(
@@ -1387,6 +1445,8 @@ pub(crate) struct Receiver {
     pub inst: usize,
     pub rect: [f32; 4],
     pub tiles: u32,
+    /// The UV set maps several surfaces to the same texels; these receivers come first.
+    pub shared: bool,
 }
 
 pub(crate) struct AtlasJob<'a> {
@@ -1412,6 +1472,10 @@ pub(crate) struct AtlasJob<'a> {
     /// Block lights (deduplicated) and the BVH of their shadow casters; empty = no light pass.
     pub lights: &'a [crate::bake::BakeLight],
     pub light_bvh: Option<&'a crate::bvh::Bvh>,
+    /// Where rays from the flat ground to the large lamps start, if they are needed at all.
+    pub sight: Option<&'a crate::sight::SightGrid>,
+    /// Leave out the lamps for materials whose encoding reads none.
+    pub lamp_shortcuts: bool,
 }
 
 /// Per-texel terms for the diagnostics of the CLI (`Features`).
@@ -1630,6 +1694,7 @@ impl GpuBaker {
         let s = size as f32;
         let mut rec_data = Vec::with_capacity(job.receivers.len());
         let mut rec_tris = 0u32;
+        let mut shared_tris = 0u32;
         for r in job.receivers {
             let inst = &scene.instances[r.inst];
             let mesh = &scene.meshes[inst.mesh as usize];
@@ -1652,6 +1717,9 @@ impl GpuBaker {
                 ids: [inst.material, inst.mesh, rec_tris, nt],
             });
             rec_tris += nt;
+            if r.shared {
+                shared_tris = rec_tris;
+            }
         }
         stages.mark("Data");
         if rec_tris == 0 {
@@ -1751,8 +1819,23 @@ impl GpuBaker {
             let starts = words.len() as u32;
             words.extend(&grid.start);
             let items = words.len() as u32;
-            words.extend(&grid.items);
+            let slot = |i: u32| job.sight.and_then(|s| s.slot[i as usize]).map_or(0, |s| u32::from(s) + 1);
+            words.extend(grid.items.iter().map(|&i| i | slot(i) << 24));
             words.push(0);
+            let reads = words.len() as u32;
+            // The features hold the lamp term of every texel.
+            let skip = job.lamp_shortcuts && !job.want_features;
+            if skip {
+                let lamps = |e: &Encoding| matches!(e, Encoding::Rgb { light, .. } if *light != [0.0; 3]);
+                words.extend(job.encodings.iter().chain(std::iter::once(job.default)).map(|e| u32::from(lamps(e))));
+            }
+            let masks = words.len() as u32;
+            words.extend(job.sight.iter().flat_map(|s| &s.masks));
+            let entries = words.len() as u32;
+            let (sight_at, sight_dims) = job.sight.map_or(([0; 4], [0; 4]), |s| {
+                words.extend(&s.entries);
+                ([s.lo[0], s.lo[1], s.cell, s.y].map(f32::to_bits), [s.dims[0] as u32, s.dims[1] as u32, s.targets as u32, s.coarse as u32])
+            });
             let (bvh_words, nodes) = job.light_bvh.map(|b| b.flat()).unwrap_or_default();
             let bvh_words = if bvh_words.is_empty() { vec![0u32; 4] } else { bvh_words };
             let params = [
@@ -1761,6 +1844,9 @@ impl GpuBaker {
                 [grid.dims[0] as u32, grid.dims[1] as u32, grid.dims[2] as u32, starts],
                 [items, nodes, 0, 0],
                 [0, 0, 0, 0],
+                [reads, if skip { n_enc } else { 0 }, masks, entries],
+                sight_at,
+                sight_dims,
             ];
             (init("lm-lights", bytemuck::cast_slice(&words), st), init("lm-light-bvh", bytemuck::cast_slice(&bvh_words), st), params)
         });
@@ -1850,7 +1936,7 @@ impl GpuBaker {
             {
                 let rp = uniform(bytemuck::cast_slice(&[size, win0, wh, rec_data.len() as u32]));
                 let bind = |reverse: u32| {
-                    let rf = uniform(bytemuck::cast_slice(&[reverse, rec_tris, 0u32, 0u32]));
+                    let rf = uniform(bytemuck::cast_slice(&[reverse, rec_tris, shared_tris, 0u32]));
                     dev.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("lm-raster"),
                         layout: &pipes.bgl_raster,
@@ -2224,15 +2310,14 @@ impl GpuBaker {
                 // The pass runs as many short GPU jobs (driver watchdogs, phones, frames of a running game). In a
                 // job each texel visits at most about LIGHT_JOB_VISITS BVH nodes, then keeps its progress and appends
                 // itself to a list. Tiles of the strip come first, then rounds over the list until it is empty, each
-                // cut into jobs whose size follows the measured time of the previous job towards LIGHT_JOB_TARGET.
+                // cut into jobs whose size follows the measured time of the last finished job towards LIGHT_JOB_TARGET.
                 let counters = dev.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("lm-light-counters"),
                     size: 8,
                     usage: st | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                // Job time on the GPU from timestamps where the device has them (the wall time also holds waiting for
-                // the CPU, which other programs can delay), else the wall time.
+                // Job time on the GPU from timestamps where the device has them and they are sound (see `job_time`).
                 let stamps = dev.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
                     let set = dev.create_query_set(&wgpu::QuerySetDescriptor { label: Some("lm-light-time"), ty: wgpu::QueryType::Timestamp, count: 2 });
                     let resolve = dev.create_buffer(&wgpu::BufferDescriptor {
@@ -2245,20 +2330,24 @@ impl GpuBaker {
                 });
                 let tick = f64::from(self.queue.get_timestamp_period()) * 1e-9;
                 let _ = dev.poll(wgpu::PollType::wait_indefinitely());
-                let staging = dev.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("lm-light-counters-read"),
-                    size: 24,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                let staging: Vec<wgpu::Buffer> = (0..LIGHT_JOBS_AHEAD)
+                    .map(|_| {
+                        dev.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("lm-light-counters-read"),
+                            size: 24,
+                            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        })
+                    })
+                    .collect();
                 let list = |label| {
                     dev.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: n * 4, usage: st, mapped_at_creation: false })
                 };
                 let mut lists = (list("lm-light-list-a"), list("lm-light-list-b"));
                 let log = std::env::var_os("LM_LIGHT_LOG").is_some();
                 let target = LIGHT_JOB_TARGET.as_secs_f64();
-                // One job over columns or list entries a..b (rows y0..y1 for tiles); returns the list length.
-                let mut run = |list_mode: bool, a: u32, b: u32, y0: u32, y1: u32, lists: &(wgpu::Buffer, wgpu::Buffer), restart: bool, texels: &mut u32| -> Result<u32, String> {
+                // Submits one job over columns or list entries a..b (rows y0..y1 for tiles) without waiting for it.
+                let submit = |list_mode: bool, a: u32, b: u32, y0: u32, y1: u32, lists: &(wgpu::Buffer, wgpu::Buffer), restart: bool, slot: usize| -> LightJob {
                     let mut p = *params;
                     p[0] = [size, wh, y0, params[0][3]];
                     p[3][2] = y1;
@@ -2277,6 +2366,7 @@ impl GpuBaker {
                             wgpu::BindGroupEntry { binding: 6, resource: counters.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 7, resource: lists.0.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 8, resource: lists.1.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&id_v) },
                         ],
                     });
                     let mut enc = dev.create_command_encoder(&Default::default());
@@ -2301,32 +2391,48 @@ impl GpuBaker {
                             pass.dispatch_workgroups((b - a).div_ceil(8), (y1 - y0).div_ceil(8), 1);
                         }
                     }
-                    enc.copy_buffer_to_buffer(&counters, 0, &staging, 0, 8);
+                    enc.copy_buffer_to_buffer(&counters, 0, &staging[slot], 0, 8);
                     if let Some((set, resolve)) = &stamps {
                         enc.resolve_query_set(set, 0..2, resolve, 0);
-                        enc.copy_buffer_to_buffer(resolve, 0, &staging, 8, 16);
+                        enc.copy_buffer_to_buffer(resolve, 0, &staging[slot], 8, 16);
                     }
-                    let t = Instant::now();
-                    self.queue.submit(Some(enc.finish()));
-                    map_all(dev, &[&staging])?;
+                    let submitted = Instant::now();
+                    let index = self.queue.submit(Some(enc.finish()));
+                    LightJob { slot, index, submitted, first: restart, list_mode, range: [a, b, y0, y1] }
+                };
+                let mut last_end = Instant::now();
+                // Waits for a job; returns the list length after it and sets the size of the next jobs.
+                let mut finish = |job: LightJob, texels: &mut u32| -> Result<u32, String> {
+                    let buf = &staging[job.slot];
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx.send(r);
+                    });
+                    dev.poll(wgpu::PollType::Wait { submission_index: job.index, timeout: None }).map_err(|e| format!("GPU: {e}"))?;
+                    rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("Readback: {e}"))?;
                     let (c, ts): ([u32; 2], [u64; 2]) = {
-                        let v = staging.slice(..).get_mapped_range().map_err(|e| format!("Readback: {e}"))?;
+                        let v = buf.slice(..).get_mapped_range().map_err(|e| format!("Readback: {e}"))?;
                         (bytemuck::pod_read_unaligned(&v[..8]), bytemuck::pod_read_unaligned(&v[8..24]))
                     };
-                    staging.unmap();
-                    let wall = t.elapsed().as_secs_f64();
-                    let took = if stamps.is_some() && ts[1] > ts[0] { (ts[1] - ts[0]) as f64 * tick } else { wall };
+                    buf.unmap();
+                    // It started when it was submitted or when the job before it ended.
+                    let end = Instant::now();
+                    let busy = end.duration_since(job.submitted.max(last_end)).as_secs_f64();
+                    last_end = end;
+                    let stamped = if stamps.is_some() && ts[1] > ts[0] { (ts[1] - ts[0]) as f64 * tick } else { 0.0 };
+                    let took = job_time(stamped, busy);
                     light_tiles.0 = light_tiles.0.max(Duration::from_secs_f64(took));
                     light_tiles.1 += 1;
+                    let [a, b, y0, y1] = job.range;
                     if log {
-                        eprintln!("LJOB {} {a} {b} {y0} {y1} {} {} {:.2} {:.2}", u32::from(list_mode), c[0], c[1], took * 1e3, wall * 1e3);
+                        eprintln!("LJOB {} {a} {b} {y0} {y1} {} {} {:.2} {:.2}", u32::from(job.list_mode), c[0], c[1], stamped * 1e3, busy * 1e3);
                     }
                     // Scale by the visits the job really made (at least a quarter of its budget: the time also holds
                     // fixed costs); jobs cut short at the end of a round say nothing.
-                    let job_texels = if list_mode { b - a } else { (b - a) * (y1 - y0) };
+                    let job_texels = if job.list_mode { b - a } else { (b - a) * (y1 - y0) };
                     if job_texels * 2 >= *texels {
                         let fill = (c[1] as f64 / (job_texels as f64 * LIGHT_JOB_VISITS as f64)).clamp(0.25, 1.0);
-                        let next = (*texels as f64 * (target * fill / took.max(1e-5)).clamp(0.5, 1.5)) as u32;
+                        let next = (job_texels as f64 * (target * fill / took.max(1e-5)).clamp(0.5, 1.5)) as u32;
                         let floor = if took < 3.0 * target { LIGHT_JOB_TEXELS.min(*texels) } else { 4096 };
                         *texels = next.clamp(floor, 1 << 22);
                     }
@@ -2336,36 +2442,50 @@ impl GpuBaker {
                 // starts again at the first texels of the strip, about which the cheap end of the previous round
                 // says nothing: it starts with the size measured after the previous round's first job.
                 let mut texels = LIGHT_JOB_TEXELS;
-                let (mut y0, mut x0) = (0u32, 0u32);
-                let mut pending = 0u32;
                 let mut round_start = texels;
-                while y0 < wh {
-                    let (y1, x1) = if texels >= size { ((y0 + texels / size).min(wh), size) } else { (y0 + 1, (x0 + texels.next_multiple_of(64)).min(size)) };
-                    let restart = y0 == 0 && x0 == 0;
-                    pending = run(false, x0, x1, y0, y1, &lists, restart, &mut texels)?;
-                    if restart {
-                        round_start = texels;
-                    }
-                    if x1 >= size {
-                        (y0, x0) = (y1, 0);
-                    } else {
-                        x0 = x1;
-                    }
-                }
-                while pending > 0 {
-                    // The list written so far becomes the input; the other one collects the next round.
-                    lists = (lists.1, lists.0);
+                let mut ahead: std::collections::VecDeque<LightJob> = Default::default();
+                let mut pending = 0u32;
+                // The tiles are round 0, their list the input of round 1 and so on.
+                let mut round = 0u32;
+                loop {
                     let count = pending;
-                    let mut a = 0;
-                    texels = texels.min(round_start);
-                    while a < count {
-                        let b = (a + texels).min(count);
-                        pending = run(true, a, b, 0, wh, &lists, a == 0, &mut texels)?;
-                        if a == 0 {
-                            round_start = texels;
-                        }
-                        a = b;
+                    let (mut y0, mut a) = (0u32, 0u32);
+                    let mut slot = 0;
+                    let mut more = if round == 0 { wh > 0 } else { count > 0 };
+                    if !more {
+                        break;
                     }
+                    if round > 0 {
+                        // The list written so far becomes the input; the other one collects the next round.
+                        lists = (lists.1, lists.0);
+                        texels = texels.min(round_start);
+                    }
+                    while more || !ahead.is_empty() {
+                        // The first job of a round goes alone: it sets the size for the others.
+                        let limit = if ahead.front().is_some_and(|j| j.first) { 1 } else { LIGHT_JOBS_AHEAD };
+                        if more && ahead.len() < limit {
+                            let first = y0 == 0 && a == 0;
+                            if round == 0 {
+                                let (y1, b) = if texels >= size { ((y0 + texels / size).min(wh), size) } else { (y0 + 1, (a + texels.next_multiple_of(64)).min(size)) };
+                                ahead.push_back(submit(false, a, b, y0, y1, &lists, first, slot));
+                                (y0, a) = if b >= size { (y1, 0) } else { (y0, b) };
+                                more = y0 < wh;
+                            } else {
+                                let b = (a + texels).min(count);
+                                ahead.push_back(submit(true, a, b, 0, wh, &lists, first, slot));
+                                a = b;
+                                more = a < count;
+                            }
+                            slot = (slot + 1) % LIGHT_JOBS_AHEAD;
+                        } else if let Some(j) = ahead.pop_front() {
+                            let first = j.first;
+                            pending = finish(j, &mut texels)?;
+                            if first {
+                                round_start = texels;
+                            }
+                        }
+                    }
+                    round += 1;
                 }
                 stages.mark("Lights");
             }
@@ -2558,6 +2678,24 @@ impl GpuBaker {
         }
         Ok(AtlasResult { pixels, mip, texels, features, stages, strips: cores.len() as u32, light_tiles: light_tiles.1 })
     }
+}
+
+/// A job of the block light pass on its way through the queue.
+struct LightJob {
+    /// Its buffer for the counters and timestamps.
+    slot: usize,
+    index: Option<wgpu::SubmissionIndex>,
+    submitted: Instant,
+    /// First of its round.
+    first: bool,
+    list_mode: bool,
+    range: [u32; 4],
+}
+
+/// Seconds a job ran: its timestamps, unless they are far below the time the queue was busy with it (Arc 140V: next to
+/// nothing for most jobs) - then that time, which can also hold other programs' work.
+fn job_time(stamped: f64, busy: f64) -> f64 {
+    if stamped < 0.25 * busy { busy } else { stamped }
 }
 
 fn map_all(dev: &wgpu::Device, bufs: &[&wgpu::Buffer]) -> Result<(), String> {

@@ -2,3 +2,5 @@ horizon-ui-core, copied by ui-core/tools/vendor.py
 from horizon-client commit 11c83a8fc9bb7cdf19d9238b7199f0a38d97e63c
 version 1.0.6
 Do not edit here: change it in horizon-client and copy again.
+Local addition, to be carried over to horizon-client: a page of the host's own (Model::hostPage, Actions::drawHostPage;
+ui.h, ui_menu.cpp). Without it nothing changes.

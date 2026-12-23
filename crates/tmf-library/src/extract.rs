@@ -273,10 +273,15 @@ fn extract_replay(file: FileMeta, layout: &HeaderLayout, buf: &[u8]) -> Result<R
         .or_else(|| map_tag.as_ref().and_then(|t| t.get("uid")).filter(|s| !s.is_empty()).map(str::to_string))
         .ok_or_else(|| "no map UID in the replay header".to_string())?;
 
+    let mods = xml.as_deref().and_then(|x| find_tag(x, "opentmf")).map(|t| ModRun {
+        modes: t.get("mods").unwrap_or_default().chars().take(MAX_MODES_TEXT).collect(),
+        time_ms: t.get_u32("time").filter(|&v| v != 0 && v != u32::MAX),
+    });
     let time_ms = bin
         .as_ref()
         .and_then(|b| b.time)
-        .or_else(|| times.as_ref().and_then(|t| t.get_u32("best")).filter(|&v| v != 0 && v != u32::MAX));
+        .or_else(|| times.as_ref().and_then(|t| t.get_u32("best")).filter(|&v| v != 0 && v != u32::MAX))
+        .filter(|_| mods.is_none());
     let environment = bin
         .as_ref()
         .and_then(|b| b.env)
@@ -292,8 +297,10 @@ fn extract_replay(file: FileMeta, layout: &HeaderLayout, buf: &[u8]) -> Result<R
     let player_clean = strip_format_codes(&player_raw);
     let autosave = is_autosave(&file.path);
 
-    Ok(ReplayEntry { map_uid, time_ms, player_raw, player_clean, login, environment, map_author, autosave, file })
+    Ok(ReplayEntry { map_uid, time_ms, player_raw, player_clean, login, environment, map_author, autosave, mods, file })
 }
+
+const MAX_MODES_TEXT: usize = 128;
 
 /// Is the file in a folder named `Autosaves` (case-insensitive)?
 pub fn is_autosave(path: &str) -> bool {
@@ -496,6 +503,17 @@ mod tests {
         assert_eq!(r.map_uid, "XML_UID");
         assert_eq!(r.time_ms, None);
         assert!(!r.autosave);
+    }
+
+    #[test]
+    fn a_run_with_game_modes_never_has_a_time_that_counts() {
+        let xml = r#"<header type="replay" version="TMr.7" exever="2.11.26"><challenge uid="U1"/><times best="20000" respawns="0" stuntscore="0" validable="0"/><opentmf version="0.4.0" mods="portal items" time="12340"/></header>"#;
+        for time in [u32::MAX, 20_000] {
+            let f = build_gbx(0x0309_3000, &[(gbx::CHUNK_REPLAY_INFO, false, replay_info_chunk("U1", "Stadium", "a", time, "n", "l")), (gbx::CHUNK_REPLAY_XML, true, xml_chunk_bytes(xml))]);
+            let Record::Replay(r) = record_from_window(meta("C:/x/r.Replay.Gbx"), &f) else { panic!("not a replay") };
+            assert_eq!(r.time_ms, None);
+            assert_eq!(r.mods, Some(ModRun { modes: "portal items".into(), time_ms: Some(12_340) }));
+        }
     }
 
     #[test]

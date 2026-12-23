@@ -127,6 +127,9 @@ impl Ghost {
     /// From the replay's recorded samples (~1 ms, 100 ms resolution; enough for display and splits).
     #[cfg(feature = "fv")]
     pub fn load(src: &GhostSource) -> Result<Ghost, String> {
+        if tmf_replay::ReplayFile::read_path(&src.path).is_ok_and(|f| tmf_replay::mod_run::is_mod_run(&f)) {
+            return Err("a run with game modes is no opponent".into());
+        }
         let track = tmf_replay::GhostTrack::from_recorded_samples_nth(&src.path, src.nth).map_err(|e| e.to_string())?;
         let splits = tmf_replay::SplitComparer::new(&track);
         Ok(Ghost { medal: src.medal, own: src.own, car_slot: src.medal.filter(|_| !src.own).map(ghost_slot), player: track.player.clone(), source: src.path.clone(), track, splits })
@@ -149,6 +152,18 @@ impl Ghost {
     #[cfg(not(feature = "fv"))]
     pub fn load(_src: &GhostSource) -> Result<Ghost, String> {
         Err("Ghosts need the feature `fv`".into())
+    }
+
+    /// The player's own best run where there is no replay file (3D tracks).
+    #[cfg(feature = "fv")]
+    pub fn of_own_run(track: tmf_replay::GhostTrack) -> Ghost {
+        let splits = tmf_replay::SplitComparer::new(&track);
+        Ghost { medal: None, own: true, car_slot: None, player: String::new(), source: PathBuf::new(), track, splits }
+    }
+
+    /// An opponent from a replay file that is no medal ghost: it drives with the skin stored there.
+    pub fn has_recorded_skin(&self) -> bool {
+        !self.own && self.car_slot.is_none() && !self.source.as_os_str().is_empty()
     }
 
     pub fn finish_ms(&self) -> Option<u32> {

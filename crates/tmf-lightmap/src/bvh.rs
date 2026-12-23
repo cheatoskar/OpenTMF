@@ -132,6 +132,56 @@ impl Bvh {
         self.nodes.iter().filter(|n| n.count & INNER == 0).map(|n| n.count as usize).max().unwrap_or(0)
     }
 
+    /// Deepest node over every triangle below `start` that touches the convex hull of the boxes `a` and `b`; `None`
+    /// when there is none: a segment from one box into the other then hits nothing below `start`, else only triangles
+    /// below the returned node. Conservative (triangles count with their box and their plane).
+    pub fn touching(&self, a: (V3, V3), b: (V3, V3), start: u32) -> Option<u32> {
+        let mut at = start;
+        loop {
+            let n = self.nodes.get(at as usize)?;
+            if n.count & INNER == 0 {
+                return self.touches(a, b, at).then_some(at);
+            }
+            at = match (self.touches(a, b, at + 1), self.touches(a, b, n.index)) {
+                (true, true) => return Some(at),
+                (true, false) => at + 1,
+                (false, true) => n.index,
+                (false, false) => return None,
+            };
+        }
+    }
+
+    /// Any triangle below `start` touches the hull; ends at the first one.
+    fn touches(&self, a: (V3, V3), b: (V3, V3), start: u32) -> bool {
+        let mut stack = vec![start];
+        while let Some(ni) = stack.pop() {
+            let n = &self.nodes[ni as usize];
+            if !hull_touches(a, b, n.min, n.max) {
+                continue;
+            }
+            if n.count & INNER != 0 {
+                stack.extend([n.index, ni + 1]);
+                continue;
+            }
+            if self.tris[n.index as usize..n.index as usize + n.count as usize].iter().any(|t| t.touches_hull(a, b)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Box of a node with its triangles (leaf) or its children.
+    pub(crate) fn node(&self, node: u32) -> Option<(V3, V3, Result<&[Tri], [u32; 2]>)> {
+        let n = self.nodes.get(node as usize)?;
+        let below = if n.count & INNER != 0 { Err([node + 1, n.index]) } else { Ok(&self.tris[n.index as usize..n.index as usize + n.count as usize]) };
+        Some((n.min, n.max, below))
+    }
+
+    /// A node without children.
+    pub fn is_leaf(&self, node: u32) -> bool {
+        self.nodes.get(node as usize).is_none_or(|n| n.count & INNER == 0)
+    }
+
     /// `true` if anything is hit within `(0, t_max)`.
     pub fn occluded(&self, o: V3, d: V3, t_max: f32) -> bool {
         self.occluded_culled(o, d, t_max, 0)
@@ -140,13 +190,18 @@ impl Bvh {
     /// Like [`Bvh::occluded`]; `cull` > 0 ignores triangles whose front (CCW) faces along `d`,
     /// `cull` < 0 those facing against `d` (one-sided occluders, like a shadow-map pass).
     pub fn occluded_culled(&self, o: V3, d: V3, t_max: f32, cull: i32) -> bool {
+        self.occluded_below(0, o, d, t_max, cull)
+    }
+
+    /// [`Bvh::occluded_culled`] by the triangles below the node `start`.
+    pub fn occluded_below(&self, start: u32, o: V3, d: V3, t_max: f32, cull: i32) -> bool {
         if self.nodes.is_empty() {
             return false;
         }
         let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
         let mut stack = [0u32; 128];
         let mut sp = 1;
-        stack[0] = 0;
+        stack[0] = start;
         while sp > 0 {
             sp -= 1;
             let ni = stack[sp];
@@ -171,6 +226,50 @@ impl Bvh {
         }
         false
     }
+}
+
+/// The hull of two boxes is the union of the boxes between them (`lerp(a, b, t)`, t in 0..1): some of these must
+/// overlap the box `min..max` on all axes at once, linear conditions on t.
+fn hull_touches(a: (V3, V3), b: (V3, V3), min: V3, max: V3) -> bool {
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for k in 0..3 {
+        // c + s·t <= 0
+        for (c, s) in [(a.0[k] - max[k], b.0[k] - a.0[k]), (min[k] - a.1[k], a.1[k] - b.1[k])] {
+            if s == 0.0 {
+                if c > 0.0 {
+                    return false;
+                }
+            } else if s > 0.0 {
+                t1 = t1.min(-c / s);
+            } else {
+                t0 = t0.max(-c / s);
+            }
+        }
+    }
+    t0 <= t1
+}
+
+impl Tri {
+    /// The triangle touches the convex hull of the boxes `a` and `b`; conservative ([`Bvh::touching`]).
+    pub fn touches_hull(&self, a: (V3, V3), b: (V3, V3)) -> bool {
+        let mut bb = Aabb::EMPTY;
+        bb.grow(self.v0);
+        bb.grow(add(self.v0, self.e1));
+        bb.grow(add(self.v0, self.e2));
+        hull_touches(a, b, bb.min, bb.max) && !same_side(self, a, b)
+    }
+}
+
+/// Both boxes lie on one side of the triangle's plane.
+fn same_side(t: &Tri, a: (V3, V3), b: (V3, V3)) -> bool {
+    let n = cross(t.e1, t.e2);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for (min, max) in [a, b] {
+        let c = dot(n, sub(scale(add(min, max), 0.5), t.v0));
+        let r = (0..3).map(|k| n[k].abs() * (max[k] - min[k]) * 0.5).sum::<f32>();
+        (lo, hi) = (lo.min(c - r), hi.max(c + r));
+    }
+    lo > 0.0 || hi < 0.0
 }
 
 #[inline]

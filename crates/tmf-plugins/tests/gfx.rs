@@ -9,11 +9,11 @@ use tmf_plugins::gfx::{self, ViewPixels};
 fn install(plugins: &Path, id: &str, perms: &str) {
     let dir = plugins.join(id);
     std::fs::create_dir_all(&dir).unwrap();
-    let lib = if cfg!(windows) { "otmf_gfxtest.dll" } else { "libotmf_gfxtest.so" };
+    let lib = if cfg!(windows) { "otmf_gfxtest.dll" } else if cfg!(target_os = "macos") { "libotmf_gfxtest.dylib" } else { "libotmf_gfxtest.so" };
     std::fs::copy(PathBuf::from(env!("OTMF_TEST_PLUGINS")).join(lib), dir.join(lib)).unwrap();
     let json = format!(
         r#"{{"id":"{id}","name":"Gfx test","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],"permissions":[{perms}],
-        "binaries":{{"windows-x64":"otmf_gfxtest.dll","linux-x64":"libotmf_gfxtest.so"}}}}"#
+        "binaries":{{"windows-x64":"otmf_gfxtest.dll","linux-x64":"libotmf_gfxtest.so","macos":"libotmf_gfxtest.dylib"}}}}"#
     );
     std::fs::write(dir.join("plugin.json"), json).unwrap();
 }

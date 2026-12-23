@@ -49,7 +49,7 @@ pub fn work_dir() -> PathBuf {
 }
 
 impl Previewer {
-    pub fn start(packs: Option<PathBuf>) -> Previewer {
+    pub fn start(packs: Option<PathBuf>, #[cfg(feature = "fv")] recorder: Option<crate::Recorder>) -> Previewer {
         let (tx, req_rx) = mpsc::channel::<Request>();
         let (res_tx, rx) = mpsc::channel::<Reply>();
         let _ = std::thread::Builder::new().name("editor-preview".into()).spawn(move || {
@@ -58,7 +58,11 @@ impl Previewer {
                     req = newer;
                 }
                 let revision = req.revision;
-                let reply = match load(packs.as_deref(), req) {
+                #[cfg(feature = "fv")]
+                let loaded = load(packs.as_deref(), req, recorder.as_ref());
+                #[cfg(not(feature = "fv"))]
+                let loaded = load(packs.as_deref(), req);
+                let reply = match loaded {
                     Ok(l) => Reply::Loaded(Box::new(l)),
                     Err(error) => Reply::Failed { revision, error },
                 };
@@ -118,7 +122,7 @@ pub(crate) fn mood_for(packs: &Path, bytes: &[u8], cache: &mut Option<(String, M
 }
 
 #[cfg(feature = "fv")]
-fn load(packs: Option<&Path>, req: Request) -> Result<Loaded, String> {
+fn load(packs: Option<&Path>, req: Request, recorder: Option<&crate::Recorder>) -> Result<Loaded, String> {
     let t0 = std::time::Instant::now();
     let packs = packs.ok_or("game packs not found")?;
     let dir = work_dir();
@@ -136,7 +140,10 @@ fn load(packs: Option<&Path>, req: Request) -> Result<Loaded, String> {
         revision: req.revision,
         car,
         scene,
-        sim: if req.hidden.is_empty() { Some(Box::new(sim)) } else { None },
+        sim: req.hidden.is_empty().then(|| match recorder {
+            Some(r) => (r.0)(sim, &path),
+            None => Box::new(sim) as Box<dyn Simulation>,
+        }),
         hidden: req.hidden,
         load_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
@@ -150,10 +157,8 @@ fn load(_packs: Option<&Path>, req: Request) -> Result<Loaded, String> {
 /// Drops instances whose origin lies in one of `cells` (block meshes are placed at a corner of
 /// their cell, so the test allows a margin).
 #[cfg_attr(not(feature = "fv"), allow(dead_code))]
-pub(crate) fn hide_cells(scene: &mut RenderScene, cells: &[[i32; 3]], grid: &tmf_editor::catalog::Grid) {
-    if cells.is_empty() {
-        return;
-    }
+/// Returns which instances stayed.
+pub(crate) fn hide_cells(scene: &mut RenderScene, cells: &[[i32; 3]], grid: &tmf_editor::catalog::Grid) -> Vec<bool> {
     let m = 1.0;
     let inside = |p: [f32; 4]| {
         cells.iter().any(|c| {
@@ -162,7 +167,10 @@ pub(crate) fn hide_cells(scene: &mut RenderScene, cells: &[[i32; 3]], grid: &tmf
             (0..3).all(|k| p[k] >= lo[k] - m && p[k] <= hi[k] + m)
         })
     };
-    scene.instances.retain(|i| !inside(i.transform[3]));
+    let stays: Vec<bool> = scene.instances.iter().map(|i| !inside(i.transform[3])).collect();
+    let mut k = stays.iter();
+    scene.instances.retain(|_| k.next() == Some(&true));
+    stays
 }
 
 #[cfg(all(test, feature = "fv"))]

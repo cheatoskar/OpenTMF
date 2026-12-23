@@ -1,6 +1,6 @@
 [package]
 name = "tmf-client"
-version = "0.4.0"
+version = "0.4.1-beta.1"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -14,7 +14,7 @@ path = "src/main.rs"
 default = []
 # Real physics (ForeverValidator), ghosts/autosaves and textures from the paks instead of MockSimulation.
 # `cargo build --release -p tmf-client --features fv`
-fv = ["dep:tmf-physics", "dep:tmf-replay", "dep:tmf-gbx", "dep:tmf-media", "tmf-render/pak", "tmf-editor-app/fv", "tmf-skin/body"]
+fv = ["dep:tmf-physics", "dep:tmf-replay", "dep:tmf-gbx", "dep:tmf-media", "tmf-render/pak", "tmf-tmx/textures", "tmf-editor-app/fv", "tmf-skin/body"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv"))', 'cfg(tmf_android_stub)'] }
@@ -22,6 +22,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv"))', '
 [dependencies]
 tmf-scene = { path = "../tmf-scene" }
 tmf-devwin = { path = "../tmf-devwin" }
+tmf-collide = { path = "../tmf-collide" }
 tmf-physics = { path = "../tmf-physics", optional = true }
 tmf-replay = { path = "../tmf-replay", optional = true }
 tmf-render = { path = "../tmf-render", features = ["lightmap"] }
@@ -32,6 +33,7 @@ tmf-bink = { path = "../tmf-bink", features = ["map"] }
 tmf-account = { path = "../tmf-account" }
 tmf-ui = { path = "../tmf-ui" }
 tmf-rules = { path = "../tmf-rules" }
+tmf-mp = { path = "../tmf-mp" }
 tmf-library = { path = "../tmf-library" }
 tmf-audio = { path = "../tmf-audio" }
 tmf-pak = { path = "../tmf-pak" }
@@ -40,7 +42,11 @@ tmf-plugins = { path = "../tmf-plugins" }
 tmf-skin = { path = "../tmf-skin" }
 tmf-tmx = { path = "../tmf-tmx" }
 tmf-mood = { path = "../tmf-mood" }
+tmf-track3d = { path = "../tmf-track3d" }
+tmf-place = { path = "../tmf-place" }
 tmf-fx = { path = "../tmf-fx" }
+tmf-editor = { path = "../tmf-editor", default-features = false }
+tmf-modes = { path = "../tmf-modes" }
 tmf-editor-app = { path = "../tmf-editor-app", default-features = false }
 tmf-menu = { path = "../tmf-menu", default-features = false }
 tmf-gbx = { path = "../tmf-gbx", optional = true }
@@ -48,10 +54,12 @@ tmf-media = { path = "../tmf-media", optional = true }
 wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
 winit = "0.30"
 glam = "0.34"
+egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
 gilrs = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+toml = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

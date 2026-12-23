@@ -21,20 +21,35 @@ pub struct Activity {
     pub targets: u32,
 }
 
+std::thread_local! {
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Work of this thread does not stall a frame and is not counted.
+pub(crate) fn quiet_thread() {
+    QUIET.set(true);
+}
+
+fn count(c: &AtomicU32) {
+    if !QUIET.get() {
+        c.fetch_add(1, Relaxed);
+    }
+}
+
 pub(crate) fn pipelines() {
-    PIPELINES.fetch_add(1, Relaxed);
+    count(&PIPELINES);
 }
 pub(crate) fn buffer() {
-    BUFFERS.fetch_add(1, Relaxed);
+    count(&BUFFERS);
 }
 pub(crate) fn bindings() {
-    BINDINGS.fetch_add(1, Relaxed);
+    count(&BINDINGS);
 }
 pub(crate) fn texture() {
-    TEXTURES.fetch_add(1, Relaxed);
+    count(&TEXTURES);
 }
 pub(crate) fn target() {
-    TARGETS.fetch_add(1, Relaxed);
+    count(&TARGETS);
 }
 
 /// What happened since the last call.

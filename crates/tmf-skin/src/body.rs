@@ -68,6 +68,9 @@ pub struct SkinBody {
     /// Zip entry the body came from.
     pub entry: String,
     pub parts: Vec<BodyPart>,
+    /// Light helpers by current name (`RRLight`, `FLLight1`, `LightFProj`, ...) and their place in the car: the original
+    /// hangs the vehicle's lights there (analysis of the original executable), the lights of the stock car are gone.
+    pub lights: Vec<(String, Mat4)>,
 }
 
 fn entry_index<R: Read + std::io::Seek>(z: &zip::ZipArchive<R>, name: &str) -> Option<usize> {
@@ -141,11 +144,15 @@ pub fn read_solid(bytes: &[u8]) -> Result<SkinBody, String> {
     let tree = tree.and_then(|t| node(&a, t)).ok_or_else(stop)?;
     let children = tree.chunk(0x0904_f006).and_then(|c| c.field("children")).and_then(Value::as_list).unwrap_or(&[]);
     let mut parts = Vec::new();
+    let mut lights = Vec::new();
     for ch in children {
         let Some(n) = ch.as_node().and_then(|r| node(&a, r)) else { continue };
         let Some(raw) = n.chunk(0x0904_f00d).and_then(|c| c.field("name")).and_then(Value::as_str) else { continue };
         let Some(name) = canonical(raw) else { continue };
         if HELPERS.contains(&name) {
+            if name != "ProjShad" {
+                lights.push((name.to_string(), location(n)));
+            }
             continue;
         }
         let letter = name.chars().next().unwrap_or(' ');
@@ -160,7 +167,7 @@ pub fn read_solid(bytes: &[u8]) -> Result<SkinBody, String> {
     if !a.complete {
         return Err(stop());
     }
-    Ok(SkinBody { entry: String::new(), parts })
+    Ok(SkinBody { entry: String::new(), parts, lights })
 }
 
 fn bytes(v: &Value) -> Option<&[u8]> {
@@ -365,6 +372,7 @@ mod tests {
                 BodyPart { name: "sFRWheel".into(), mesh: quad(Vec3::ZERO), transform: Mat4::from_translation(centre) },
                 BodyPart { name: "pFRWheel".into(), mesh: quad(Vec3::ZERO), transform: Mat4::from_translation(centre) },
             ],
+            lights: Vec::new(),
         };
         let car = apply(&base(), &body);
         // No pilot material on this vehicle: the `p` tree is left out.
@@ -400,6 +408,7 @@ mod tests {
                 BodyPart { name: "dFLArmTop".into(), mesh: quad(Vec3::ZERO), transform: Mat4::IDENTITY },
                 BodyPart { name: "dRRCardan".into(), mesh: quad(Vec3::ZERO), transform: Mat4::IDENTITY },
             ],
+            lights: Vec::new(),
         };
         let car = apply(&base(), &body);
         let names: Vec<_> = car.parts.iter().map(|p| (p.name.as_str(), p.body)).collect();

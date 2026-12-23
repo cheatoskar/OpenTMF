@@ -1,0 +1,32 @@
+[package]
+name = "tmf-mp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Network play between OpenTMF clients (docs/netzspiel.md): protocol, session logic of server and client, UDP drivers"
+
+[dependencies]
+tmf-scene = { path = "../tmf-scene" }
+tmf-rules = { path = "../tmf-rules" }
+tmf-modes = { path = "../tmf-modes" }
+tmf-collide = { path = "../tmf-collide" }
+# Without its feature `fv`: only the reader of the files.
+tmf-track3d = { path = "../tmf-track3d" }
+tmf-editor = { path = "../tmf-editor" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+getrandom = "0.4"
+# Noise handshake and transport in pure Rust: no C compiler and no assembler for Android or ARM servers.
+snow = { version = "0.10", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom", "std"] }
+curve25519-dalek = "4.1"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }

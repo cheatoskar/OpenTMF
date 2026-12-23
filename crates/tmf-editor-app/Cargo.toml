@@ -17,7 +17,7 @@ path = "src/main.rs"
 [features]
 default = ["fv"]
 # Map preview and test drive through ForeverValidator; without it the editor shows only grid and cursor.
-fv = ["dep:tmf-physics", "dep:tmf-lightmap", "tmf-render/pak", "tmf-render/lightmap", "tmf-replay/physics"]
+fv = ["dep:tmf-physics", "dep:tmf-lightmap", "tmf-render/pak", "tmf-render/lightmap", "tmf-replay/physics", "dep:tmf-tmx"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv"))'] }
@@ -35,9 +35,12 @@ tmf-skin = { path = "../tmf-skin" }
 tmf-replay = { path = "../tmf-replay", default-features = false }
 tmf-menu = { path = "../tmf-menu", default-features = false }
 tmf-paths = { path = "../tmf-paths" }
+tmf-tmx = { path = "../tmf-tmx", features = ["textures"], optional = true }
 tmf-ui = { path = "../tmf-ui" }
 tmf-devwin = { path = "../tmf-devwin" }
 tmf-mood = { path = "../tmf-mood" }
+tmf-modes = { path = "../tmf-modes" }
+tmf-place = { path = "../tmf-place" }
 egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
 wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
 winit = "0.30"
@@ -45,6 +48,9 @@ glam = "0.34"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tmf-menu = { path = "../tmf-menu", default-features = false, features = ["render"] }

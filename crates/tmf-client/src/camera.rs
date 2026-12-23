@@ -319,6 +319,8 @@ pub struct Camera {
     chase_speed: f32,
     last_car: Vec3,
     pub fov_deg: f32,
+    /// How much `fov_deg` magnifies because the player aims through it (`Sight::turn`).
+    pub zoom: f32,
     pub near: f32,
     pub far: f32,
     race_view: Mat4,
@@ -369,6 +371,7 @@ impl Camera {
             chase_speed: 0.0,
             last_car: Vec3::ZERO,
             fov_deg: FOV_Y_DEG,
+            zoom: 1.0,
             near: NEAR,
             far: FAR,
             race_view: Mat4::IDENTITY,

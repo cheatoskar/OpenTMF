@@ -182,7 +182,7 @@ pub fn vehicle_lights(packs: &PackSet, solid_path: &str) -> Result<Vec<VehicleLi
 }
 
 /// Solid of the player car of an environment (`Stadium`, `Rally`, `Snow`/`Alpine`, `Bay`, `Coast`,
-/// `Island`); Island uses `SportCar`.
+/// `Island`, `Speed`/`Desert`); Island uses `SportCar`, Desert `American`.
 pub fn vehicle_solid_path(environment: &str) -> Option<&'static str> {
     Some(match environment.to_ascii_lowercase().as_str() {
         "stadium" => r"Vehicles\Media\Solid\StadiumCar.Solid.Gbx",
@@ -190,7 +190,8 @@ pub fn vehicle_solid_path(environment: &str) -> Option<&'static str> {
         "snow" | "alpine" => r"Vehicles\Media\Solid\SnowCar.Solid.Gbx",
         "bay" => r"Vehicles\Media\Solid\BayCar.Solid.Gbx",
         "coast" => r"Vehicles\Media\Solid\CoastCar.Solid.Gbx",
-        "island" | "desert" | "speed" => r"Vehicles\Media\Solid\SportCar.Solid.Gbx",
+        "island" => r"Vehicles\Media\Solid\SportCar.Solid.Gbx",
+        "desert" | "speed" => r"Vehicles\Media\Solid\American.Solid.Gbx",
         _ => return None,
     })
 }
@@ -203,6 +204,7 @@ mod tests {
     fn solid_path_per_environment() {
         assert!(vehicle_solid_path("Rally").unwrap().ends_with("RallyCar.Solid.Gbx"));
         assert!(vehicle_solid_path("island").unwrap().ends_with("SportCar.Solid.Gbx"));
+        assert!(vehicle_solid_path("Speed").unwrap().ends_with("American.Solid.Gbx"));
         assert!(vehicle_solid_path("moon").is_none());
     }
 

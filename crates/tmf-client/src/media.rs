@@ -48,7 +48,17 @@ mod real {
     use super::Tick;
     use std::path::Path;
     use tmf_media::{Camera, ClipSource, Pose, Session};
-    use tmf_scene::CameraPose;
+    use tmf_scene::{CameraPose, RaceCamera};
+
+    /// Race camera of a CameraGame block. `None` leaves the player's own camera: `<Default>`, and the names whose
+    /// camera is not known (`Near`, `Top`, `Behind 2`; four United tracks).
+    fn race_camera_named(name: &str) -> Option<RaceCamera> {
+        match name {
+            "Internal" => Some(crate::camera::CAM3_INTERNAL),
+            "Behind" => Some(crate::camera::CAM1_BEHIND),
+            _ => None,
+        }
+    }
 
     pub struct MediaRun {
         session: Session,
@@ -59,6 +69,7 @@ mod real {
         /// Effects and camera shake of the frame `update` evaluated last (`None`: no clip plays).
         fx: Option<tmf_render::MediaFx>,
         shake: Option<([f32; 3], [f32; 3])>,
+        game_camera: Option<RaceCamera>,
     }
 
     impl MediaRun {
@@ -71,7 +82,7 @@ mod real {
             }
             let usable = if replay { clips.replay.is_some() } else { clips.intro.is_some() || clips.in_game.is_some() || clips.end_race.is_some() };
             let cell = super::cell_of(crate::packs::track_environment(path));
-            usable.then(|| MediaRun { session: Session::new(clips, cell), replay, run_id: 0, sounding: false, fx: None, shake: None })
+            usable.then(|| MediaRun { session: Session::new(clips, cell), replay, run_id: 0, sounding: false, fx: None, shake: None, game_camera: None })
         }
 
         /// Gives the audio engine a reader for the clips' sound files ([`super::file_roots`]) and decodes them now.
@@ -112,7 +123,13 @@ mod real {
                 self.run_id = run_id;
                 self.session.stop();
                 self.session.reset_triggers();
+                self.game_camera = None;
             }
+        }
+
+        /// Race camera the playing clip switches to (the internal view in the loops of the stock tracks).
+        pub fn game_camera(&self) -> Option<RaceCamera> {
+            self.game_camera
         }
 
         fn feed_audio(&mut self, sound: Option<&mut crate::sound::Sound>, player: Option<Pose>) {
@@ -171,7 +188,12 @@ mod real {
             let frame = self.session.frame(player);
             self.fx = frame.as_ref().map(tmf_render::MediaFx::from_frame);
             self.shake = frame.as_ref().and_then(|f| f.shake).map(|s| (s.offset, s.angles));
-            match frame?.camera? {
+            let camera = frame.and_then(|f| f.camera);
+            self.game_camera = match &camera {
+                Some(Camera::Game { name }) => race_camera_named(name),
+                _ => None,
+            };
+            match camera? {
                 Camera::Free(c) => {
                     let q = glam::Quat::from_array(c.rotation).normalize();
                     Some(CameraPose {
@@ -288,7 +310,7 @@ mod real {
         }
 
         fn run_of(clips: tmf_gbx::MediaClips) -> MediaRun {
-            MediaRun { session: Session::new(clips, crate::media::CELL), replay: false, run_id: 0, sounding: false, fx: None, shake: None }
+            MediaRun { session: Session::new(clips, crate::media::CELL), replay: false, run_id: 0, sounding: false, fx: None, shake: None, game_camera: None }
         }
 
         fn end_replay_tick(dt: f32, car: glam::Vec3) -> Tick {
@@ -341,6 +363,30 @@ mod real {
                 }
             }
             assert!(shown > 250, "the clip played ({shown} frames)");
+        }
+
+        #[test]
+        fn a_zone_switches_to_the_internal_camera_and_back() {
+            use tmf_gbx::mediatracker::{Block, Clip, ClipGroup, ClipTrigger, Track};
+            let block = |name: &str| Block::CameraGame { start: 0.0, end: 3.0, camera: name.into(), clip_ent_id: -1 };
+            for (name, want) in [("Internal", Some(crate::camera::CAM3_INTERNAL)), ("Behind", Some(crate::camera::CAM1_BEHIND)), ("<Default>", None)] {
+                let clip = Clip {
+                    name: String::new(),
+                    tracks: vec![Track { name: String::new(), keep_playing: false, blocks: vec![block(name)], extra: [0, 0] }],
+                    local_player_clip_ent_index: -1,
+                };
+                let group = ClipGroup { clips: vec![clip], triggers: vec![ClipTrigger { coords: vec![[1, 0, 0]], ..Default::default() }] };
+                let mut run = run_of(tmf_gbx::MediaClips { in_game: Some(group), ..Default::default() });
+                let mut tick = |x: f32, dt: f32| {
+                    let t = Tick { end_replay: false, ..end_replay_tick(dt, glam::Vec3::new(x, 1.0, 1.0)) };
+                    assert!(run.update(None, &t).is_none(), "a race camera is no free pose");
+                    run.game_camera()
+                };
+                assert_eq!(tick(10.0, 0.01), None, "before the zone");
+                assert_eq!(tick(40.0, 0.01), want, "{name}: inside the zone");
+                assert_eq!(tick(80.0, 2.0), want, "{name}: the clip runs on after the zone");
+                assert_eq!(tick(80.0, 1.5), None, "{name}: over");
+            }
         }
 
         /// The shown camera key targets the car (a key without target is a fixed shot the car may leave).
@@ -421,6 +467,9 @@ mod stub {
             false
         }
         pub fn restarted(&mut self, _: u64) {}
+        pub fn game_camera(&self) -> Option<tmf_scene::RaceCamera> {
+            None
+        }
         pub fn fx(&self) -> Option<&tmf_render::MediaFx> {
             None
         }

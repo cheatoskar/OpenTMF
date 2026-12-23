@@ -1115,23 +1115,30 @@ pub fn wrap_text(font: &Font, vp: Viewport, text: &str, size: f32, bold: bool, m
     lines.join("\n")
 }
 
+/// Part of the colour chooser's half width over which the hue runs; beyond it the bar stays red up to [`HUE_END`].
+pub const HUE_TRAVEL: f32 = 0.85;
+const HUE_END: f32 = 0.93;
+
 /// Colour chooser (a quad with a slider value): a hue ramp inside the box and a marker of the
-/// chosen colour. The original's `CControlColorChooser` draws it in code, not in the data; this is our stand-in.
+/// chosen colour. The original's `CControlColorChooser` draws it in code, not in the data; measured on
+/// `abgleich/orig/24-erweitert.png` (bar, black frame of the marker, its place at the end for plain red).
 fn draw_hue_bar(cx: &mut Ctx, z: f32, c: [f32; 2], half: [f32; 2], v: f32) {
-    const STEPS: usize = 24;
-    let (hx, hy) = (half[0] * 0.85, half[1] * 0.3);
-    // Menu x is mirrored: hue 0 at the left end (the larger x).
-    let left = c[0] + hx;
-    let step = 2.0 * hx / STEPS as f32;
-    for i in 0..STEPS {
-        let x = left - (i as f32 + 0.5) * step;
-        let col = hue_rgb((i as f32 + 0.5) / STEPS as f32);
-        cx.out.push((z, quad(cx.vp.rect([x, c[1]], [step * 0.5, hy]), [0.0; 4], col, None)));
+    let r = cx.vp.rect(c, [half[0] * HUE_END, half[1] * 0.3]);
+    // One quad for each column of pixels.
+    let (from, to) = (r[0].min(r[2]).round(), r[0].max(r[2]).round());
+    let mut x = from;
+    while x < to {
+        let at = (x + 0.5 - from) / (to - from) * 2.0 - 1.0;
+        let hue = (at * HUE_END / HUE_TRAVEL).clamp(-1.0, 1.0) * 0.5 + 0.5;
+        cx.out.push((z, quad([x, r[1], x + 1.0, r[3]], [0.0; 4], hue_rgb(hue), None)));
+        x += 1.0;
     }
-    let x = left - 2.0 * hx * v.clamp(0.0, 1.0);
-    let m = half[1] * 0.7;
-    cx.out.push((z - 0.001, quad(cx.vp.rect([x, c[1]], [m * 0.6, m]), [0.0; 4], [1.0; 4], None)));
-    cx.out.push((z - 0.002, quad(cx.vp.rect([x, c[1]], [m * 0.4, m * 0.75]), [0.0; 4], hue_rgb(v), None)));
+    // Menu x is mirrored: hue 0 at the left end (the larger x).
+    let v = v.clamp(0.0, 1.0);
+    let x = c[0] + half[0] * if v == 0.0 { 0.975 } else { HUE_TRAVEL * (1.0 - 2.0 * v) };
+    let marker = |k: f32| [half[1] * 0.56 * k, half[1] * 0.71 * k];
+    cx.out.push((z - 0.001, quad(cx.vp.rect([x, c[1]], marker(1.0)), [0.0; 4], [0.0, 0.0, 0.0, 1.0], None)));
+    cx.out.push((z - 0.002, quad(cx.vp.rect([x, c[1]], marker(0.75)), [0.0; 4], hue_rgb(v), None)));
 }
 
 /// Fully saturated colour of hue `h` (0..1).

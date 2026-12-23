@@ -74,7 +74,7 @@ impl Container {
                 let unpacked = c.u32()? as usize;
                 let packed = c.u32()? as usize;
                 let data = c.take(packed)?;
-                let out = lzokay_native::decompress_all(data, Some(unpacked))
+                let out = lzokay_native::decompress_all_bounded(data, unpacked.min(MAX_BODY))
                     .map_err(|e| FormatError(format!("LZO: {e:?}")))?;
                 if out.len() != unpacked {
                     return err("LZO: wrong length");
@@ -88,7 +88,7 @@ impl Container {
     }
 
     pub fn header_chunk(&self, id: u32) -> Option<&HeaderChunk> {
-        self.header_chunks.iter().find(|h| h.id == id)
+        self.header_chunks.iter().find(|h| normalize_class(h.id) == id)
     }
 
     /// Always writes `BUCR` (LZO-compressed body).
@@ -118,6 +118,9 @@ impl Container {
         Ok(w.out)
     }
 }
+
+/// Largest unpacked body; a prepared file could otherwise fill the memory.
+const MAX_BODY: usize = 256 << 20;
 
 fn parse_user_data(ud: &[u8]) -> Result<Vec<HeaderChunk>> {
     if ud.len() < 4 {
@@ -347,7 +350,7 @@ pub fn normalize_class(id: u32) -> u32 {
         0x2400_3000 => 0x0304_3000 | (id & 0xFFF),
         0x2407_E000 => 0x0309_3000 | (id & 0xFFF),
         0x2401_B000 => 0x0309_2000 | (id & 0xFFF),
-        0x2403_F000 => 0x0309_2000 | (id & 0xFFF),
+        0x2403_F000 => 0x0309_3000 | (id & 0xFFF),
         0x0A01_9000 => 0x0303_F000 | (id & 0xFFF),
         _ => id,
     }
@@ -388,5 +391,25 @@ mod tests {
         assert_eq!(back.header_chunks, c.header_chunks);
         assert_eq!(back.body, c.body);
         assert_eq!(back.num_nodes, 3);
+    }
+
+    /// The body unpacks to more than the file states: refused before it is written out.
+    #[test]
+    fn a_body_larger_than_stated_is_refused() {
+        let c = Container {
+            version: 6,
+            format: *b"BUCR",
+            class_id: 0x0309_3000,
+            header_chunks: Vec::new(),
+            num_nodes: 1,
+            body: vec![0; 1 << 20],
+        };
+        let mut bytes = c.write().unwrap();
+        let size = (1u32 << 20).to_le_bytes();
+        let at = bytes.windows(4).position(|w| w == size).unwrap();
+        for stated in [16u32, u32::MAX] {
+            bytes[at..at + 4].copy_from_slice(&stated.to_le_bytes());
+            assert!(Container::parse(&bytes).is_err(), "{stated}");
+        }
     }
 }

@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.4.1-beta.1 - 2026-12-23
+
+Preview for testing. The updater does not offer it.
+
+- Game modes as add-ons, all switched off by default: Kart Items, Portals, First Person, Collisions, Co-op and 3D Tracks.
+  They can be combined, each has its own settings, and times driven with them never count as normal records.
+- Kart Items: item boxes on the track or in a row at every checkpoint, twelve items, and a cup over four races with
+  points, start order by the last race, a choice of the next track after each race, and a podium.
+- Portals: two linked portals per player with a portal gun, crosshair and zoom (`C`).
+- 3D Tracks: race on own `.glb` models; a workshop places start, finish, checkpoints, item boxes and portals.
+- Servers: the launcher hosts, joins and manages game servers. Players are recognised by a key, connections are
+  encrypted, and no central server is involved. Hosting takes three steps; the launcher says whether friends on the
+  internet can get in, and opens the port on the router when you click it (UPnP, NAT-PMP).
+- Online menu: "Play Online" lists the OpenTMF servers of the home network and your favourites, with search, filter by game
+  mode, details of a server, joining and creating.
+- Insert opens a page with add-ons, improved visuals and shader packs during a race.
+- Music, signs and texture packs that a track names by address are downloaded and shown (#23, #24). Can be turned off.
+- Track editor: a third editor, "OpenTMF", places objects of the game modes on block tracks; "Simple" and "Advanced"
+  stay as in the original.
+- Improved visuals (formerly "Improved look") are off by default and reworked: soft shadows without moving edges, clouds,
+  lamp light and light shafts, no grey veil, and no flicker where blocks are built into each other.
+- Block floors that the game's own lightmap shows twice as bright as their neighbours are evened out.
+- Own lightmaps at 8k are computed several times faster.
+- Original look: shadows of the car from block lamps at night (#9), a finer sun shadow outside Stadium (#11), ripples of
+  the sea (#12).
+- The puzzle editor keeps the solution and offers "Modify Track" (#19). MediaTracker triangles have colour and opacity
+  per corner (#4).
+- Fixes: loading could stand still when an overlay such as RivaTuner was running; the menu's trail colour bar was
+  stepped; Linux and macOS: the editor could crash on closing (#21).
+
 ## v0.4.0 - 2026-12-22
 
 - Mods: native plugins and shader packs, on Windows, Linux and Android. The launcher's Mods page installs them from the

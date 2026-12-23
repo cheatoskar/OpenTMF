@@ -32,19 +32,25 @@ pub mod menu_bg;
 pub mod pak;
 mod added;
 mod casters;
+mod dev;
+pub mod even_light;
 mod focus;
 mod photo_dof;
 mod matmask;
 mod improved;
+mod improved_sky;
 // Passes of later steps are ported but not run yet (docs/NACHTSCHICHT-NOTIZEN.md, TMVS port).
 #[allow(dead_code)]
 mod tmvs;
 mod pack;
 mod postfx;
 mod renderer;
+mod skyclouds;
 mod sprites;
 mod sunocc;
+mod tie;
 mod tween;
+pub use tie::block_order;
 pub mod scene;
 pub mod synth;
 pub mod texture;
@@ -59,7 +65,7 @@ pub use particles::{
 };
 pub use env::Environment;
 pub use improved::{
-    IMPROVED_ALL, IMPROVED_AO, IMPROVED_DEPTH_ORDER, IMPROVED_GLOW, IMPROVED_GRADE, IMPROVED_HAZE, IMPROVED_NIGHT_SKY,
+    IMPROVED_ALL, IMPROVED_AO, IMPROVED_DEPTH_ORDER, IMPROVED_GLOW, IMPROVED_GRADE, IMPROVED_NIGHT_SKY,
     IMPROVED_SHADOWS, IMPROVED_SHAFTS, IMPROVED_SPOT_SHADOWS, IMPROVED_WATER, ImprovedStrength,
 };
 pub use pack::ActivePack;
@@ -71,9 +77,10 @@ pub use material::{MaterialClass, MaterialDesc, classify, classify_desc, pick_di
 pub use photo_dof::PlainPhoto;
 pub use renderer::{
     Camera, Caps, DEPTH_FORMAT, DebugView, DrawMode, DynamicMaterial, DynamicMeshId, DynamicObject,
-    BackdropSwitch, CarLamp, FrameStats, GpuTimings, Headlight, LightmapData, LightmapEncoding, PhotoView, QualityLevel, RenderQuality, SceneExtras, SceneRenderer, Settings, ShadowRoles, StartLights, Viewport, material_setup, read_back,
+    BackdropSwitch, CarLamp, FrameStats, FreeLight, GpuTimings, Headlight, LightmapData, LightmapEncoding, LightmapMaker, PhotoView, QualityLevel, ReadyLightmap, RenderQuality, SceneExtras, SceneRenderer, Settings, ShadowRoles, StartLights, Viewport, material_setup, read_back,
     wanted_features, wanted_limits,
 };
+pub use renderer::portal::{PORTAL_LIT_SLOTS, PORTAL_SLOTS, PortalCamera, PortalLook, PortalQuad, PortalRim, portal_share};
 pub use texture::{
     NoTextures, TexFormat, TextureError, TextureImage, TextureQuality, TextureSource, TweenTrack,
 };

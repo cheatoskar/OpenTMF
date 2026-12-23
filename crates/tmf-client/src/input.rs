@@ -492,6 +492,8 @@ pub struct PadState {
     pub respawn: bool,
     pub left: bool,
     pub right: bool,
+    /// Raw right stick (x right, y up) unless it is bound to steering; experiments `firstperson` and `portal`.
+    pub look: [f32; 2],
 }
 
 /// Menu navigation from the pad (original menus): d-pad or left stick, A accepts, B goes back.
@@ -572,6 +574,8 @@ pub struct PadBindings {
     give_up: Vec<Button>,
     camera: Vec<Button>,
     horn: Vec<Button>,
+    /// The item button (`modes`): the first shoulder button without another job, else Back.
+    item: Option<Button>,
     /// Axes of "Steer (analog)" in the binding list (default the left stick X).
     steer: Vec<Axis>,
 }
@@ -579,7 +583,9 @@ pub struct PadBindings {
 impl PadBindings {
     pub fn from_settings(c: &UiControls) -> PadBindings {
         let of = |a: GameAction| c.buttons(a).iter().map(|b| gilrs_button(*b)).collect::<Vec<_>>();
+        let used: Vec<Button> = GameAction::ALL.iter().flat_map(|a| of(*a)).collect();
         PadBindings {
+            item: [Button::LeftTrigger, Button::RightTrigger, Button::Select].into_iter().find(|b| !used.contains(b)),
             gas: of(GameAction::Accelerate),
             brake: of(GameAction::Brake),
             left: of(GameAction::SteerLeft),
@@ -591,6 +597,18 @@ impl PadBindings {
             steer: c.inputs("Steer (analog)", BindDevice::Pad).iter().filter_map(|n| gilrs_axis(n)).collect(),
         }
     }
+
+    /// Portal the shoulder button `b` places (experiment `portal`); none if the player gave it another job.
+    fn portal(&self, b: Button) -> Option<usize> {
+        let i = [Button::LeftTrigger, Button::RightTrigger].iter().position(|p| *p == b)?;
+        let used = [&self.gas, &self.brake, &self.left, &self.right, &self.respawn, &self.give_up, &self.camera, &self.horn];
+        (!used.iter().any(|v| v.contains(&b))).then_some(i)
+    }
+}
+
+/// Index of a right stick axis in [`PadState::look`].
+fn look_axis(a: Axis) -> Option<usize> {
+    [Axis::RightStickX, Axis::RightStickY].iter().position(|l| *l == a)
 }
 
 /// Client decision for XInput pads (the original's DirectInput button indices suit 2006 pads): the buttons of
@@ -606,6 +624,7 @@ pub struct Pad {
     give_up: bool,
     horn: bool,
     camera: bool,
+    portal: [bool; 2],
     /// Any button went down since the last [`Pad::take_any_press`] (the loading screen's "press any key").
     any_press: bool,
     nav: Vec<PadNav>,
@@ -630,6 +649,8 @@ pub struct DevicePad {
     held: HashSet<Button>,
     give_up: bool,
     camera: bool,
+    item: bool,
+    portal: [bool; 2],
     any: bool,
 }
 
@@ -639,6 +660,9 @@ impl DevicePad {
     }
     pub fn take_camera(&mut self) -> bool {
         std::mem::take(&mut self.camera)
+    }
+    pub fn take_item(&mut self) -> bool {
+        std::mem::take(&mut self.item)
     }
     /// Any button since the last call (joining a split-screen slot).
     pub fn take_any(&mut self) -> bool {
@@ -673,6 +697,7 @@ impl Pad {
             give_up: false,
             horn: false,
             camera: false,
+            portal: [false; 2],
             any_press: false,
             nav: Vec::new(),
             stick: [0; 2],
@@ -727,12 +752,21 @@ impl Pad {
                 d.any = true;
                 d.give_up |= b.give_up.contains(&btn);
                 d.camera |= b.camera.contains(&btn);
+                d.item |= b.item == Some(btn);
+                if let Some(i) = b.portal(btn) {
+                    d.portal[i] = true;
+                }
             }
         };
         match ev {
             PadEv::Axis(a, v) if b.steer.contains(&a) => {
                 let v = steer_curve(v.clamp(-1.0, 1.0), dead_zone, sensitivity);
                 d.state.steer = (v != 0.0).then_some(v);
+            }
+            PadEv::Axis(a, v) => {
+                if let Some(i) = look_axis(a) {
+                    d.state.look[i] = v;
+                }
             }
             PadEv::Value(btn @ (Button::RightTrigger2 | Button::LeftTrigger2), v) => set(d, btn, v > 0.1),
             PadEv::Pressed(Button::RightTrigger2 | Button::LeftTrigger2) | PadEv::Released(Button::RightTrigger2 | Button::LeftTrigger2) => {}
@@ -821,6 +855,9 @@ impl Pad {
             if self.bindings.camera.contains(&b) {
                 self.camera = true;
             }
+            if let Some(i) = self.bindings.portal(b) {
+                self.portal[i] = true;
+            }
         }
     }
 
@@ -838,6 +875,8 @@ impl Pad {
             if self.bindings.steer.contains(&a) {
                 let v = steer_curve(v.clamp(-1.0, 1.0), self.dead_zone, self.sensitivity);
                 self.state.steer = (v != 0.0).then_some(v);
+            } else if let Some(i) = look_axis(a) {
+                self.state.look[i] = v;
             }
         }
         match ev {
@@ -904,6 +943,7 @@ impl Pad {
         }
         self.nav.clear();
         self.any_press = false;
+        self.portal = [false; 2];
     }
 
     /// Menu presses since the last call (dropped by the caller outside the original menus).
@@ -924,6 +964,27 @@ impl Pad {
     /// True once per press of the camera button.
     pub fn take_camera(&mut self) -> bool {
         std::mem::take(&mut self.camera)
+    }
+
+    /// Right stick of pad `id`, or of all pads together.
+    pub fn look(&mut self, id: Option<usize>) -> [f32; 2] {
+        match id {
+            Some(id) => self.device(id).map_or([0.0; 2], |d| d.state.look),
+            None => self.state.look,
+        }
+    }
+
+    /// Portal buttons pressed since the last call on pad `id`, or on any pad.
+    pub fn take_portal(&mut self, id: Option<usize>) -> [bool; 2] {
+        match id {
+            Some(id) => self.device(id).map(|d| std::mem::take(&mut d.portal)).unwrap_or_default(),
+            None => std::mem::take(&mut self.portal),
+        }
+    }
+
+    /// Item button pressed since the last call on any pad.
+    pub fn take_item(&mut self) -> bool {
+        self.devices.iter_mut().fold(false, |any, (_, p)| p.take_item() || any)
     }
 
     /// True once per press of the give-up button.

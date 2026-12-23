@@ -5,14 +5,20 @@
 mod app;
 mod bindings;
 mod branding;
+mod cups;
+mod example;
 mod gfx;
 mod i18n;
 mod mods;
 mod pages;
 mod presets;
+mod router;
+mod servers;
 mod strings;
 mod system;
 mod theme;
+mod thumbs;
+mod tracks;
 mod update;
 mod widgets;
 
@@ -188,15 +194,7 @@ impl ApplicationHandler for App {
                     }
 
                     if pressed && code == KeyCode::Escape {
-                        if self.state.capture.is_some() {
-                            self.state.capture = None;
-                            return;
-                        }
-                        if !self.state.search.is_empty() {
-                            self.state.search.clear();
-                            return;
-                        }
-                        self.state.page = Page::Play;
+                        self.state.escape();
                         return;
                     }
 
@@ -213,7 +211,8 @@ impl ApplicationHandler for App {
                             KeyCode::Digit4 => Some(Page::Controls),
                             KeyCode::Digit5 => Some(Page::Paths),
                             KeyCode::Digit6 => Some(Page::Mods),
-                            KeyCode::Digit7 => Some(Page::Info),
+                            KeyCode::Digit7 => Some(Page::Servers),
+                            KeyCode::Digit8 => Some(Page::Info),
                             _ => None,
                         };
                         if let Some(p) = jumped {
@@ -289,6 +288,7 @@ impl ApplicationHandler for App {
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         self.state.flush_now();
+        self.state.servers.close();
     }
 }
 
@@ -304,6 +304,18 @@ fn shot_name(base: &Path, name: &str) -> PathBuf {
     base.with_file_name(format!("{stem}-{name}.png"))
 }
 
+/// Draws until the layout is stable and the pictures of tracks are there.
+fn settle(drv: &mut gfx::Driver, state: &mut LauncherState) {
+    let start = std::time::Instant::now();
+    for n in 0.. {
+        drv.frame(|ui| state.ui(ui));
+        if n >= 6 && (!state.servers.thumbs.is_loading() || start.elapsed().as_secs() >= 20) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
     let [w, h] = size;
     let gpu = gfx::offscreen_gpu()?;
@@ -312,20 +324,20 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
     drv.size_px = [w, h];
     let mut state = LauncherState::new(true);
     state.gpu_name = gpu.adapter_name.clone();
-    let shots: [(&str, Page); 7] = [
+    pages::servers::sample(&mut state.servers);
+    let shots: [(&str, Page); 8] = [
         ("play", Page::Play),
         ("graphics", Page::Graphics),
         ("audio", Page::Audio),
         ("controls", Page::Controls),
         ("paths", Page::Paths),
         ("mods", Page::Mods),
+        ("servers", Page::Servers),
         ("info", Page::Info),
     ];
     for (name, page) in shots {
         state.page = page;
-        for _ in 0..4 {
-            drv.frame(|ui| state.ui(ui));
-        }
+        settle(&mut drv, &mut state);
         let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
         drv.render(&mut enc, &view);
         gpu.queue.submit(Some(enc.finish()));
@@ -345,6 +357,37 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
             drv.render(&mut enc, &view);
             gpu.queue.submit(Some(enc.finish()));
             let path = shot_name(base, "controls-camera");
+            gfx::save_png(&gpu, &tex, w, h, &path)?;
+            println!("{}", path.display());
+        }
+        // The Servers page further down, and with a server that runs.
+        if page == Page::Servers {
+            use servers::Step;
+            for (name, step, y) in [("servers-tracks", Step::Tracks, Some(0.0)), ("servers-all-tracks", Step::Tracks, Some(500.0)), ("servers-people", Step::People, Some(0.0)), ("servers-remote", Step::Game, None)] {
+                state.servers.step = step;
+                if y.is_none() {
+                    pages::servers::sample_remote(&mut state.servers);
+                }
+                state.shot_scroll = y;
+                settle(&mut drv, &mut state);
+                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+                drv.render(&mut enc, &view);
+                gpu.queue.submit(Some(enc.finish()));
+                let path = shot_name(base, name);
+                gfx::save_png(&gpu, &tex, w, h, &path)?;
+                println!("{}", path.display());
+            }
+            state.shot_scroll = None;
+            for _ in 0..4 {
+                drv.frame(|ui| {
+                    widgets::background(ui.painter(), ui.max_rect());
+                    pages::servers::sample_reach(ui, &mut state.servers);
+                });
+            }
+            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+            drv.render(&mut enc, &view);
+            gpu.queue.submit(Some(enc.finish()));
+            let path = shot_name(base, "servers-reach");
             gfx::save_png(&gpu, &tex, w, h, &path)?;
             println!("{}", path.display());
         }
@@ -386,8 +429,25 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
             state.page = Page::Mods;
             state.mods.asks.clear();
         }
-        if page == Page::Mods {
-            state.shot_scroll = Some(640.0);
+        for id in tmf_ui::addons::ALL.iter().map(|a| a.id).filter(|_| page == Page::Mods) {
+            state.addon_open = Some(id);
+            for (part, y) in [("", None), ("-more", Some(100_000.0))] {
+                state.shot_scroll = y;
+                for _ in 0..4 {
+                    drv.frame(|ui| state.ui(ui));
+                }
+                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+                drv.render(&mut enc, &view);
+                gpu.queue.submit(Some(enc.finish()));
+                let path = shot_name(base, &format!("mods-addon-{id}{part}"));
+                gfx::save_png(&gpu, &tex, w, h, &path)?;
+                println!("{}", path.display());
+            }
+            (state.shot_scroll, state.addon_open) = (None, None);
+        }
+        // Further down: the last add-on cards, the installed packages, the sources.
+        for (name, y) in [("mods-middle", 640.0), ("mods-bottom", 100_000.0)].into_iter().filter(|_| page == Page::Mods) {
+            state.shot_scroll = Some(y);
             for _ in 0..4 {
                 drv.frame(|ui| state.ui(ui));
             }
@@ -395,7 +455,7 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
             let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
             drv.render(&mut enc, &view);
             gpu.queue.submit(Some(enc.finish()));
-            let path = shot_name(base, "mods-bottom");
+            let path = shot_name(base, name);
             gfx::save_png(&gpu, &tex, w, h, &path)?;
             println!("{}", path.display());
         }

@@ -7,13 +7,14 @@ pub(crate) mod capture;
 mod headlights;
 mod height;
 pub(crate) mod night;
-mod noise;
+pub(crate) mod noise;
 mod rain;
 pub(crate) mod trail;
 mod water;
 pub(crate) mod regs;
 
 use std::collections::HashMap;
+use glam::{Mat4, Vec3};
 use tmf_shaderpack::TmvsValues;
 
 pub(crate) use height::{CasterMap, CasterMaps};
@@ -27,11 +28,13 @@ pub(crate) const S_NOISE: usize = 16;
 pub(crate) const S_LIN_Z: usize = 17;
 pub(crate) const S_RAW_Z: usize = 18;
 
-const SOURCES: [&str; 9] = [
+const SOURCES: [&str; 11] = [
     include_str!("common.wgsl"),
     include_str!("prep.wgsl"),
     include_str!("easu.wgsl"),
     include_str!("sky.wgsl"),
+    include_str!("../skyclouds.wgsl"),
+    include_str!("clouds.wgsl"),
     include_str!("surface.wgsl"),
     include_str!("shade.wgsl"),
     include_str!("light.wgsl"),
@@ -91,7 +94,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-pub(crate) fn make_view(device: &wgpu::Device, label: &str, size: (u32, u32), format: wgpu::TextureFormat) -> wgpu::TextureView {
+pub(crate) fn make_view(device: &crate::dev::Dev, label: &str, size: (u32, u32), format: wgpu::TextureFormat) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -100,7 +103,8 @@ pub(crate) fn make_view(device: &wgpu::Device, label: &str, size: (u32, u32), fo
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            // Tests read them back.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
             view_formats: &[],
             texture_binding_view_dimension: None,
         })
@@ -155,6 +159,113 @@ impl<'a> Pass<'a> {
     }
 }
 
+/// The realistic clouds (`clouds.wgsl`) of one split screen view.
+struct CloudView {
+    size: (u32, u32),
+    /// Half resolution, this frame's and the last one's.
+    images: [wgpu::TextureView; 2],
+    /// The pixels marched this frame and the distance of their clouds.
+    march: [wgpu::TextureView; 2],
+    index: usize,
+    frame: u32,
+    last: Option<CloudCamera>,
+    /// Of the frame being drawn: no history, and how far the wind's time went since the last one.
+    fresh: bool,
+    wind: f32,
+}
+
+/// The camera of a view's last picture, with its movement since the one before.
+#[derive(Clone, Copy)]
+struct CloudCamera {
+    view: Mat4,
+    proj: Mat4,
+    cam: Vec3,
+    fwd: Vec3,
+    step: Vec3,
+    turn: Vec3,
+    time: f32,
+    dt: f32,
+    wind: f32,
+    race: (u32, u64, u32),
+}
+
+impl CloudCamera {
+    fn new(inp: &FrameIn, wind: f32, last: Option<&CloudCamera>) -> CloudCamera {
+        let fwd = -inp.view.row(2).truncate();
+        let (step, turn, dt) = last.map_or((Vec3::ZERO, Vec3::ZERO, 0.0), |l| (inp.cam - l.cam, fwd - l.fwd, inp.time - l.time));
+        CloudCamera { view: inp.view, proj: inp.proj, cam: inp.cam, fwd, step, turn, time: inp.time, dt, wind, race: (inp.trail.map, inp.trail.run, inp.trail.respawns) }
+    }
+
+    /// Another camera, a restart or a respawn: `self` does not go on from `last` as `last` moved.
+    fn cut(&self, last: &CloudCamera) -> bool {
+        if self.race != last.race || !(0.0..0.5).contains(&self.dt) {
+            return true;
+        }
+        let k = if self.dt > 0.0 && last.dt > 0.0 { (self.dt / last.dt).min(4.0) } else { 1.0 };
+        (self.step - last.step * k).length() > 1.0 || (self.turn - last.turn * k).length() > 0.05
+    }
+}
+
+impl CloudView {
+    fn new(device: &crate::dev::Dev, size: (u32, u32)) -> CloudView {
+        let half = (size.0.div_ceil(2), size.1.div_ceil(2));
+        let quarter = (half.0.div_ceil(2), half.1.div_ceil(2));
+        CloudView {
+            size,
+            images: [0, 1].map(|_| make_view(device, "tmvs-clouds", half, F16)),
+            march: ["tmvs-cloud-march", "tmvs-cloud-hit"].map(|l| make_view(device, l, quarter, F16)),
+            index: 0,
+            frame: 0,
+            last: None,
+            fresh: true,
+            wind: 0.0,
+        }
+    }
+
+    /// The last picture, before `run`.
+    fn image(&self) -> &wgpu::TextureView {
+        &self.images[self.index]
+    }
+
+    /// Before the registers go to the GPU: c68..c71.
+    fn begin(&mut self, inp: &FrameIn, wind: f32, c: &mut regs::Regs) {
+        let now = CloudCamera::new(inp, wind, self.last.as_ref());
+        self.fresh = self.last.is_none_or(|l| now.cut(&l));
+        let last = self.last.filter(|_| !self.fresh).unwrap_or(now);
+        self.wind = wind - last.wind;
+        let v = regs::tmvs_view(&last.view, &last.proj);
+        for (k, a) in [v.right, v.up, v.fwd].into_iter().enumerate() {
+            c[68 + k] = [a.x, a.y, a.z, -a.dot(last.cam)];
+        }
+        c[71] = v.proj;
+        self.last = Some(now);
+    }
+
+    /// Marches a quarter of the pixels a frame (all of them cost 1.4 ms at 1440p on an RTX 2080 Ti); every pixel in the
+    /// first picture of a camera and with `full`. `spare`: an image of half the size for the distances then.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, g: &mut Gpu, device: &crate::dev::Dev, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, sky_avg: &wgpu::TextureView, noise: &wgpu::TextureView, spare: &wgpu::TextureView, full: bool) {
+        let previous = &self.images[self.index];
+        self.index ^= 1;
+        let out = &self.images[self.index];
+        let (w, h) = (self.size.0.div_ceil(2) as f32, self.size.1.div_ceil(2) as f32);
+        let march = |share, frame: u32, p1| Pass::new("PS_CloudsReal", out, F16).s(4, sky_avg).l(5, previous).s(S_NOISE, noise).p0([share, (frame % 64) as f32, 1.0 / w, 1.0 / h]).p1(p1);
+        let [x, y] = [[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]][(self.frame % 4) as usize];
+        let [color, hit] = &self.march;
+        let keep = Pass::new("PS_CloudsKeep", out, F16).l(0, color).s(1, hit).l(5, previous).p0([0.25, 0.0, 0.0, 0.0]).p1([x, y, 0.0, self.wind]);
+        if self.fresh || full {
+            // The next frame needs it: no pipeline in the middle of a race, and the rehearsal (warm.rs) only has first pictures.
+            g.pipe(device, keep.entry, &keep.formats, keep.blend, keep.linear);
+            let share = if self.fresh { 1.0 } else { 0.1 };
+            g.run(device, queue, encoder, march(share, self.frame, [0.0, 0.0, 1.0, self.wind]).mrt(&[out, spare], F16));
+        } else {
+            g.run(device, queue, encoder, march(1.0, self.frame / 4, [x, y, 2.0, 0.0]).mrt(&[color, hit], F16));
+            g.run(device, queue, encoder, keep);
+        }
+        self.frame = self.frame.wrapping_add(1);
+    }
+}
+
 /// The GPU side shared by every pass: layouts, the module, pipelines, the register buffer.
 pub(crate) struct Gpu {
     bgl0: wgpu::BindGroupLayout,
@@ -185,7 +296,7 @@ pub(crate) struct Gpu {
 }
 
 impl Gpu {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Gpu {
+    fn new(device: &crate::dev::Dev, queue: &wgpu::Queue) -> Gpu {
         use wgpu::TextureViewDimension as Dim;
         let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -276,7 +387,7 @@ impl Gpu {
         }
     }
 
-    fn pipe(&mut self, device: &wgpu::Device, entry: &'static str, formats: &[wgpu::TextureFormat], blend: Blend, linear: u32) -> wgpu::RenderPipeline {
+    fn pipe(&mut self, device: &crate::dev::Dev, entry: &'static str, formats: &[wgpu::TextureFormat], blend: Blend, linear: u32) -> wgpu::RenderPipeline {
         let weather = self.weather || !entry.starts_with("PS_Light");
         let key = (entry, formats.to_vec(), blend, linear, weather);
         if let Some(p) = self.pipes.get(&key) {
@@ -308,7 +419,7 @@ impl Gpu {
         p
     }
 
-    pub(crate) fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, p: Pass) {
+    pub(crate) fn run(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, p: Pass) {
         let pipe = self.pipe(device, p.entry, &p.formats, p.blend, p.linear);
         let (b0, b1) = self.bind_groups(device, queue, &p);
         let attachments: Vec<_> = p
@@ -343,7 +454,7 @@ impl Gpu {
 
     /// Groups 0 and 1 of a pass: registers, its pass constants, samplers and slots. Both are kept: building them
     /// anew for every pass of every frame cost more CPU time than the chain's GPU time at 1080p.
-    fn bind_groups(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, p: &Pass) -> (wgpu::BindGroup, wgpu::BindGroup) {
+    fn bind_groups(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, p: &Pass) -> (wgpu::BindGroup, wgpu::BindGroup) {
         let k = self.k;
         self.k += 1;
         let cap = (self.pass_buf.size() / PASS_STRIDE) as usize;
@@ -426,7 +537,7 @@ const PASS_CAP: usize = 128;
 /// Kept group-1 sets before they are dropped and made again.
 const B1_CAP: usize = 512;
 
-fn pass_buffer(device: &wgpu::Device, passes: usize) -> wgpu::Buffer {
+fn pass_buffer(device: &crate::dev::Dev, passes: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("tmf-render-tmvs-pass"),
         size: passes as u64 * PASS_STRIDE,
@@ -472,7 +583,7 @@ struct Profiler {
 }
 
 impl Profiler {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Profiler> {
+    fn new(device: &crate::dev::Dev, queue: &wgpu::Queue) -> Option<Profiler> {
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
@@ -501,7 +612,7 @@ impl Profiler {
         }
     }
 
-    fn begin(&mut self, device: &wgpu::Device) {
+    fn begin(&mut self, device: &crate::dev::Dev) {
         use std::sync::atomic::Ordering;
         let _ = device.poll(wgpu::PollType::Poll);
         for i in 0..self.ring.len() {
@@ -639,6 +750,8 @@ pub(crate) struct Chain {
     noise: Option<wgpu::TextureView>,
     cloud_index: usize,
     cloud_valid: bool,
+    /// The realistic clouds, per split screen view.
+    cloud_views: Vec<Option<CloudView>>,
     spill_index: usize,
     spill_valid: bool,
     neon: Option<((u32, u32), [wgpu::TextureView; 3])>,
@@ -700,7 +813,7 @@ impl Chain {
 
     /// pipeline.cpp:4485-4535 (`measureSeaLevel`): read a finished probe, then every 15th frame (4th with the car's
     /// tyres within 4 m of the water) sum the water material on screen and around the car.
-    fn measure_sea_level(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, inp: &FrameIn, nd: &wgpu::TextureView, mat: &wgpu::TextureView) {
+    fn measure_sea_level(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, inp: &FrameIn, nd: &wgpu::TextureView, mat: &wgpu::TextureView) {
         use std::sync::atomic::{AtomicU8, Ordering};
         let frame = self.state.frame;
         let r = self.water_read.get_or_insert_with(|| {
@@ -790,7 +903,7 @@ impl Chain {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_taa(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         s: &TmvsValues,
@@ -836,7 +949,7 @@ impl Chain {
     }
 
     /// Per-pass GPU timestamps on or off (needs `TIMESTAMP_QUERY`; stays off without it).
-    pub(crate) fn set_timing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, on: bool) {
+    pub(crate) fn set_timing(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, on: bool) {
         if on != self.gpu.prof.is_some() {
             self.gpu.prof = if on { Profiler::new(device, queue) } else { None };
         }
@@ -844,14 +957,14 @@ impl Chain {
 
     /// Opens a frame's timestamps unless the renderer did (`timing_host`); the pack calls it before its passes and
     /// `timing_end` after them.
-    pub(crate) fn timing_begin(&mut self, device: &wgpu::Device) {
+    pub(crate) fn timing_begin(&mut self, device: &crate::dev::Dev) {
         if let Some(p) = self.gpu.prof.as_mut().filter(|p| !p.open) {
             p.begin(device);
         }
     }
 
     /// Timestamp slots (begin, end = +1) for a renderer pass the chain asks for (label `host:<pass>`).
-    pub(crate) fn timing_host(&mut self, device: &wgpu::Device, label: &str) -> Option<(wgpu::QuerySet, u32)> {
+    pub(crate) fn timing_host(&mut self, device: &crate::dev::Dev, label: &str) -> Option<(wgpu::QuerySet, u32)> {
         self.timing_begin(device);
         let p = self.gpu.prof.as_mut()?;
         let w = p.pass(label)?;
@@ -874,11 +987,11 @@ impl Chain {
         self.gpu.prof.as_mut().map(Profiler::take)
     }
 
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Chain {
-        Chain { keep_world: false, gpu: Gpu::new(device, queue), targets: None, state: Default::default(), sky_index: 0, sky_valid: false, noise: None, cloud_index: 0, cloud_valid: false, spill_index: 0, spill_valid: false, neon: None, neon_index: 0, neon_valid: false, lamps: None, gi_index: 0, gi_valid: false, height: Default::default(), last_time: None, dt: 0.0, height_valid: false, shelter_index: 0, shelter_valid: false, rain: None, taa: None, taa_index: 0, taa_valid: false, prev_jitter: [0.0; 2], taa_ran: false, focus: None, focus_valid: false, hdr2: None, water_atlas: None, probe: Default::default(), headlights: Default::default(), trail: Default::default(), trail_mask: None, trail_masked: false, water_read: None }
+    pub(crate) fn new(device: &crate::dev::Dev, queue: &wgpu::Queue) -> Chain {
+        Chain { keep_world: false, gpu: Gpu::new(device, queue), targets: None, state: Default::default(), sky_index: 0, sky_valid: false, noise: None, cloud_index: 0, cloud_valid: false, cloud_views: Vec::new(), spill_index: 0, spill_valid: false, neon: None, neon_index: 0, neon_valid: false, lamps: None, gi_index: 0, gi_valid: false, height: Default::default(), last_time: None, dt: 0.0, height_valid: false, shelter_index: 0, shelter_valid: false, rain: None, taa: None, taa_index: 0, taa_valid: false, prev_jitter: [0.0; 2], taa_ran: false, focus: None, focus_valid: false, hdr2: None, water_atlas: None, probe: Default::default(), headlights: Default::default(), trail: Default::default(), trail_mask: None, trail_masked: false, water_read: None }
     }
 
-    fn ensure(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+    fn ensure(&mut self, device: &crate::dev::Dev, size: (u32, u32)) {
         if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return;
         }
@@ -946,11 +1059,11 @@ impl Chain {
     }
 
     /// pipeline.cpp:1197-1218 (`ensureCloudNoise`): 64^3, one mip, wrap + linear (the wrap sampler).
-    fn cloud_noise(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    fn cloud_noise(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue) -> wgpu::TextureView {
         if let Some(v) = &self.noise {
             return v.clone();
         }
-        const N: u32 = 64;
+        const N: u32 = crate::skyclouds::NOISE;
         let t = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tmvs-cloud-noise"),
             size: wgpu::Extent3d { width: N, height: N, depth_or_array_layers: N },
@@ -964,7 +1077,7 @@ impl Chain {
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &noise::cloud_volume(N as usize),
+            &device.once("cloud-noise", || crate::skyclouds::volume().to_vec()),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N * 4), rows_per_image: Some(N) },
             t.size(),
         );
@@ -978,7 +1091,7 @@ impl Chain {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         s: &TmvsValues,
@@ -1004,6 +1117,24 @@ impl Chain {
         let maps_ok = device.features().contains(wgpu::Features::FLOAT32_FILTERABLE);
         self.height.set_photo(inp.photo);
         let shadows = self.height.plan(s, &mut regs, inp.cam, self.state.frame, maps_ok, casters);
+        // The light in the air comes through the clouds, too.
+        if let Some(sun) = regs::sun_direction(s, inp.sun_dir).filter(|_| regs::real_clouds(s) && !inp.painted_sky) {
+            let (layer, wind) = regs::cloud_layer(s, Some(sun), inp.time);
+            regs[37][0] *= 0.35 + 0.65 * layer.sun_through(inp.cam, sun.normalize_or_zero(), wind);
+        }
+        let mut real = if regs[62][0] > 0.5 {
+            self.cloud_views.resize_with(self.cloud_views.len().max(inp.trail.view + 1), || None);
+            let mut c = self.cloud_views[inp.trail.view].take().filter(|c| c.size == inp.size).unwrap_or_else(|| {
+                self.gpu.forget_views();
+                CloudView::new(device, inp.size)
+            });
+            let wind = regs[62][1];
+            c.begin(inp, wind, &mut regs);
+            Some(c)
+        } else {
+            self.cloud_views.clear();
+            None
+        };
         let headlights = self.headlights.constants(s, inp.time, inp.car);
         if let Some(c) = &headlights {
             regs[64..68].copy_from_slice(c);
@@ -1021,7 +1152,7 @@ impl Chain {
         self.dt = dt;
         self.height_valid = shadows.height;
         self.gpu.k = 0;
-        let noise = (s.get("VolumetricClouds") > 0.0).then(|| self.cloud_noise(device, queue));
+        let noise = (regs[26][0] > 0.0).then(|| self.cloud_noise(device, queue));
         let t = self.targets.take().expect("ensured");
         // m_neon (A8R8G8B8) and m_neonHistory (pipeline.cpp:3744-3765), only while the neon pass runs.
         let neon_pass = regs::neon_pass(s, inp);
@@ -1161,6 +1292,11 @@ impl Chain {
             let previous = self.sky_index;
             self.sky_index ^= 1;
             let first = !self.sky_valid;
+            let last_clouds = match &real {
+                Some(c) if !c.fresh => c.image(),
+                None if self.cloud_valid => &t.clouds[self.cloud_index],
+                _ => &black,
+            };
             g.run(
                 device,
                 queue,
@@ -1170,6 +1306,7 @@ impl Chain {
                     .s(1, &t.nd)
                     .s(2, sky)
                     .s(3, &t.sky_avg[previous])
+                    .l(6, last_clouds)
                     .p0([1.0 - (-dt / 0.4).exp(), if first { 1.0 } else { 0.0 }, 0.0, 0.0]),
             );
             self.sky_valid = true;
@@ -1178,21 +1315,29 @@ impl Chain {
 
         // Volumetric clouds with history (pipeline.cpp:3701-3737).
         let clouds = if let Some(noise) = &noise {
-            let previous = self.cloud_index;
-            self.cloud_index ^= 1;
-            let share = if self.cloud_valid { 0.1 } else { 1.0 };
-            g.run(
-                device,
-                queue,
-                encoder,
-                Pass::new("PS_Clouds", &t.clouds[self.cloud_index], F16)
-                    .s(4, sky_avg)
-                    .l(5, &t.clouds[previous])
-                    .s(S_NOISE, noise)
-                    .p0([share, (self.state.frame % 64) as f32, 0.0, 0.0]),
-            );
-            self.cloud_valid = true;
-            &t.clouds[self.cloud_index]
+            if let Some(c) = &mut real {
+                // The aurora's image is free: it needs a SkyMode, which has no realistic clouds. A tile of a large photo
+                // has no frames to spread the march over.
+                c.run(g, device, queue, encoder, sky_avg, noise, &t.aurora, inp.freeze);
+                self.cloud_valid = false;
+                c.image()
+            } else {
+                let previous = self.cloud_index;
+                self.cloud_index ^= 1;
+                let share = if self.cloud_valid { 0.1 } else { 1.0 };
+                g.run(
+                    device,
+                    queue,
+                    encoder,
+                    Pass::new("PS_Clouds", &t.clouds[self.cloud_index], F16)
+                        .s(4, sky_avg)
+                        .l(5, &t.clouds[previous])
+                        .s(S_NOISE, noise)
+                        .p0([share, (self.state.frame % 64) as f32, 0.0, 0.0]),
+                );
+                self.cloud_valid = true;
+                &t.clouds[self.cloud_index]
+            }
         } else {
             self.cloud_valid = false;
             &black
@@ -1432,6 +1577,9 @@ impl Chain {
             }
             _ => self.shelter_valid = false,
         }
+        if let Some(c) = real {
+            self.cloud_views[inp.trail.view] = Some(c);
+        }
         self.gpu.flush(queue);
         self.targets = Some(t);
     }
@@ -1443,7 +1591,7 @@ impl Chain {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_weather(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         s: &TmvsValues,
@@ -1474,7 +1622,7 @@ impl Chain {
                     texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
-                &water::build_atlas(),
+                &device.once("water-atlas", water::build_atlas),
             );
             self.water_atlas = Some(tex.create_view(&Default::default()));
         }
@@ -1509,7 +1657,7 @@ impl Chain {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_debug(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         s: &TmvsValues,
@@ -1534,7 +1682,7 @@ impl Chain {
 
     /// The lamp pyramid's top Up level for the packs' `lamps` input (TMVS `m_lampUp[0]`, an eighth of `size`), made on
     /// first use; while it exists the chain takes LampGlare's part out of the lamps' core (pipeline.cpp:3329).
-    pub(crate) fn lamps_view(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
+    pub(crate) fn lamps_view(&mut self, device: &crate::dev::Dev, size: (u32, u32)) -> wgpu::TextureView {
         if self.lamps.as_ref().is_none_or(|l| l.size != size) {
             self.gpu.forget_views();
             self.lamps = Some(Lamps::new(device, size));
@@ -1543,7 +1691,7 @@ impl Chain {
     }
 
     /// TMVS's focus distance for the packs' `focus` input, made on first use; while it exists the chain measures it.
-    pub(crate) fn focus_view(&mut self, device: &wgpu::Device) -> wgpu::TextureView {
+    pub(crate) fn focus_view(&mut self, device: &crate::dev::Dev) -> wgpu::TextureView {
         let f = self.focus.get_or_insert_with(|| ["tmvs-focus", "tmvs-focus-new"].map(|l| make_view(device, l, (1, 1), R32)));
         f[0].clone()
     }
@@ -1579,7 +1727,7 @@ struct Lamps {
 
 impl Lamps {
     /// pipeline.cpp:4209-4216.
-    fn new(device: &wgpu::Device, size: (u32, u32)) -> Lamps {
+    fn new(device: &crate::dev::Dev, size: (u32, u32)) -> Lamps {
         let (mut lw, mut lh) = (size.0.div_ceil(4), size.1.div_ceil(4));
         let source_size = (lw, lh);
         let source = make_view(device, "tmvs-lamp-source", source_size, F16);
@@ -1598,6 +1746,173 @@ impl Lamps {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn half_float(v: u16) -> f32 {
+        let (e, m) = (i32::from(v >> 10 & 31), f32::from(v & 1023) / 1024.0);
+        let a = if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e - 15) };
+        if v >> 15 == 1 { -a } else { a }
+    }
+
+    fn camera(cam: Vec3, yaw: f32, time: f32, size: (u32, u32)) -> FrameIn {
+        let rz = Mat4::from_cols(glam::Vec4::X, glam::Vec4::Y, glam::Vec4::new(0.0, 0.0, -1.0, 0.0), glam::Vec4::new(0.0, 0.0, 1.0, 1.0));
+        FrameIn {
+            view: glam::camera::rh::view::look_at_mat4(cam, cam + Vec3::new(yaw.sin(), 0.35, yaw.cos()), Vec3::Y),
+            proj: rz * glam::camera::rh::proj::directx::perspective(1.0, 16.0 / 9.0, 0.5, 6000.0),
+            cam,
+            size,
+            time,
+            sun_dir: Some(Vec3::new(0.5, 0.6, 0.6).normalize()),
+            moon_replaced: false,
+            sun_color: [1.0; 3],
+            water: [0.0; 3],
+            photo: false,
+            freeze: false,
+            focus_point: None,
+            engine: false,
+            linear_target: true,
+            materials: false,
+            lamps: false,
+            car: None,
+            jitter: [0.0; 2],
+            cinematic: false,
+            splash_test: 0,
+            supersampled: false,
+            painted_sky: false,
+            trail: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_cut_starts_the_clouds_anew() {
+        // Frames a second, speed (m/s), turn (degrees a second).
+        for (rate, speed, turn) in [(60.0, 100.0, 60.0), (30.0, 140.0, 180.0), (300.0, 20.0, 360.0)] {
+            let at = |t: f32| camera(Vec3::new(t * speed, 20.0, 0.0), (t * turn).to_radians(), t, (64, 36));
+            let mut last = None;
+            for f in 0..60 {
+                let now = CloudCamera::new(&at(f as f32 / rate), 0.0, last.as_ref());
+                // The second one starts to move from nothing.
+                assert!(f < 2 || !now.cut(&last.unwrap()), "{rate} {speed} {turn}: frame {f}");
+                last = Some(now);
+            }
+            let (last, next) = (last.unwrap(), at(60.0 / rate));
+            let cut = |inp: FrameIn| CloudCamera::new(&inp, 0.0, Some(&last)).cut(&last);
+            assert!(cut(FrameIn { cam: next.cam + Vec3::new(0.0, 1.5, 1.5), ..next }), "the next camera of the car");
+            assert!(cut(camera(next.cam, 2.0 + (60.0 / rate * turn).to_radians(), next.time, (64, 36))), "a look back");
+            assert!(cut(FrameIn { time: next.time + 1.0, ..next }) && cut(FrameIn { time: next.time - 1.0, ..next }));
+            for t in [trail::TrailIn { run: 1, ..Default::default() }, trail::TrailIn { respawns: 1, ..Default::default() }] {
+                assert!(cut(FrameIn { trail: t, ..next }), "a restart or a respawn");
+            }
+            assert!(!cut(next));
+        }
+    }
+
+    /// The clouds marched over four frames against all their pixels every frame, both to the mean of many marches in the
+    /// last frame, in motion, turning and with two views by turns; the first picture after a cut is marched whole. Needs a
+    /// GPU adapter, skips without one. `TMF_CLOUD_OUT`: a directory for the images.
+    #[test]
+    fn clouds_over_four_frames_are_as_good() {
+        const SIZE: (u32, u32) = (1280, 720);
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let desc = wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else { return };
+        let device = crate::dev::Dev::open(&device, None);
+        let mut s = TmvsValues::default();
+        let on = [("VolumetricClouds", 0.5), ("CloudCoverage", 0.5), ("CloudHeight", 900.0), ("Quality", 2.0), ("Wind", 0.3)];
+        let off = ["SkyMode", "Rain", "Snow", "SnowCover", "Lightning"].map(|k| (k, 0.0));
+        for (k, v) in on.into_iter().chain(off) {
+            s.set(k, [v, 0.0, 0.0, 0.0]);
+        }
+        assert!(regs::real_clouds(&s));
+        let half = (SIZE.0 / 2, SIZE.1 / 2);
+        let image = |v: &wgpu::TextureView| {
+            let row = (half.0 * 8).next_multiple_of(256);
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(row * half.1),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(half.1) };
+            let tex = v.texture();
+            enc.copy_texture_to_buffer(tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout }, tex.size());
+            queue.submit(Some(enc.finish()));
+            buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let data = buf.slice(..).get_mapped_range().unwrap().to_vec();
+            let lines = (0..half.1 as usize).map(|y| &data[y * row as usize..][..half.0 as usize * 8]);
+            lines.flat_map(|l| bytemuck::cast_slice::<u8, u16>(l).iter().map(|v| half_float(*v)).collect::<Vec<_>>()).collect::<Vec<f32>>()
+        };
+        let mut chain = Chain::new(&device, &queue);
+        let noise = chain.cloud_noise(&device, &queue);
+        let (dark, spare) = (chain.gpu.black.clone(), make_view(&device, "spare", half, F16));
+        let mut draw = |c: &mut CloudView, inp: &FrameIn, full: bool| {
+            let mut r = regs::frame_regs(&s, inp, &mut chain.state, 0.0, 0.0, 0.99);
+            let wind = r[62][1];
+            c.begin(inp, wind, &mut r);
+            queue.write_buffer(&chain.gpu.regs_buf, 0, bytemuck::cast_slice(&r));
+            chain.gpu.k = 0;
+            let mut enc = device.create_command_encoder(&Default::default());
+            c.run(&mut chain.gpu, &device, &queue, &mut enc, &dark, &noise, &spare, full);
+            chain.gpu.flush(&queue);
+            queue.submit(Some(enc.finish()));
+        };
+        // Frames a second, speed (m/s), turn (degrees a second), views, may be how much worse than all pixels.
+        let cases = [("drive", 140.0, 100.0, 60.0, 1), ("slow", 60.0, 100.0, 60.0, 1), ("spin", 60.0, 30.0, 300.0, 1), ("fast", 300.0, 100.0, 60.0, 1), ("two", 60.0, 100.0, 60.0, 2)];
+        for (name, rate, speed, turn, views) in cases {
+            const LAST: usize = 60;
+            let at = |f: usize, k: usize| {
+                let t = f as f32 / rate;
+                camera(Vec3::new(t * speed, 20.0, k as f32 * 40.0), (t * turn + k as f32 * 150.0).to_radians(), 10.0 + t, SIZE)
+            };
+            let mut want = vec![0.0; (half.0 * half.1 * 4) as usize];
+            for k in 0..64 {
+                let mut c = CloudView::new(&device, SIZE);
+                c.frame = k;
+                draw(&mut c, &at(LAST, 0), true);
+                want.iter_mut().zip(image(c.image())).for_each(|(a, b)| *a += b / 64.0);
+            }
+            let mut seen = Vec::new();
+            for full in [true, false] {
+                let mut c: Vec<_> = (0..views).map(|_| CloudView::new(&device, SIZE)).collect();
+                for f in 0..=LAST {
+                    for k in (0..views).rev() {
+                        draw(&mut c[k], &at(f, k), full);
+                        assert!(c[k].fresh == (f < 1) || f == 1, "{name}: frame {f}");
+                    }
+                }
+                seen.push(image(c[0].image()));
+                if !full {
+                    // Another camera: nothing of the old one.
+                    let next = camera(Vec3::new(500.0, 30.0, 90.0), 1.0, at(LAST, 0).time + 1.0 / rate, SIZE);
+                    let mut alone = CloudView::new(&device, SIZE);
+                    alone.frame = c[0].frame;
+                    draw(&mut c[0], &next, false);
+                    draw(&mut alone, &next, true);
+                    assert!(image(c[0].image()) == image(alone.image()), "{name}: the first picture after a cut");
+                }
+            }
+            if let Some(dir) = std::env::var_os("TMF_CLOUD_OUT") {
+                for (kind, image) in [("mean", &want), ("full", &seen[0]), ("spread", &seen[1])] {
+                    let mut ppm = format!("P6 {} {} 255\n", half.0, half.1).into_bytes();
+                    for c in image.chunks(4) {
+                        ppm.extend([0.10, 0.22, 0.45].iter().zip(c).map(|(sky, v)| ((sky * c[3] + v * 0.4).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8));
+                    }
+                    std::fs::write(std::path::Path::new(&dir).join(format!("{name}-{kind}.ppm")), ppm).unwrap();
+                }
+            }
+            let error = |image: &[f32]| {
+                let sum = image.iter().zip(&want).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>();
+                (sum / image.len() as f64).sqrt()
+            };
+            let (full, spread) = (error(&seen[0]), error(&seen[1]));
+            println!("{name}: rms full {full:.4}, spread {spread:.4}");
+            assert!(spread < full * 1.5 + 0.005, "{name}: full {full}, spread {spread}");
+        }
+    }
+
     #[test]
     fn module_validates() {
         let src = super::source();

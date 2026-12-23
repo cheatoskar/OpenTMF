@@ -43,10 +43,17 @@ pub fn show(ui: &mut Ui, st: &mut LauncherState) {
     let own_child = st.child.is_some();
     st.mods.tick(own_child);
     st.mods.load_icons(ui.ctx());
+    st.mods.load_covers(ui.ctx());
     st.mods.page_shown();
     st.mods.load_offer_icons(ui.ctx());
     let mut act: Vec<Action> = Vec::new();
     notices(ui, &st.mods, &mut act);
+    let page = st.addon_open.is_some();
+    st.dirty |= super::addons::show(ui, &mut st.settings.addons, &mut st.example, &mut st.addon_open);
+    if page {
+        act.into_iter().for_each(|a| apply(&mut st.mods, a));
+        return;
+    }
 
     if st.mods.plugins_dir().is_none() {
         section_card(ui, S::SEC_INSTALLED(), |ui| {
@@ -252,6 +259,12 @@ fn package_row(ui: &mut Ui, m: &ModsState, pkg: &Package, act: &mut Vec<Action>)
     let can_files = m.can_change_files();
     let update = m.update_for(pkg);
     row(ui, |ui, w| {
+        if let Some(cover) = m.cover_id(id) {
+            let cw = w.min(480.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(cw, (cw * 9.0 / 16.0).round()), Sense::hover());
+            super::addons::paint_picture(ui, rect, Some(cover), pkg.name(), r(R_CONTROL));
+            ui.add_space(6.0);
+        }
         ui.horizontal(|ui| {
             let left_w = (w - 150.0).max(200.0);
             ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::left_to_right(Align::Min), |ui| {

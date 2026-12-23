@@ -289,7 +289,7 @@ pub struct Graphics {
     /// Stadium water geometry (`StadiumWater` in original display config).
     pub stadium_water_geometry: bool,
     /// Improved look (`SceneRenderer::set_improved`): soft sun shadows, light shafts, water glint, neon and lamp
-    /// glow, night sky. Not in the original; off gives the original look. Default on on the PC, off on phones.
+    /// glow, night sky. Not in the original, so off by default and not part of the quality presets.
     pub improved_look: bool,
     /// Strength of each effect of the improved look; not in the menu (the menu has one switch).
     pub improved_strength: ImprovedStrength,
@@ -312,12 +312,12 @@ pub struct ImprovedStrength {
     pub night_sky: u16,
     /// Contact shadows (ambient occlusion).
     pub ao: u16,
-    /// Colour grade (contrast, soft highlights, warm/cool, vignette).
+    /// How much darker the night is.
     pub grade: u16,
-    /// Sun haze and the glow around the sun.
-    pub haze: u16,
     /// Shadows of the floodlights at night.
     pub spot_shadows: u16,
+    pub clouds: u16,
+    pub beams: u16,
 }
 
 impl Default for ImprovedStrength {
@@ -330,8 +330,9 @@ impl Default for ImprovedStrength {
             night_sky: 100,
             ao: 100,
             grade: 100,
-            haze: 100,
             spot_shadows: 100,
+            clouds: 100,
+            beams: 100,
         }
     }
 }
@@ -360,7 +361,7 @@ impl Default for Graphics {
             monitor: None,
             force_bloom: false,
             stadium_water_geometry: true,
-            improved_look: cfg!(not(target_os = "android")),
+            improved_look: false,
             improved_strength: ImprovedStrength::default(),
         }
     }
@@ -1185,6 +1186,27 @@ pub struct Settings {
     pub game: Game,
     pub profile: Profile,
     pub updates: Updates,
+    pub network: Network,
+    pub addons: crate::addons::Addons,
+    pub race_modes: crate::addons::RaceChoice,
+}
+
+/// Network play between OpenTMF clients (own feature).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Network {
+    /// Addresses joined last, newest first; the menu can clear them.
+    pub last_addresses: Vec<String>,
+}
+
+impl Network {
+    pub const KEPT: usize = 8;
+
+    pub fn joined(&mut self, address: &str) {
+        self.last_addresses.retain(|a| !a.eq_ignore_ascii_case(address));
+        self.last_addresses.insert(0, address.to_string());
+        self.last_addresses.truncate(Self::KEPT);
+    }
 }
 
 /// Update notice of the Android app (own feature, not in the original; the PC launcher keeps its own
@@ -1493,6 +1515,17 @@ sensitivity = 99.0
     }
 
     #[test]
+    fn joined_addresses_are_kept_once_newest_first() {
+        let mut n = Network::default();
+        for i in 0..20 {
+            n.joined(&format!("192.168.0.{i}"));
+        }
+        n.joined("192.168.0.15");
+        assert_eq!(n.last_addresses.len(), Network::KEPT);
+        assert_eq!(n.last_addresses[..3], ["192.168.0.15", "192.168.0.19", "192.168.0.18"]);
+    }
+
+    #[test]
     fn save_and_load_via_file() {
         let dir = std::env::temp_dir().join(format!("tmf-ui-test-{}", std::process::id()));
         let path = dir.join("sub").join("settings.toml");
@@ -1518,7 +1551,7 @@ sensitivity = 99.0
         assert_eq!(old.graphics.monitor, None);
         assert!(!old.graphics.force_bloom);
         assert!(old.graphics.stadium_water_geometry);
-        assert_eq!(old.graphics.improved_look, cfg!(not(target_os = "android")));
+        assert!(!old.graphics.improved_look);
         assert_eq!(old.controls.preferred_gamepad, None);
         assert!(old.controls.rumble);
         assert!(old.controls.freeze_unused_axes);

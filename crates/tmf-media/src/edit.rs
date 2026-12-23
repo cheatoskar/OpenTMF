@@ -247,6 +247,14 @@ pub fn remove_key(b: &mut Block, i: usize) -> bool {
         Block::FxBloom { keys } => rm(keys, i),
         Block::FxBlurDepth { keys } => rm(keys, i),
         Block::Stereo3d { keys } => rm(keys, i),
+        Block::Triangles2D(t) | Block::Triangles3D(t) => {
+            let n = t.vertices_per_key;
+            let done = rm(&mut t.times, i);
+            if done {
+                t.positions.drain(i * n..((i + 1) * n).min(t.positions.len()));
+            }
+            done
+        }
         _ => false,
     }
 }
@@ -324,9 +332,15 @@ pub fn new_block(kind: BlockKind, start: f32, len: f32) -> Block {
         BlockKind::Stereo3d => Block::Stereo3d {
             keys: vec![StereoKey { time: start, up_to_max: 0.05, screen_distance: 8.0 }, StereoKey { time: end, up_to_max: 0.05, screen_distance: 8.0 }],
         },
-        // Draft: an empty block (the vertices come from the triangle editor, which is missing); the seven trailing
-        // words of chunk 0x03029001 are unknown and written as zero.
-        BlockKind::Triangles2D => Block::Triangles2D(Triangles { times: vec![start, end], vertices_per_key: 0, positions: Vec::new(), colors: Vec::new(), triangles: Vec::new(), unknown: [0; 7] }),
+        // The trailing words are the draw plane of the editor (mode, normal, point; analysis of the original executable).
+        BlockKind::Triangles2D => Block::Triangles2D(Triangles {
+            times: vec![start, end],
+            vertices_per_key: 0,
+            positions: Vec::new(),
+            colors: Vec::new(),
+            triangles: Vec::new(),
+            unknown: [1, 0, 0, 1.0f32.to_bits(), 0, 0, 0],
+        }),
     }
 }
 
@@ -360,8 +374,60 @@ pub fn insert_key_copy(b: &mut Block, t: f32, from: usize) -> Option<usize> {
             SoundChunk::File { keys, .. } | SoundChunk::V0 { keys, .. } => put(keys, |k| &mut k.time, t, from),
             _ => None,
         }),
-        Block::CameraGame { .. } | Block::Trails { .. } | Block::FxBlurMotion { .. } | Block::Ghost { .. } | Block::Triangles2D(_) | Block::Triangles3D(_) => None,
+        // The corners stand where they are at that time (analysis of the original executable).
+        Block::Triangles2D(tri) | Block::Triangles3D(tri) => {
+            let i = tri.times.iter().position(|x| *x > t).unwrap_or(tri.times.len());
+            let n = tri.vertices_per_key;
+            let a = i.checked_sub(1)?;
+            let b = i.min(tri.times.len() - 1);
+            let span = tri.times[b] - tri.times[a];
+            let s = if span > 0.0 { (t - tri.times[a]) / span } else { 0.0 };
+            let (p, q) = (tri.positions.get(a * n..(a + 1) * n)?, tri.positions.get(b * n..(b + 1) * n)?);
+            let row: Vec<[f32; 3]> = p.iter().zip(q).map(|(p, q)| [0, 1, 2].map(|k| p[k] + (q[k] - p[k]) * s)).collect();
+            tri.positions.splice(i * n..i * n, row);
+            tri.times.insert(i, t);
+            Some(i)
+        }
+        Block::CameraGame { .. } | Block::Trails { .. } | Block::FxBlurMotion { .. } | Block::Ghost { .. } => None,
     }
+}
+
+/// Corners of key `key`.
+pub fn corners(t: &Triangles, key: usize) -> &[[f32; 3]] {
+    let n = t.vertices_per_key;
+    t.positions.get(key * n..(key + 1) * n).unwrap_or(&[])
+}
+
+/// Adds a corner at `p` in every key; returns its index.
+pub fn add_corner(t: &mut Triangles, p: [f32; 3], color: [f32; 4]) -> usize {
+    let n = t.vertices_per_key;
+    for key in (0..t.times.len()).rev() {
+        t.positions.insert((key + 1) * n, p);
+    }
+    t.colors.push(color);
+    t.vertices_per_key = n + 1;
+    n
+}
+
+/// Removes corners from every key together with the triangles that use them (analysis of the original executable).
+pub fn remove_corners(t: &mut Triangles, gone: &[usize]) {
+    let n = t.vertices_per_key;
+    let stays = |i: usize| !gone.contains(&i);
+    let mut i = 0;
+    t.positions.retain(|_| {
+        i += 1;
+        stays((i - 1) % n)
+    });
+    let mut i = 0;
+    t.colors.retain(|_| {
+        i += 1;
+        stays(i - 1)
+    });
+    t.triangles.retain(|c| c.iter().all(|&i| stays(i as usize)));
+    for i in t.triangles.iter_mut().flatten() {
+        *i -= gone.iter().filter(|&&g| g < *i as usize).count() as u32;
+    }
+    t.vertices_per_key = (0..n).filter(|&i| stays(i)).count();
 }
 
 /// Appends an empty track; returns its index.

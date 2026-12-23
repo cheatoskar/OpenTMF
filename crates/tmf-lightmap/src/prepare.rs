@@ -147,6 +147,25 @@ pub fn default_uvs(scene: &RenderScene, extras: Option<&RenderSceneExtras>) -> V
     (0..scene.meshes.len()).map(|i| default_mesh_uv(scene, extras, i)).collect()
 }
 
+fn table_of(scene: &RenderScene, extras: &RenderSceneExtras) -> CorpusTable {
+    if extras.corpora.iter().all(|c| c.tile_count_u.unwrap_or(0) == 0) {
+        // No tile counts from the shim (non-Stadium): same estimate the baker used.
+        CorpusTable::from_scene_with_tiles(extras, false, &crate::bake::estimate_tiles(scene, extras))
+    } else {
+        CorpusTable::from_scene(extras, false)
+    }
+}
+
+/// The lightmap UVs [`prepare`] will pick for an own bake of this scene, before there is one: a scene loaded with them
+/// takes the finished atlas without new vertices. `outside`: [`crate::BakeParams::outside`] of that bake.
+pub fn planned_uvs(scene: &RenderScene, extras: &RenderSceneExtras, outside: (u32, u32)) -> Vec<Vec<[f32; 2]>> {
+    let table = table_of(scene, extras);
+    let mapping = crate::allocate(&table.blocks(), crate::bake::ATLAS_SIZE, outside);
+    let mut rects = crate::instance_rects(&mapping, &table.instance_corpus);
+    rects.resize(scene.instances.len(), [0.0; 4]);
+    pick_sets(scene, Some(extras), &table, &rects, None).1.into_iter().map(|(_, uv)| uv).collect()
+}
+
 /// Corpus table from the scene's corpus data, or `table` (diagnostics: TSV) when given.
 /// Grid mismatch: only the stadium shell keeps its rect, unless `allow_mismatch` (diagnostics: all
 /// rects in the cache grid, minus instances that land on unlit texels).
@@ -173,12 +192,7 @@ pub fn prepare(
         (Some(t), _) => t,
         (None, Some(e)) if !e.corpora.is_empty() => {
             // TM's cache mode counts every corpus with a tile count (no shader check).
-            from_scene = if e.corpora.iter().all(|c| c.tile_count_u.unwrap_or(0) == 0) {
-                // No tile counts from the shim (non-Stadium): same estimate the baker used.
-                CorpusTable::from_scene_with_tiles(e, false, &crate::bake::estimate_tiles(scene, e))
-            } else {
-                CorpusTable::from_scene(e, false)
-            };
+            from_scene = table_of(scene, e);
             &from_scene
         }
         _ => return fallback(Fallback::NoCorpusData, report),
@@ -213,71 +227,7 @@ pub fn prepare(
 
     let baked = crate::bake::is_baked(&lm.cache);
     let t_uv0 = Instant::now();
-    let span = |inst: usize| -> u32 {
-        table
-            .instance_corpus
-            .get(inst)
-            .copied()
-            .flatten()
-            .map(|c| &table.corpora[c as usize])
-            .map_or(1, |c| if c.outside { 1 } else { c.tile_count_u.max(1) })
-    };
-    let mut by_mesh: Vec<Vec<usize>> = vec![Vec::new(); scene.meshes.len()];
-    for (i, inst) in scene.instances.iter().enumerate() {
-        if rects[i][0] > 0.0
-            && let Some(v) = by_mesh.get_mut(inst.mesh as usize)
-        {
-            v.push(i);
-        }
-    }
-
-    let per_mesh: Vec<(Option<usize>, Vec<[f32; 2]>)> = by_mesh
-        .par_iter()
-        .enumerate()
-        .map(|(mi, insts)| {
-            if insts.is_empty() {
-                return (None, default_mesh_uv(scene, extras, mi));
-            }
-            let mesh = &scene.meshes[mi];
-            let sets = mesh_uv_sets(scene, extras, mi);
-            let tiles = insts.iter().map(|&i| span(i)).max().unwrap_or(1);
-            let best = if baked {
-                // Our own atlas is filled everywhere; use the baker's rule instead of coverage.
-                let material = &scene.materials[scene.instances[insts[0]].material as usize].source_path;
-                crate::bake::baked_uv_set(material, &sets, &mesh.indices, mesh.vertices.len(), tiles).map(|k| (k, (1.0, 1.0)))
-            } else {
-                // A set that squeezes the mesh into a fraction of a texel (the dirt ground plane's uv0: 0.02 % of
-                // the tile) samples one texel and wins on coverage whenever that texel is lit; skip such sets as
-                // long as a real parametrisation exists.
-                let real = crate::bake::uv_set_metrics(&sets, &mesh.indices, mesh.vertices.len(), tiles);
-                let any_real = real.iter().any(Option::is_some);
-                let mut best: Option<(usize, (f32, f32))> = None;
-                for (k, set) in sets.iter().enumerate() {
-                    if any_real && real[k].is_none() {
-                        continue;
-                    }
-                    if set.len() != mesh.vertices.len() || !in_lightmap_range(set, &mesh.indices, tiles) {
-                        continue;
-                    }
-                    let tris = sample_triangles(set, &mesh.indices);
-                    let score = insts.iter().take(SET_PROBE_INSTANCES).fold((0.0, 0.0), |(a, b), &i| {
-                        (
-                            a + crate::corpus::coverage_above_texture(&lm.atlas, rects[i], &tris, LIT_CLEAR),
-                            b + crate::corpus::coverage_above_texture(&lm.atlas, rects[i], &tris, LIT_ANY),
-                        )
-                    });
-                    if best.is_none_or(|(_, b)| score.0 > b.0 || (score.0 == b.0 && score.1 > b.1)) {
-                        best = Some((k, score));
-                    }
-                }
-                best
-            };
-            match best {
-                Some((k, _)) => (Some(k), sets[k].clone()),
-                None => (None, default_mesh_uv(scene, extras, mi)),
-            }
-        })
-        .collect();
+    let (by_mesh, per_mesh) = pick_sets(scene, extras, table, &rects, Some((&lm.atlas, baked)));
 
     let mut mesh_uv = Vec::with_capacity(per_mesh.len());
     let mut chosen = vec![false; scene.meshes.len()];
@@ -331,6 +281,113 @@ pub fn prepare(
 
     let amb_dir_occ = lm.cache.flag;
     Prepared { mesh_uv, baked: Ok(Baked { atlas: lm.atlas, instance_rects: rects, amb_dir_occ }), report }
+}
+
+/// Lightmapped instances per mesh, and per mesh the UV set of its lightmap with its UVs. `atlas`: the texture and whether
+/// it is an own bake; `None`: an own bake still to come.
+#[allow(clippy::type_complexity)]
+fn pick_sets(
+    scene: &RenderScene,
+    extras: Option<&RenderSceneExtras>,
+    table: &CorpusTable,
+    rects: &[[f32; 4]],
+    atlas: Option<(&crate::Texture, bool)>,
+) -> (Vec<Vec<usize>>, Vec<(Option<usize>, Vec<[f32; 2]>)>) {
+    let span = |inst: usize| -> u32 {
+        table
+            .instance_corpus
+            .get(inst)
+            .copied()
+            .flatten()
+            .map(|c| &table.corpora[c as usize])
+            .map_or(1, |c| if c.outside { 1 } else { c.tile_count_u.max(1) })
+    };
+    let mut by_mesh: Vec<Vec<usize>> = vec![Vec::new(); scene.meshes.len()];
+    for (i, inst) in scene.instances.iter().enumerate() {
+        if rects[i][0] > 0.0
+            && let Some(v) = by_mesh.get_mut(inst.mesh as usize)
+        {
+            v.push(i);
+        }
+    }
+
+    let is_shell = |insts: &[usize]| !insts.is_empty() && insts.iter().all(|&i| table.instance_corpus[i].is_some_and(|c| table.corpora[c as usize].outside));
+    let material_of = |i: usize| &scene.materials[scene.instances[i].material as usize].source_path;
+    let baked_set = |mi: usize, insts: &[usize], sets: &[Vec<[f32; 2]>]| {
+        let tiles = insts.iter().map(|&i| span(i)).max().unwrap_or(1);
+        crate::bake::baked_uv_set(material_of(insts[0]), sets, &scene.meshes[mi].indices, scene.meshes[mi].vertices.len(), tiles)
+    };
+    // An own bake holds nothing but the grass in the shell's block. The other parts of the shell take the set that lies
+    // on it, which is known without the atlas.
+    let islands = match atlas {
+        Some((_, false)) => None,
+        _ => {
+            let grass: Vec<(usize, usize, Vec<[f32; 2]>)> = by_mesh
+                .iter()
+                .enumerate()
+                .filter(|(_, insts)| is_shell(insts) && crate::bake::writes_lightmap(material_of(insts[0]), true))
+                .filter_map(|(mi, insts)| {
+                    let sets = mesh_uv_sets(scene, extras, mi);
+                    baked_set(mi, insts, &sets).map(|k| (mi, insts[0], sets[k].clone()))
+                })
+                .collect();
+            let grass: Vec<_> = grass.iter().map(|(mi, i, uv)| (*mi, uv.as_slice(), rects[*i])).collect();
+            Some(crate::bake::shell_islands(scene, &grass))
+        }
+    };
+
+    let per_mesh: Vec<(Option<usize>, Vec<[f32; 2]>)> = by_mesh
+        .par_iter()
+        .enumerate()
+        .map(|(mi, insts)| {
+            if insts.is_empty() {
+                return (None, default_mesh_uv(scene, extras, mi));
+            }
+            let mesh = &scene.meshes[mi];
+            let sets = mesh_uv_sets(scene, extras, mi);
+            let tiles = insts.iter().map(|&i| span(i)).max().unwrap_or(1);
+            let own = |k: Option<usize>| k.map(|k| (k, (1.0, 1.0)));
+            let shown = match (&islands, atlas) {
+                (Some(t), _) => is_shell(insts).then_some(t),
+                (None, a) => a.map(|a| a.0),
+            };
+            let best = if let Some(atlas) = shown {
+                // A set that squeezes the mesh into a fraction of a texel (the dirt ground plane's uv0: 0.02 % of
+                // the tile) samples one texel and wins on coverage whenever that texel is lit; skip such sets as
+                // long as a real parametrisation exists.
+                let real = crate::bake::uv_set_metrics(&sets, &mesh.indices, mesh.vertices.len(), tiles);
+                let any_real = real.iter().any(Option::is_some);
+                let mut best: Option<(usize, (f32, f32))> = None;
+                for (k, set) in sets.iter().enumerate() {
+                    if any_real && real[k].is_none() {
+                        continue;
+                    }
+                    if set.len() != mesh.vertices.len() || !in_lightmap_range(set, &mesh.indices, tiles) {
+                        continue;
+                    }
+                    let tris = sample_triangles(set, &mesh.indices);
+                    let score = insts.iter().take(SET_PROBE_INSTANCES).fold((0.0, 0.0), |(a, b), &i| {
+                        (
+                            a + crate::corpus::coverage_above_texture(atlas, rects[i], &tris, LIT_CLEAR),
+                            b + crate::corpus::coverage_above_texture(atlas, rects[i], &tris, LIT_ANY),
+                        )
+                    });
+                    if best.is_none_or(|(_, b)| score.0 > b.0 || (score.0 == b.0 && score.1 > b.1)) {
+                        best = Some((k, score));
+                    }
+                }
+                best
+            } else {
+                // Our own atlas is filled everywhere but in the shell's block; use the baker's rule instead of coverage.
+                own(baked_set(mi, insts, &sets))
+            };
+            match best {
+                Some((k, _)) => (Some(k), sets[k].clone()),
+                None => (None, default_mesh_uv(scene, extras, mi)),
+            }
+        })
+        .collect();
+    (by_mesh, per_mesh)
 }
 
 /// Lightmap UVs of a corpus with `tiles` cells span `[0, tiles] x [0, 1]`; tiling texture

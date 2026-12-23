@@ -356,9 +356,12 @@ impl Gbx {
     }
 }
 
+/// Largest unpacked body; a prepared file could otherwise fill the memory.
+const MAX_BODY: usize = 256 << 20;
+
 /// LZO1X decompression (GBX body).
 pub fn lzo_decompress(data: &[u8], expected: usize) -> Result<Vec<u8>> {
-    let out = lzokay_native::decompress_all(data, Some(expected))
+    let out = lzokay_native::decompress_all_bounded(data, expected.min(MAX_BODY))
         .map_err(|e| Error::Format(format!("LZO: {e:?}")))?;
     if out.len() != expected {
         return Err(Error::Format(format!(

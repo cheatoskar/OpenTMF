@@ -737,6 +737,8 @@ struct Loaded {
     uv_sets: Option<Vec<Vec<Vec<[f32; 2]>>>>,
     sprites: Vec<tmf_scene::SpriteBatch>,
     linked: Vec<tmf_scene::LinkedSolid>,
+    /// Block of every instance (`tmf_render::block_order`).
+    blocks: Vec<u32>,
     block_lights: Vec<tmf_render::blocklight::BlockLight>,
     block_flares: Vec<tmf_render::blocklight::BlockFlare>,
     /// Block skins of the map (`tmf_bink::map::map_skins`).
@@ -753,6 +755,7 @@ fn upload_scene(r: &mut SceneRenderer, loaded: &Loaded, a: &Args) -> Result<(), 
     }
     r.set_sprites(loaded.sprites.clone());
     r.set_linked_solids(loaded.linked.clone());
+    r.set_instance_blocks(loaded.blocks.clone());
     r.set_block_lights(loaded.block_lights.clone());
     r.set_block_skins(loaded.skins.clone());
     if a.block_flares {
@@ -901,6 +904,7 @@ fn load_synthetic(a: &Args) -> Loaded {
         uv_sets: None,
         sprites: Vec::new(),
         linked: Vec::new(),
+        blocks: Vec::new(),
         block_lights: Vec::new(),
         block_flares: Vec::new(),
         skins: None,
@@ -1111,9 +1115,9 @@ fn load_fv(a: &Args) -> Result<Loaded, String> {
             }
         })
     };
-    let (sprites, linked) = {
+    let (sprites, linked, blocks) = {
         use tmf_scene::Simulation;
-        sim.render_scene_extras().ok().flatten().map(|e| (e.sprites, e.linked_solids)).unwrap_or_default()
+        sim.render_scene_extras().ok().flatten().map(|e| (tmf_render::block_order(&e), e)).map(|(b, e)| (e.sprites, e.linked_solids, b)).unwrap_or_default()
     };
     if std::env::var("INSDUMP").is_ok() { for (n, i) in scene.instances.iter().enumerate() { let m = glam::Mat4::from_cols_array_2d(&i.transform); let me = &scene.meshes[i.mesh as usize]; let (mut lo, mut hi) = (glam::Vec3::splat(1e9), glam::Vec3::splat(-1e9)); for v in &me.vertices { let w = m.transform_point3(glam::Vec3::from_array(v.position)); lo = lo.min(w); hi = hi.max(w); } let mt = &scene.materials[i.material as usize]; eprintln!("INS n={} lod={} far={} vis={} mesh={} t=({:.1},{:.1},{:.1}) tris={} mat={} bb=({:.2},{:.2},{:.2})-({:.2},{:.2},{:.2})", n, i.lod_level, i.lod_far_distance, i.visible, i.mesh, i.transform[3][0], i.transform[3][1], i.transform[3][2], me.indices.len()/3, mt.source_path, lo.x, lo.y, lo.z, hi.x, hi.y, hi.z); } }
     if std::env::var("CORPDUMP").is_ok() {
@@ -1193,6 +1197,7 @@ fn load_fv(a: &Args) -> Result<Loaded, String> {
         uv_sets,
         sprites,
         linked,
+        blocks,
         block_lights,
         block_flares,
         skins,

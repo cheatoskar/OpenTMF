@@ -295,6 +295,7 @@ FV_API size_t fv_struct_size(uint32_t which) {
     case FV_STRUCT_LIGHTMAP_CORPUS_VIEW: return sizeof(FvLightmapCorpusView);
     case FV_STRUCT_SPRITE_VERTEX: return sizeof(FvSpriteVertex);
     case FV_STRUCT_SPRITE_BATCH_VIEW: return sizeof(FvSpriteBatchView);
+    case FV_STRUCT_TRIGGER_VIEW: return sizeof(FvTriggerView);
     default: return 0u;
     }
 }
@@ -750,6 +751,31 @@ FV_API int32_t fv_render_scene_linked_solid(const FvRenderScene *scene, size_t i
     out->solid_path = l.solidPath.c_str();
     out->name = l.name.c_str();
     out->block_name = l.blockName.c_str();
+    return FV_OK;
+}
+
+FV_API int32_t fv_render_scene_trigger_count(const FvRenderScene *scene, size_t *out_count) {
+    if (scene == nullptr || out_count == nullptr) return Fail(FV_ERR_INVALID_ARGUMENT, "NULL-Argument");
+    *out_count = scene->overlay->applied ? scene->overlay->triggers.size() : 0u;
+    return FV_OK;
+}
+
+FV_API int32_t fv_render_scene_trigger(const FvRenderScene *scene, size_t index, FvTriggerView *out) {
+    if (scene == nullptr || out == nullptr) return Fail(FV_ERR_INVALID_ARGUMENT, "NULL-Argument");
+    if (!scene->overlay->applied || index >= scene->overlay->triggers.size()) {
+        return Fail(FV_ERR_OUT_OF_RANGE, "trigger index out of range");
+    }
+    const fv_shim::Trigger &t = scene->overlay->triggers[index];
+    std::memset(out, 0, sizeof(*out));
+    out->positions = t.positions.data();
+    out->triangle_count = t.positions.size() / 9u;
+    out->block_name = t.blockName.c_str();
+    Copy3(out->spawn_basis_x, t.spawn.basisX);
+    Copy3(out->spawn_basis_y, t.spawn.basisY);
+    Copy3(out->spawn_basis_z, t.spawn.basisZ);
+    Copy3(out->spawn_translation, t.spawn.translation);
+    out->role = t.role;
+    out->has_spawn = t.hasSpawn ? 1u : 0u;
     return FV_OK;
 }
 

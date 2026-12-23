@@ -223,8 +223,8 @@ impl Counter {
     }
 }
 
-/// The game closes every open clip side of a block with the clip block's mobil (`StadiumRoadMainClip` ...), which the
-/// track file does not store.
+/// The game closes every open clip side of a block with the clip block's mobil (`StadiumRoadMainClip` ...). Where a
+/// track file stores those clip blocks they are the same pieces and must not be counted again.
 pub fn open_clip_vertices(c: &mut Counter, packs: &PackSet, cat: &tmf_editor::catalog::BlockCatalog, map: &tmf_editor::Map, rules: Rules) -> u64 {
     let mut sum = 0;
     for issue in map.open_clips(cat, tmf_editor::map::Convention::GAME) {
@@ -253,6 +253,9 @@ impl CostTable {
     pub fn cost(&mut self, map: &tmf_editor::Map) -> u32 {
         let mut verts = open_clip_vertices(&mut self.counter, &self.packs, &self.cat, map, GAME_RULES);
         for b in map.blocks() {
+            if self.cat.get(&b.name).is_some_and(|i| i.is_clip()) {
+                continue;
+            }
             let key = (b.name.clone(), b.is_ground(), b.variant());
             let v = match self.per_block.get(&key) {
                 Some(v) => *v,

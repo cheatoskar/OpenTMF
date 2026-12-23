@@ -177,6 +177,15 @@ pub fn warm_up() {
     }
 }
 
+/// Creating a Vulkan instance or device takes the loader's lock and then that of every layer; an overlay layer (RivaTuner)
+/// takes them the other way round when the window's swapchain is created. Both at once stood still for good, so the
+/// client holds this lock around its swapchain calls and the baker around its set-up.
+static DRIVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn driver_lock() -> std::sync::MutexGuard<'static, ()> {
+    DRIVER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct GpuBaker {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
@@ -205,6 +214,7 @@ impl GpuBaker {
     }
 
     pub fn new() -> Result<Self, String> {
+        let driver = driver_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -225,6 +235,7 @@ impl GpuBaker {
             ..Default::default()
         }))
         .map_err(|e| format!("device: {e}"))?;
+        drop(driver);
         let max_storage = device.limits().max_storage_buffer_binding_size;
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::COMPUTE;
         let storage = |binding, visibility, read_only| wgpu::BindGroupLayoutEntry {

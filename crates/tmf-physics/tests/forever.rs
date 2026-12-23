@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use tmf_physics::ForeverSimulation;
 use tmf_physics::sandbox::FvInputEvent;
-use tmf_scene::{Input, InputAction, Mode, RaceCamera, Simulation};
+use tmf_scene::{CarMotion, Input, InputAction, Mode, RaceCamera, Simulation};
 
 fn data() -> Option<(PathBuf, PathBuf, u32)> {
     let packs = tmf_paths::find_packs(None).unwrap_or_default();
@@ -367,4 +367,73 @@ fn wheel_slip_agrees_with_the_sliding_flag() {
     assert_eq!(unflagged, 0, "a ratio above 1 is always a sliding wheel");
     assert!(over_one > 0, "the replay slides, so some wheel must exceed the limit");
     assert!(flagged >= over_one);
+}
+
+#[test]
+fn writing_back_the_motion_changes_nothing() {
+    let Some((packs, replay, expected)) = data() else { return };
+    let mut plain = ForeverSimulation::open(&packs, &replay, Mode::Replay).unwrap();
+    let mut touched = ForeverSimulation::open(&packs, &replay, Mode::Replay).unwrap();
+    loop {
+        let motion = touched.motion().unwrap();
+        touched.set_motion(&motion).unwrap();
+        let (a, b) = (plain.step(1).unwrap(), touched.step(1).unwrap());
+        assert_eq!(plain.raw_state(), touched.raw_state(), "tick {}", a.tick);
+        if a.race_completed {
+            assert_eq!(b.finish_time_ms, Some(expected));
+            break;
+        }
+        assert!(plain.remaining_ticks() > 0);
+    }
+}
+
+#[test]
+fn a_jump_collects_no_checkpoint_on_the_way_and_stays_calm() {
+    let Some((packs, replay, _)) = data() else { return };
+    // Where the recorded run is half a second after its first checkpoint.
+    let mut guide = ForeverSimulation::open(&packs, &replay, Mode::Replay).unwrap();
+    while guide.step(1).unwrap().checkpoints_collected == 0 {
+        assert!(guide.remaining_ticks() > 0, "the track has no checkpoint");
+    }
+    guide.step(50).unwrap();
+    let target = guide.motion().unwrap();
+    let speed = |m: &CarMotion| dist(m.velocity, [0.0; 3]);
+
+    let mut sim = ForeverSimulation::open(&packs, &replay, Mode::Live).unwrap();
+    sim.push_input(Input::Switch { action: InputAction::Accelerate, pressed: true }).unwrap();
+    sim.step(100).unwrap();
+    let from = sim.motion().unwrap();
+    assert!(dist(from.position, target.position) > 20.0);
+    sim.set_motion(&target).unwrap();
+    assert_eq!(sim.motion().unwrap().position, target.position);
+    for tick in 1..=30 {
+        let snap = sim.step(1).unwrap();
+        assert_eq!(snap.checkpoints_collected, 0, "tick {tick} after the jump");
+        let m = sim.motion().unwrap();
+        assert!((speed(&m) - speed(&target)).abs() < 5.0, "tick {tick}: {} -> {} m/s", speed(&target), speed(&m));
+        assert!(dist(m.angular_velocity, target.angular_velocity) < 5.0, "tick {tick}: {:?}", m.angular_velocity);
+    }
+}
+
+#[test]
+fn a_push_moves_the_car_and_bad_motions_are_refused() {
+    let Some((packs, replay, _)) = data() else { return };
+    let mut sim = ForeverSimulation::open(&packs, &replay, Mode::Live).unwrap();
+    sim.step(100).unwrap();
+    let before = sim.motion().unwrap();
+    let mut pushed = before;
+    pushed.velocity[1] += 10.0;
+    sim.set_motion(&pushed).unwrap();
+    sim.step(1).unwrap();
+    let rise = sim.motion().unwrap().position[1] - before.position[1];
+    assert!((0.08..0.12).contains(&rise), "10 m/s for one tick: {rise} m");
+
+    let state = *sim.raw_state();
+    assert!(sim.set_motion(&CarMotion { velocity: [f32::NAN; 3], ..before }).is_err());
+    assert!(sim.set_motion(&CarMotion { rotation: [0.0; 4], ..before }).is_err());
+    assert_eq!(*sim.raw_state(), state);
+
+    let body = sim.car_body().unwrap();
+    assert!(body.mass > 0.0 && body.inverse_inertia.iter().all(|i| *i > 0.0), "{body:?}");
+    eprintln!("{body:?}");
 }

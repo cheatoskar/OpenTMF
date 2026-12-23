@@ -38,6 +38,8 @@ pub struct PlacedBlock {
     pub pos: [u8; 3],
     /// Skin path as the map stores it, `None` for blocks without a picture.
     pub skin: Option<String>,
+    /// Where the author published the skin file; empty when the map names no address.
+    pub url: String,
 }
 
 /// Instance `instance` shows the skin of `blocks[block]`.
@@ -148,6 +150,7 @@ mod tests {
             name: name.into(),
             pos,
             skin: skin.map(Into::into),
+            url: String::new(),
         }
     }
 

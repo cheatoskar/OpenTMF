@@ -249,6 +249,9 @@ impl Inner {
                 ball,
                 night_only: l.night_only(),
                 source_size: l.ball[4],
+                shadow: if l.gx_flags & 4 != 0 { l.params[0] * l.params[4] * l.color.into_iter().fold(0.0, f32::max) } else { 0.0 },
+                shadow_range: l.ball[2],
+                surface: crate::blocklight::is_surface_light(&path),
             });
         }
         if lights.is_empty() && flares.is_empty() {
@@ -447,9 +450,43 @@ pub fn convert(img: Image) -> TextureImage {
     }
 }
 
+/// Flare of the light file `light` hung at `at` (car space); `None` for lights without one.
+fn lamp(packs: &PackSet, light: &str, at: &glam::Mat4) -> Option<crate::CarLamp> {
+    let light = tmf_gbx::light::read_plug_light(packs, light).ok()?;
+    let texture = light.flare_bitmap.clone().filter(|_| light.flare_size > 0.0)?;
+    Some(crate::CarLamp {
+        position: at.w_axis.truncate().to_array(),
+        dir: at.z_axis.truncate().to_array(),
+        size: light.flare_size,
+        bias_z: light.flare_bias_z,
+        color: light.color,
+        cone_deg: light.spot.map_or([180.0; 2], |s| [s[0], s[1]]),
+        texture,
+        night_only: light.night_only(),
+    })
+}
+
+/// Flares of a car with a skin's own body, from its light helpers (name and place in the car). `NewApplyGeomSkin`
+/// gives each helper a light of the vehicle's collector (+0x88 .. +0x98); all seven collectors name the same
+/// files for the front, small front and rear lights.
+pub fn skin_lamps(packs: &PackSet, helpers: &[(String, glam::Mat4)]) -> Vec<crate::CarLamp> {
+    helpers
+        .iter()
+        .filter_map(|(name, at)| {
+            let file = match name.as_str() {
+                "FRLight1" | "FLLight1" => "CarFrontLight",
+                "FRLight2" | "FLLight2" | "FRLight3" | "FLLight3" => "CarFrontLightSmall",
+                "RRLight" | "RLLight" => "CarRearLight",
+                _ => return None,
+            };
+            lamp(packs, &format!(r"Vehicles\Media\Light\{file}.Light.Gbx"), at)
+        })
+        .collect()
+}
+
 impl TextureSource for PakTextureSource {
     fn load(&self, path: &str) -> Result<TextureImage, TextureError> {
-        let load = || -> tmf_gbx::Result<Image> {
+        let load = || -> tmf_gbx::Result<(Image, bool)> {
             let mood_path = self.remap.apply(path);
             let r = match self.inner.loader.resolve(mood_path) {
                 Err(_) if mood_path != path => self.inner.loader.resolve(path)?,
@@ -457,13 +494,15 @@ impl TextureSource for PakTextureSource {
             };
             let decode = |l| tmf_gbx::image::decode_image(&self.inner.packs.read_located(l)?);
             // a broken mood image falls back to the default one instead of to white
-            match self.remap.get(&r.image_plain_path) {
+            let img = match self.remap.get(&r.image_plain_path) {
                 Some((_, l)) => decode(l).or_else(|_| decode(&r.image)),
                 None => decode(&r.image),
-            }
+            }?;
+            Ok((img, r.image_plain_path.to_ascii_lowercase().ends_with("seaheightpc3.tga")))
         };
         match load() {
-            Ok(img) => Ok(convert(img)),
+            Ok((img, true)) => Ok(crate::texture::sea_normal_map(convert(img))),
+            Ok((img, false)) => Ok(convert(img)),
             Err(e @ (tmf_gbx::Error::NoImage(_) | tmf_gbx::Error::Unsupported(_))) => {
                 Err(TextureError::NoImage(e.to_string()))
             }
@@ -519,22 +558,7 @@ impl TextureSource for PakTextureSource {
         nodes
             .iter()
             .filter(|n| n.name.starts_with('1'))
-            .filter_map(|n| {
-                let light = tmf_gbx::light::read_plug_light(self.inner.packs, n.light.as_deref()?).ok()?;
-                let texture = light.flare_bitmap.clone().filter(|_| light.flare_size > 0.0)?;
-                let l = n.location;
-                Some(crate::CarLamp {
-                    position: [l[9], l[10], l[11]],
-                    // z column of the row-major `GmIso4`, as `linked::iso4`.
-                    dir: [l[2], l[5], l[8]],
-                    size: light.flare_size,
-                    bias_z: light.flare_bias_z,
-                    color: light.color,
-                    cone_deg: light.spot.map_or([180.0; 2], |s| [s[0], s[1]]),
-                    texture,
-                    night_only: light.night_only(),
-                })
-            })
+            .filter_map(|n| lamp(self.inner.packs, n.light.as_deref()?, &crate::linked::iso4(&n.location)))
             .collect()
     }
 
@@ -781,6 +805,13 @@ mod tests {
         assert!(island.iter().filter(|l| l.color == [1.0; 3]).all(|l| l.night_only && l.dir[2] > 0.99));
         assert!(island.iter().all(|l| l.texture.ends_with("VehicleFXFlare.Texture.gbx")));
         assert_eq!(s.car_lamps("Stadium").len(), 1);
+        let desert = s.car_lamps("Speed");
+        assert!(desert.iter().any(|l| l.color == [1.0, 0.0, 0.0] && (glam::Vec3::from_array(l.position) - glam::Vec3::new(0.6, 0.9, -2.3)).length() < 1e-3), "{desert:?}");
+        let at = glam::Mat4::from_translation(glam::Vec3::new(0.7, 0.6, -2.3));
+        let helpers = ["RRLight", "FLLight1", "FLLight3", "LightFProj"].map(|n| (n.to_string(), at));
+        let lamps = skin_lamps(s.inner.packs, &helpers);
+        assert_eq!(lamps.iter().map(|l| l.color).collect::<Vec<_>>(), [[1.0, 0.0, 0.0], [1.0; 3], [1.0; 3]]);
+        assert!(lamps.iter().all(|l| l.position == [0.7, 0.6, -2.3]));
     }
 
     #[test]

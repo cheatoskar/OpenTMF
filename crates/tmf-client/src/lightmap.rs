@@ -230,6 +230,7 @@ pub fn convert(
     mood: Option<&tmf_mood::MoodParams>,
 ) -> (Option<TrackLightmap>, String) {
     let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let own = lm.as_ref().is_ok_and(|l| tmf_lightmap::bake::is_baked(&l.cache));
     let p = tmf_lightmap::prepare::prepare(lm, scene, extras, None, false);
     let r = &p.report;
     let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -269,10 +270,11 @@ pub fn convert(
         mips: baked.atlas.mips,
         cube: false,
     };
-    let lm = TrackLightmap {
-        extras: SceneExtras { mesh_uv1: p.mesh_uv },
-        data: LightmapData { atlas, instance_rects: baked.instance_rects, encoding },
-    };
+    let mut data = LightmapData { atlas, instance_rects: baked.instance_rects, encoding };
+    if !own {
+        data.even_out(scene, &p.mesh_uv);
+    }
+    let lm = TrackLightmap { extras: SceneExtras { mesh_uv1: p.mesh_uv }, data };
     (Some(lm), line)
 }
 

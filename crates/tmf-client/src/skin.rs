@@ -40,27 +40,39 @@ fn newest_profile(user_dirs: &[PathBuf]) -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
+/// Folders a skin path of the game (`Skins\Vehicles\...`) is looked up in.
+fn skin_roots(user_dirs: &[PathBuf], game_dir: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = user_dirs.to_vec();
+    roots.push(tmf_paths::child_ci(game_dir, "GameData"));
+    // Skins of our painter live in `<data>/Skins/Vehicles` (`tmf_skin::own_skins_root`): the data folder is a root too.
+    roots.extend(tmf_paths::data_dir());
+    roots
+}
+
+/// Skin a replay's ghost was recorded with (`skins` and `avatar` of chunk 0x03092017); `None` when it is not installed.
+fn recorded_skin(skins: &[String], avatar: &str, folder: &str, roots: &[PathBuf]) -> Option<(PathBuf, String)> {
+    // The list also names the horn (`Skins\Horns\...`), alone when the car has no skin.
+    if let Some(s) = skins.iter().find(|s| !s.to_ascii_lowercase().contains("\\horns\\")) {
+        return resolve(s, roots).map(|p| (p, format!("Replay ({s})")));
+    }
+    let flag = stem(avatar);
+    if avatar.to_ascii_lowercase().contains("\\flags\\") && !flag.is_empty() {
+        let rel = format!("Skins\\Vehicles\\{folder}\\{flag}.zip");
+        return resolve(&rel, roots).map(|p| (p, format!("replay without skin, flag {flag}")));
+    }
+    None
+}
+
 /// Skin zip for the track and mode, and why it was chosen; `None` = default skin.
 pub fn find(track: &Path, mode: Mode, user_dirs: &[PathBuf], game_dir: &Path) -> Result<Option<(PathBuf, String)>, String> {
     let bytes = std::fs::read(track).map_err(|e| format!("{}: {e}", track.display()))?;
     let env = tmf_mood::ident::ident_of_file(&bytes)?.environment;
     let Some(folder) = vehicle_folder(&env) else { return Ok(None) };
-    let mut roots: Vec<PathBuf> = user_dirs.to_vec();
-    roots.push(tmf_paths::child_ci(game_dir, "GameData"));
-    // Skins of our painter live in `<data>/Skins/Vehicles` (`tmf_skin::own_skins_root`): the data folder is a root too.
-    roots.extend(tmf_paths::data_dir());
+    let roots = skin_roots(user_dirs, game_dir);
     let is_replay = track.to_string_lossy().to_ascii_lowercase().ends_with(".replay.gbx");
     if is_replay && mode == Mode::Replay {
         let f = tmf_replay::ReplayFile::parse(&bytes).map_err(|e| e.to_string())?;
-        if let Some(s) = f.ghost.skins.first() {
-            return Ok(resolve(s, &roots).map(|p| (p, format!("Replay ({s})"))));
-        }
-        let flag = stem(&f.ghost.avatar);
-        if f.ghost.avatar.to_ascii_lowercase().contains("\\flags\\") && !flag.is_empty() {
-            let rel = format!("Skins\\Vehicles\\{folder}\\{flag}.zip");
-            return Ok(resolve(&rel, &roots).map(|p| (p, format!("replay without skin, flag {flag}"))));
-        }
-        return Ok(None);
+        return Ok(recorded_skin(&f.ghost.skins, &f.ghost.avatar, folder, &roots));
     }
     let Some(profile) = newest_profile(user_dirs) else { return Ok(None) };
     let pb = std::fs::read(&profile).map_err(|e| format!("{}: {e}", profile.display()))?;
@@ -91,9 +103,16 @@ pub fn load(zip: &Path) -> Result<Vec<(&'static str, TextureImage)>, String> {
 pub struct SkinnedTextures {
     inner: Arc<dyn TextureSource>,
     images: Vec<(String, TextureImage)>,
+    /// Flares of the skin's own body; `None` = the vehicle's.
+    lamps: Option<Vec<tmf_render::CarLamp>>,
 }
 
 impl SkinnedTextures {
+    pub fn with_lamps(mut self, lamps: Option<Vec<tmf_render::CarLamp>>) -> SkinnedTextures {
+        self.lamps = lamps;
+        self
+    }
+
     /// `None` if the car has none of the skinned materials with a diffuse texture.
     pub fn wrap(inner: Arc<dyn TextureSource>, car: &CarModel, images: Vec<(&str, TextureImage)>) -> Option<SkinnedTextures> {
         let images: Vec<(String, TextureImage)> = images
@@ -108,7 +127,7 @@ impl SkinnedTextures {
                 Some((path, image))
             })
             .collect();
-        (!images.is_empty()).then_some(SkinnedTextures { inner, images })
+        (!images.is_empty()).then_some(SkinnedTextures { inner, images, lamps: None })
     }
 }
 
@@ -126,7 +145,7 @@ impl TextureSource for SkinnedTextures {
 
     fn for_mood(&self, mood: &tmf_mood::MoodParams) -> Option<Arc<dyn TextureSource>> {
         let inner = self.inner.for_mood(mood)?;
-        Some(Arc::new(SkinnedTextures { inner, images: self.images.clone() }))
+        Some(Arc::new(SkinnedTextures { inner, images: self.images.clone(), lamps: self.lamps.clone() }))
     }
 
     fn headlight(&self, environment: &str) -> Option<tmf_render::Headlight> {
@@ -134,7 +153,7 @@ impl TextureSource for SkinnedTextures {
     }
 
     fn car_lamps(&self, environment: &str) -> Vec<tmf_render::CarLamp> {
-        self.inner.car_lamps(environment)
+        self.lamps.clone().unwrap_or_else(|| self.inner.car_lamps(environment))
     }
 
     fn prelight(&self, environment: &str) -> Option<[f32; 2]> {
@@ -227,13 +246,59 @@ impl GhostSkins {
 fn split_ghost(path: &str) -> Option<(&str, usize, &str)> {
     let (base, rest) = path.split_once(GHOST_TAG)?;
     let (slot, entry) = rest.split_once('|').unwrap_or((rest, ""));
-    Some((base, slot.parse().ok().filter(|s| *s < CAR_SLOTS)?, entry))
+    Some((base, slot.parse().ok()?, entry))
+}
+
+/// Slot of a replay ghost whose skin is not installed: no slot has a skin there, so it shows the stock textures.
+const STOCK_SLOT: usize = CAR_SLOTS;
+
+/// Skins of replay ghosts, in the slots behind [`STOCK_SLOT`]. Ghosts are chosen while the race runs, so they cannot
+/// be part of [`GhostCars`]. Entries stay: the slot is part of the texture paths and must keep meaning one skin.
+static REPLAY_SKINS: std::sync::Mutex<Vec<Arc<GhostSkin>>> = std::sync::Mutex::new(Vec::new());
+
+fn replay_slot(zip: &Path) -> usize {
+    let mut skins = REPLAY_SKINS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = skins.iter().position(|s| s.zip == zip).unwrap_or_else(|| {
+        skins.push(Arc::new(GhostSkin::new(zip.to_path_buf())));
+        skins.len() - 1
+    });
+    STOCK_SLOT + 1 + i
+}
+
+fn replay_skin(slot: usize) -> Option<Arc<GhostSkin>> {
+    let i = slot.checked_sub(STOCK_SLOT + 1)?;
+    REPLAY_SKINS.lock().unwrap_or_else(|e| e.into_inner()).get(i).cloned()
+}
+
+/// Car of a ghost loaded from `replay`: `car` (the stock model) with the skin the ghost was recorded with.
+/// analysis of the original executable gives only official ghosts another skin. A skin with its own body
+/// follows `custom_car_models` as in [`ghost_cars`]. The textures come through [`GhostSkins`].
+pub fn replay_ghost_car(replay: &Path, packs: &Path, car: &CarModel, custom_car_models: bool) -> CarModel {
+    let zip = || {
+        let bytes = std::fs::read(replay).ok()?;
+        let f = tmf_replay::ReplayFile::parse(&bytes).ok()?;
+        let folder = vehicle_folder(&tmf_mood::ident::ident_of_file(&bytes).ok()?.environment)?;
+        let roots = skin_roots(&tmf_paths::user_dirs_for(Some(packs)), &tmf_paths::game_dir_of(packs));
+        recorded_skin(&f.ghost.skins, &f.ghost.avatar, folder, &roots)
+    };
+    let Some((zip, _)) = zip() else { return ghost_model(car, STOCK_SLOT) };
+    let geom = tmf_skin::body::has_geometry(&zip);
+    if geom && !custom_car_models {
+        return ghost_model(car, STOCK_SLOT);
+    }
+    let body = geom
+        .then(|| tmf_skin::body::read(&zip).inspect_err(|e| eprintln!("Ghost skin body {}: {e}", zip.display())).ok().flatten())
+        .flatten()
+        .map(|b| tmf_skin::body::apply(car, &b))
+        .filter(crate::split::has_body);
+    ghost_model(body.as_ref().unwrap_or(car), replay_slot(&zip))
 }
 
 impl TextureSource for GhostSkins {
     fn load(&self, path: &str) -> Result<TextureImage, TextureError> {
         let Some((base, slot, entry)) = split_ghost(path) else { return self.inner.load(path) };
-        let Some(skin) = self.slots[slot].as_ref() else { return self.stock.load(base) };
+        let replay = replay_skin(slot);
+        let Some(skin) = self.slots.get(slot).and_then(Option::as_ref).or(replay.as_deref()) else { return self.stock.load(base) };
         let images = skin.images.get_or_init(|| {
             load(&skin.zip).inspect_err(|e| eprintln!("Ghost skin {}: {e}", skin.zip.display())).unwrap_or_default()
         });
@@ -426,6 +491,37 @@ mod tests {
     }
 
     #[test]
+    fn replay_skins_keep_their_slot_and_never_meet_the_track_slots() {
+        let (a, b) = (replay_slot(Path::new("replay-a.zip")), replay_slot(Path::new("replay-b.zip")));
+        assert!(a > STOCK_SLOT && b > STOCK_SLOT && a != b);
+        assert_eq!(replay_slot(Path::new("replay-a.zip")), a);
+        assert_eq!(replay_skin(b).unwrap().zip, Path::new("replay-b.zip"));
+        assert!((0..=STOCK_SLOT).all(|s| replay_skin(s).is_none()));
+    }
+
+    #[test]
+    fn recorded_skin_is_the_stored_one_or_the_flag_of_the_avatar() {
+        let root = std::env::temp_dir().join(format!("tmf-recorded-skin-{}", std::process::id()));
+        let dir = root.join("Skins").join("Vehicles").join("StadiumCar");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["GER.zip", "Mine.zip"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let roots = [root.clone()];
+        let flag = r"Skins\Avatars\Flags\GER.dds";
+        let name = |skins: &[&str], avatar: &str| {
+            let skins: Vec<String> = skins.iter().map(|s| s.to_string()).collect();
+            recorded_skin(&skins, avatar, "StadiumCar", &roots).map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+        };
+        assert_eq!(name(&[r"Skins\Vehicles\StadiumCar\Mine.zip"], flag).as_deref(), Some("Mine.zip"));
+        assert_eq!(name(&[r"Skins\Vehicles\StadiumCar\Gone.zip"], flag), None, "not installed: the stock car");
+        assert_eq!(name(&[], flag).as_deref(), Some("GER.zip"));
+        assert_eq!(name(&[], ""), None);
+        assert_eq!(name(&[r"Skins\Horns\Honk.zip"], flag).as_deref(), Some("GER.zip"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn profile_skin_finds_the_vehicle_entry() {
         let mut body = b"xx".to_vec();
         for s in [r"Skins\Vehicles\BayCar\U_Black.zip", r"Skins\Vehicles\StadiumCar\GER.zip"] {
@@ -473,7 +569,7 @@ mod tests {
             }
         }
         let image = TextureImage { format: tmf_render::TexFormat::Rgba8, width: 1, height: 1, mips: vec![vec![0; 4]], cube: false };
-        let s = SkinnedTextures { inner: Arc::new(Inner), images: vec![("p".into(), image)] };
+        let s = SkinnedTextures { inner: Arc::new(Inner), images: vec![("p".into(), image)], lamps: None };
         assert_eq!(s.tween_tracks("WarpFlagA").len(), 1, "a skinned source must keep the flag animation");
     }
 

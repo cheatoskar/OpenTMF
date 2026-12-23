@@ -50,6 +50,14 @@ name = "cp_probe"
 required-features = ["physics"]
 
 [[example]]
+name = "open_check"
+required-features = ["physics"]
+
+[[example]]
+name = "drift"
+required-features = ["physics"]
+
+[[example]]
 name = "events_dump"
 required-features = ["physics"]
 

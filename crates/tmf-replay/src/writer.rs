@@ -12,6 +12,7 @@ use tmf_physics_sys as sys;
 use crate::file::{CLASS_GHOST, CLASS_REPLAY, CLASS_VEHICLE_CAR, INPUT_TIME_BASE_MS, MapInfo, collection_name};
 use crate::gbx::{Container, FACADE, FormatError, HeaderChunk, Id, IdWriter, Ident, Result, Writer, err};
 use crate::ghost::GhostTick;
+use crate::mod_run::ModNote;
 
 /// Name and version of this tool, written into every replay we produce.
 pub const TOOL_NAME: &str = "tmnf-rust";
@@ -187,16 +188,39 @@ pub fn write_replay_with_checkpoint_stunts(
     checkpoint_stunts: &[u32],
     opts: &WriteOptions,
 ) -> Result<Vec<u8>> {
+    write_file(std::slice::from_ref(run), checkpoint_stunts, opts, None)
+}
+
+/// The replay of a race with game modes, one run per player (see [`crate::mod_run`]). It never carries a time, a
+/// checkpoint or an input, whatever `runs` says: nobody can take it for a valid run.
+pub fn write_mod_replay(runs: &[RunData], note: &ModNote, record: &[u8]) -> Result<Vec<u8>> {
+    if runs.is_empty() || runs.iter().any(|r| r.samples.is_empty()) {
+        return err("nothing was driven");
+    }
+    let strip = |r: &RunData| RunData {
+        events: Vec::new(),
+        finish_ms: None,
+        end_ms: 0,
+        checkpoints: Vec::new(),
+        respawns: 0,
+        stunt_score: 0,
+        ..r.clone()
+    };
+    let runs: Vec<RunData> = runs.iter().map(strip).collect();
+    write_file(&runs, &[], &WriteOptions::default(), Some((note, &crate::mod_run::pack(record)?)))
+}
+
+fn write_file(runs: &[RunData], checkpoint_stunts: &[u32], opts: &WriteOptions, modes: Option<(&ModNote, &[u8])>) -> Result<Vec<u8>> {
     let container = Container {
         version: 6,
         format: *b"BUCR",
         class_id: CLASS_REPLAY,
         header_chunks: vec![
-            HeaderChunk { id: 0x0309_3000, heavy: false, data: header_info(run) },
-            HeaderChunk { id: 0x0309_3001, heavy: true, data: header_xml(run) },
+            HeaderChunk { id: 0x0309_3000, heavy: false, data: header_info(&runs[0]) },
+            HeaderChunk { id: 0x0309_3001, heavy: true, data: header_xml(&runs[0], modes.map(|(n, _)| n)) },
         ],
-        num_nodes: 2,
-        body: body(run, checkpoint_stunts, opts)?,
+        num_nodes: 1 + runs.len() as u32,
+        body: body(runs, checkpoint_stunts, opts, modes.map(|(_, b)| b))?,
     };
     container.write()
 }
@@ -231,49 +255,57 @@ fn header_info(run: &RunData) -> Vec<u8> {
     w.out
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn header_xml(run: &RunData) -> Vec<u8> {
+fn header_xml(run: &RunData, modes: Option<&ModNote>) -> Vec<u8> {
     // Matches the original's header user-data and best-ghost-time fields.
     let input_dur = inputs_duration_ms(run);
     let best = match run.finish_ms {
+        _ if modes.is_some() => -1,
         Some(t) => t as i32,
         None if input_dur != 0 => input_dur as i32,
         None => if run.samples.is_empty() { -1 } else { (run.samples.len() as i32).saturating_mul(SAMPLE_PERIOD_MS as i32) },
     };
     let validable = u8::from(input_dur != 0);
     let xml = format!(
-        r#"<header type="replay" version="TMr.7" exever="{GAME_EXE_VERSION}"><challenge uid="{}"/><times best="{best}" respawns="{}" stuntscore="{}" validable="{validable}"/></header>"#,
+        r#"<header type="replay" version="TMr.7" exever="{GAME_EXE_VERSION}"><challenge uid="{}"/><times best="{best}" respawns="{}" stuntscore="{}" validable="{validable}"/>{}</header>"#,
         xml_escape(run.map.uid()),
         run.respawns as i32,
-        run.stunt_score
+        run.stunt_score,
+        modes.map(ModNote::to_xml).unwrap_or_default()
     );
     let mut w = Writer::new();
     w.string(&xml);
     w.out
 }
 
-fn body(run: &RunData, checkpoint_stunts: &[u32], opts: &WriteOptions) -> Result<Vec<u8>> {
+fn body(runs: &[RunData], checkpoint_stunts: &[u32], opts: &WriteOptions, modes: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut w = Writer::new();
     w.u32(0x0309_3002);
-    w.u32(run.challenge.len() as u32);
-    w.bytes(&run.challenge);
+    w.u32(runs[0].challenge.len() as u32);
+    w.bytes(&runs[0].challenge);
     w.skippable(0x0309_3007, &u32::MAX.to_le_bytes());
 
     w.u32(0x0309_3014);
     w.u32(10);
-    w.u32(1);
-    w.u32(1);
-    w.u32(CLASS_GHOST);
-    ghost(run, checkpoint_stunts, opts, &mut w)?;
-    w.u32(FACADE);
+    w.u32(runs.len() as u32);
+    let mut ids = IdWriter::default();
+    for (i, run) in runs.iter().enumerate() {
+        w.u32(i as u32 + 1);
+        w.u32(CLASS_GHOST);
+        ghost(run, checkpoint_stunts, opts, &mut ids, &mut w)?;
+        w.u32(FACADE);
+    }
     w.u32(0);
     w.u32(0);
 
     w.u32(0x0309_3015);
     w.u32(u32::MAX);
+    if let Some(m) = modes {
+        w.skippable(crate::mod_run::CHUNK, m);
+    }
     w.u32(FACADE);
     Ok(w.out)
 }
@@ -282,9 +314,9 @@ fn ghost(
     run: &RunData,
     checkpoint_stunts: &[u32],
     opts: &WriteOptions,
+    ids: &mut IdWriter,
     w: &mut Writer,
 ) -> Result<()> {
-    let mut ids = IdWriter::default();
     let samples = samples_chunk(&run.samples)?;
     w.u32(0x0303_F005);
     w.u32(samples.0);
@@ -328,8 +360,8 @@ fn ghost(
     ids.write(w, &Id::Name(run.player.nickname.trim_start_matches('\u{feff}').to_string()));
     w.skippable(0x0309_2017, &skin_chunk(&run.player));
     w.u32(0x0309_2018);
-    run.vehicle.write(&mut ids, w);
-    inputs_chunk(run, opts, &mut ids, w)
+    run.vehicle.write(ids, w);
+    inputs_chunk(run, opts, ids, w)
 }
 
 /// Chunk 0x03092017: `list<FileRef>` (skin, then the horn if any), nickname, avatar. FileRef

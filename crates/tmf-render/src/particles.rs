@@ -103,7 +103,7 @@ struct Stream {
 impl Stream {
     fn set<'a, T: Pod>(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         textures: usize,
         batches: impl Iterator<Item = (ParticleTextureId, ParticleBlend, &'a [T])> + Clone,
@@ -201,7 +201,7 @@ pub(crate) struct Target {
 
 impl Particles {
     pub fn new(
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         bgl0: &wgpu::BindGroupLayout,
         white: &wgpu::TextureView,
         target: &Target,
@@ -252,7 +252,7 @@ impl Particles {
         p
     }
 
-    pub fn retarget(&mut self, device: &wgpu::Device, target: &Target) {
+    pub fn retarget(&mut self, device: &crate::dev::Dev, target: &Target) {
         self.pipes = Self::pipelines(device, &self.layout, &self.module, target);
         self.target = target.clone();
         self.added = None;
@@ -262,7 +262,7 @@ impl Particles {
 
     /// While the TMVS chain runs: the main pass's format and whether it has the tag target (`crate::matmask`);
     /// `None`: the frame's pipelines again.
-    pub fn set_chain(&mut self, device: &wgpu::Device, chain: Option<(wgpu::TextureFormat, bool)>) {
+    pub fn set_chain(&mut self, device: &crate::dev::Dev, chain: Option<(wgpu::TextureFormat, bool)>) {
         if self.chain_on {
             std::mem::swap(&mut self.pipes, &mut self.chain.as_mut().expect("swapped in").1);
             self.chain_on = false;
@@ -284,7 +284,7 @@ impl Particles {
     }
 
     /// Makes the pipelines of `encode_added`.
-    pub fn ensure_added(&mut self, device: &wgpu::Device) {
+    pub fn ensure_added(&mut self, device: &crate::dev::Dev) {
         if self.added.is_none() {
             let t = Target { format: crate::added::FORMAT, samples: 1, tag: false, ..self.target.clone() };
             self.added = Some(Self::pipelines(device, &self.layout, &self.module, &t));
@@ -321,7 +321,7 @@ impl Particles {
     }
 
     fn pipelines(
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         layout: &wgpu::PipelineLayout,
         module: &wgpu::ShaderModule,
         t: &Target,
@@ -428,7 +428,7 @@ impl Particles {
         }
     }
 
-    pub fn add_view(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) -> ParticleTextureId {
+    pub fn add_view(&mut self, device: &crate::dev::Dev, view: &wgpu::TextureView) -> ParticleTextureId {
         self.textures.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tmf-render-particle-tex"),
             layout: &self.bgl,
@@ -440,24 +440,24 @@ impl Particles {
         ParticleTextureId(self.textures.len() as u32 - 1)
     }
 
-    pub fn set(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
+    pub fn set(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
         let it = batches.iter().map(|b| (b.texture, b.blend, b.particles));
         self.particles.set(device, queue, self.textures.len(), it);
     }
 
     /// The sky clouds (`encode_sky`).
-    pub fn set_clouds(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
+    pub fn set_clouds(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
         let it = batches.iter().map(|b| (b.texture, b.blend, b.particles));
         self.clouds.set(device, queue, self.textures.len(), it);
     }
 
     /// The sun or moon flare, drawn after the clouds.
-    pub fn set_sun(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
+    pub fn set_sun(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
         let it = batches.iter().map(|b| (b.texture, b.blend, b.particles));
         self.sun.set(device, queue, self.textures.len(), it);
     }
 
-    pub fn set_sun_probe(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
+    pub fn set_sun_probe(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
         let it = batches.iter().map(|b| (b.texture, b.blend, b.particles));
         self.sun_probe.set(device, queue, self.textures.len(), it);
     }
@@ -467,13 +467,13 @@ impl Particles {
         self.encode_streams(pass, bind0, &[(&self.sun_probe, std::slice::from_ref(&self.pipes.sun), false)])
     }
 
-    pub fn set_lamps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
+    pub fn set_lamps(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, batches: &[ParticleBatch<'_>]) {
         let it = batches.iter().map(|b| (b.texture, b.blend, b.particles));
         self.lamps.set(device, queue, self.textures.len(), it);
     }
 
     /// One white-texture particle per queued flare, in query order.
-    pub fn set_flare_probes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, probes: &[Particle]) {
+    pub fn set_flare_probes(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, probes: &[Particle]) {
         let it = std::iter::once((ParticleTextureId::WHITE, ParticleBlend::Additive, probes));
         self.flare_probes.set(device, queue, self.textures.len(), it);
     }
@@ -508,7 +508,7 @@ impl Particles {
         n
     }
 
-    pub fn set_ribbons(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, batches: &[RibbonBatch<'_>]) {
+    pub fn set_ribbons(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, batches: &[RibbonBatch<'_>]) {
         let it = batches.iter().map(|b| (b.texture, b.blend, b.vertices));
         self.ribbons.set(device, queue, self.textures.len(), it);
     }

@@ -709,6 +709,11 @@ void otherRow(const OtherModView& o) {
     ImGui::PopID();
 }
 
+// A host page and nothing else to show: no other tab or row.
+bool hostPageOnly(const Model& model) {
+    return !model.hostPage.empty() && model.plugins.empty() && model.groups.empty() && model.otherMods.empty();
+}
+
 void drawSidebar(const Model& model, const Actions& actions, float width, float height) {
     const float s = scale();
     const Fonts& f = fonts();
@@ -719,8 +724,9 @@ void drawSidebar(const Model& model, const Actions& actions, float width, float 
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
     const bool shown = ImGui::BeginChild("##sidebar", ImVec2(width, height), ImGuiChildFlags_AlwaysUseWindowPadding);
     ImGui::PopStyleVar(3);
-    if (shown) {
-        sectionLabel("MODS");
+    if (shown && !model.hostPage.empty()) horizonRow(model.hostPage.c_str(), "host", HZ_ICON_SLIDERS_HORIZONTAL_U8);
+    if (shown && !hostPageOnly(model)) {
+        sectionLabel(model.hostPage.empty() ? "MODS" : "PLUGINS");
         if (model.plugins.empty()) {
             const ImVec2 p = ImGui::GetCursorScreenPos();
             const float w = ImGui::GetContentRegionAvail().x - 20.0f * s;
@@ -1638,6 +1644,8 @@ void drawFooter(const Model& model, float height) {
 
 // Makes sure sel points at something that exists.
 void resolveSelection(const Model& model) {
+    if (hostPageOnly(model)) g.sel = "host";
+    if (g.sel == "host" && model.hostPage.empty()) g.sel = "general";
     if (g.sel.empty() || g.sel == "mods") {
         if (!model.groups.empty()) g.sel = "group:" + model.groups[0].id;
         else g.sel = model.plugins.empty() ? "general" : "plugin:" + model.plugins[0].id;
@@ -1661,7 +1669,7 @@ void resolveSelection(const Model& model) {
 void drawPage(const Model& model, const Actions& actions, float height) {
     const float s = scale();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    const bool scrolls = g.sel == "general" || g.sel == "about" || startsWith(g.sel, "other:") || height < 360.0f * s;
+    const bool scrolls = g.sel == "general" || g.sel == "host" || g.sel == "about" || startsWith(g.sel, "other:") || height < 360.0f * s;
     ImGui::BeginChild("##page", ImVec2(0.0f, height), 0, scrolls ? 0 : ImGuiWindowFlags_NoScrollbar);
     ImGui::PopStyleVar();
     (void)s;
@@ -1677,6 +1685,8 @@ void drawPage(const Model& model, const Actions& actions, float height) {
         drawLog(model, actions);
     } else if (g.sel == "about") {
         drawAbout(model);
+    } else if (g.sel == "host") {
+        if (actions.drawHostPage) actions.drawHostPage();
     } else {
         drawGeneral(model, actions);
     }
@@ -1726,7 +1736,7 @@ ImGuiWindow* drawGlass(const Model& model, float eased, bool full, ImVec2 ca, Im
 
 // ---- Stadium: header with round tabs, lists, footer -------------------------------------------------
 
-enum StadiumTab { kTabMods = 0, kTabGeneral, kTabHotkeys, kTabLog, kTabAbout, kTabOther };
+enum StadiumTab { kTabMods = 0, kTabGeneral, kTabHotkeys, kTabLog, kTabAbout, kTabOther, kTabHost };
 
 int stadiumTabOf(const std::string& sel) {
     if (startsWith(sel, "plugin:") || startsWith(sel, "group:") || sel == "mods") return kTabMods;
@@ -1734,6 +1744,7 @@ int stadiumTabOf(const std::string& sel) {
     if (sel == "hotkeys") return kTabHotkeys;
     if (sel == "log") return kTabLog;
     if (sel == "about") return kTabAbout;
+    if (sel == "host") return kTabHost;
     return kTabGeneral;
 }
 
@@ -1745,6 +1756,7 @@ void stadiumSelectTab(int tab, const Model& model) {
     case kTabHotkeys: g.sel = "hotkeys"; break;
     case kTabLog: g.sel = "log"; break;
     case kTabAbout: g.sel = "about"; break;
+    case kTabHost: g.sel = "host"; break;
     default: g.sel = "general"; break;
     }
 }
@@ -1818,12 +1830,14 @@ float drawStadiumHeader(const Model& model, bool* open, float width) {
         const char* label;
         const char* icon;
     };
-    std::vector<Tab> tabs = {{kTabMods, "Mods", HZ_ICON_PUZZLE_U8},
+    std::vector<Tab> tabs = {{kTabMods, model.hostPage.empty() ? "Mods" : "Plugins", HZ_ICON_PUZZLE_U8},
                              {kTabGeneral, "General", HZ_ICON_SETTINGS_U8},
                              {kTabHotkeys, "Hotkeys", HZ_ICON_KEYBOARD_U8},
                              {kTabLog, "Log", HZ_ICON_SCROLL_TEXT_U8},
                              {kTabAbout, "About", HZ_ICON_INFO_U8}};
     if (!model.otherMods.empty()) tabs.push_back({kTabOther, "Other mods", HZ_ICON_LAYERS_U8});
+    if (hostPageOnly(model)) tabs.clear();
+    if (!model.hostPage.empty()) tabs.insert(tabs.begin(), Tab{kTabHost, model.hostPage.c_str(), HZ_ICON_SLIDERS_HORIZONTAL_U8});
     const float side = std::max(leftW, rightW) + 16.0f * s;
     const float room = std::max(10.0f, width - side * 2.0f);
     const float n = static_cast<float>(tabs.size());
@@ -1875,7 +1889,7 @@ void drawStadiumList(const Model& model, const Actions& actions, int tab, float 
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const float size = F(f.label)->FontSize;
         const ck::Look L = look();
-        const float hh = ck::drawSectionHeader(L, dl, p, cw, tab == kTabOther ? "Other mods" : "Mods", size);
+        const float hh = ck::drawSectionHeader(L, dl, p, cw, tab == kTabOther ? "Other mods" : model.hostPage.empty() ? "Mods" : "Plugins", size);
         if (tab == kTabMods) {
             int on = 0;
             for (const PluginView& pv : model.plugins) on += pv.enabled ? 1 : 0;

@@ -23,6 +23,7 @@ fn parse_args() -> Result<Args, String> {
                 a.new_env = Some(environment_id(&v).ok_or_else(|| format!("--new: unknown environment {v}"))?);
             }
             "--simple" => a.simple = true,
+            "--opentmf" => a.objects = tmf_editor_app::placing::Tools::ALL,
             "--solo-puzzle" => a.solo_puzzle = true,
             "--name" => a.name = val()?,
             "--author" => a.author = Some(val()?),
@@ -164,5 +165,20 @@ fn main() {
         eprintln!("{e}");
         host.app.exit_code = 1;
     }
-    std::process::exit(host.app.exit_code);
+    exit(host.app.exit_code);
+}
+
+/// Ends the process without the C++ static destructors: the loader threads (block meshes, preview) are detached and may
+/// still be inside ForeverValidator or the graphics driver. Windows ends them before it runs any destructor, Unix does
+/// not, and the destructors then free what the threads still use (#21).
+fn exit(code: i32) -> ! {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // SAFETY: `_exit` has no preconditions; nothing has to run after it.
+        unsafe { libc::_exit(code) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }

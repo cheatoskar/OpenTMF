@@ -122,6 +122,36 @@ fn set_look(id: &str, e: &mut Entry, look: Option<&str>, level: Option<&str>, mo
     Ok(())
 }
 
+/// A package that changes the picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+    /// What its switch does not do at once, or why it is off.
+    pub note: String,
+}
+
+/// The installed ones; [`crate::set_plugin_enabled`] switches them.
+pub fn looks() -> Vec<Look> {
+    let Some(h) = HOST.get() else { return Vec::new() };
+    let of = |p: &&'static Plugin| {
+        let (on, note) = match p.status() {
+            Status::On => (true, String::new()),
+            Status::NeedsRestart(w) => (lock(&h.profile).enabled(&p.m.id).unwrap_or(p.m.enabled_by_default), w),
+            Status::Failed(w) => (false, w),
+            Status::Off | Status::Paused => (false, String::new()),
+        };
+        Look { id: p.m.id.clone(), name: p.m.name.clone(), on, note }
+    };
+    lock(&h.plugins).iter().filter(|p| p.perms & crate::PERM_SHADER != 0).map(of).collect()
+}
+
+/// [`set_look`] for automated runs; not kept for the next start.
+pub fn choose_look(id: &str, look: &str, level: Option<&str>) -> bool {
+    lock(&PACKS).iter_mut().find(|e| e.pack.id == id).is_some_and(|e| set_look(id, e, Some(look), level, MOOD.load(Ordering::Relaxed) as usize).is_ok())
+}
+
 /// The keys `apply_initial_look` reads, so the choice survives a restart.
 fn persist(e: &Entry, s: &mut SettingsFile) {
     s.set_string("shader.look", if e.auto_look { "" } else { e.look.as_deref().unwrap_or("") });
@@ -194,19 +224,28 @@ pub(crate) fn attach_hybrid(p: &'static Plugin) {
 }
 
 fn toast(name: &str, why: &str) {
+    show_toast(TOAST_ERROR, TOAST_IMPORTANT, &format!("{name}: shader pack switched off"), why);
+}
+
+/// A new look's shaders are being compiled; the picture changes when they are ready.
+pub fn toast_preparing() {
+    show_toast(TOAST_INFO, 0, "Preparing shaders", "The picture changes when they are ready.");
+}
+
+fn show_toast(kind: u32, flags: u32, title: &str, text: &str) {
     if !HOST.get().is_some_and(|h| h.ui()) {
         return;
     }
-    let title = cstring(&format!("{name}: shader pack switched off"));
-    let text = cstring(&why.chars().take(300).collect::<String>());
+    let title = cstring(title);
+    let text = cstring(&text.chars().take(300).collect::<String>());
     let t = OtmfToast {
         size: std::mem::size_of::<OtmfToast>() as u32,
-        kind: TOAST_ERROR,
+        kind,
         title: title.as_ptr(),
         text: text.as_ptr(),
         icon: 0,
         duration_ms: 0,
-        flags: TOAST_IMPORTANT,
+        flags,
     };
     // SAFETY: copied by the toast queue.
     unsafe { crate::ffi::otmf_toast(c"OpenTMF".as_ptr(), &t, 0) };

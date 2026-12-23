@@ -39,7 +39,12 @@ pub fn prepare(
     table: Option<&CorpusTable>,
     allow_mismatch: bool,
 ) -> Prepared {
-    convert(tmf_lightmap::prepare::prepare(lm, scene, extras, table, allow_mismatch))
+    let own = lm.as_ref().is_ok_and(|l| tmf_lightmap::bake::is_baked(&l.cache));
+    let mut p = convert(tmf_lightmap::prepare::prepare(lm, scene, extras, table, allow_mismatch));
+    if let (Ok(d), false) = (&mut p.data, own) {
+        d.even_out(scene, &p.extras.mesh_uv1);
+    }
+    p
 }
 
 pub fn convert(p: Mapped) -> Prepared {

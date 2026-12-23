@@ -18,8 +18,10 @@ use crate::cache::{CacheInfo, CacheMap};
 use crate::{CorpusTable, Format, Texture};
 
 /// Bump when the output of the same input changes; part of the cache key. v10: Night adds the shadowed block
-/// lights. v11: soft spot sources, no shell shadows, Night moon cone 40°.
-pub const BAKER_VERSION: u32 = 11;
+/// lights. v11: soft spot sources, no shell shadows, Night moon cone 40°. v12: only the receivers of the game's
+/// lightmap pass write texels ([`writes_lightmap`]). v13: stadium lamps on the ground in Sunset. v14: Sunset lamps on most
+/// materials, fabric tents, small parts keep off the islands of others.
+pub const BAKER_VERSION: u32 = 14;
 pub const ATLAS_SIZE: u32 = 2048;
 /// First quality parameter of our cache files ("KBML"); TM writes small counts there.
 pub const BAKED_MARKER: u32 = 0x4C4D_424B;
@@ -71,6 +73,23 @@ const DIR_SCALE: f32 = 1.0;
 /// Materials whose texels the game's Day/Sunrise caches show without any sky occlusion (R at its
 /// maximum on every Nadeo track): the stadium shell.
 const SHELL: &str = "stadiumwarp";
+
+/// Material stems without the lightmap shader flag (0x1000) that sit in lightmapped solids. Their texture
+/// coordinates span the whole cell, so as receivers they overwrite the ground of their block.
+const NO_LIGHTMAP: &[&str] = &["skyday", "stadiumgrassfence", "stadiumstartsignglow", "stadiumwarpspotsglow", "stadiumwarpspotsglowback", "stadiumwater"];
+
+/// The one shell material the game writes: the outside block of every shipped cache holds its islands and black.
+const SHELL_RECEIVER: &str = "stadiumwarpgrassprelightgen";
+
+/// City-block distance in texels of a 2k atlas by which the game grows the islands of the outside block.
+const SHELL_GROW: u32 = 8;
+
+/// Whether a mesh with this material writes texels of its corpus' block (`outside` = the stadium shell's block).
+pub fn writes_lightmap(source_path: &str, outside: bool) -> bool {
+    let name = source_path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    let stem = name.strip_suffix(".material.gbx").unwrap_or(&name);
+    if outside { stem == SHELL_RECEIVER } else { !NO_LIGHTMAP.contains(&stem) }
+}
 
 /// Stadium sun per mood as the game's lightmap pass uses it: half angle of the sample cone in degrees
 /// (`GxLightDirectional` +0x5c, chunk 0x04007005 of `Stadium\Media\Moods\<mood>\Directional.SceneLight.Gbx`,
@@ -224,12 +243,22 @@ pub fn unique_lights(lights: &[BakeLight]) -> Vec<BakeLight> {
         .collect()
 }
 
+const SUNSET: &str = "sunset";
+
+/// Strength of a lamp in the game's Stadium atlases relative to its colour, measured per lamp group and mood
+///: stand floodlights (radius 2000), corner floodlights (1500), floodlight masts
+/// (700), lamps of blocks.
+pub(crate) fn lamp_gain(sunset: bool, radius: f32) -> f32 {
+    let g = if sunset { [2.0, 0.33, 2.5, 0.5] } else { [1.85, 0.92, 1.9, 0.75] };
+    g[[1900.0, 1400.0, 600.0].iter().position(|r| radius >= *r).unwrap_or(3)]
+}
+
 #[derive(Clone, Debug)]
 pub struct BakeParams {
     pub size: u32,
     /// Outside block size in cells (applies only when exactly one corpus is the shell).
     pub outside: (u32, u32),
-    /// Unit vector towards the sun (or moon), as `tmf_mood::MoodParams::light_dir`.
+    /// Unit vector towards the sun (or moon), as `tmf_mood::MoodParams::bake_light_dir`.
     pub light_dir: [f32; 3],
     pub encoding: Encoding,
     pub sun_rays: u32,
@@ -292,6 +321,10 @@ pub struct BakeParams {
     pub gpu_raster: bool,
     /// Keep the per-texel terms ([`Features`]); the CLI diagnostics need them, a game client does not.
     pub want_features: bool,
+    /// Lamps: skip materials whose encoding reads none and what cannot stand in a ray's way ([`crate::sight`]). Same atlas.
+    pub lamp_shortcuts: bool,
+    /// Diagnostics: cell in metres and cells per side of a coarse one of [`crate::sight::SightGrid`].
+    pub sight_cells: Option<(f32, usize)>,
     /// GPU: wait after every stage so [`BakeStats::stages`] are exact (slightly slower).
     pub profile: bool,
     /// GPU: memory one atlas strip may use (bytes); larger atlases are baked in strips.
@@ -307,8 +340,29 @@ impl BakeParams {
     pub fn uses_lights(&self) -> bool {
         let gain = |e: &Encoding| matches!(e, Encoding::Rgb { light, .. } if light.iter().any(|v| *v != 0.0));
         gain(&self.encoding)
-            || self.material_table.as_deref().is_some_and(crate::material_encoding::mood_uses_lights)
+            || self.material_table.as_deref().is_some_and(|m| m == SUNSET || crate::material_encoding::mood_uses_lights(m))
             || std::env::var_os("LM_BAKE_ALL_LIGHTS").is_some()
+    }
+
+    /// Stadium Sunset/Night with the scene's lamps: the fixed stadium lamps give the field its light in the game's
+    /// atlas, bright at the border and darker towards the middle. Without lamps (the caller has none) the encoding
+    /// fitted for that stays.
+    pub(crate) fn with_scaled_lamps(&self) -> Option<BakeParams> {
+        use crate::material_encoding as me;
+        let mood = self.material_table.as_deref().filter(|m| !self.lights.is_empty() && !m.ends_with(me::LAMPS))?;
+        let sunset = mood == SUNSET;
+        let mut p = self.clone();
+        p.material_table = Some(format!("{mood}{}", me::LAMPS));
+        if !sunset {
+            p.encoding = me::rgb(me::NIGHT_LAMPS_ALL);
+        }
+        // The game lights the bottom of pools: the water above hides no lamp.
+        p.light_skip_occluders.push("stadiumwater".into());
+        for l in &mut p.lights {
+            let g = lamp_gain(sunset, l.radius);
+            l.color = l.color.map(|c| c * g);
+        }
+        Some(p)
     }
 
     pub fn new(environment: &str, decoration: &str, light_dir: [f32; 3]) -> Self {
@@ -378,6 +432,8 @@ impl BakeParams {
             gpu_slab: 0.25,
             gpu_raster: true,
             want_features: false,
+            lamp_shortcuts: true,
+            sight_cells: None,
             profile: false,
             gpu_budget: 768 << 20,
             progress_permille: None,
@@ -461,6 +517,8 @@ pub fn bake_scene(
     decoration: &str,
     p: &BakeParams,
 ) -> Result<BakeOutput, String> {
+    let lamps = p.with_scaled_lamps();
+    let p = lamps.as_ref().unwrap_or(p);
     match p.threads {
         Some(n) => rayon::ThreadPoolBuilder::new()
             .num_threads(n.max(1))
@@ -516,9 +574,15 @@ fn bake_in_pool(
     };
 
     // Receivers per mesh, then one lightmap UV set per mesh.
+    let is_shell = |inst: usize| table.instance_corpus.get(inst).copied().flatten().is_some_and(|c| table.corpora[c as usize].outside);
     let mut by_mesh: Vec<Vec<usize>> = vec![Vec::new(); scene.meshes.len()];
     for (i, inst) in scene.instances.iter().enumerate() {
-        if rects[i][0] > 0.0 && inst.lod_level == 0 && (inst.mesh as usize) < scene.meshes.len() {
+        let writes = |m: &tmf_scene::Material| writes_lightmap(&m.source_path, is_shell(i));
+        if rects[i][0] > 0.0
+            && inst.lod_level == 0
+            && (inst.mesh as usize) < scene.meshes.len()
+            && scene.materials.get(inst.material as usize).is_none_or(writes)
+        {
             by_mesh[inst.mesh as usize].push(i);
         }
     }
@@ -592,11 +656,32 @@ fn bake_in_pool(
             None => stats.meshes_without_set += 1,
         }
     }
+    // Later meshes overwrite texels of earlier ones. A set that covers its texels several times over is no lightmap
+    // parametrisation (small parts mapped by their texture's set): it gives way to the meshes with islands of their own.
+    let shared = |mi: usize| mesh_set[mi].and_then(|k| *mesh_metrics[mi].get(k)?).is_some_and(|(overlap, _)| overlap > SHARED);
+    let mut order: Vec<usize> = (0..by_mesh.len()).filter(|&mi| mesh_set[mi].is_some()).collect();
+    order.sort_by_key(|&mi| !shared(mi));
     stats.t_setup = t0.elapsed();
     prog(100);
     if p.progress {
         eprintln!("Setup {:.2} s", stats.t_setup.as_secs_f64());
     }
+
+    let finish_shell = |atlas: &mut Texture| {
+        let shell: Vec<(usize, usize)> =
+            by_mesh.iter().enumerate().flat_map(|(mi, v)| v.iter().filter(|&&i| is_shell(i)).map(move |&i| (mi, i))).collect();
+        let Some(&(_, first)) = shell.first() else { return };
+        let block = Block::of(rects[first], 1, atlas.width);
+        let mut lit = vec![false; block.w * block.h];
+        for (mi, i) in shell {
+            for t in scene.meshes[mi].indices.as_chunks::<3>().0 {
+                let Some(px) = tri_px(&mesh_uv[mi], t, rects[i], atlas.width as f32) else { continue };
+                let px = px.map(|q| [q[0] - block.x as f32, q[1] - block.y as f32]);
+                raster_tri(px, block.w, block.h, |x, y, _| lit[y * block.w + x] = true);
+            }
+        }
+        blacken_beyond(atlas, &block, &lit, SHELL_GROW * atlas.width / ATLAS_SIZE);
+    };
 
     let make_cache = |p: &BakeParams| CacheInfo {
         map_uid: map_uid.to_string(),
@@ -619,9 +704,10 @@ fn bake_in_pool(
     #[cfg(feature = "gpu")]
     if let Some(g) = gpu.filter(|_| p.gpu_raster && !p.fit_light) {
         let t = Instant::now();
-        match bake_atlas_gpu(g, scene, p, &by_mesh, &mesh_set, &mesh_uv, &rects, &span, (mapping.cols, mapping.rows), &mut stats) {
-            Ok((atlas, features)) => {
+        match bake_atlas_gpu(g, scene, p, &by_mesh, &order, &shared, &mesh_uv, &rects, &span, (mapping.cols, mapping.rows), &mut stats) {
+            Ok((mut atlas, features)) => {
                 let _ = t;
+                finish_shell(&mut atlas);
                 prog(950);
                 return Ok(BakeOutput { atlas, cache: make_cache(p), mesh_set, mesh_metrics, features, stats, table, mapping });
             }
@@ -648,12 +734,7 @@ fn bake_in_pool(
     let mut points: Vec<([f32; 3], [f32; 3])> = Vec::new();
     let mut material: Vec<u32> = Vec::new();
     let mut mesh_of: Vec<u32> = Vec::new();
-    let jobs: Vec<(usize, usize)> = by_mesh
-        .iter()
-        .enumerate()
-        .filter(|(mi, _)| mesh_set[*mi].is_some())
-        .flat_map(|(mi, insts)| insts.iter().map(move |&i| (mi, i)))
-        .collect();
+    let jobs: Vec<(usize, usize)> = order.iter().flat_map(|&mi| by_mesh[mi].iter().map(move |&i| (mi, i))).collect();
     let rastered: Vec<Vec<Texel>> = jobs
         .par_iter()
         .map(|&(mi, i)| {
@@ -662,7 +743,7 @@ fn bake_in_pool(
             out
         })
         .collect();
-    // Merged in instance order: a later instance overwrites a texel an earlier one wrote.
+    // Merged in order: a later instance overwrites a texel an earlier one wrote.
     let total: usize = rastered.iter().map(Vec::len).sum();
     points.reserve(total);
     material.reserve(total);
@@ -675,7 +756,13 @@ fn bake_in_pool(
                 *slot = points.len() as u32;
                 points.push((pos, n));
             } else {
-                points[*slot as usize] = (pos, n);
+                let s = *slot as usize;
+                points[s] = (pos, n);
+                // As on the GPU: the first writer's material, one with a shared set only where no other writes.
+                if !shared(mi) && mesh_of.get(s).is_some_and(|&m| shared(m as usize)) {
+                    material[s] = scene.instances[i].material;
+                    mesh_of[s] = mi as u32;
+                }
             }
         }
         material.resize(points.len(), scene.instances[i].material);
@@ -775,7 +862,8 @@ fn bake_in_pool(
     let features = Features { size: p.size, index, samples, material, mesh: mesh_of, points, grid: (mapping.cols, mapping.rows), lights };
     let per_material = material_encodings(scene, p);
     let t5 = Instant::now();
-    let atlas = encode_with(&features, &p.encoding, &per_material);
+    let mut atlas = encode_with(&features, &p.encoding, &per_material);
+    finish_shell(&mut atlas);
     stats.t_encode = t5.elapsed();
     let cache = make_cache(p);
     Ok(BakeOutput { atlas, cache, mesh_set, mesh_metrics, features, stats, table, mapping })
@@ -816,7 +904,8 @@ fn bake_atlas_gpu(
     scene: &RenderScene,
     p: &BakeParams,
     by_mesh: &[Vec<usize>],
-    mesh_set: &[Option<usize>],
+    order: &[usize],
+    shared: &dyn Fn(usize) -> bool,
     mesh_uv: &[Vec<[f32; 2]>],
     rects: &[[f32; 4]],
     span: &(dyn Fn(usize) -> u32 + Sync),
@@ -824,11 +913,9 @@ fn bake_atlas_gpu(
     stats: &mut BakeStats,
 ) -> Result<(Texture, Features), String> {
     use crate::gpu_atlas::{AtlasJob, Receiver};
-    let receivers: Vec<Receiver> = by_mesh
+    let receivers: Vec<Receiver> = order
         .iter()
-        .enumerate()
-        .filter(|(mi, _)| mesh_set[*mi].is_some())
-        .flat_map(|(_, insts)| insts.iter().map(|&i| Receiver { inst: i, rect: rects[i], tiles: span(i) }))
+        .flat_map(|&mi| by_mesh[mi].iter().map(move |&i| Receiver { inst: i, rect: rects[i], tiles: span(i), shared: shared(mi) }))
         .collect();
     stats.receivers = receivers.len();
     // Sky casters first: the sky maps draw only that leading part of the occluder list.
@@ -860,6 +947,22 @@ fn bake_atlas_gpu(
     };
     let lights = if p.uses_lights() { unique_lights(&p.lights) } else { Vec::new() };
     let light_bvh = (!lights.is_empty()).then(|| Bvh::build(occluders(scene, &light_skip(p))));
+    let lamps_of = |inst: usize| {
+        let e = encodings.get(scene.instances[inst].material as usize).unwrap_or(&p.encoding);
+        matches!(e, Encoding::Rgb { light, .. } if *light != [0.0; 3])
+    };
+    let sight = light_bvh.as_ref().filter(|_| p.lamp_shortcuts).and_then(|bvh| {
+        // The ground outside the stadium is wide and has few texels.
+        let shell = |i: usize| writes_lightmap(&scene.materials[scene.instances[i].material as usize].source_path, true);
+        let (y, lo, hi) = flat_ground(scene, receivers.iter().map(|r| r.inst).filter(|&i| lamps_of(i) && !shell(i)))?;
+        let (cell, coarse) = p.sight_cells.unwrap_or(if p.size > ATLAS_SIZE { (1.0, 16) } else { (2.0, 16) });
+        let t = Instant::now();
+        let grid = crate::sight::SightGrid::new(bvh, &lights, y + BIAS, lo, hi, cell, coarse);
+        if std::env::var_os("LM_LIGHT_LOG").is_some() {
+            eprintln!("Sight grid: {:?} cells of {} m, coarse {}, {} targets, {:.2} s", grid.dims, grid.cell, grid.coarse, grid.targets, t.elapsed().as_secs_f64());
+        }
+        Some(grid)
+    });
     let job = AtlasJob {
         scene,
         mesh_uv,
@@ -877,6 +980,8 @@ fn bake_atlas_gpu(
         budget: p.gpu_budget,
         lights: &lights,
         light_bvh: light_bvh.as_ref(),
+        sight: sight.as_ref(),
+        lamp_shortcuts: p.lamp_shortcuts,
     };
     let r = g.bake_atlas(&job)?;
     stats.gpu = true;
@@ -906,6 +1011,35 @@ fn bake_atlas_gpu(
     };
     let atlas = Texture { width: p.size, height: p.size, format: Format::Rgba8, mips: vec![r.pixels, r.mip] };
     Ok((atlas, features))
+}
+
+/// Height with the largest area of level ground among the instances, and that ground's extent in x and z.
+#[cfg(feature = "gpu")]
+fn flat_ground(scene: &RenderScene, insts: impl Iterator<Item = usize>) -> Option<(f32, [f32; 2], [f32; 2])> {
+    // Area in square millimetres per height in millimetres: whole numbers, the order of the instances does not matter.
+    let mut levels: std::collections::BTreeMap<i32, (u64, [f32; 2], [f32; 2])> = Default::default();
+    for i in insts {
+        let inst = &scene.instances[i];
+        let (mesh, m) = (&scene.meshes[inst.mesh as usize], &inst.transform);
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|v| {
+                let p = mesh.vertices[v as usize].position;
+                [0, 1, 2].map(|k| m[0][k] * p[0] + m[1][k] * p[1] + m[2][k] * p[2] + m[3][k])
+            });
+            if a[1].max(b[1]).max(c[1]) - a[1].min(b[1]).min(c[1]) > 1e-3 {
+                continue;
+            }
+            let area = ((b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])).abs() * 0.5;
+            let l = levels.entry((a[1] * 1000.0).round() as i32).or_insert((0, [f32::MAX; 2], [f32::MIN; 2]));
+            l.0 += (f64::from(area) * 1e6) as u64;
+            for p in [a, b, c] {
+                l.1 = [l.1[0].min(p[0]), l.1[1].min(p[2])];
+                l.2 = [l.2[0].max(p[0]), l.2[1].max(p[2])];
+            }
+        }
+    }
+    let (y, (_, lo, hi)) = levels.into_iter().max_by_key(|(_, l)| l.0)?;
+    Some((y as f32 / 1000.0, lo, hi))
 }
 
 #[cfg(feature = "gpu")]
@@ -1060,9 +1194,12 @@ pub fn baked_uv_set(material: &str, sets: &[Vec<[f32; 2]>], indices: &[u32], n_v
     baked_choice(table, &uv_set_metrics(sets, indices, n_vertices, tiles))
 }
 
+/// Overlap ([`uv_set_metrics`]) above which a set maps several surfaces to the same texels.
+const SHARED: f32 = 1.5;
+
 fn baked_choice(table: Option<usize>, m: &[Option<(f32, f32)>]) -> Option<usize> {
     let Some(k) = table else { return pick(m) };
-    let shared = m.get(k).copied().flatten().is_some_and(|(overlap, _)| overlap > 1.5);
+    let shared = m.get(k).copied().flatten().is_some_and(|(overlap, _)| overlap > SHARED);
     if shared && let Some(alt) = pick(m).filter(|&a| m[a].is_some_and(|(overlap, _)| overlap < 1.2)) {
         return Some(alt);
     }
@@ -1116,7 +1253,8 @@ pub fn uv_set_metrics(sets: &[Vec<[f32; 2]>], indices: &[u32], n_vertices: usize
 }
 
 /// Calls `f(x, y, bary)` for every pixel centre inside the triangle (pixel coordinates).
-fn raster_tri(p: [[f32; 2]; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize, [f32; 3])) {
+#[doc(hidden)]
+pub fn raster_tri(p: [[f32; 2]; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize, [f32; 3])) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
     if area.abs() < 1e-9 {
         return;
@@ -1136,6 +1274,91 @@ fn raster_tri(p: [[f32; 2]; 3], w: usize, h: usize, mut f: impl FnMut(usize, usi
             const E: f32 = -1e-4;
             if w0 >= E && w1 >= E && w2 >= E {
                 f(x, y, [w0, w1, w2]);
+            }
+        }
+    }
+}
+
+/// Texels of a corpus' block with its 1 px border.
+struct Block {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+impl Block {
+    fn of(rect: [f32; 4], tiles: u32, size: u32) -> Block {
+        let s = size as f32;
+        let r = |v: f32| ((v * s).round() as usize).min(size as usize);
+        let (x, y) = (r(rect[2] - 1.0 / s), r(rect[3] - 1.0 / s));
+        Block { x, y, w: r(rect[2] + rect[0] * tiles as f32 + 1.0 / s) - x, h: r(rect[3] + rect[1] + 1.0 / s) - y }
+    }
+}
+
+/// Atlas pixel coordinates of a triangle's lightmap UVs.
+fn tri_px(uv: &[[f32; 2]], t: &[u32; 3], rect: [f32; 4], size: f32) -> Option<[[f32; 2]; 3]> {
+    let v = [uv.get(t[0] as usize)?, uv.get(t[1] as usize)?, uv.get(t[2] as usize)?];
+    Some(v.map(|q| [(q[0] * rect[0] + rect[2]) * size, (q[1] * rect[1] + rect[3]) * size]))
+}
+
+/// What an own bake leaves of the outside block, without its light: a 2k atlas, white where the shell's grass (UVs and
+/// rect of each instance) or its margin is, black elsewhere in the block.
+pub(crate) fn shell_islands(scene: &RenderScene, grass: &[(usize, &[[f32; 2]], [f32; 4])]) -> Texture {
+    let size = ATLAS_SIZE;
+    let mut t = Texture { width: size, height: size, format: crate::Format::Rgba8, mips: vec![vec![255; (size * size * 4) as usize]] };
+    let Some(first) = grass.first() else { return t };
+    let block = Block::of(first.2, 1, size);
+    let mut lit = vec![false; block.w * block.h];
+    for (mi, uv, rect) in grass {
+        for tri in scene.meshes[*mi].indices.as_chunks::<3>().0 {
+            let Some(px) = tri_px(uv, tri, *rect, size as f32) else { continue };
+            let px = px.map(|q| [q[0] - block.x as f32, q[1] - block.y as f32]);
+            raster_tri(px, block.w, block.h, |x, y, _| lit[y * block.w + x] = true);
+        }
+    }
+    blacken_beyond(&mut t, &block, &lit, SHELL_GROW);
+    t
+}
+
+/// Black for every texel of the block further than `grow` (city-block distance) from a `lit` one; the block's part
+/// of mip 1 follows (blocks start at multiples of 4 px).
+fn blacken_beyond(atlas: &mut Texture, b: &Block, lit: &[bool], grow: u32) {
+    let mut d: Vec<u32> = lit.iter().map(|&l| if l { 0 } else { u32::MAX / 2 }).collect();
+    for y in 0..b.h {
+        for x in 0..b.w {
+            let i = y * b.w + x;
+            if x > 0 {
+                d[i] = d[i].min(d[i - 1] + 1);
+            }
+            if y > 0 {
+                d[i] = d[i].min(d[i - b.w] + 1);
+            }
+        }
+    }
+    for y in (0..b.h).rev() {
+        for x in (0..b.w).rev() {
+            let i = y * b.w + x;
+            if x + 1 < b.w {
+                d[i] = d[i].min(d[i + 1] + 1);
+            }
+            if y + 1 < b.h {
+                d[i] = d[i].min(d[i + b.w] + 1);
+            }
+        }
+    }
+    let w = atlas.width as usize;
+    let (m0, rest) = atlas.mips.split_at_mut(1);
+    for (i, _) in d.iter().enumerate().filter(|(_, d)| **d > grow) {
+        let o = ((b.y + i / b.w) * w + b.x + i % b.w) * 4;
+        m0[0][o..o + 3].fill(0);
+    }
+    let Some(m1) = rest.first_mut() else { return };
+    for y in b.y / 2..(b.y + b.h) / 2 {
+        for x in b.x / 2..(b.x + b.w) / 2 {
+            for c in 0..3 {
+                let at = |k: usize| u32::from(m0[0][((2 * y + k / 2) * w + 2 * x + k % 2) * 4 + c]);
+                m1[(y * (w / 2) + x) * 4 + c] = (((0..4).map(at).sum::<u32>() + 2) / 4) as u8;
             }
         }
     }
@@ -1784,6 +2007,195 @@ mod tests {
         assert!(g(0.0, 0.0) < 10 && g(-8.0, -8.0) > 245);
     }
 
+    /// The 18 lamps every Stadium map has, one quarter mirrored; rounded.
+    fn stadium_lamps() -> Vec<BakeLight> {
+        let deg = |a: f32| a.to_radians().cos();
+        let mast = |x, z, dx, dz| ([x, 119.6, z], [dx, -0.83, dz], [0.7, 0.681, 0.565], 700.0, (35.0, 45.0));
+        let quarter = [
+            mast(1212.0, 97.1, -0.475, 0.274),
+            mast(1294.3, 236.3, -0.54, 0.134),
+            mast(1347.5, 390.3, -0.538, 0.134),
+            ([1141.1, 250.6, 75.7], [-0.72, -0.342, 0.604], [1.2, 1.148, 1.021], 1500.0, (15.0, 35.0)),
+        ];
+        let mirror = |flip: bool, p: f32, d: f32| if flip { (1024.0 - p, -d) } else { (p, d) };
+        let mut out = Vec::new();
+        for (pos, dir, color, radius, cone) in quarter {
+            for i in 0..4 {
+                let ((x, dx), (z, dz)) = (mirror(i & 1 != 0, pos[0], dir[0]), mirror(i & 2 != 0, pos[2], dir[2]));
+                out.push(BakeLight { pos: [x, pos[1], z], dir: [dx, dir[1], dz], color, radius, cos_inner: deg(cone.0), cos_outer: deg(cone.1), source_size: 0.0 });
+            }
+        }
+        for z in [-890.0, 1914.0] {
+            let color = [1.5, 1.476, 1.412];
+            out.push(BakeLight { pos: [512.0, 812.2, z], dir: [0.0, -1.0, 0.0], color, radius: 2000.0, cos_inner: deg(47.5), cos_outer: deg(55.0), source_size: 0.0 });
+        }
+        out
+    }
+
+    /// Largest and mean step in R (0..255) between the field's grass and the shell's grass along the field border, in
+    /// open sky without shadows.
+    fn border_step(p: &BakeParams, mood: &str) -> (f32, f32) {
+        let value = |stem: &str, pos: [f32; 3]| {
+            let path = material(stem).source_path;
+            let e = p.material_table.as_deref().and_then(|m| crate::material_encoding::encoding(m, &path)).unwrap_or_else(|| p.encoding.clone());
+            let lamps: f32 = p.lights.iter().map(|l| l.unshadowed(pos, [0.0, 1.0, 0.0]).0[0]).sum();
+            let r = match e {
+                Encoding::AmbDirOcc { r, .. } => r[0] + r[1],
+                Encoding::Rgb { bias, sky, light, .. } => bias[0] + sky[0] + light[0] * lamps,
+            };
+            r.clamp(0.0, 1.0) * 255.0
+        };
+        let steps: Vec<f32> = (0..32)
+            .flat_map(|i| {
+                let t = 16.0 + 32.0 * i as f32;
+                [[t, 9.0, 0.0], [t, 9.0, 1024.0], [0.0, 9.0, t], [1024.0, 9.0, t]]
+            })
+            .map(|q| (value("StadiumGrass9m", q) - value("StadiumWarpGrassPreLightGen", q)).abs())
+            .collect();
+        let (max, mean) = (steps.iter().copied().fold(0.0, f32::max), steps.iter().sum::<f32>() / steps.len() as f32);
+        println!("{mood}: border step max {max:.1} mean {mean:.1}");
+        (max, mean)
+    }
+
+    /// In the game's atlases the field's grass meets the grass outside the stadium without a step (mean 0 to 2 of 255).
+    #[test]
+    fn field_grass_meets_the_grass_outside() {
+        for mood in ["Day", "Sunrise", "Sunset", "Night"] {
+            let mut p = BakeParams::new("Stadium", mood, [0.0, 1.0, 0.0]);
+            p.lights = stadium_lamps();
+            assert_eq!(p.lights.len(), 18);
+            let scaled = p.with_scaled_lamps();
+            assert_eq!(scaled.is_some(), matches!(mood, "Sunset" | "Night"));
+            let (max, mean) = border_step(scaled.as_ref().unwrap_or(&p), mood);
+            assert!(max < 16.0 && mean < 6.0, "{mood}: {max} {mean}");
+            // What v12 baked: the table without scaled lamps.
+            if scaled.is_some() {
+                assert!(border_step(&p, "v12").1 > 20.0, "{mood}");
+            }
+        }
+    }
+
+    fn material(stem: &str) -> tmf_scene::Material {
+        tmf_scene::Material { source_path: format!("Stadium\\Media\\Material\\{stem}.Material.Gbx"), ..Default::default() }
+    }
+
+    /// The grass blades of a ground tile share its block and their UVs cover all of it: as receivers they
+    /// overwrote its texels with the light along one strip.
+    #[test]
+    fn grass_blades_leave_the_ground_tile_alone() {
+        let (mut scene, mut extras) = scene();
+        let mut p = BakeParams::base("Stadium", "Day", [0.0, 1.0, 0.0]);
+        p.size = 64;
+        let ground = |s: &RenderScene, e: &RenderSceneExtras| bake_scene(s, e, "uid", "Day", &p).unwrap();
+        scene.materials = vec![material("StadiumGrass"), material("StadiumGrassFence")];
+        let before = ground(&scene, &extras);
+        // One strip along the tile's border, last in the instance list.
+        let mut strip = quad(0.0, 10.0, false);
+        for (v, y) in strip.vertices.iter_mut().zip([0.0, 0.0, 0.5, 0.5]) {
+            v.position = [v.position[0], y, 9.0];
+            v.normal = [0.0, 0.0, 1.0];
+        }
+        scene.meshes.push(strip);
+        scene.instances.push(Instance { mesh: 2, material: 1, ..scene.instances[0].clone() });
+        extras.instance_corpus.push(Some(0));
+        let after = ground(&scene, &extras);
+        assert_eq!(after.mesh_set, vec![Some(0), None, None]);
+        assert_eq!(before.atlas.mips, after.atlas.mips);
+        let g = |x: usize, y: usize| after.atlas.mips[0][(y * 64 + x) * 4 + 1];
+        assert!(g(16, 32) < 10 && g(4, 6) > 200, "shadow under the roof {} next to open ground {}", g(16, 32), g(4, 6));
+    }
+
+    /// The awning of a tent, mapped by its texture's set, lay as a rectangle of its own light on the tent.
+    #[test]
+    fn a_texture_set_takes_no_texels_from_an_island() {
+        let (mut scene, mut extras) = scene();
+        scene.materials = vec![material("StadiumFabric"), material("StadiumScreen2x1")];
+        let mut p = BakeParams::base("Stadium", "Sunset", [0.0, 1.0, 0.0]);
+        p.size = 64;
+        let before = bake_scene(&scene, &extras, "uid", "Sunset", &p).unwrap();
+        // Both sides of a quad on the same texels, far below the ground: dark.
+        let mut folded = quad(-50.0, 10.0, false);
+        folded.indices.extend(folded.indices.clone().iter().rev());
+        scene.meshes.push(folded);
+        scene.instances.push(Instance { mesh: scene.meshes.len() as u32 - 1, material: 1, ..scene.instances[0].clone() });
+        extras.instance_corpus.push(Some(0));
+        let after = bake_scene(&scene, &extras, "uid", "Sunset", &p).unwrap();
+        assert_eq!(after.mesh_set.last(), Some(&Some(0)), "it is a receiver");
+        assert_eq!(before.atlas.mips, after.atlas.mips, "neither position nor material");
+    }
+
+    /// The outside block holds the islands of the shell's grass, grown a little, and black.
+    #[test]
+    fn only_the_shell_grass_writes_the_outside_block() {
+        let (mut scene, mut extras) = scene();
+        scene.materials = vec![material("StadiumWarpGrassPreLightGen"), material("StadiumWarpStands2")];
+        for v in &mut scene.meshes[0].vertices {
+            v.uv0 = [0.25 + 0.25 * v.uv0[0], 0.25 + 0.25 * v.uv0[1]];
+        }
+        scene.meshes.push(quad(5.0, 10.0, false));
+        scene.instances.push(Instance { mesh: 2, material: 1, ..scene.instances[0].clone() });
+        extras.instance_corpus.push(Some(0));
+        extras.corpora[0].outside = true;
+        let mut p = BakeParams::base("Stadium", "Sunset", [0.0, 1.0, 0.0]);
+        p.size = 512;
+        p.outside = (1, 1);
+        let out = bake_scene(&scene, &extras, "uid", "Sunset", &p).unwrap();
+        let s = 512usize;
+        let r = crate::instance_rects(&out.mapping, &out.table.instance_corpus)[0];
+        let at = |u: f32, v: f32, mip: usize| {
+            let n = s >> mip;
+            let (x, y) = (((u * r[0] + r[2]) * n as f32) as usize, ((v * r[1] + r[3]) * n as f32) as usize);
+            out.atlas.mips[mip][(y * n + x) * 4]
+        };
+        for mip in 0..2 {
+            assert!(at(0.4, 0.4, mip) > 100, "inside the island");
+            assert_eq!(at(0.8, 0.8, mip), 0, "only the stands' UVs are there");
+            assert_eq!(at(0.01, 0.01, mip), 0);
+        }
+        assert!(at(0.5 + 1.0 / (r[0] * s as f32), 0.4, 0) > 100, "grown by {} texels", SHELL_GROW * s as u32 / ATLAS_SIZE);
+    }
+
+    /// Were one mesh planned with another set, the finished atlas would need the whole track loaded again.
+    #[test]
+    fn the_shell_gets_the_planned_uvs() {
+        let (mut scene, mut extras) = scene();
+        scene.materials = vec![material("StadiumWarpGrassPreLightGen"), material("StadiumWarpStands2")];
+        for v in &mut scene.meshes[0].vertices {
+            v.uv0 = v.uv0.map(|q| 0.25 + 0.25 * q);
+        }
+        // The stands' set 0 fills the block, their set 1 lies on the grass.
+        let stands = quad(5.0, 10.0, false);
+        extras.mesh_uv1 = vec![None, None, Some(stands.vertices.iter().map(|v| v.uv0.map(|q| 0.27 + 0.2 * q)).collect())];
+        scene.meshes.push(stands);
+        scene.instances.push(Instance { mesh: 2, material: 1, ..scene.instances[0].clone() });
+        extras.instance_corpus.push(Some(0));
+        extras.corpora[0].outside = true;
+        let mut p = BakeParams::base("Stadium", "Sunset", [0.0, 1.0, 0.0]);
+        p.size = 512;
+        p.outside = (1, 1);
+        let out = bake_scene(&scene, &extras, "uid", "Sunset", &p).unwrap();
+        let ident = crate::MapIdent {
+            uid: "uid".into(),
+            environment: "Stadium".into(),
+            author: String::new(),
+            name: String::new(),
+            decoration: "Sunset".into(),
+        };
+        let lm = crate::Lightmap { ident, cache: out.cache, atlas: out.atlas, source: Default::default() };
+        let prep = crate::prepare::prepare(Ok(lm), &scene, Some(&extras), None, false);
+        assert_eq!(prep.mesh_uv, crate::prepare::planned_uvs(&scene, &extras, p.outside));
+        assert_eq!(Some(&prep.mesh_uv[2]), extras.mesh_uv1[2].as_ref(), "the set on the grass");
+    }
+
+    #[test]
+    fn receivers_follow_the_lightmap_flag() {
+        let m = |s: &str| format!("Stadium\\Media\\Material\\{s}.Material.Gbx");
+        assert!(writes_lightmap(&m("StadiumGrass9m"), false) && writes_lightmap(&m("StadiumRoad"), false));
+        assert!(!writes_lightmap(&m("StadiumGrassFence"), false) && !writes_lightmap(&m("StadiumWarpSpotsGlow"), false));
+        assert!(writes_lightmap(&m("StadiumWarpGrassPreLightGen"), true) && !writes_lightmap(&m("StadiumWarpGrass"), true));
+        assert!(writes_lightmap("", false));
+    }
+
     fn bake_with(p: &BakeParams) -> BakeOutput {
         let (scene, extras) = scene();
         bake_scene(&scene, &extras, "uid", "Sunset", p).unwrap()
@@ -1826,6 +2238,37 @@ mod tests {
         assert!(d < 3.0, "atlas differs by {d}/255 on average");
         assert_eq!(new.atlas.mips[1].len(), old.atlas.mips[1].len());
         assert!(mean_abs_diff(&new.atlas.mips[1], &old.atlas.mips[1]) < 3.0);
+    }
+
+    /// The skipped lamp work changes no texel: ground that reads lamps, a roof, a material that reads none.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn lamp_shortcuts_leave_the_atlas_alone() {
+        if crate::gpu::GpuBaker::shared().is_none() {
+            return;
+        }
+        let (mut scene, extras) = scene();
+        scene.materials = vec![material("StadiumGrass"), material("StadiumRoad")];
+        scene.meshes[0] = quad(0.0, 100.0, false);
+        scene.meshes[1] = two_sided(quad(12.0, 30.0, false));
+        for mood in ["Sunset", "Night"] {
+            let mut p = BakeParams::new("Stadium", mood, [0.3, 0.8, 0.2]);
+            p.size = 256;
+            p.lights = stadium_lamps();
+            for (i, l) in p.lights.iter_mut().enumerate() {
+                l.pos = [l.pos[0] - 512.0, l.pos[1], l.pos[2] - 512.0];
+                l.source_size = if i % 3 == 0 { 50.0 } else { 0.0 };
+            }
+            for ground in [0, 1] {
+                scene.instances[0].material = ground;
+                p.lamp_shortcuts = true;
+                let short = bake_scene(&scene, &extras, "uid", mood, &p).unwrap();
+                p.lamp_shortcuts = false;
+                let full = bake_scene(&scene, &extras, "uid", mood, &p).unwrap();
+                assert!(short.stats.gpu_atlas && full.stats.light_tiles > 0);
+                assert!(short.atlas.mips == full.atlas.mips, "{mood}, ground material {ground}");
+            }
+        }
     }
 
     /// A strip needs the halo for smoothing and dilation: baking in strips must not leave seams.

@@ -25,12 +25,15 @@ pub mod barlayout;
 pub mod orig;
 mod mt;
 mod mt_timeline;
+mod mt_triangles;
 mod dialogs;
 mod objectives;
 mod painter;
 mod painter_3d;
 mod skinrules;
+mod trackfiles;
 mod blockmesh;
+mod clipkit;
 mod compose;
 mod drive;
 mod gfx;
@@ -49,6 +52,12 @@ mod mediafiles;
 mod shadows;
 mod simple;
 mod openmap;
+pub mod panel;
+pub mod placing;
+mod object_icons;
+mod placing_run;
+mod placing_ui;
+pub use placing_run::DriveAsk;
 pub use openmap::OpenMap;
 mod state;
 pub mod touch;
@@ -102,15 +111,43 @@ pub struct Args {
     /// 3, the puzzle editor): finishes are handed to the caller ([`App::take_finishes`]) and leaving the editor
     /// asks nothing (analysis of the original executable opens `DialogQuitEditor` only for challenge type 5).
     pub solo_puzzle: bool,
+    /// Replay with the solution of an earlier session, restored when the puzzle opens (analysis of the original executable).
+    pub solution: Option<PathBuf>,
+    /// Records the runs of the built track.
+    #[cfg(feature = "fv")]
+    pub recorder: Option<Recorder>,
     pub size: (u32, u32),
     pub msaa: u32,
     /// Anisotropic filtering, as the client's graphics options set it.
     pub anisotropy: u16,
     /// Shadows, shader quality, detail ... as the client's graphics options set them.
     pub quality: tmf_render::RenderQuality,
+    /// The post effects and the improved look, as the client's graphics options set them.
+    pub post_fx: bool,
+    pub improved: bool,
     pub vsync: bool,
+    /// Tools for the objects of the added game modes, only in the editor with our additions; none by default.
+    pub objects: placing::Tools,
+    /// The host drives tracks with added rules ([`App::take_drive_ask`]).
+    pub host_drives: bool,
     /// Language of the game's texts (`GameData\Translations\<lang>`); `TMF_LANG` or `de`.
     pub lang: String,
+}
+
+/// Wraps the simulation of a built track (opened from the given file), so that a finish writes the replay with the
+/// track in it (analysis of the original executable).
+#[cfg(feature = "fv")]
+#[derive(Clone)]
+pub struct Recorder(pub Arc<RecordFn>);
+
+#[cfg(feature = "fv")]
+pub type RecordFn = dyn Fn(tmf_physics::ForeverSimulation, &std::path::Path) -> Box<dyn tmf_scene::Simulation> + Send + Sync;
+
+#[cfg(feature = "fv")]
+impl std::fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recorder")
+    }
 }
 
 impl Default for Args {
@@ -129,11 +166,18 @@ impl Default for Args {
             painter_skin: None,
             simple: false,
             solo_puzzle: false,
+            solution: None,
+            #[cfg(feature = "fv")]
+            recorder: None,
             size: (1600, 900),
             msaa: 8,
             anisotropy: 16,
             quality: tmf_render::RenderQuality::default(),
+            post_fx: false,
+            improved: false,
             vsync: true,
+            objects: placing::Tools::default(),
+            host_drives: false,
             lang: tmf_ui::lang::selected(tmf_paths::find_packs(None).map(|p| tmf_paths::game_dir_of(&p)).as_deref()),
         }
     }
@@ -148,15 +192,10 @@ pub enum Status {
 }
 
 /// The mod of a new track, written as tracks with a locally chosen mod carry it (chunk `0x03043019`: path
-/// `Skins\<Environment>\Mod\<name>.zip`, file reference without checksum and with an empty locator; the
-/// user tracks, `tmf-tmx` example `scan_refs`). The editor's own view does not show the mod's textures yet.
-fn set_mod_pack(s: &mut EditorState, path: Option<&str>) {
-    s.map.challenge.mod_pack = path.filter(|p| !p.trim().is_empty()).map(|p| tmf_editor::ids::FileRef {
-        version: 2,
-        checksum: None,
-        path: p.trim().to_string(),
-        locator: Some(String::new()),
-    });
+/// `Skins\<Environment>\Mod\<name>.zip`, file reference without checksum; the user tracks, `tmf-tmx` example
+/// `scan_refs`).
+fn set_mod_pack(s: &mut EditorState, path: Option<&str>, roots: &[PathBuf]) {
+    s.map.challenge.mod_pack = path.map(str::trim).filter(|p| !p.is_empty()).map(|p| trackfiles::file_ref(p, roots));
 }
 
 /// Collection id of an environment; also accepts the display names Snow and Desert.
@@ -214,6 +253,64 @@ fn start_textures(packs: Option<PathBuf>) -> SharedTextures {
     cell
 }
 
+/// The texture source of the view: the game's, below the mod of the track shown.
+struct Textures {
+    game: SharedTextures,
+    shown: SharedTextures,
+    /// Stored path of the mod in `shown`.
+    mod_pack: Option<String>,
+    note: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl Textures {
+    fn start(packs: Option<PathBuf>) -> Textures {
+        let game = start_textures(packs);
+        Textures { shown: game.clone(), game, mod_pack: None, note: Default::default() }
+    }
+
+    fn get(&self) -> Option<Arc<dyn TextureSource>> {
+        self.shown.get().cloned()
+    }
+
+    /// Puts the mod stored as `path` over the game's textures, without waiting; `true` if it is another one than before.
+    fn choose(&mut self, path: Option<&str>, packs: Option<&std::path::Path>) -> bool {
+        if self.mod_pack.as_deref() == path {
+            return false;
+        }
+        self.mod_pack = path.map(str::to_string);
+        self.note = Default::default();
+        self.shown = self.game.clone();
+        #[cfg(feature = "fv")]
+        if let Some(rel) = self.mod_pack.clone().filter(|_| std::env::var("TMF_MODPACK").map_or(true, |v| v != "0")) {
+            let cell: SharedTextures = Arc::new(OnceLock::new());
+            let (game, out, note, roots) = (self.game.clone(), cell.clone(), self.note.clone(), tmf_paths::user_dirs_for(packs));
+            let load = move || {
+                let game = game.wait().clone();
+                let loaded = tmf_tmx::Dirs::system()
+                    .ok_or_else(|| "no data folder".to_string())
+                    .and_then(|d| tmf_tmx::textures::with_local_mod(game.clone(), &d, &roots, &rel).map_err(|e| e.to_string()));
+                let _ = out.set(loaded.unwrap_or_else(|e| {
+                    let name = rel.rsplit(['\\', '/']).next().unwrap_or(&rel);
+                    let text = format!("texture pack {name} not shown: {e}");
+                    println!("{text}");
+                    *note.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+                    game
+                }));
+            };
+            if std::thread::Builder::new().name("mod-textures".into()).spawn(load).is_ok() {
+                self.shown = cell;
+            }
+        }
+        let _ = packs;
+        true
+    }
+
+    /// Why the mod is not shown, once.
+    fn take_note(&self) -> Option<String> {
+        self.note.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 #[derive(Default)]
 struct Held {
     keys: std::collections::HashSet<KeyCode>,
@@ -228,7 +325,7 @@ pub struct App {
     gfx: Option<Gfx>,
     /// ForeverValidator loads of the map, only for the test drive.
     previewer: Previewer,
-    textures: SharedTextures,
+    textures: Textures,
     pub meshes: BlockMeshes,
     /// Toolbar icons, handed to the overlay once the window exists.
     icons: Vec<(String, icons::Icon)>,
@@ -309,6 +406,9 @@ pub struct App {
     pub replay: Option<replay::ReplayMode>,
     /// Car painter screen (the editor's paint mode).
     pub painter: Option<painter::PainterMode>,
+    /// Objects of the added game modes; `None` without an add-on and without objects in the track.
+    placing: Option<placing::Placing>,
+    drive_ask: Option<DriveAsk>,
 }
 
 impl App {
@@ -326,7 +426,7 @@ impl App {
             (None, Some(e)) => e.clone(),
             (None, None) => args.painter.clone().unwrap_or_else(|| "Stadium".into()),
         };
-        let (cat, icons, layout, pillared) = match &packs {
+        let (cat, mut icons, layout, pillared) = match &packs {
             Some(p) => {
                 let t0 = Instant::now();
                 let set = tmf_pak::PackSet::open(p).map_err(|e| format!("packs {}: {e}", state::log_path(p)))?;
@@ -350,19 +450,28 @@ impl App {
                 (BlockCatalog::default(), Vec::new(), None, Default::default())
             }
         };
+        if args.objects.any() {
+            icons.extend(object_icons::all());
+        }
         let cat = Arc::new(cat);
         let mut state = match &args.open {
             Some(p) => EditorState::open(cat, p)?,
             None => {
                 let base = packs.as_deref().and_then(|p| state::base_map_path(&tmf_paths::game_dir_of(p), &env));
                 let mut s = EditorState::new_track(cat, &env, &args.name, args.author.as_deref().unwrap_or("tmnf-rust"), base.as_deref(), args.decoration.as_deref());
-                set_mod_pack(&mut s, args.mod_pack.as_deref());
+                set_mod_pack(&mut s, args.mod_pack.as_deref(), &trackfiles::roots(packs.as_deref()));
                 s
             }
         };
         if args.simple {
             let stock = packs.as_deref().map(|p| state::base_stock(&tmf_paths::game_dir_of(p), &env)).unwrap_or_default();
             state.enable_simple(&stock);
+        }
+        if let Some(p) = args.solution.as_deref().filter(|_| args.solo_puzzle) {
+            match state.load_puzzle_solution(p) {
+                Ok(n) => println!("puzzle solution: {n} blocks restored"),
+                Err(e) => println!("puzzle solution not restored: {e}"),
+            }
         }
         let script = match &args.script {
             Some(p) => Some(script::Runner::load(p)?),
@@ -376,11 +485,17 @@ impl App {
         }
         if args.painter.is_none() {
             meshes.request(state.map.blocks().iter().map(blockmesh::Key::of));
+            meshes.request(blockmesh::terrain_keys(&state.cat));
             meshes.request(blockmesh::all_keys(&state.cat));
         }
+        let clean_revision = state.revision;
+        #[cfg(feature = "fv")]
+        let previewer = Previewer::start(packs.clone(), args.recorder.clone());
+        #[cfg(not(feature = "fv"))]
+        let previewer = Previewer::start(packs.clone());
         let mut app = App {
-            textures: start_textures(packs.clone()),
-            previewer: Previewer::start(packs.clone()),
+            textures: Textures::start(packs.clone()),
+            previewer,
             meshes,
             icons,
             layout,
@@ -422,7 +537,7 @@ impl App {
             mouse_px: None,
             painter_only: false,
             quit_now: false,
-            clean_revision: 0,
+            clean_revision,
             show_grid: false,
             plane_y: ground_y,
             occupied: (u64::MAX, Default::default()),
@@ -435,6 +550,8 @@ impl App {
             exit_code: 0,
             replay,
             painter: None,
+            placing: None,
+            drive_ask: None,
         };
         if app.args.painter.is_some() {
             let game = app.packs.as_deref().map(tmf_paths::game_dir_of).unwrap_or_default();
@@ -445,6 +562,7 @@ impl App {
             app.painter = Some(pm);
             app.painter_only = true;
         }
+        app.begin_placing();
         Ok(app)
     }
 
@@ -467,7 +585,7 @@ impl App {
     pub fn new_track(&self, name: &str) -> EditorState {
         let base = self.packs.as_deref().and_then(|p| state::base_map_path(&tmf_paths::game_dir_of(p), &self.env));
         let mut s = EditorState::new_track(self.state.cat.clone(), &self.env, name, self.args.author.as_deref().unwrap_or("tmnf-rust"), base.as_deref(), self.args.decoration.as_deref());
-        set_mod_pack(&mut s, self.args.mod_pack.as_deref());
+        set_mod_pack(&mut s, self.args.mod_pack.as_deref(), &trackfiles::roots(self.packs.as_deref()));
         s
     }
 
@@ -481,6 +599,7 @@ impl App {
         self.cost_revision = None;
         self.sim = None;
         self.cam = start_camera(&self.state);
+        self.begin_placing();
     }
 
     /// Loads the current map in ForeverValidator (test drive) unless already requested.
@@ -562,7 +681,15 @@ impl App {
         for l in self.meshes.log.drain(..) {
             println!("{l}");
         }
-        let Some(src) = self.textures.get().cloned() else { return };
+        let mod_path = self.state.map.challenge.mod_pack.as_ref().map(|f| f.path.as_str()).filter(|p| !p.is_empty());
+        if self.textures.choose(mod_path, self.packs.as_deref()) {
+            self.lit = None;
+            self.decoration_loaded = false;
+        }
+        if let Some(note) = self.textures.take_note() {
+            self.state.status = note;
+        }
+        let Some(src) = self.textures.get() else { return };
         if self.lit.is_some_and(|r| r != self.state.revision) {
             self.lit = None;
             self.decoration_loaded = false;
@@ -583,6 +710,10 @@ impl App {
                 && let Some(set) = self.packs.as_deref().and_then(|p| tmf_pak::PackSet::open(p).ok())
             {
                 self.view.pylons = Some(pylon::load_kit(&set, &env));
+                let t = std::time::Instant::now();
+                let clips = clipkit::Kit::load(&set, &self.state.cat);
+                println!("clips: {} models in {:.0} ms", clips.len(), t.elapsed().as_secs_f64() * 1e3);
+                self.view.clips = Some(clips);
             }
             self.view.add_block_materials(&mut stat, &self.meshes, &terrain);
             let mood = self.packs.as_deref().and_then(|p| {
@@ -590,7 +721,7 @@ impl App {
                 preview::mood_for(p, &bytes, &mut None)
             });
             let g = self.gfx.as_mut().expect("checked");
-            g.load_scene(&stat, d.1.as_ref(), mood.as_ref(), src.clone(), self.car_model.as_ref(), &grid, self.state.ground_y);
+            g.load_scene(&stat, &d.0, d.1.as_ref(), mood.as_ref(), src.clone(), self.car_model.as_ref(), &grid, self.state.ground_y);
             println!(
                 "decoration: {} static instances, {} terrain parts, loaded in {:.0} ms",
                 stat.instances.len(),
@@ -617,6 +748,9 @@ impl App {
             && self.lit.is_none()
         {
             self.view.cursor_block(&self.state, &mut self.meshes, &mut g.scene, src.as_ref(), &mut self.cursor_block);
+        } else {
+            // A scene load drops the dynamic meshes: the old ids would name other models.
+            self.cursor_block.clear();
         }
     }
 
@@ -646,6 +780,8 @@ impl App {
             if self.shadow_scene.as_ref().is_none_or(|s| s.0 != rev) {
                 return;
             }
+            // The lamps are read from the packs.
+            let Some(textures) = self.textures.get() else { return };
             let Some((_, data)) = self.shadow_scene.take() else { return };
             let (scene, extras) = match data {
                 Ok(d) => d,
@@ -654,7 +790,7 @@ impl App {
             let Ok(bytes) = self.state.file_bytes() else { return fail(self, "map not readable") };
             let mood = self.packs.as_deref().and_then(|p| preview::mood_for(p, &bytes, &mut None));
             self.shadows_wanted = false;
-            match shadows::Job::start(rev, scene, extras, bytes, mood) {
+            match shadows::Job::start(rev, scene, extras, bytes, mood, textures) {
                 Ok(j) => self.shadows = Some(j),
                 Err(e) => return fail(self, &e),
             }
@@ -674,11 +810,12 @@ impl App {
         if rev != self.state.revision {
             return;
         }
-        let Some(src) = self.textures.get().cloned() else { return };
+        let Some(src) = self.textures.get() else { return };
         let grid = self.state.map.grid;
         let ground_y = self.state.ground_y;
         let Some(g) = self.gfx.as_mut() else { return };
         let err = g.load_scene_lit(
+            &done.scene,
             &done.scene,
             Some(&done.extras),
             done.mood.as_ref(),
@@ -802,7 +939,7 @@ impl App {
         if pm.stage_loaded {
             return;
         }
-        let Some(src) = self.textures.get().cloned() else { return };
+        let Some(src) = self.textures.get() else { return };
         let Some(packs) = self.packs.as_deref() else {
             pm.stage_loaded = true;
             return;
@@ -813,7 +950,7 @@ impl App {
         if let Some(c) = &car {
             pm.set_car_target(c, Some(packs));
         }
-        g.load_scene(&garage, None, None, src, car.as_ref(), &self.state.map.grid, 0);
+        g.load_scene(&garage, &garage, None, None, src, car.as_ref(), &self.state.map.grid, 0);
         g.set_car_skin(&pm.flattened());
         pm.stage_loaded = true;
     }
@@ -868,6 +1005,10 @@ impl App {
         }
         for c in &self.view.pending_cells {
             out.push(DynamicObject { mesh: h.cube, transform: view::cell_transform(&self.state.map.grid, *c), tint: [0.75, 0.75, 0.8, 0.55] });
+        }
+        self.draw_placed(&mut out);
+        if self.hides_cursor() {
+            return (out, roles);
         }
         let mut check = self.state.cursor_check();
         if let Some(a) = self.state.area {
@@ -1015,7 +1156,7 @@ impl App {
 
     fn update_cursor_from_mouse(&mut self) {
         let (Some(px), Some(g)) = (self.mouse_px, self.gfx.as_ref()) else { return };
-        if self.drive.is_some() || self.replay.is_some() || g.overlay.over_ui() {
+        if self.drive.is_some() || self.replay.is_some() || self.hides_cursor() || g.overlay.over_ui() {
             return;
         }
         let (w, h) = g.size();
@@ -1069,6 +1210,9 @@ impl App {
     }
 
     pub fn handle_action(&mut self, a: UiAction) {
+        if self.placing_action(&a) {
+            return;
+        }
         if matches!(a, UiAction::Save | UiAction::QuitKeep) {
             self.grab_thumbnail();
         }
@@ -1087,6 +1231,9 @@ impl App {
                 Some(d) => st.save(&d).map(|_| {
                     println!("saved \"{}\"", state::display_name(&st.map.challenge.name));
                     self.clean_revision = st.revision;
+                    if let Some(p) = self.placing.as_mut() {
+                        p.mark_saved();
+                    }
                 }),
                 None => Err("no data folder".into()),
             },
@@ -1110,7 +1257,7 @@ impl App {
                 if st.skin_tool && st.skin_rules.is_none() {
                     let t0 = Instant::now();
                     let game = self.packs.as_deref().map(tmf_paths::game_dir_of).unwrap_or_default();
-                    let rules = skinrules::SkinRules::scan(&game);
+                    let rules = skinrules::SkinRules::scan(&game, trackfiles::roots(self.packs.as_deref()));
                     println!("skin rules: {} skinnable blocks from the game's tracks in {:.0} ms", rules.len(), t0.elapsed().as_secs_f64() * 1e3);
                     st.skin_rules = Some(Arc::new(rules));
                 }
@@ -1164,6 +1311,10 @@ impl App {
             UiAction::SetComments(c) => {
                 st.map.challenge.comments = c;
                 Ok(())
+            }
+            UiAction::SetMusic(path) => {
+                let m = path.map(|p| trackfiles::file_ref(&p, &trackfiles::roots(self.packs.as_deref())));
+                st.map.challenge.set_music(m).map_err(|e| e.to_string())
             }
             UiAction::SetTimeLimit(ms) => {
                 st.map.challenge.parameters.time_limit = ms.clamp(1000, 3_599_000);
@@ -1243,7 +1394,8 @@ impl App {
                 Ok(())
             }
             UiAction::Quit => {
-                if st.revision == self.clean_revision || self.args.solo_puzzle {
+                let objects = self.placing.as_ref().is_some_and(placing::Placing::unsaved);
+                if st.revision == self.clean_revision && !objects || self.args.solo_puzzle {
                     self.quit_now = true;
                     return;
                 }
@@ -1293,6 +1445,8 @@ impl App {
                 self.shadows = None;
                 Ok(())
             }
+            // Done above.
+            UiAction::Objects(_) => Ok(()),
         };
         if let Err(e) = r {
             self.state.status = e;
@@ -1330,8 +1484,19 @@ impl App {
         if let Some(d) = self.drive.as_mut() {
             match code {
                 // Escape returns to the editor at once (game manual, "The advanced editor": "Hit 'Esc' to return to
-                // the construction menu"; "If you wish to modify your track at any time, press 'Esc'"). The race menu
-                // (`FrameDialogQuitRace`) belongs to races outside the editor.
+                // the construction menu"; "If you wish to modify your track at any time, press 'Esc'"). The race of
+                // Solo > Puzzle has the race menu (`FrameDialogQuitRace`) and stands still while it is open.
+                KeyCode::Escape if pressed && !repeat && self.args.solo_puzzle => {
+                    let Some(g) = self.gfx.as_mut() else { return };
+                    if g.overlay.race.result_open() {
+                        return;
+                    }
+                    match g.overlay.toggle_race_menu() {
+                        Some(true) => d.pause(),
+                        Some(false) => d.resume(),
+                        None => self.end_drive(),
+                    }
+                }
                 KeyCode::Escape if pressed && !repeat => {
                     self.end_drive();
                 }
@@ -1361,6 +1526,9 @@ impl App {
             if let Some(f) = self.ui_flags() {
                 f.camera_pad = !f.camera_pad;
             }
+            return;
+        }
+        if self.placing_key(code) {
             return;
         }
         let st = &mut self.state;
@@ -1434,6 +1602,8 @@ impl App {
                     st.select_puzzle_slot(n);
                 } else if let Some(e) = st.toolbar.entries().get(n).copied() {
                     st.toolbar.activate(e);
+                } else if st.toolbar.depth == 0 && n == st.toolbar.categories.len() && self.placing.as_ref().is_some_and(placing::Placing::offered) {
+                    self.handle_action(UiAction::Objects(placing::Act::Open(true)));
                 }
             }
             // "²" (the key left of 1) goes up in the block hierarchy; Backspace erases all blocks (one undo step).
@@ -1569,11 +1739,13 @@ impl App {
         self.scroll_at_edges(dt);
         self.cam.tick(dt);
         self.replay_frame(dt);
+        self.placing_frame();
 
         let actions = self.run_overlay();
         for a in actions {
             self.handle_action(a);
         }
+        self.sync_objects();
         self.sync_media_fx();
         let cam = self.camera();
         let (dynamic, roles) = self.dynamic_objects();
@@ -1718,7 +1890,7 @@ impl App {
     }
 
     fn render_options(&self) -> gfx::RenderOptions {
-        gfx::RenderOptions { msaa: self.args.msaa, anisotropy: self.args.anisotropy, quality: self.args.quality }
+        gfx::RenderOptions { msaa: self.args.msaa, anisotropy: self.args.anisotropy, quality: self.args.quality, post_fx: self.args.post_fx, improved: self.args.improved }
     }
 
     /// Own window (standalone editor).
@@ -1751,11 +1923,12 @@ impl App {
         let mo = self.packs.as_deref().and_then(|p| {
             tmf_paths::resolve_ci(&tmf_paths::game_dir_of(p), &format!("GameData/Translations/{0}/{0}.mo", self.args.lang))
         });
-        if let Some(c) = mo.and_then(|p| tmf_menu::scene::Catalog::load(&p)) {
+        if let Some(mut c) = mo.and_then(|p| tmf_menu::scene::Catalog::load(&p)) {
             // A new track is named with the game's text (`|Challenge|Unnamed`, de: "Unbenannt").
             if self.args.new_env.is_some() && self.state.map.challenge.name == "Unnamed" {
                 self.state.map.challenge.name = c.tr("|Challenge|Unnamed").to_string();
             }
+            panel::add_texts(&mut c, &self.args.lang);
             g.overlay.set_catalog(c);
         }
         // The puzzle editor opens with its help window over it (reference 51); whether the game shows it on every
@@ -1789,6 +1962,9 @@ impl App {
         let ui_took = self.gfx.as_mut().is_some_and(|g| g.overlay.on_event(event));
         if event_log() && !matches!(event, WindowEvent::RedrawRequested) {
             println!("event {event:?} -> ui_took {ui_took}");
+        }
+        if self.placing_event(event, ui_took) {
+            return Status::Running;
         }
         match event {
             WindowEvent::CloseRequested => return Status::Exit,
@@ -1879,12 +2055,11 @@ impl App {
                             }
                             return Status::Running;
                         }
-                        // Free-mode input handling: roads and rectangle blocks are dragged, everything else
-                        // (terrain included) is placed once per click.
+                        // Free-mode input handling: roads, rectangle blocks and terrain are dragged, everything else
+                        // is placed once per click.
                         let r = if self.state.drag_kind().is_some() {
                             self.state.begin_area()
                         } else {
-                            self.state.terrain_stroke();
                             self.state.apply()
                         };
                         if let Err(e) = r {
@@ -1946,9 +2121,11 @@ impl App {
             preview: &preview,
             drive,
             helpers: self.show_grid,
+            undo: self.placing.as_ref().filter(|p| p.open).map(placing::Placing::can),
+            labels: self.object_labels(),
         };
         let actions = match self.gfx.as_mut() {
-            Some(g) => g.overlay.frame(&self.state, &hud, self.replay.as_mut(), self.painter.as_mut()),
+            Some(g) => g.overlay.frame(&self.state, &hud, self.replay.as_mut(), self.painter.as_mut(), self.placing.as_mut()),
             None => Vec::new(),
         };
         if gfx::CAR_SKIN_PREVIEW

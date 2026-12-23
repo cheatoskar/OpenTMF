@@ -55,6 +55,9 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) { throw "cargo build render-bench failed ($LASTEXITCODE)" }
         & cargo build --release --locked -p tmf-launcher
         if ($LASTEXITCODE -ne 0) { throw "cargo build tmf-launcher failed ($LASTEXITCODE)" }
+        # The launcher starts the server next to itself (Servers page).
+        & cargo build --release --locked -p opentmf-server
+        if ($LASTEXITCODE -ne 0) { throw "cargo build opentmf-server failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location
     }
@@ -66,11 +69,17 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 Copy-Item -LiteralPath (Join-Path $TargetDir "release\tmf-client.exe") -Destination $stage
 Copy-Item -LiteralPath (Join-Path $TargetDir "release\render-bench.exe") -Destination $stage
+Copy-Item -LiteralPath (Join-Path $TargetDir "release\opentmf-server.exe") -Destination $stage
 # The launcher is the entry point for users: settings, then Play starts tmf-client.exe next to it.
 Copy-Item -LiteralPath (Join-Path $TargetDir "release\tmf-launcher.exe") -Destination (Join-Path $stage "OpenTMF.exe")
 foreach ($dll in @("fv_shim.dll", "libcrypto-3-x64.dll", "z.dll")) {
     Copy-Item -LiteralPath (Join-Path $FvDist $dll) -Destination $stage
 }
+# The built-in add-ons for other launchers (TM Horizon): list and pictures.
+$addons = Join-Path $Tree "crates\tmf-launcher\assets\addons"
+Copy-Item -LiteralPath (Join-Path $addons "addons.json") -Destination $stage
+New-Item -ItemType Directory -Force -Path (Join-Path $stage "addons") | Out-Null
+Copy-Item -Path (Join-Path $addons "*.jpg") -Destination (Join-Path $stage "addons")
 foreach ($doc in @("README.md", "CHANGELOG.md", "THIRD_PARTY_LICENSES.md", "LICENSE")) {
     $p = Join-Path $Tree $doc
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage }

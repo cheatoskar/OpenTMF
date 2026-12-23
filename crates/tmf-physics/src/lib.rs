@@ -20,6 +20,7 @@
 //! [`ForeverSimulation::visual_errors`].
 
 pub mod sandbox;
+pub mod static_mesh;
 pub mod stunts;
 pub mod visuals;
 
@@ -59,7 +60,7 @@ use sandbox::{
 use tmf_physics_sys as sys;
 use tmf_scene::{
     CameraPose, CarModel, CarState, Ellipsoid, Input, InputAction, Instance, Material, Mesh, Mode, RaceCamera,
-    BodyTilt, LightmapCorpus, LinkedSolid, RenderDiagnostic, RenderDiagnosticCode, RenderLayer, RenderScene, RenderSceneExtras, SimError, SimResult, SimSnapshot, Simulation, Sprite, SpriteBatch, TICK_MS, Vertex, WheelSlip, WheelState,
+    BodyTilt, CarBody, CarMotion, LightmapCorpus, LinkedSolid, RaceRole, RaceTrigger, RenderDiagnostic, RenderDiagnosticCode, RenderLayer, RenderScene, RenderSceneExtras, SimError, SimResult, SimSnapshot, Simulation, Sprite, SpriteBatch, TICK_MS, Vertex, WheelSlip, WheelState,
 };
 use visuals::{WheelSetup, WheelTracker};
 
@@ -73,6 +74,10 @@ pub const LIVE_HORIZON_CHUNK_MS: u32 = 30_000;
 pub const LIVE_HORIZON_MARGIN_MS: u32 = 5_000;
 /// Upper bound of a live attempt.
 pub const LIVE_HORIZON_MAX_MS: u32 = 3_600_000;
+
+/// A car moved farther than this between two ticks (portal, not a push) gets its race cameras placed behind it
+/// again instead of letting them fly after it. Above the 2.8 m a car drives per tick at the game's speed limit.
+pub const CAMERA_CUT_DISTANCE_M: f32 = 3.0;
 
 /// Options for [`ForeverSimulation::open_with`].
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +125,7 @@ pub struct ForeverSimulation {
     start: SavedState,
     mode: Mode,
     car_ellipsoids: Vec<FvEllipsoid>,
+    body: sys::FvBodyParams,
     state: FvStateView,
     /// Live: inputs not yet fed in (they take effect from the next tick).
     pending: Vec<FvInputEvent>,
@@ -163,6 +169,7 @@ impl ForeverSimulation {
         })?;
         let start = sandbox.capture()?;
         let car_ellipsoids = sandbox.car_ellipsoids()?;
+        let body = sandbox.body_params()?;
 
         let mut visual_errors = Vec::new();
         let vehicle = VehicleModelHandle::load(packs_dir, state.vehicle_model)
@@ -180,6 +187,7 @@ impl ForeverSimulation {
             start,
             mode,
             car_ellipsoids,
+            body,
             horizon_ms: state.duration_ms as u32,
             state,
             pending: Vec::new(),
@@ -226,6 +234,21 @@ impl ForeverSimulation {
             self.camera_poses = rig.update(&self.state)?;
         }
         Ok(())
+    }
+
+    /// Continues with `state` instead of a computed tick, for runs that are only recorded; wheels and cameras follow
+    /// as after a step. `suspension`: travel per wheel as the game's ghost samples store it.
+    pub fn show_state(&mut self, state: FvStateView, suspension: [f32; 4]) -> SimResult<SimSnapshot> {
+        self.state = state;
+        self.wheels.tick(&self.state, self.wheel_setup.as_ref());
+        self.wheels.set_suspension(Some(sys::FvWheelSuspension {
+            damper_absorb: suspension.map(|v| -v),
+            ..Default::default()
+        }));
+        if let Some(rig) = self.cameras.as_mut() {
+            self.camera_poses = rig.update(&self.state)?;
+        }
+        Ok(self.snapshot_of(&self.state))
     }
 
     /// Time for `open` (packs, replay, track, render scene, pre-start).
@@ -668,6 +691,19 @@ impl Simulation for ForeverSimulation {
                 })
             })
             .collect::<SimResult<Vec<_>>>()?;
+        let triggers = handle.triggers()?.into_iter().map(|(v, triangles, block_name)| RaceTrigger {
+            role: match v.role {
+                sys::FV_ROLE_START => RaceRole::Start,
+                sys::FV_ROLE_FINISH => RaceRole::Finish,
+                sys::FV_ROLE_CHECKPOINT => RaceRole::Checkpoint,
+                sys::FV_ROLE_START_FINISH => RaceRole::StartFinish,
+                _ => RaceRole::None,
+            },
+            block_name,
+            triangles,
+            spawn: (v.has_spawn != 0).then_some([v.spawn_basis_x, v.spawn_basis_y, v.spawn_basis_z, v.spawn_translation]),
+        });
+        let triggers = triggers.collect();
         let mut diagnostics = Vec::with_capacity(counts.diagnostics);
         for i in 0..counts.diagnostics {
             let (code, message) = handle.diagnostic(i)?;
@@ -683,7 +719,7 @@ impl Simulation for ForeverSimulation {
             };
             diagnostics.push(RenderDiagnostic { code, message });
         }
-        Ok(Some(RenderSceneExtras { mesh_uv1, diagnostics, instance_corpus, corpora, mesh_uv_sets, sprites, linked_solids }))
+        Ok(Some(RenderSceneExtras { mesh_uv1, diagnostics, instance_corpus, corpora, mesh_uv_sets, sprites, linked_solids, triggers }))
     }
 
     fn car_model(&self) -> SimResult<Option<CarModel>> {
@@ -709,6 +745,44 @@ impl Simulation for ForeverSimulation {
 
     fn wheel_slip(&self) -> Option<[WheelSlip; 4]> {
         self.wheels.damper().map(|d| std::array::from_fn(|i| WheelSlip { ratio: d.slip_ratio[i], speed: d.slip_speed[i] }))
+    }
+
+    fn motion(&self) -> Option<CarMotion> {
+        let car = &self.state.car;
+        Some(CarMotion {
+            position: car.position,
+            rotation: car.rotation,
+            velocity: car.linear_speed,
+            angular_velocity: car.angular_speed,
+        })
+    }
+
+    fn set_motion(&mut self, motion: &CarMotion) -> SimResult<()> {
+        let before = self.state.car.position;
+        self.state = self.sandbox.set_motion(&sys::FvBodyMotion {
+            position: motion.position,
+            rotation: motion.rotation,
+            linear_speed: motion.velocity,
+            angular_speed: motion.angular_velocity,
+        })?;
+        let moved: f32 = (0..3).map(|i| (motion.position[i] - before[i]).powi(2)).sum();
+        if moved > CAMERA_CUT_DISTANCE_M * CAMERA_CUT_DISTANCE_M {
+            if let Some(rig) = self.cameras.as_mut() {
+                rig.reset(&self.state)?;
+                self.camera_poses = rig.update(&self.state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn car_body(&self) -> Option<CarBody> {
+        let b = &self.body;
+        Some(CarBody {
+            mass: b.mass,
+            inverse_inertia: b.inverse_inertia,
+            center_of_mass: b.center_of_mass,
+            max_angular_speed: b.max_angular_speed,
+        })
     }
 
     fn race_camera(&self, which: RaceCamera) -> Option<CameraPose> {

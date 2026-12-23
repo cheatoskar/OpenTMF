@@ -17,6 +17,36 @@ pub struct BakeJob {
     /// The session already shows the game's atlas: the bake is an upgrade and nobody waits for it.
     pub upgrade: bool,
     pub mood: String,
+    /// The lightmap UVs the baked atlas will ask for; `None` for an upgrade (the scene has the shown atlas's).
+    pub uvs: Option<std::sync::Arc<tmf_render::SceneExtras>>,
+}
+
+/// The atlas of a finished bake on its way to the GPU, off the render thread (8k: 340 MB).
+pub struct Upload {
+    rx: Receiver<Result<tmf_render::ReadyLightmap, String>>,
+    pub line: String,
+    pub width: u32,
+}
+
+impl Upload {
+    pub fn start(maker: tmf_render::LightmapMaker, lm: TrackLightmap, line: String) -> Self {
+        let (tx, rx) = channel();
+        let width = lm.data.atlas.width;
+        // A failed start drops the sender: `poll` reports it.
+        let _ = std::thread::Builder::new().name("lightmap-upload".into()).spawn(move || {
+            let _ = tx.send(maker.make(&lm.data));
+        });
+        Upload { rx, line, width }
+    }
+
+    /// The lightmap ready to be shown, once; `None` while it uploads.
+    pub fn poll(&self) -> Option<Result<tmf_render::ReadyLightmap, String>> {
+        match self.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("upload aborted".into())),
+        }
+    }
 }
 
 impl BakeJob {
@@ -62,7 +92,7 @@ pub fn start_if_missing(
         return None;
     }
     let guard = InFlight(key);
-    let mut params = tmf_lightmap::BakeParams::new(&ident.environment, &ident.decoration, mood.light_dir.value);
+    let mut params = tmf_lightmap::BakeParams::new(&ident.environment, &ident.decoration, mood.bake_light_dir());
     // All cores: the GPU does the rays, the CPU stages are short and the render thread does not wait for them.
     params.threads = None;
     if let Some(q) = std::env::var("TMF_LIGHTMAP_QUALITY").ok().and_then(|v| tmf_lightmap::bake::Quality::parse(&v)) {
@@ -75,6 +105,9 @@ pub fn start_if_missing(
         params.size = params.size.min(tmf_lightmap::bake::ATLAS_SIZE);
         params.threads = Some(2);
     }
+    let uvs = (!upgrade).then(|| {
+        std::sync::Arc::new(tmf_render::SceneExtras { mesh_uv1: tmf_lightmap::prepare::planned_uvs(scene, extras, params.outside) })
+    });
     let (scene, extras, mood) = (scene.clone(), extras.clone(), mood.clone());
     let (tx, rx) = channel();
     std::thread::Builder::new()
@@ -95,7 +128,7 @@ pub fn start_if_missing(
             let _ = tx.send(r);
         })
         .ok()?;
-    Some(BakeJob { rx, started: Instant::now(), upgrade, mood: mood_name })
+    Some(BakeJob { rx, started: Instant::now(), upgrade, mood: mood_name, uvs })
 }
 
 /// The block lights of the scene for the RGB moods. The solids' lights come from the pak texture source, which

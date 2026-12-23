@@ -14,6 +14,10 @@
 //! restart                      # as the "Give up" key
 //! watch-run                    # result screen: play the run just driven again
 //! photo key Shift+F12          # photo mode's input (photo.rs): key, wheel <mods> <steps>, middle <mods> <u> <v>, camera, pause, swap, look <name>, state
+//! plugin <id> on|off           # as the switch in the plugin menu
+//! look <id> <look> [level]     # look of a shader pack
+//! improved on|off              # graphics option
+//! page up|down|left|right|accept|back # our own page of the plugin menu, as with a controller
 //! focus                        # plugin UI treats the window as focused (top bar on mouse at the top edge)
 //! quit
 //! ```
@@ -40,6 +44,10 @@ enum Step {
     Restart,
     WatchRun,
     Photo(String),
+    Plugin(String, bool),
+    Look(String, String, Option<String>),
+    Improved(bool),
+    Page(crate::input::PadNav),
     Focus,
     Quit,
 }
@@ -98,6 +106,20 @@ fn parse(text: &str) -> Result<Vec<Step>, String> {
             "restart" => Step::Restart,
             "watch-run" => Step::WatchRun,
             "photo" => Step::Photo(rest.to_string()),
+            "plugin" => {
+                let (id, on) = rest.split_once(' ').unwrap_or((rest, "on"));
+                Step::Plugin(id.to_string(), on == "on")
+            }
+            "look" => {
+                let mut it = rest.split_whitespace().map(str::to_string);
+                Step::Look(it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next())
+            }
+            "improved" => Step::Improved(rest == "on"),
+            "page" => {
+                use crate::input::PadNav::*;
+                let all = [("up", Up), ("down", Down), ("left", Left), ("right", Right), ("accept", Accept), ("back", Back)];
+                Step::Page(all.into_iter().find(|(n, _)| *n == rest).ok_or_else(|| format!("line {}: unknown direction: {line}", n + 1))?.1)
+            }
             "focus" => Step::Focus,
             "quit" => Step::Quit,
             _ => return Err(format!("line {}: unknown step: {line}", n + 1)),
@@ -132,7 +154,11 @@ impl App {
         let done = match &step {
             Step::Wait(d) => elapsed >= *d,
             Step::Menu(on) => {
-                input::set_menu(*on);
+                if *on {
+                    self.plugins.open_menu();
+                } else {
+                    input::set_menu(false);
+                }
                 true
             }
             Step::Move(x, y) => {
@@ -206,6 +232,26 @@ impl App {
             }
             Step::Photo(what) => {
                 self.photo_script(what);
+                true
+            }
+            Step::Plugin(id, on) => {
+                tmf_plugins::set_plugin_enabled(id, *on);
+                true
+            }
+            Step::Look(id, look, level) => {
+                if !tmf_plugins::shader::choose_look(id, look, level.as_deref()) {
+                    eprintln!("TMF_PLUGIN_SCRIPT: no look {look} in {id}");
+                }
+                true
+            }
+            Step::Improved(on) => {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.set_improved(*on);
+                }
+                true
+            }
+            Step::Page(nav) => {
+                self.modes_page_nav(&[*nav]);
                 true
             }
             Step::Focus => {

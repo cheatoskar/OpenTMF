@@ -66,7 +66,7 @@ pub(super) fn wanted(s: &TmvsValues, splashing: bool) -> bool {
 }
 
 impl Rain {
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, g: &Gpu) -> Rain {
+    pub(super) fn new(device: &crate::dev::Dev, queue: &wgpu::Queue, g: &Gpu) -> Rain {
         use wgpu::util::DeviceExt;
         let quads = (RAIN_DROPS + RAIN_SPLASHES).max(SNOW_FLAKES);
         let mut state: u32 = 0x2545_F491;
@@ -160,7 +160,7 @@ impl Rain {
 }
 
 impl Rain {
-    fn pipe(&mut self, device: &wgpu::Device, g: &Gpu, vs: &'static str, fs: &'static str, format: wgpu::TextureFormat, linear: u32) -> wgpu::RenderPipeline {
+    fn pipe(&mut self, device: &crate::dev::Dev, g: &Gpu, vs: &'static str, fs: &'static str, format: wgpu::TextureFormat, linear: u32) -> wgpu::RenderPipeline {
         // `linear` follows from `fs`.
         if let Some(p) = self.pipes.get(&(vs, fs, format)) {
             return p.clone();
@@ -202,7 +202,7 @@ impl Rain {
     pub(super) fn draw(
         &mut self,
         g: &mut Gpu,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         s: &TmvsValues,

@@ -355,6 +355,56 @@ pub(crate) fn prepare_with(
     })
 }
 
+/// Normal map of the sea from its height map, as the game computes it at load (`ComputeBumpNormalFromHeightInt`
+/// analysis of the original executable): on every level central differences with an amplitude of 4.0 (chunk 0x09011022) times 0.35 (chunk
+/// 0x09011019) per level, so far water is calm; the levels of the height map itself with a 4 x 4 filter
+/// (analysis of the original executable). RG = slope part of the normal (x, z), B = 0 (the white stand-in texture has 1),
+/// A = the height with box-filtered levels for the looks that keep their own ripples.
+pub fn sea_normal_map(img: TextureImage) -> TextureImage {
+    const AMPLITUDE: f32 = 4.0;
+    const PER_LEVEL: f32 = 0.35;
+    /// `exp(-1.501 * d * d)` at 0.5 and 1.5 texels, normalised.
+    const FILTER: [f32; 4] = [0.023_668, 0.476_332, 0.476_332, 0.023_668];
+    let (w, h) = (img.width as usize, img.height as usize);
+    if img.format != TexFormat::Rgba8 || img.cube || img.mips.first().is_none_or(|m| m.len() < w * h * 4) {
+        return img;
+    }
+    let boxed = build_mips_rgba8(img.mips[0].clone(), img.width, img.height);
+    let mut height: Vec<f32> = img.mips[0].chunks_exact(4).take(w * h).map(|p| f32::from(p[0])).collect();
+    let (mut w, mut h, mut amplitude) = (w, h, AMPLITUDE);
+    let mut mips = Vec::with_capacity(boxed.len());
+    for level in &boxed {
+        let mut out = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (height[y * w + (x + 1) % w] - height[y * w + (x + w - 1) % w]) / 255.0;
+                let dz = (height[(y + 1) % h * w + x] - height[(y + h - 1) % h * w + x]) / 255.0;
+                let (nx, nz) = (-2.0 * dx * amplitude, -2.0 * dz * amplitude);
+                let l = (nx * nx + 16.0 + nz * nz).sqrt();
+                let byte = |v: f32| ((v / l + 1.0) * 127.5).round_ties_even() as u8;
+                out.extend([byte(nx), byte(nz), 0, level[(y * w + x) * 4]]);
+            }
+        }
+        mips.push(out);
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next = Vec::with_capacity(nw * nh);
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut sum = 0.0;
+                for (j, fy) in FILTER.iter().enumerate() {
+                    let row = (y * 2 + h + j - 1) % h * w;
+                    for (i, fx) in FILTER.iter().enumerate() {
+                        sum += fx * fy * height[row + (x * 2 + w + i - 1) % w];
+                    }
+                }
+                next.push(sum.round_ties_even());
+            }
+        }
+        (height, w, h, amplitude) = (next, nw, nh, amplitude * PER_LEVEL);
+    }
+    TextureImage { mips, ..img }
+}
+
 pub fn build_mips_rgba8(base: Vec<u8>, width: u32, height: u32) -> Vec<Vec<u8>> {
     let mut out = vec![base];
     let (mut w, mut h) = (width as usize, height as usize);
@@ -532,6 +582,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn sea_normals_calm_down_per_level() {
+        // Height ramp of 8 per texel along x, wrapping; the inner texels see a constant slope.
+        let base: Vec<u8> = (0..32 * 32).flat_map(|k| [(k % 32 * 8) as u8, 0, 0, 255]).collect();
+        let img = TextureImage { format: TexFormat::Rgba8, width: 32, height: 32, mips: vec![base], cube: false };
+        let m = sea_normal_map(img);
+        assert_eq!(m.mips.len(), 6);
+        let slope = |level: usize, w: usize| {
+            let p = &m.mips[level][(w / 2 * w + w / 2) * 4..][..4];
+            assert_eq!((p[1], p[2]), (128, 0));
+            let n = (f32::from(p[0]) - 127.5) / 127.5;
+            -n / (1.0 - n * n).sqrt()
+        };
+        // 4.0 * 8 / 255 per texel; one level on the texel is twice as wide and the amplitude 0.35 times as large.
+        assert!((slope(0, 32) - 0.1255).abs() < 0.006, "{}", slope(0, 32));
+        assert!((slope(1, 16) - 0.0878).abs() < 0.006, "{}", slope(1, 16));
+        assert_eq!(m.mips[0][16 * 4 + 3], 128);
+    }
 
     #[test]
     fn mips_down_to_one() {

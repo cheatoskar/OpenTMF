@@ -283,7 +283,12 @@ fn lighting(uv: vec2<f32>, vpos: vec2<f32>, engine: bool, gameLight: bool) -> ve
             c = mix(c, haze.rgb, haze.a);
         }
         if (u.Clouds.x > 0.0) {
-            let cloud = tex(s6, uv);
+            var cloud = tex(s6, uv);
+            if (realClouds()) {
+                // A tent of a texel: the march's jitter shows as a pattern along thin edges.
+                let o = 0.75 / vec2<f32>(textureDimensions(s6));
+                cloud = (tex(s6, uv - o) + tex(s6, uv + o) + tex(s6, uv + vec2<f32>(o.x, -o.y)) + tex(s6, uv + vec2<f32>(-o.x, o.y))) * 0.25;
+            }
             let inner = vec3<f32>(0.75, 0.8, 1.0) * u.Light2.z * (1.0 - cloud.a) * 1.4;
             c = c * mix(1.0, cloud.a, u.Clouds.x) + (cloud.rgb * mix(1.0, 0.45, u.Sky.y) + inner) * u.Clouds.x;
         }
@@ -389,7 +394,8 @@ fn lighting(uv: vec2<f32>, vpos: vec2<f32>, engine: bool, gameLight: bool) -> ve
             let suv = projectToUV(rv * 100.0);
             var edge = saturate(rv.z * 6.0) * saturate(min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)) * 16.0);
             edge *= select(0.0, 1.0, tex(s1, suv).w >= SKY_Z);
-            let skyS = toLinear(tex(s0, suv).rgb);
+            var skyS = toLinear(tex(s0, suv).rgb);
+            if (realClouds()) { skyS = overSky(skyS, tex(s6, suv)); }
             if (u.Wave.z > 1.5) {
                 let tuv = vec2<f32>(clamp(select(uv.x, suv.x, rv.z > 0.01), 0.05, 0.95), 0.01);
                 var top = vec3<f32>(0.0);

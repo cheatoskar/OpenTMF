@@ -72,6 +72,10 @@
       "type": "string",
       "description": "PNG file name in the package root, square 64-256 px."
     },
+    "cover": {
+      "type": "string",
+      "description": "PNG or JPEG file name in the package root, 16:9, e.g. 1280x720 (at most 2048 px a side and 2 MiB); large picture on the Mods page."
+    },
     "online": {
       "enum": [
         "solo-only",

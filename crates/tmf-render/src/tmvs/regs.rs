@@ -5,7 +5,8 @@
 use glam::{Mat4, Vec3};
 use tmf_shaderpack::{TmvsValues, weather};
 
-pub(crate) const REGS: usize = 68;
+/// c0..c67 are TMVS's, c68..c71 the clouds' last picture (`CloudView`).
+pub(crate) const REGS: usize = 72;
 pub(crate) type Regs = [[f32; 4]; REGS];
 
 /// What the renderer knows of the frame.
@@ -52,6 +53,9 @@ pub(crate) struct FrameIn {
     /// The video export renders several samples per frame (TMVS `samplesPerFrame > 1 || subFrames`): no TAA, no
     /// screen-space motion blur (plugin.cpp:6247, 6296).
     pub supersampled: bool,
+    /// The sky is a painted panorama with its own clouds, hills and trees (all but Stadium): the realistic clouds would lie
+    /// over the trees, nothing tells these from the sky.
+    pub painted_sky: bool,
     /// The neon trail's view and its counters of maps, race starts and respawns.
     pub trail: super::trail::TrailIn,
 }
@@ -100,9 +104,35 @@ pub(crate) fn sky_replaces_sun(s: &TmvsValues) -> bool {
     (m >= 2 && m != 5) || ((m == 3 || m == 5) && s.get("SkyEffectSize") > 0.0)
 }
 
+/// The look draws the whole sky itself. Its `skyCoverage` keeps thin dark lines of the game's sky (cables), and between
+/// the improved look's stars it finds such lines: a dark frame around every star.
+pub(crate) fn own_sky(s: &TmvsValues) -> bool {
+    s.get("SkyMode") >= 1.0
+}
+
 /// The look draws a sky (SkyMode) or volumetric clouds of its own, and GameSkyClouds does not keep the game's.
 pub(crate) fn own_clouds(s: &TmvsValues) -> bool {
     (s.get("SkyMode") >= 1.0 || s.get("VolumetricClouds") > 0.0) && s.get("GameSkyClouds") <= 0.5
+}
+
+/// The look has volumetric clouds in fair weather (of TMVS's own looks: Vibrant and Realistic): they are the realistic ones.
+/// A deliberate deviation from TMVS, whose `PS_Clouds` stays for rain, storm and snow. 0 is off, whoever sets it: the look,
+/// the player or TMVS's automatic quality.
+pub(crate) fn real_clouds(s: &TmvsValues) -> bool {
+    s.get("SkyMode") < 1.0 && s.get("VolumetricClouds") > 0.0 && ["Rain", "Snow", "SnowCover", "Lightning"].iter().all(|k| s.get(k) <= 0.0)
+}
+
+/// Strength of the realistic clouds: solid from the middle of the slider on, TMVS's 0.2 to 0.5 would leave a pale veil.
+fn cloud_strength(v: f32) -> f32 {
+    1.0 - (1.0 - v.clamp(0.0, 1.0)).powi(6)
+}
+
+/// The realistic clouds' layer and their wind time (`cloudShape`'s wind, in units of the improved look's).
+pub(crate) fn cloud_layer(s: &TmvsValues, sun: Option<Vec3>, time: f32) -> (crate::skyclouds::Layer, f32) {
+    let h = s.get("CloudHeight");
+    let low = sun.map_or(0.0, |d| 1.0 - crate::skyclouds::smoothstep(0.25, 0.55, d.normalize_or_zero().y));
+    let layer = crate::skyclouds::Layer { coverage: s.get("CloudCoverage") + 0.05, base: h, thick: (h * 0.75).clamp(500.0, 1800.0), gap: 0.3 * low };
+    (layer, time * (1.0 + s.get("Wind") * 10.0))
 }
 
 /// pipeline.cpp:571
@@ -294,6 +324,13 @@ pub(crate) fn frame_regs(s: &TmvsValues, inp: &FrameIn, st: &mut RegState, ao_st
     c[25] = [s.get("GrassDetail"), s.get("MowingStripes"), s.get("Wind"), s.get("Reflections")];
     let ch = s.get("CloudHeight");
     c[26] = [s.get("VolumetricClouds"), s.get("CloudCoverage"), ch, (ch * 0.6).clamp(400.0, 1500.0)];
+    if real_clouds(s) && inp.painted_sky {
+        c[26][0] = 0.0;
+    } else if real_clouds(s) {
+        let (l, wind) = cloud_layer(s, game_sun, inp.time);
+        c[26] = [cloud_strength(s.get("VolumetricClouds")), l.coverage, l.base, l.thick];
+        c[62] = [1.0, wind, l.gap, 0.0];
+    }
     c[27] = [s.get("PlanetType"), s.get("PlanetView"), s.get("PlanetAzimuth").to_radians(), s.get("PlanetElevation").to_radians()];
 
     // Previous camera (world -> previous view columns, previous projection).
@@ -397,6 +434,17 @@ mod tests {
         assert!(hidden(&[("SkyMode", 1.0), ("VolumetricClouds", 0.0)]));
         assert!(hidden(&[("SkyMode", 0.0), ("VolumetricClouds", 0.5)]));
         assert!(!hidden(&[("SkyMode", 2.0), ("GameSkyClouds", 1.0)]));
+        let real = |set: &[(&str, f32)]| {
+            let mut t = TmvsValues::default();
+            set.iter().for_each(|(k, v)| t.set(k, [*v, 0.0, 0.0, 0.0]));
+            real_clouds(&t)
+        };
+        assert!(real(&[("SkyMode", 0.0), ("VolumetricClouds", 0.35)]));
+        // The slider at 0 and the automatic quality (autoquality.cpp:66) send the same value.
+        assert!(!real(&[("SkyMode", 0.0), ("VolumetricClouds", 0.0)]));
+        assert!(!hidden(&[("SkyMode", 0.0), ("VolumetricClouds", 0.0)]), "without own clouds the game's stay");
+        assert!(!real(&[("SkyMode", 2.0), ("VolumetricClouds", 0.35)]));
+        assert!(!real(&[("SkyMode", 0.0), ("VolumetricClouds", 0.35), ("Rain", 0.5)]));
     }
 
     #[test]

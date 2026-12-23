@@ -9,13 +9,13 @@ use tmf_plugins::mods::{set_lister, ModFile};
 fn install(plugins: &Path, id: &str, perms: &str) {
     let dir = plugins.join(id);
     std::fs::create_dir_all(&dir).unwrap();
-    let lib = if cfg!(windows) { "otmf_modlist.dll" } else { "libotmf_modlist.so" };
+    let lib = if cfg!(windows) { "otmf_modlist.dll" } else if cfg!(target_os = "macos") { "libotmf_modlist.dylib" } else { "libotmf_modlist.so" };
     // An own file per plugin: the same library would be loaded once.
     let own = format!("{id}-{lib}");
     std::fs::copy(PathBuf::from(env!("OTMF_TEST_PLUGINS")).join(lib), dir.join(&own)).unwrap();
     let json = format!(
         r#"{{"id":"{id}","name":"Mod list","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],"permissions":[{perms}],
-        "binaries":{{"windows-x64":"{own}","linux-x64":"{own}"}}}}"#
+        "binaries":{{"windows-x64":"{own}","linux-x64":"{own}","macos":"{own}"}}}}"#
     );
     std::fs::write(dir.join("plugin.json"), json).unwrap();
 }

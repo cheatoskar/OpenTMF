@@ -55,6 +55,8 @@ pub struct Manifest {
     pub net_why: String,
     pub min_host: Option<String>,
     pub icon: Option<String>,
+    /// 16:9 picture for the Mods page.
+    pub cover: Option<String>,
 }
 
 impl Manifest {
@@ -140,7 +142,7 @@ pub fn parse_manifest(folder: Option<&str>, text: &str) -> Result<Manifest, Stri
         None => true,
     };
     let net = v.get("network");
-    let icon = v.get("icon").and_then(Value::as_str).filter(|n| valid_file(n)).map(str::to_string);
+    let picture = |key: &str| v.get(key).and_then(Value::as_str).filter(|n| valid_file(n)).map(str::to_string);
     Ok(Manifest {
         name: if s("name").is_empty() { id.clone() } else { s("name") },
         id,
@@ -156,7 +158,8 @@ pub fn parse_manifest(folder: Option<&str>, text: &str) -> Result<Manifest, Stri
         net_hosts: strings(net.and_then(|n| n.get("hosts"))),
         net_why: net.and_then(|n| n.get("why")).and_then(Value::as_str).unwrap_or("").to_string(),
         min_host: v.get("min_host").and_then(Value::as_str).map(str::to_string),
-        icon,
+        icon: picture("icon"),
+        cover: picture("cover"),
     })
 }
 

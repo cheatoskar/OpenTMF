@@ -79,7 +79,7 @@ a plugin can have any license.
 - A mod declares its rights in `plugin.json` (`permissions`); the player sees them before switching it on.
   [`plugin.schema.json`](docs/plugin-api/plugin.schema.json) describes every key.
 - Mods cannot change the physics, the time or the inputs of a run, and get no racing line or checkpoint positions. New
-  rules, items or collisions need a game-mode interface in the client, which does not exist yet; help is welcome.
+  rules, items or objects belong into the built-in game modes, see below.
 - Do not ship files from the game or from other games. Use your own or freely licensed models, textures and sounds.
 
 ### When it does not load
@@ -94,6 +94,26 @@ The reason is on the launcher's *Mods* page and in the newest `logs/plugins-*.lo
   them yet.
 - **In the launcher's list:** publish the ZIP as a GitHub release, then open an issue here with the link. The list comes
   from the TM Horizon Hub, which checks each package and its checksum.
+
+### Work on a game mode
+
+Kart Items, Portals, Co-op, Collisions and 3D Tracks are part of OpenTMF and written in Rust, so changes to them come as
+a pull request. Please open an issue first, so that we can agree on the idea.
+
+| Where | What |
+|---|---|
+| `crates/tmf-modes` | Rules without window or graphics: items, portals, plates and gates, options, objects of a track |
+| `crates/tmf-collide` | Collisions between cars |
+| `crates/tmf-track3d`, `crates/tmf-place` | Tracks made of 3D models, and placing objects on any track |
+| `crates/tmf-client/src/portal*.rs`, `modes.rs` | Controls, forces on the car, sound and picture |
+| `crates/tmf-mp/src/modes.rs` | What travels over the network |
+| `crates/tmf-ui/src/addons.rs` | Name, text and picture of the add-on |
+
+A new object starts in `crates/tmf-modes/src/objects.rs`; the plates and gates of co-op are a good example to follow. Rules
+have to give the same result on every computer: no clock, no random numbers of the system. With all modes off, the
+physics has to stay bit-identical to the original.
+
+Models, textures and sounds need a free licence (CC0 or CC BY). Nothing from other games.
 
 ## Building and testing
 

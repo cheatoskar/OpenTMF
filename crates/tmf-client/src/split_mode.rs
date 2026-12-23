@@ -6,6 +6,9 @@
 use std::time::{Duration, Instant};
 
 use tmf_menu::screens::race_clock;
+use tmf_mp::cup::PointRule;
+use tmf_mp::flow::GridOrder;
+use tmf_mp::game::Play;
 
 use crate::match_rules::{self, MatchMode, MatchSettings, PlayerScore, TrackInfo};
 
@@ -18,13 +21,15 @@ pub enum Mode {
     Rounds,
     /// One run over the set number of laps, on multi-lap tracks only.
     Laps,
+    /// Several races on different tracks, places give points (`split_cup`). An addition, not a mode of the original's menu.
+    Cup,
     /// One run each, ranked by time once everyone has finished: only for `--split` runs, not a mode of the original.
     Race,
 }
 
 impl Mode {
     /// The modes of the setup page.
-    const MENU: [Mode; 3] = [Mode::TimeAttack, Mode::Rounds, Mode::Laps];
+    const MENU: [Mode; 4] = [Mode::TimeAttack, Mode::Rounds, Mode::Laps, Mode::Cup];
 
     /// Msgid in the game's catalogue.
     pub fn title(self) -> &'static str {
@@ -32,6 +37,7 @@ impl Mode {
             Mode::TimeAttack => "Time Attack",
             Mode::Rounds => "Rounds",
             Mode::Laps => "Laps",
+            Mode::Cup => "Cup",
             Mode::Race => "Race",
         }
     }
@@ -41,6 +47,7 @@ impl Mode {
             Mode::TimeAttack => "timeattack",
             Mode::Rounds => "rounds",
             Mode::Laps => "laps",
+            Mode::Cup => "cup",
             Mode::Race => "race",
         }
     }
@@ -48,15 +55,27 @@ impl Mode {
     fn rules(self) -> Option<MatchMode> {
         match self {
             Mode::TimeAttack => Some(MatchMode::TimeAttack),
-            Mode::Rounds => Some(MatchMode::Rounds),
+            // A race of a cup is one round.
+            Mode::Rounds | Mode::Cup => Some(MatchMode::Rounds),
             Mode::Laps => Some(MatchMode::Laps),
             Mode::Race => None,
         }
     }
 
+    /// What decides which add-ons go with it. A time attack whose modes need a common start becomes one race for all of
+    /// them (`modes::prepare`), and the others do not mind.
+    pub fn play(self) -> Play {
+        match self {
+            Mode::TimeAttack | Mode::Race => Play::Race,
+            Mode::Rounds => Play::Rounds,
+            Mode::Laps => Play::Laps,
+            Mode::Cup => Play::Cup,
+        }
+    }
+
     /// One run per race: who gives up is out of it.
     fn single_run(self) -> bool {
-        matches!(self, Mode::Rounds | Mode::Laps)
+        matches!(self, Mode::Rounds | Mode::Laps | Mode::Cup)
     }
 
     pub fn from_word(s: &str) -> Option<Mode> {
@@ -74,11 +93,16 @@ impl Mode {
 pub struct Settings {
     pub mode: Mode,
     pub rules: MatchSettings,
+    /// Races of a cup.
+    pub races: u32,
+    /// Who starts where in it.
+    pub order: GridOrder,
+    pub points: PointRule,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { mode: Mode::default(), rules: MatchSettings::default() }
+        Settings { mode: Mode::default(), rules: MatchSettings::default(), races: 4, order: GridOrder::default(), points: PointRule::default() }
     }
 }
 
@@ -88,6 +112,7 @@ const MAX_LIMIT_MS: u32 = 100 * 60_000 - 1000;
 const MAX_LAPS: u32 = 99;
 /// Highest points limit the entry takes (own bound).
 const MAX_POINTS: u32 = 999;
+const MAX_RACES: u32 = tmf_mp::admin::MAX_RACES as u32;
 
 impl Settings {
     pub fn race() -> Settings {
@@ -99,7 +124,7 @@ impl Settings {
         match self.mode {
             Mode::TimeAttack => Some(self.rules.time_attack_limit_ms),
             Mode::Laps => Some(self.rules.laps_time_limit_ms),
-            Mode::Rounds | Mode::Race => None,
+            Mode::Rounds | Mode::Cup | Mode::Race => None,
         }
     }
 
@@ -109,7 +134,7 @@ impl Settings {
         match self.mode {
             Mode::TimeAttack => self.rules.time_attack_limit_ms = ms,
             Mode::Laps => self.rules.laps_time_limit_ms = ms,
-            Mode::Rounds | Mode::Race => {}
+            Mode::Rounds | Mode::Cup | Mode::Race => {}
         }
     }
 
@@ -118,6 +143,7 @@ impl Settings {
         match self.mode {
             Mode::Rounds => Some(("Points limit:", self.rules.rounds_points_limit)),
             Mode::Laps => Some(("Laps", self.rules.laps_nb_laps)),
+            Mode::Cup => Some(("Races:", self.races)),
             Mode::TimeAttack | Mode::Race => None,
         }
     }
@@ -129,6 +155,7 @@ impl Settings {
         match self.mode {
             Mode::Rounds => self.rules.rounds_points_limit = n.min(MAX_POINTS),
             Mode::Laps if n > 0 => self.rules.laps_nb_laps = n.min(MAX_LAPS),
+            Mode::Cup if n > 0 => self.races = n.min(MAX_RACES),
             _ => {}
         }
     }
@@ -148,12 +175,15 @@ impl Settings {
     /// Lines of the saved seats file (`split::Party`).
     pub fn to_text(self) -> String {
         format!(
-            "split.mode={}\nsplit.timeattack_limit={}\nsplit.laps_timelimit={}\nsplit.laps_nblaps={}\nsplit.rounds_pointslimit={}\n",
+            "split.mode={}\nsplit.timeattack_limit={}\nsplit.laps_timelimit={}\nsplit.laps_nblaps={}\nsplit.rounds_pointslimit={}\nsplit.cup_races={}\nsplit.cup_order={}\nsplit.cup_points={}\n",
             self.mode.word(),
             self.rules.time_attack_limit_ms,
             self.rules.laps_time_limit_ms,
             self.rules.laps_nb_laps,
-            self.rules.rounds_points_limit
+            self.rules.rounds_points_limit,
+            self.races,
+            self.order.word(),
+            self.points.word()
         )
     }
 
@@ -172,6 +202,9 @@ impl Settings {
             "split.laps_timelimit" => number(0, MAX_LIMIT_MS, &mut self.rules.laps_time_limit_ms),
             "split.laps_nblaps" => number(1, MAX_LAPS, &mut self.rules.laps_nb_laps),
             "split.rounds_pointslimit" => number(0, MAX_POINTS, &mut self.rules.rounds_points_limit),
+            "split.cup_races" => number(1, MAX_RACES, &mut self.races),
+            "split.cup_order" => self.order = GridOrder::from_word(v).unwrap_or_default(),
+            "split.cup_points" => self.points = PointRule::from_word(v).unwrap_or_default(),
             _ => {}
         }
     }
@@ -182,7 +215,7 @@ pub fn limit_text(ms: u32) -> String {
     format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
 }
 
-fn parse_limit(text: &str) -> Option<u32> {
+pub fn parse_limit(text: &str) -> Option<u32> {
     let (m, s) = match text.split_once(':') {
         Some((m, s)) => (m.parse::<u32>().ok()?, s.parse::<u32>().ok().filter(|s| *s < 60)?),
         None => (text.parse::<u32>().ok()?, 0),
@@ -442,11 +475,20 @@ impl State {
                 let k = p.player as usize;
                 self.seats[k].score = p;
             }
+            if self.settings.mode == Mode::Cup {
+                self.over = true;
+                return Event::MatchOver;
+            }
             self.pause = Some(Duration::from_millis(u64::from(match_rules::ROUND_RESULT_PAUSE_MS)));
             return Event::RoundOver;
         }
         self.over = true;
         Event::MatchOver
+    }
+
+    /// Every player's time in the race that is over; `None` = did not finish it.
+    pub fn race_times(&self) -> Vec<(u8, Option<u32>)> {
+        self.seats.iter().enumerate().map(|(k, s)| (k as u8, s.done_ms)).collect()
     }
 
     /// Players whose finish is `delay` old: in a time attack they start again by themselves. Each finish is named once.
@@ -471,7 +513,7 @@ impl State {
             Mode::Laps if self.seats[p.player as usize].done_ms.is_none() => {
                 Some(Score::Checkpoints(p.laps_nb_checkpoints)).filter(|_| p.laps_nb_checkpoints > 0)
             }
-            Mode::Rounds => Some(Score::Points(p.score)),
+            Mode::Rounds | Mode::Cup => Some(Score::Points(p.score)),
             _ => p.best_time.map(Score::Time),
         };
         self.standings().iter().map(|p| (p.player as usize, score(p))).collect()
@@ -526,7 +568,7 @@ mod tests {
     }
 
     fn time_attack(limit: u32) -> Settings {
-        Settings { mode: Mode::TimeAttack, rules: MatchSettings { time_attack_limit_ms: limit, ..Default::default() } }
+        Settings { mode: Mode::TimeAttack, rules: MatchSettings { time_attack_limit_ms: limit, ..Default::default() }, ..Default::default() }
     }
 
     #[test]
@@ -595,6 +637,26 @@ mod tests {
     }
 
     #[test]
+    fn a_race_of_a_cup_ends_once_and_tells_the_times() {
+        let mut t = Table::new(Settings { mode: Mode::Cup, ..Default::default() }, 3);
+        t.finish(1, 40_000);
+        assert!(!t.step(40_000));
+        t.finish(0, 41_000);
+        assert!(!t.step(1_000), "the third still drives");
+        assert!(!t.s.give_up(2));
+        assert!(t.step(10), "no pause and no second round");
+        assert_eq!(t.s.race_times(), [(0, Some(41_000)), (1, Some(40_000)), (2, None)]);
+        let mut s = Settings { mode: Mode::Cup, ..Default::default() };
+        s.set_count("0");
+        assert_eq!(s.count(), Some(("Races:", 4)));
+        s.set_count("6");
+        (s.order, s.points) = (GridOrder::Standings, PointRule::Game);
+        let mut back = Settings::default();
+        s.to_text().lines().for_each(|l| back.read_line(l));
+        assert_eq!(back, s);
+    }
+
+    #[test]
     fn a_finish_starts_that_player_again_once() {
         let mut t = Table::new(time_attack(300_000), 2);
         t.finish(1, 30_000);
@@ -648,7 +710,7 @@ mod tests {
     }
 
     fn laps(limit: u32) -> Settings {
-        Settings { mode: Mode::Laps, rules: MatchSettings { laps_time_limit_ms: limit, ..Default::default() } }
+        Settings { mode: Mode::Laps, rules: MatchSettings { laps_time_limit_ms: limit, ..Default::default() }, ..Default::default() }
     }
 
     #[test]
@@ -717,7 +779,7 @@ mod tests {
     }
 
     fn rounds(limit: u32) -> Settings {
-        Settings { mode: Mode::Rounds, rules: MatchSettings { rounds_points_limit: limit, ..Default::default() } }
+        Settings { mode: Mode::Rounds, rules: MatchSettings { rounds_points_limit: limit, ..Default::default() }, ..Default::default() }
     }
 
     fn points(t: &Table) -> Vec<(usize, u32)> {
@@ -788,8 +850,8 @@ mod tests {
     #[test]
     fn the_plain_race_is_not_offered() {
         let mut m = Mode::Race;
-        let seen: Vec<Mode> = (0..4).map(|_| { m = m.next(); m }).collect();
-        assert_eq!(seen, [Mode::TimeAttack, Mode::Rounds, Mode::Laps, Mode::TimeAttack]);
+        let seen: Vec<Mode> = (0..5).map(|_| { m = m.next(); m }).collect();
+        assert_eq!(seen, [Mode::TimeAttack, Mode::Rounds, Mode::Laps, Mode::Cup, Mode::TimeAttack]);
         assert_eq!(Mode::from_word("race"), None);
     }
 }

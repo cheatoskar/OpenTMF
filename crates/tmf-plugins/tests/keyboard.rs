@@ -11,11 +11,11 @@ use tmf_plugins::input;
 fn install(plugins: &Path, id: &str, perms: &str) {
     let dir = plugins.join(id);
     std::fs::create_dir_all(&dir).unwrap();
-    let lib = if cfg!(windows) { format!("otmf_{id}.dll") } else { format!("libotmf_{id}.so") };
+    let lib = if cfg!(windows) { format!("otmf_{id}.dll") } else if cfg!(target_os = "macos") { format!("libotmf_{id}.dylib") } else { format!("libotmf_{id}.so") };
     std::fs::copy(PathBuf::from(env!("OTMF_TEST_PLUGINS")).join(&lib), dir.join(&lib)).unwrap();
     let json = format!(
         r#"{{"id":"{id}","name":"{id}","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],
-            "binaries":{{"windows-x64":"otmf_{id}.dll","linux-x64":"libotmf_{id}.so"}},"permissions":[{perms}]}}"#
+            "binaries":{{"windows-x64":"otmf_{id}.dll","linux-x64":"libotmf_{id}.so","macos":"libotmf_{id}.dylib"}},"permissions":[{perms}]}}"#
     );
     std::fs::write(dir.join("plugin.json"), json).unwrap();
 }

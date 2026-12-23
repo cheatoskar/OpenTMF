@@ -6,6 +6,8 @@
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::cache::{Dirs, url_hash, write_atomic};
 use crate::http::{Http, is_public_http_url};
@@ -16,6 +18,8 @@ const MAX_ZIP: usize = 256 << 20;
 const MAX_UNPACKED: u64 = 1 << 30;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_MUSIC: usize = 96 << 20;
+const MAX_SKIN: usize = 64 << 20;
+const SKIN_THREADS: usize = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModPackRef {
@@ -194,24 +198,17 @@ fn rel_below(rel: &str, must_start: &[&str]) -> Option<PathBuf> {
     (comps.len() > must_start.len() && must_start.iter().zip(&comps).all(|(a, b)| a.eq_ignore_ascii_case(b))).then_some(p)
 }
 
-/// Downloads the mod zip a track names (`rel` = stored path, e.g. `Skins\Stadium\Mod\x.zip`) from `url` to
-/// the same relative place below our downloads folder, plus a `.zip.loc` file with the address next to it, as the
-/// original does in `Documents\TrackMania`.
-pub fn download_mod_zip(http: &dyn Http, dirs: &Dirs, rel: &str, url: &str) -> Result<PathBuf> {
-    if !is_public_http_url(url) {
-        return Err(Error::BadInput(format!("Mod pack address not allowed: {url}")));
-    }
-    let path = rel_below(rel, &["Skins"])
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")))
-        .ok_or_else(|| Error::BadInput(format!("Mod pack path not allowed: {rel}")))?;
-    let dest = dirs.downloads_root().join(path);
-    let r = http.get(url, MAX_ZIP)?;
+/// Fetches a file a track names (`rel` = stored path) from `url` to the same relative place below our downloads
+/// folder, plus a `.loc` file with the address next to it, as the original does in `Documents\TrackMania`.
+fn download_file(http: &dyn Http, dirs: &Dirs, dest: PathBuf, url: &str, max: usize, valid: impl Fn(&[u8]) -> Option<&'static str>) -> Result<PathBuf> {
+    let r = http.get(url, max)?;
     if r.status != 200 {
         return Err(Error::Protocol(format!("{url}: HTTP {}", r.status)));
     }
-    if !r.body.starts_with(b"PK") {
-        return Err(Error::Protocol(format!("{url}: not a ZIP")));
+    if let Some(why) = valid(&r.body) {
+        return Err(Error::Protocol(format!("{url}: {why}")));
     }
+    let dest = dirs.downloads_root().join(dest);
     write_atomic(&dest, &r.body)?;
     let mut loc = dest.clone().into_os_string();
     loc.push(".loc");
@@ -219,23 +216,123 @@ pub fn download_mod_zip(http: &dyn Http, dirs: &Dirs, rel: &str, url: &str) -> R
     Ok(dest)
 }
 
-/// Downloads custom music (`rel` = stored path, `ChallengeMusics\x.ogg`) to `ChallengeMusics/<name>` below our
-/// downloads folder, where the music lookup finds it like a file in the game's user folder.
+fn has_ext(p: &Path, exts: &[&str]) -> bool {
+    p.extension().is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Downloads the mod zip a track names, e.g. `Skins\Stadium\Mod\x.zip`.
+pub fn download_mod_zip(http: &dyn Http, dirs: &Dirs, rel: &str, url: &str) -> Result<PathBuf> {
+    if !is_public_http_url(url) {
+        return Err(Error::BadInput(format!("Mod pack address not allowed: {url}")));
+    }
+    let path = rel_below(rel, &["Skins"])
+        .filter(|p| has_ext(p, &["zip"]))
+        .ok_or_else(|| Error::BadInput(format!("Mod pack path not allowed: {rel}")))?;
+    download_file(http, dirs, path, url, MAX_ZIP, |b| (!b.starts_with(b"PK")).then_some("not a ZIP"))
+}
+
+/// Downloads custom music (`rel` = stored path, `ChallengeMusics\x.ogg`).
 pub fn download_music(http: &dyn Http, dirs: &Dirs, rel: &str, url: &str) -> Result<PathBuf> {
     if !is_public_http_url(url) {
         return Err(Error::BadInput(format!("Music address not allowed: {url}")));
     }
     let path = rel_below(rel, &["ChallengeMusics"]).ok_or_else(|| Error::BadInput(format!("Music path not allowed: {rel}")))?;
-    let dest = dirs.downloads_root().join(path);
-    let r = http.get(url, MAX_MUSIC)?;
-    if r.status != 200 {
-        return Err(Error::Protocol(format!("{url}: HTTP {}", r.status)));
+    let audio = |b: &[u8]| b.starts_with(b"OggS") || b.starts_with(b"RIFF") || b.starts_with(b"ID3") || b.first() == Some(&0xff);
+    download_file(http, dirs, path, url, MAX_MUSIC, |b| (!audio(b)).then_some("not an audio file"))
+}
+
+/// Downloads the picture or video of a sign (`rel` = stored path, `Skins\Any\Advertisement\x.zip`).
+pub fn download_skin(http: &dyn Http, dirs: &Dirs, rel: &str, url: &str) -> Result<PathBuf> {
+    if !is_public_http_url(url) {
+        return Err(Error::BadInput(format!("Sign address not allowed: {url}")));
     }
-    if !(r.body.starts_with(b"OggS") || r.body.starts_with(b"RIFF") || r.body.starts_with(b"ID3") || r.body.first() == Some(&0xff)) {
-        return Err(Error::Protocol(format!("{url}: not an audio file")));
+    let path = rel_below(rel, &["Skins"])
+        .filter(|p| has_ext(p, &["zip", "bik", "dds", "tga", "png", "jpg", "jpeg"]))
+        .ok_or_else(|| Error::BadInput(format!("Sign path not allowed: {rel}")))?;
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let valid = move |b: &[u8]| match ext.as_str() {
+        "zip" => b.starts_with(b"PK"),
+        "bik" => b.starts_with(b"BIK") || b.starts_with(b"KB2"),
+        "dds" => b.starts_with(b"DDS "),
+        "png" => b.starts_with(b"\x89PNG"),
+        "jpg" | "jpeg" => b.starts_with(b"\xff\xd8"),
+        // TGA has no signature: at least a header, and no error page.
+        _ => b.len() > 18 && b.first() != Some(&b'<'),
+    };
+    download_file(http, dirs, path, url, MAX_SKIN, |b| (!valid(b)).then_some("not a file of this type"))
+}
+
+/// Addresses asked in this run: a dead one costs its waiting time once, a running download is not started twice.
+static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+type Download = fn(&dyn Http, &Dirs, &str, &str) -> Result<PathBuf>;
+
+/// Downloads the signs `wanted` (`(stored path, address)`) side by side and waits at most `wait` for all of them. Slower
+/// ones finish in the background and are there the next time the track is loaded.
+pub fn fetch_skins<H: Http + Send + Sync + 'static>(http: H, dirs: &Dirs, wanted: Vec<(String, String)>, wait: Duration) -> Vec<String> {
+    fetch(http, dirs, wanted.into_iter().map(|(rel, url)| ("Sign", download_skin as Download, rel, url)).collect(), wait)
+}
+
+/// Downloads the mod pack (with `mod_pack`) and the custom music a track names and that are missing here, under the
+/// same rules as [`fetch_skins`].
+pub fn fetch_track_files<H: Http + Send + Sync + 'static>(
+    http: H,
+    dirs: &Dirs,
+    user_roots: &[PathBuf],
+    track: &[u8],
+    mod_pack: bool,
+    wait: Duration,
+) -> Vec<String> {
+    let roots = with_downloads(dirs, user_roots);
+    let mut wanted: Vec<(&'static str, Download, String, String)> = Vec::new();
+    if mod_pack && let Ok(Some(m)) = mod_pack_ref(track) {
+        wanted.push(("Mod pack", download_mod_zip, m.path, m.url));
     }
-    write_atomic(&dest, &r.body)?;
-    Ok(dest)
+    if let Ok(Some(m)) = tmf_gbx::custom_music(track)
+        && m.path.to_ascii_lowercase().ends_with(".ogg")
+    {
+        wanted.push(("Music", download_music, m.path, m.url));
+    }
+    wanted.retain(|(_, _, rel, url)| !url.is_empty() && find_in(&roots, rel).is_none());
+    fetch(http, dirs, wanted, wait)
+}
+
+fn fetch<H: Http + Send + Sync + 'static>(
+    http: H,
+    dirs: &Dirs,
+    wanted: Vec<(&'static str, Download, String, String)>,
+    wait: Duration,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let todo: Vec<_> = {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        wanted.into_iter().filter(|(_, _, _, u)| !asked.contains(u) && { asked.push(u.clone()); true }).collect()
+    };
+    let count = todo.len();
+    let (http, queue) = (Arc::new(http), Arc::new(Mutex::new(todo.into_iter())));
+    let (tx, rx) = std::sync::mpsc::channel();
+    for _ in 0..count.min(SKIN_THREADS) {
+        let (http, queue, dirs, tx) = (http.clone(), queue.clone(), dirs.clone(), tx.clone());
+        std::thread::spawn(move || {
+            loop {
+                let Some((what, get, rel, url)) = queue.lock().unwrap_or_else(|e| e.into_inner()).next() else { return };
+                let note = get(&*http, &dirs, &rel, &url).err().map(|e| format!("{what} {rel}: {e}"));
+                let _ = tx.send(note);
+            }
+        });
+    }
+    drop(tx);
+    let end = Instant::now() + wait;
+    for done in 0..count {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(note) => notes.extend(note),
+            Err(_) => {
+                notes.push(format!("{} files of the track still downloading; they are there the next time it is loaded", count - done));
+                break;
+            }
+        }
+    }
+    notes
 }
 
 /// What a track needs besides its own file.
@@ -253,65 +350,43 @@ fn find_in(roots: &[PathBuf], rel: &str) -> Option<PathBuf> {
     roots.iter().find_map(|r| tmf_paths::resolve_ci(r, rel)).filter(|p| p.is_file())
 }
 
-/// Finds or downloads the mod pack and the custom music of a track. `user_roots` are the places a stored path is
-/// looked up first (read only: `Documents\TrackMania`); downloads go to our folder and are looked up there too.
-/// With `download` false nothing is fetched.
-pub fn prepare(http: &dyn Http, dirs: &Dirs, user_roots: &[PathBuf], track: &[u8], download: bool) -> Prepared {
-    let mut out = Prepared::default();
-    let mut roots: Vec<PathBuf> = user_roots.to_vec();
-    roots.push(dirs.downloads_root());
+fn with_downloads(dirs: &Dirs, user_roots: &[PathBuf]) -> Vec<PathBuf> {
+    user_roots.iter().cloned().chain([dirs.downloads_root()]).collect()
+}
+
+/// The mod pack stored as `rel`, looked up like [`prepare`] does; `None` if the file is not here.
+pub fn local_mod_pack(dirs: &Dirs, user_roots: &[PathBuf], rel: &str) -> Result<Option<ModPack>> {
+    find_in(&with_downloads(dirs, user_roots), rel).map(|zip| ModPack::from_zip_file(dirs, &zip)).transpose()
+}
+
+/// Finds the mod pack and the custom music of a track. `user_roots` are the places a stored path is looked up first
+/// (read only: `Documents\TrackMania`), then our downloads, which [`fetch_track_files`] fills.
+pub fn prepare(dirs: &Dirs, user_roots: &[PathBuf], track: &[u8]) -> Prepared {
+    let mut out = prepare_music(dirs, user_roots, track);
     match mod_pack_ref(track) {
-        Ok(Some(m)) => {
-            let found = find_in(&roots, &m.path).or_else(|| {
-                if !download || m.url.is_empty() {
-                    return None;
-                }
-                match download_mod_zip(http, dirs, &m.path, &m.url) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        out.notes.push(format!("Mod-Pack {}: {e}", m.path));
-                        None
-                    }
-                }
-            });
-            match found {
-                Some(zip) => match ModPack::from_zip_file(dirs, &zip) {
-                    Ok(p) => {
-                        out.mod_pack = Some(p);
-                        out.mod_pack_rel = Some(m.path);
-                    }
-                    Err(e) => out.notes.push(format!("Mod-Pack {}: {e}", m.path)),
-                },
-                None if m.url.is_empty() => out.notes.push(format!("Mod pack {} missing and the track names no address", m.path)),
-                None if !download => out.notes.push(format!("Mod pack {} not present (download off)", m.path)),
-                None => {}
+        Ok(Some(m)) => match local_mod_pack(dirs, user_roots, &m.path) {
+            Ok(Some(p)) => {
+                out.mod_pack = Some(p);
+                out.mod_pack_rel = Some(m.path);
             }
-        }
+            Err(e) => out.notes.push(format!("Mod pack {}: {e}", m.path)),
+            Ok(None) if m.url.is_empty() => out.notes.push(format!("Mod pack {} missing and the track names no address", m.path)),
+            Ok(None) => out.notes.push(format!("Mod pack {} not present", m.path)),
+        },
         Ok(None) => {}
         Err(e) => out.notes.push(format!("Mod pack reference: {e}")),
     }
-    let music = prepare_music(http, dirs, user_roots, track, download);
-    out.music = music.music;
-    out.notes.extend(music.notes);
     out
 }
 
 /// The custom music alone, for a track whose mod pack is not used.
-pub fn prepare_music(http: &dyn Http, dirs: &Dirs, user_roots: &[PathBuf], track: &[u8], download: bool) -> Prepared {
+pub fn prepare_music(dirs: &Dirs, user_roots: &[PathBuf], track: &[u8]) -> Prepared {
     let mut out = Prepared::default();
-    let mut roots: Vec<PathBuf> = user_roots.to_vec();
-    roots.push(dirs.downloads_root());
     if let Ok(Some(m)) = tmf_gbx::custom_music(track) {
-        let is_ogg = m.path.to_ascii_lowercase().ends_with(".ogg");
-        if !is_ogg {
+        if m.path.to_ascii_lowercase().ends_with(".ogg") {
+            out.music = find_in(&with_downloads(dirs, user_roots), &m.path);
+        } else {
             out.notes.push(format!("Music {}: only .ogg is playable", m.path));
-        } else if let Some(p) = find_in(&roots, &m.path) {
-            out.music = Some(p);
-        } else if download && is_public_http_url(&m.url) {
-            match download_music(http, dirs, &m.path, &m.url) {
-                Ok(p) => out.music = Some(p),
-                Err(e) => out.notes.push(format!("Music {}: {e}", m.path)),
-            }
         }
     }
     out
@@ -432,7 +507,7 @@ mod tests {
     #[test]
     fn music_alone_leaves_the_mod_pack_out() {
         let root = temp_root("musiconly");
-        let p = prepare_music(&Fake::default(), &Dirs::at(&root), &[], b"no track", true);
+        let p = prepare_music(&Dirs::at(&root), &[], b"no track");
         assert!(p.mod_pack.is_none() && p.music.is_none() && p.notes.is_empty());
     }
 
@@ -459,6 +534,67 @@ mod tests {
         f.push(200, &[], b"OggS....".to_vec());
         let p = download_music(&f, &dirs, "ChallengeMusics\\a.ogg", "http://example.org/a.ogg").unwrap();
         assert!(p.is_file() && p.parent().unwrap().ends_with("ChallengeMusics"));
+        assert_eq!(std::fs::read(p.with_extension("ogg.loc")).unwrap(), b"http://example.org/a.ogg");
         assert!(download_music(&f, &dirs, "Elsewhere\\a.ogg", "http://example.org/a.ogg").is_err());
+    }
+
+    #[test]
+    fn sign_goes_to_its_stored_place_and_must_be_what_its_name_says() {
+        let root = temp_root("sign");
+        let dirs = Dirs::at(&root);
+        let f = Fake::default();
+        f.push(200, &[], b"DDS ....".to_vec());
+        let p = download_skin(&f, &dirs, "Skins\\Any\\Advertisement\\a.dds", "http://example.org/a.dds").unwrap();
+        assert!(p.starts_with(dirs.downloads_root()) && p.is_file() && p.with_extension("dds.loc").is_file());
+        for (rel, body) in [("a.zip", &b"<html>"[..]), ("a.bik", &b"PK.."[..]), ("a.tga", &b"<!doctype html><html>"[..])] {
+            f.push(200, &[], body.to_vec());
+            assert!(download_skin(&f, &dirs, &format!("Skins\\Any\\{rel}"), "http://example.org/x").is_err(), "{rel}");
+        }
+        let asked = f.requests.borrow().len();
+        for rel in ["Skins\\Any\\a.exe", "Tracks\\a.dds", "Skins\\..\\..\\a.dds"] {
+            assert!(download_skin(&f, &dirs, rel, "http://example.org/x").is_err(), "{rel}");
+        }
+        assert!(download_skin(&f, &dirs, "Skins\\Any\\a.dds", "http://192.168.0.1/a.dds").is_err());
+        assert_eq!(f.requests.borrow().len(), asked);
+    }
+
+    struct Slow;
+    impl Http for Slow {
+        fn get(&self, url: &str, _: usize) -> std::result::Result<crate::Response, crate::HttpError> {
+            if url.contains("slow") {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            Ok(crate::Response { status: if url.contains("gone") { 404 } else { 200 }, headers: Vec::new(), body: b"DDS ".to_vec() })
+        }
+    }
+
+    #[test]
+    fn a_slow_mod_pack_does_not_hold_the_track_either() {
+        let root = temp_root("slowmod");
+        let dirs = Dirs::at(&root);
+        let job = |url: &str| vec![("Mod pack", download_mod_zip as Download, "Skins\\Stadium\\Mod\\s.zip".to_string(), url.to_string())];
+        let t0 = Instant::now();
+        let notes = fetch(Slow, &dirs, job("http://slow.example.org/mod.zip"), Duration::from_millis(200));
+        assert!(t0.elapsed() < Duration::from_millis(1200), "{:?}", t0.elapsed());
+        assert!(notes.len() == 1 && notes[0].contains("still downloading"), "{notes:?}");
+        // Asked before: no second wait while it runs.
+        assert!(fetch(Slow, &dirs, job("http://slow.example.org/mod.zip"), Duration::from_secs(5)).is_empty());
+        let notes = fetch(Slow, &dirs, job("http://example.org/gone-mod.zip"), Duration::from_secs(5));
+        assert!(notes.len() == 1 && notes[0].contains("404"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_slow_sign_does_not_hold_the_track_and_a_dead_address_is_asked_once() {
+        let root = temp_root("signs");
+        let dirs = Dirs::at(&root);
+        let one = |n: &str| (format!("Skins\\Any\\{n}.dds"), format!("http://example.org/fetch-skins/{n}.dds"));
+        let t = Instant::now();
+        let notes = fetch_skins(Slow, &dirs, vec![one("quick"), one("gone"), one("slow")], Duration::from_millis(500));
+        assert!(t.elapsed() < Duration::from_millis(1400));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(dirs.downloads_root().join("Skins/Any/quick.dds").is_file());
+        assert!(fetch_skins(Slow, &dirs, vec![one("gone")], Duration::from_secs(1)).is_empty());
+        std::thread::sleep(Duration::from_millis(1600));
+        assert!(dirs.downloads_root().join("Skins/Any/slow.dds").is_file());
     }
 }

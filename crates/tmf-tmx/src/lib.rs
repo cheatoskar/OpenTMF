@@ -9,11 +9,13 @@ pub mod http;
 pub mod maniacode;
 pub mod modpack;
 pub mod site;
+#[cfg(feature = "textures")]
+pub mod textures;
 
 pub use api::{Environment, Page, ReplayInfo, Search, TrackInfo, Tmx};
 pub use cache::Dirs;
 pub use http::{Http, HttpError, Response, UreqHttp};
-pub use modpack::{ModPack, ModPackRef, Prepared, mod_pack_ref, prepare, prepare_music};
+pub use modpack::{ModPack, ModPackRef, Prepared, fetch_skins, fetch_track_files, mod_pack_ref, prepare, prepare_music};
 pub use site::{PageLink, Site, TrackRef};
 
 pub type Result<T> = std::result::Result<T, Error>;

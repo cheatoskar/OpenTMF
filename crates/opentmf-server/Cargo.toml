@@ -1,0 +1,33 @@
+[package]
+name = "opentmf-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Dedicated server for network play between OpenTMF clients, no window, no game data needed (docs/netzspiel.md)"
+
+[features]
+default = ["tls"]
+# The management page on an address other than 127.0.0.1.
+tls = ["dep:rustls"]
+# Drives every finish again with the real physics; needs the physics library and the game's Packs folder.
+fv = ["dep:tmf-physics", "dep:tmf-scene"]
+
+[dependencies]
+tmf-mp = { path = "../tmf-mp" }
+tmf-rules = { path = "../tmf-rules" }
+tmf-admin = { path = "../tmf-admin" }
+tmf-physics = { path = "../tmf-physics", optional = true }
+tmf-scene = { path = "../tmf-scene", optional = true }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+# Changes values in server.toml without losing its comments.
+toml_edit = { version = "0.25", features = ["serde"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

@@ -21,6 +21,10 @@ pub enum Kind {
     /// "Edit comments" of the editor menu: the game's string prompt (`FrameAskString`) with "Track comments:",
     /// the challenge's comments, at most 100 characters.
     Comments,
+    /// Film sequences and music of the track (`FrameDialogSequences`).
+    Sequences,
+    /// "Choose custom music" (`FrameDialogGrid`).
+    Music,
 }
 
 /// What a click in the dialog asks for.
@@ -38,6 +42,8 @@ pub enum Outcome {
     AbortShadows,
     /// The comments of the ask-string dialog were confirmed; read them with [`Dialog::value`].
     CommentsOk,
+    /// A music was chosen (or none); read it with [`Dialog::music`].
+    MusicChosen,
 }
 
 pub struct Dialog {
@@ -45,6 +51,41 @@ pub struct Dialog {
     panel: Panel,
     value: String,
     edit: Option<crate::orig::EditBox>,
+    music: Musics,
+}
+
+/// The music list: stored paths, the track's music, the page and the choice.
+#[derive(Default)]
+struct Musics {
+    paths: Vec<String>,
+    chosen: Option<usize>,
+    page: usize,
+}
+
+impl Musics {
+    fn new(paths: Vec<String>, now: Option<&str>) -> Musics {
+        let chosen = now.and_then(|n| paths.iter().position(|p| p.eq_ignore_ascii_case(n)));
+        Musics { page: (chosen.map_or(0, |c| c + 1)) / screens::MUSIC_PAGE, paths, chosen }
+    }
+
+    /// Cards of all pages: "Default" first.
+    fn pages(&self) -> usize {
+        (self.paths.len() + 1).div_ceil(screens::MUSIC_PAGE)
+    }
+
+    fn screen(&self, orig: &OrigUi) -> Option<screens::Screen> {
+        let first = self.page * screens::MUSIC_PAGE;
+        let cards: Vec<Option<&str>> =
+            std::iter::once(None).chain(self.paths.iter().map(|p| Some(crate::trackfiles::title(p)))).skip(first).take(screens::MUSIC_PAGE).collect();
+        let chosen = self.chosen.map_or(0, |c| c + 1).checked_sub(first);
+        screens::choose_music(&orig.set, &cards, chosen, (self.page as u32 + 1, self.pages() as u32))
+    }
+
+    /// The music of card `i` of the shown page: `Some(None)` is "Default".
+    fn card(&self, i: usize) -> Option<Option<usize>> {
+        let at = self.page * screens::MUSIC_PAGE + i;
+        (at <= self.paths.len()).then(|| at.checked_sub(1))
+    }
 }
 
 /// Longest comment the game's ask-string accepts (the 0x64 passed to `AskString`).
@@ -54,26 +95,45 @@ pub const COMMENTS_MAX: usize = 100;
 const MENU_UNAVAILABLE: [&str; 1] = ["ButtonEditSnapCamera"];
 
 impl Dialog {
-    pub fn open(orig: &OrigUi, kind: Kind, helpers_shown: bool) -> Option<Dialog> {
+    pub fn open(orig: &OrigUi, kind: Kind, helpers_shown: bool, track: &tmf_editor::Challenge) -> Option<Dialog> {
+        let mut music = Musics::default();
         let mut s = match kind {
             Kind::Menu => screens::editor_menu(None, &orig.set, helpers_shown)?,
             Kind::Help => screens::editor_help(None, &orig.set)?,
             Kind::Quit => screens::quit_editor(None, &orig.set)?,
             Kind::Wait => {
-                let mut s = screens::wait_message(None, &orig.set, crate::shadows::COMPUTING, Some(0.0), true)?;
+                let text = format!("{}...", orig.set.assets.catalog.tr(crate::shadows::COMPUTING));
+                let mut s = screens::wait_message(None, &orig.set, &text, Some(0.0), true)?;
                 s.runtime.set("ButtonAbort/EntryStrInt1", crate::shadows::ABORT);
                 s
             }
             Kind::ShadowsOff => screens::message(&orig.set, crate::shadows::DISABLED)?,
             Kind::Message(m) => screens::message(&orig.set, m)?,
             Kind::Comments => ask_string(orig, "Track comments:")?,
+            Kind::Sequences => screens::sequences(None, &orig.set)?,
+            Kind::Music => {
+                music = Musics::new(orig.musics(), track.music().map(|m| m.path).as_deref());
+                music.screen(orig)?
+            }
         };
         if kind == Kind::Menu {
             for id in MENU_UNAVAILABLE {
                 s.runtime.disabled.insert(id.to_string());
             }
         }
-        Some(Dialog { kind, panel: Panel::new(s.root, s.runtime), value: String::new(), edit: None })
+        Some(Dialog { kind, panel: Panel::new(s.root, s.runtime), value: String::new(), edit: None, music })
+    }
+
+    /// Stored path of the chosen music, `None` for "Default".
+    pub fn music(&self) -> Option<&str> {
+        self.music.chosen.map(|c| self.music.paths[c].as_str())
+    }
+
+    fn turn_page(&mut self, orig: &OrigUi, by: isize) {
+        self.music.page = self.music.page.saturating_add_signed(by).min(self.music.pages() - 1);
+        if let Some(s) = self.music.screen(orig) {
+            self.panel = Panel::new(s.root, s.runtime);
+        }
     }
 
     /// Text of the ask-string entry.
@@ -147,6 +207,19 @@ impl Dialog {
             (Kind::Menu, "ButtonEditComments") => Outcome::Open(Kind::Comments),
             (Kind::Comments, "ButtonOk") => Outcome::CommentsOk,
             (Kind::Comments, "ButtonCancel") => Outcome::Close,
+            (Kind::Sequences, "ButtonOk") | (Kind::Music, "ButtonCancel") => Outcome::Close,
+            (Kind::Sequences, "ButtonChooseCustomMusic") => Outcome::Open(Kind::Music),
+            (Kind::Music, "ButtonPrev" | "ButtonNext") => {
+                self.turn_page(orig, if id == "ButtonNext" { 1 } else { -1 });
+                Outcome::None
+            }
+            (Kind::Music, card) => {
+                let Some(m) = card.strip_prefix("GridContainer#").and_then(|i| i.parse().ok()).and_then(|i| self.music.card(i)) else {
+                    return Outcome::None;
+                };
+                self.music.chosen = m;
+                Outcome::MusicChosen
+            }
             (Kind::Quit, "ButtonQuitAndKeep") => Outcome::KeepAndQuit,
             (Kind::Quit, "ButtonQuitAndDelete") => Outcome::DiscardAndQuit,
             _ => Outcome::None,
@@ -163,10 +236,26 @@ fn ask_string(orig: &OrigUi, label: &str) -> Option<screens::Screen> {
     s.runtime.set("ButtonOk/EntryStrInt1", "Ok");
     s.runtime.set("ButtonCancel/EntryStrInt1", "Cancel");
     s.runtime.hide("UrlLinks");
-    for (id, dx, dy) in [("LabelMessage", 0.0, 0.12), ("Entry", 0.0, 0.645), ("FrameButtons", 0.45, 1.19)] {
+    for (id, dx, dy) in [("LabelMessage", 0.0, 0.12), ("Entry", 0.0, 0.67), ("FrameButtons", 0.45, 1.27)] {
         if let Some(it) = s.root.find_mut(id) {
             it.translate(dx, dy);
         }
     }
     Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn music_cards_start_with_default_and_run_over_the_pages() {
+        let paths: Vec<String> = (0..9).map(|i| format!("ChallengeMusics\\{i}.ogg")).collect();
+        let m = Musics::new(paths.clone(), Some("challengemusics\\7.ogg"));
+        assert_eq!((m.chosen, m.page, m.pages()), (Some(7), 1, 2));
+        assert_eq!((m.card(0), m.card(1), m.card(2)), (Some(Some(7)), Some(Some(8)), None));
+        let m = Musics::new(paths, Some("ChallengeMusics\\gone.ogg"));
+        assert_eq!((m.chosen, m.page, m.card(0), m.card(1)), (None, 0, Some(None), Some(Some(0))));
+        assert_eq!(Musics::new(Vec::new(), None).pages(), 1);
+    }
 }

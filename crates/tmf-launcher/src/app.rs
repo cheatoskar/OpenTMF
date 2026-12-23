@@ -11,7 +11,7 @@ use tmf_ui::settings::{BindDevice, Graphics, Settings};
 use crate::bindings::{self, BindRow};
 use crate::branding::{self, APP_NAME, CLIENT_EXE};
 use crate::pages::{self, Filter};
-use crate::strings::{app as SA, mods as SM, nav as SN, paths as SP_TXT, play as SP, update as SU};
+use crate::strings::{app as SA, mods as SM, nav as SN, paths as SP_TXT, play as SP, servers as SV, update as SU};
 use crate::system::{self, GamepadProbe, MonitorInfo, PathsDraft, ShimStatus};
 use crate::theme::{
     ACCENT, ACCENT_LIGHT, BAD, BORDER, CARD_GAP, H_REGULAR, H_SMALL, R_CARD, R_CONTROL, R_ROW, ROW_PAD,
@@ -28,17 +28,19 @@ pub enum Page {
     Controls,
     Paths,
     Mods,
+    Servers,
     Info,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::Play,
         Page::Graphics,
         Page::Audio,
         Page::Controls,
         Page::Paths,
         Page::Mods,
+        Page::Servers,
         Page::Info,
     ];
 
@@ -50,6 +52,7 @@ impl Page {
             Page::Controls => SN::CONTROLS(),
             Page::Paths => SN::PATHS(),
             Page::Mods => SN::MODS(),
+            Page::Servers => SN::SERVERS(),
             Page::Info => SN::INFO(),
         }
     }
@@ -62,6 +65,7 @@ impl Page {
             Page::Controls => SN::CONTROLS_SUB(),
             Page::Paths => SN::PATHS_SUB(),
             Page::Mods => SN::MODS_SUB(),
+            Page::Servers => SN::SERVERS_SUB(),
             Page::Info => SN::INFO_SUB(),
         }
     }
@@ -74,6 +78,7 @@ impl Page {
             Page::Controls => Icon::Controls,
             Page::Paths => Icon::Paths,
             Page::Mods => Icon::Mods,
+            Page::Servers => Icon::Servers,
             Page::Info => Icon::Info,
         }
     }
@@ -86,7 +91,8 @@ impl Page {
             Page::Controls => "Alt+4",
             Page::Paths => "Alt+5",
             Page::Mods => "Alt+6",
-            Page::Info => "Alt+7",
+            Page::Servers => "Alt+7",
+            Page::Info => "Alt+8",
         }
     }
 
@@ -224,6 +230,10 @@ pub struct LauncherState {
     pub camera_keys_y: Option<f32>,
     pub updater: Updater,
     pub mods: crate::mods::ModsState,
+    pub servers: crate::servers::ServersState,
+    pub example: crate::example::Example,
+    /// The add-on whose page the Mods page shows.
+    pub addon_open: Option<&'static str>,
     /// `install.json` `updates` at start: `"self"` lets this launcher update the mods (`mods/auto.rs`).
     pub install_updates: Option<String>,
     restarted: bool,
@@ -313,8 +323,23 @@ impl LauncherState {
             camera_keys_y: None,
             updater: Updater::new(shot),
             mods: crate::mods::ModsState::new(shot),
+            servers: crate::servers::ServersState::new(shot),
+            example: crate::example::Example::new(shot),
+            addon_open: None,
             install_updates: if shot { None } else { tmf_paths::install_file().and_then(|f| crate::mods::auto::updates_value(&f)) },
             restarted: false,
+        }
+    }
+
+    /// Escape: one thing after the other, at last back to the first page.
+    pub fn escape(&mut self) {
+        if self.capture.take().is_some() {
+            return;
+        }
+        if !self.search.is_empty() {
+            self.search.clear();
+        } else if self.page != Page::Mods || self.addon_open.take().is_none() {
+            self.page = Page::Play;
         }
     }
 
@@ -360,6 +385,28 @@ impl LauncherState {
     }
 
     pub fn launch(&mut self, target: Option<&Path>) {
+        self.launch_with(target.map(|r| ["--replay".into(), r.into()]).into_iter().flatten().collect(), None);
+    }
+
+    /// Starts the game on a server. `address`: an invitation or an address.
+    pub fn join_server(&mut self, address: &str, password: &str) {
+        if self.child.is_some() {
+            self.servers.message = Some((false, SV::GAME_RUNS().into()));
+            return;
+        }
+        self.servers.message = None;
+        let Some(to) = self.servers.check(address, password) else { return };
+        // With the server's key; the password goes a way no other program can read.
+        let mut args: Vec<std::ffi::OsString> = vec!["--join".into(), to.to_string().into()];
+        if !password.is_empty() {
+            args.push("--net-password-stdin".into());
+        }
+        self.launch_with(args, Some(password).filter(|p| !p.is_empty()));
+        self.servers.message = self.launch_status.clone();
+    }
+
+    /// `line`: for the game's standard input.
+    fn launch_with(&mut self, args: Vec<std::ffi::OsString>, line: Option<&str>) {
         // A mod being swapped in while the game loads it would be half old, half new.
         if self.updater.busy() || self.mods.job.is_some() {
             self.launch_status = Some((false, SU::BLOCKED_BY_UPDATE().into()));
@@ -381,9 +428,7 @@ impl LauncherState {
         if let Some(packs) = self.paths_draft.effective_packs() {
             cmd.arg("--packs").arg(packs);
         }
-        if let Some(r) = target {
-            cmd.arg("--replay").arg(r);
-        }
+        cmd.args(args);
         if let Some(fv_dir) = self.shim.found_dir.as_deref() {
             let mut joined = std::ffi::OsString::from(fv_dir.as_os_str());
             if let Some(cur) = std::env::var_os("PATH") {
@@ -400,8 +445,16 @@ impl LauncherState {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        if line.is_some() {
+            cmd.stdin(std::process::Stdio::piped());
+        }
         match cmd.spawn() {
-            Ok(c) => {
+            Ok(mut c) => {
+                if let (Some(line), Some(mut to)) = (line, c.stdin.take()) {
+                    use std::io::Write;
+                    // A game that has ended already says so itself.
+                    let _ = to.write_all(format!("{line}\n").as_bytes());
+                }
                 self.child = Some(c);
                 self.launch_status = Some((true, SP::CLIENT_STARTED().into()));
             }
@@ -441,7 +494,7 @@ impl LauncherState {
                 self.settings.profile.solo_opponents = d.profile.solo_opponents;
                 self.settings.profile.display_race_help = d.profile.display_race_help;
             }
-            Page::Play | Page::Paths | Page::Mods | Page::Info => return,
+            Page::Play | Page::Paths | Page::Mods | Page::Servers | Page::Info => return,
         }
         self.dirty = true;
     }
@@ -472,6 +525,8 @@ impl LauncherState {
             self.launch_status = Some((st.success(), format!("{} ({st}).", SP::CLIENT_EXITED())));
             self.child = None;
         }
+        self.servers.poll();
+        self.example.poll();
         self.updater.poll();
         if self.mods.auto != crate::mods::AutoState::Done {
             self.mods.tick(self.child.is_some());
@@ -690,6 +745,7 @@ impl LauncherState {
                     self.page = page;
                     self.search.clear();
                     self.capture = None;
+                    self.addon_open = None;
                 }
                 ui.add_space(3.0);
             }
@@ -757,6 +813,8 @@ impl LauncherState {
                                         .id(search_id)
                                         .hint_text(SA::SEARCH_HINT())
                                         .frame(egui::Frame::NONE)
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .min_size(vec2(edit_w, crate::theme::H_COMPACT))
                                         .font(font(ty::CONTROL))
                                         .text_color(TEXT),
                                 );
@@ -823,7 +881,7 @@ impl LauncherState {
                 return;
             }
 
-            let mut scroll = egui::ScrollArea::vertical().id_salt(("page_scroll", self.page as u8)).auto_shrink([false, false]);
+            let mut scroll = egui::ScrollArea::vertical().id_salt(("page_scroll", self.page as u8, self.addon_open.filter(|_| self.page == Page::Mods))).auto_shrink([false, false]);
             if let Some(y) = self.shot_scroll {
                 scroll = scroll.vertical_scroll_offset(y);
             }
@@ -837,6 +895,7 @@ impl LauncherState {
                         Page::Controls => pages::controls::show(ui, self, &mut f),
                         Page::Paths => pages::paths::show(ui, self, &mut f),
                         Page::Mods => pages::mods::show(ui, self),
+                        Page::Servers => pages::servers::show(ui, self),
                         Page::Info => pages::info::show(ui, self),
                     }
                     if f.changed {
@@ -869,8 +928,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seven_pages_and_screenshot_state_are_clean() {
-        assert_eq!(Page::ALL.len(), 7);
+    fn escape_closes_the_page_of_an_addon_first() {
+        let mut st = LauncherState::new(true);
+        (st.page, st.addon_open, st.search) = (Page::Mods, Some("portal"), "x".into());
+        st.escape();
+        assert!(st.search.is_empty() && st.addon_open.is_some());
+        st.escape();
+        assert!(st.page == Page::Mods && st.addon_open.is_none());
+        st.escape();
+        assert!(st.page == Page::Play);
+    }
+
+    #[test]
+    fn eight_pages_and_screenshot_state_are_clean() {
+        assert_eq!(Page::ALL.len(), 8);
         let mut st = LauncherState::new(true);
         assert!(st.shot);
         assert_eq!(st.page, Page::Play);

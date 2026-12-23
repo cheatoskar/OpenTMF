@@ -4,9 +4,10 @@
 //!
 //! In the original the editor's test drive switches the application into the normal race, so the HUD is the
 //! race's own. `FrameDialogQuitRace` stores a card `ButtonEditor` on the row
-//! of `ButtonSelectOpponents` (alternatives share a row), with a handler that returns to the editor;
+//! of `ButtonSelectOpponents` (alternatives share a row), with a handler that returns to the editor (`DialogQuitRace`
+//! analysis of the original executable shows it in play mode Puzzle only and drops the opponents there, analysis of the original executable);
 //! `FrameDialogChallengeResult` has `ButtonEdit` on the slot of `ButtonSendScore` with the same kind of handler.
-//! The label of `ButtonEditor` is not in the frame; "Return to editor" is the catalogue's text for it (assumed).
+//! The frame labels `ButtonEditor` "Modify Track".
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -41,6 +42,8 @@ pub enum Outcome {
     Resume,
     Retry,
     BackToEditor,
+    /// Leave the race and the puzzle (analysis of the original executable; only `ButtonEditor` leads back to the editor).
+    Leave,
 }
 
 #[derive(Default)]
@@ -69,6 +72,27 @@ impl RaceUi {
 
     pub fn result_open(&self) -> bool {
         self.result.is_some()
+    }
+
+    /// Escape in the race of Solo > Puzzle: opens the race menu, or closes it again.
+    pub fn toggle_menu(&mut self, orig: &OrigUi) {
+        if self.menu.take().is_some() {
+            return;
+        }
+        let Some(mut s) = screens::race_menu(&orig.set) else { return };
+        let row = s.root.find("ButtonSelectOpponents").map(|i| i.pos);
+        if let (Some(t), Some(card)) = (row, s.root.find_mut("ButtonEditor")) {
+            let (dx, dy) = (t[0] - card.pos[0], t[1] - card.pos[1]);
+            card.translate(dx, dy);
+        }
+        s.runtime.hidden.remove("ButtonEditor");
+        s.runtime.hide("ButtonSelectOpponents");
+        s.runtime.set("ButtonEditor/EntryStrInt1", "Modify Track");
+        // Active in the original; these dialogs live in the client's menu, which does not run under the editor.
+        for id in ["ButtonInputSettings", "ButtonStereoscopySettings"] {
+            s.runtime.disabled.insert(id.to_string());
+        }
+        self.menu = Some(Panel::new(s.root, s.runtime));
     }
 
     /// A new run (retry): the HUD starts over, the session best stays.
@@ -151,7 +175,8 @@ impl RaceUi {
         let Some(id) = pos.and_then(|p| panel.pointer(&map, p, down, up)) else { return Outcome::None };
         let out = match (is_menu, id.as_str()) {
             (true, "ButtonResume") => Outcome::Resume,
-            (true, "ButtonEditor" | "ButtonQuit") => Outcome::BackToEditor,
+            (true, "ButtonEditor") => Outcome::BackToEditor,
+            (true, "ButtonQuit") => Outcome::Leave,
             (false, "ButtonRetry") => Outcome::Retry,
             (false, "ButtonEdit" | "ButtonQuit") => Outcome::BackToEditor,
             _ => Outcome::None,

@@ -106,4 +106,13 @@ impl Simulation for ScriptedSim {
     fn instance_block_names(&self) -> SimResult<Option<Vec<String>>> {
         self.inner.instance_block_names()
     }
+    fn motion(&self) -> Option<tmf_scene::CarMotion> {
+        self.inner.motion()
+    }
+    fn set_motion(&mut self, motion: &tmf_scene::CarMotion) -> SimResult<()> {
+        self.inner.set_motion(motion)
+    }
+    fn car_body(&self) -> Option<tmf_scene::CarBody> {
+        self.inner.car_body()
+    }
 }

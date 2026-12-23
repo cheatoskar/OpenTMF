@@ -3,7 +3,8 @@
 //! The Rust half owns loading, the host table, game data, events, settings and the log; the C++ half
 //! (`cpp/otmf_host`, built by `build.rs`) owns the Dear ImGui context with horizon-ui-core and the guarded calls into
 //! plugins. All plugin callbacks run on the main thread. Without any installed package [`start`] returns false and
-//! nothing else here does any work (no ImGui context, no input routing), so the client stays as it was.
+//! nothing else here does any work (no ImGui context, no input routing), so the client stays as it was;
+//! [`start_without_packages`] is for the moment the player opens the menu then, which has the client's [`page`].
 //!
 //! Android: libraries load from executable copies in the app's private storage (spec 6.10, [`loader::bin_dir`]).
 
@@ -17,6 +18,7 @@ pub mod loader;
 pub mod mods;
 pub mod photo;
 pub mod net;
+pub mod page;
 pub mod settings;
 pub mod shader;
 
@@ -459,12 +461,21 @@ pub(crate) fn log_line(level: i32, owner: &str, text: &str) {
 /// Scans `<data>/plugins`, creates the ImGui context and loads the enabled plugins. Returns false (and does nothing)
 /// when no package is installed or the platform has no host yet; then every other call here is a cheap no-op.
 pub fn start(cfg: Config) -> bool {
+    start_if(cfg, |packages| packages > 0)
+}
+
+/// [`start`] also with nothing installed.
+pub fn start_without_packages(cfg: Config) -> bool {
+    start_if(cfg, |_| true)
+}
+
+fn start_if(cfg: Config, wanted: fn(usize) -> bool) -> bool {
     if HOST.get().is_some() {
         return active();
     }
     let plugins_dir = cfg.data_dir.join("plugins");
     let found = loader::scan(&plugins_dir);
-    if found.is_empty() {
+    if !wanted(found.len()) {
         return false;
     }
     let _ = std::fs::create_dir_all(plugins_dir.join("settings"));
@@ -1393,6 +1404,9 @@ pub mod input {
         if ui() {
             // SAFETY: plain setter.
             unsafe { ffi::otmf_ui_set_menu(i32::from(open)) };
+            let h = host();
+            let f = h.flags.load(Ordering::Relaxed) & !ffi::UI_MENU;
+            h.flags.store(f | if open { ffi::UI_MENU } else { 0 }, Ordering::Relaxed);
         }
     }
 

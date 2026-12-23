@@ -122,6 +122,11 @@ pub fn header_uid(xml: &str) -> Option<String> {
     find_tag(xml, "ident").and_then(|t| attr(t, "uid")).map(str::to_owned)
 }
 
+/// Track name (`<ident name=…>`) as written in the header XML, with format codes.
+pub fn header_name(xml: &str) -> Option<String> {
+    find_tag(xml, "ident").and_then(|t| attr(t, "name")).map(|n| n.replace("&amp;", "&"))
+}
+
 /// Header XML of a binary GBX challenge, version 6.
 pub fn challenge_header_xml(bytes: &[u8]) -> Result<String, RulesError> {
     let mut r = Reader { b: bytes, pos: 0 };

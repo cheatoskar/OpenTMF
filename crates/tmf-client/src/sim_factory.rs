@@ -82,7 +82,7 @@ impl TrackRequest {
 
 /// Test hook `TMF_RECORD=1`: an automated live run is recorded like a played one (autosave, result-screen replay,
 /// `save_replay`). Only with `TMF_DATA_DIR`, so the run never writes into the player's own data.
-fn record_automated_run(args: &Args) -> bool {
+pub fn record_automated_run(args: &Args) -> bool {
     args.automated()
         && args.live
         && !args.mock
@@ -90,14 +90,18 @@ fn record_automated_run(args: &Args) -> bool {
         && std::env::var_os("TMF_DATA_DIR").is_some()
 }
 
-/// The file ForeverValidator is opened with: replays of early game versions it cannot read go through a rewritten
+/// The file ForeverValidator is opened with: replays and tracks of early game versions it cannot read go through a rewritten
 /// copy in our cache (`tmf_replay::legacy`); everything else is used as is.
 #[cfg(feature = "fv")]
 pub fn fv_path(path: &Path) -> PathBuf {
-    if is_challenge(path) {
-        return path.to_path_buf();
-    }
     let dir = tmf_paths::cache_dir().unwrap_or_else(std::env::temp_dir).join("fv-compat");
+    if !is_challenge(path)
+        && let Ok(file) = tmf_replay::ReplayFile::read_path(path)
+        && tmf_replay::legacy::recorded_only(&file)
+        && let Ok(track) = tmf_replay::legacy::write_challenge(&file, &dir)
+    {
+        return track;
+    }
     match tmf_replay::legacy::write_fv_compatible(path, &dir) {
         Ok(Some(p)) => p,
         _ => path.to_path_buf(),
@@ -114,12 +118,26 @@ pub fn create_with(req: &TrackRequest, physics_file: Option<&Path>) -> SimResult
     #[cfg(feature = "fv")]
     if !req.mock {
         use tmf_scene::SimError;
+        if let Some(created) = crate::track3d::create(req) {
+            return created;
+        }
         let packs = req.packs.as_deref().ok_or_else(|| {
             SimError("game data (Packs) not found; pass --packs <path>".to_string())
         })?;
         let path = req.path.as_deref().ok_or_else(|| SimError("no track given".to_string()))?;
         let mode = effective_mode(req);
-        let fv = physics_file.map_or_else(|| fv_path(path), Path::to_path_buf);
+        let fv = fv_path(physics_file.unwrap_or(path));
+        if let Some(show) = crate::mod_play::current(Some(path)).filter(|_| mode == Mode::Replay) {
+            let track = tmf_physics::ForeverSimulation::open(packs, &fv, Mode::Live)?;
+            let warnings = track.visual_errors().to_vec();
+            return Ok(Created { sim: crate::mod_play::simulation(Box::new(track), show), outcome: None, warnings });
+        }
+        let file = (mode == Mode::Replay).then(|| tmf_replay::ReplayFile::read_path(path).ok()).flatten();
+        if let Some(file) = file.as_ref().filter(|f| tmf_replay::legacy::recorded_only(f)) {
+            let sim = tmf_replay::recorded::RecordedRun::open(packs, &fv, file)?;
+            let warnings = sim.visual_errors().to_vec();
+            return Ok(Created { sim: Box::new(sim), outcome: None, warnings });
+        }
         let sim = tmf_physics::ForeverSimulation::open(packs, &fv, mode)?;
         if mode == Mode::Replay
             && let Ok(events) = sim.inputs()
@@ -127,8 +145,16 @@ pub fn create_with(req: &TrackRequest, physics_file: Option<&Path>) -> SimResult
             crate::plugin_host::remember_replay_inputs(path, events.iter().map(|e| (e.time_ms, e.action, e.switch_state, e.analog)));
         }
         let warnings = sim.visual_errors().to_vec();
+        let sim = match file {
+            Some(file) => match tmf_replay::recorded::RecordedRun::guard(sim, &file) {
+                Ok(run) => return Ok(Created { sim: Box::new(run), outcome: None, warnings }),
+                Err(sim) => *sim,
+            },
+            None => sim,
+        };
         let drive = if mode == Mode::Live { std::env::var("TMF_DRIVE").ok() } else { None };
         let wrap = |s: Box<dyn Simulation>| -> SimResult<Box<dyn Simulation>> {
+            let s = crate::net_sim::tapped(s);
             match &drive {
                 Some(p) => {
                     let open = |f: &str| tmf_physics::ForeverSimulation::open(packs, &fv_path(Path::new(f)), Mode::Replay);
@@ -138,7 +164,7 @@ pub fn create_with(req: &TrackRequest, physics_file: Option<&Path>) -> SimResult
                 None => Ok(s),
             }
         };
-        if mode == Mode::Live && req.record {
+        if mode == Mode::Live && req.record && !crate::experiment::any() {
             let player = crate::player::current(packs, path);
             match crate::recording::RecordingSim::new(sim, &fv, player) {
                 Ok((mut rec, slot)) => {
@@ -161,7 +187,7 @@ pub fn create_with(req: &TrackRequest, physics_file: Option<&Path>) -> SimResult
             "Note: this build lacks the feature `fv` (real physics); the MockSimulation runs instead."
         );
     }
-    Ok(Created { sim: Box::new(MockSimulation::new(req.autopilot)), outcome: None, warnings: Vec::new() })
+    Ok(Created { sim: crate::net_sim::tapped(Box::new(MockSimulation::new(req.autopilot))), outcome: None, warnings: Vec::new() })
 }
 
 #[cfg(test)]

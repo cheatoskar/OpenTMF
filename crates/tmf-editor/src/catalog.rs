@@ -11,10 +11,10 @@
 //!   cells, then 4 clip references, one per side of the cell (see [`Side`]). `0x03036004` stores
 //!   `AcceptPylons` as a full slot mask.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use tmf_gbx::archive::{Archive, NodeDump, NodeRef, Value, read_archive};
-use tmf_pak::PackSet;
+use tmf_pak::{FileRef, PackSet};
 
 use crate::Result;
 
@@ -137,6 +137,8 @@ pub struct BlockInfo {
     /// Number of mobil variants (shape variants selected by the block flags).
     pub ground_variants: usize,
     pub air_variants: usize,
+    /// Interchangeable models per ground variant; flag bits 6 to 11 choose one.
+    pub ground_models: Vec<usize>,
     pub waypoint: WaypointType,
     /// Car spawn in the block frame: rotation (3x3, row major) then position in metres.
     pub spawn_ground: Option<[f32; 12]>,
@@ -219,9 +221,24 @@ pub fn decoration_sizes(set: &PackSet, environment: &str) -> Result<Vec<(String,
     Ok(out)
 }
 
+/// A terrain zone of the environment (`CGameCtnZoneFlat`, `CGameCtnZoneFrontier`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Zone {
+    pub name: String,
+    /// Cells a frontier lies above its parent zone.
+    pub height: i32,
+    /// The flat or frontier block of the zone.
+    pub block: String,
+    /// Clip block of a flat zone: its end pieces close open block sides.
+    pub clip: Option<String>,
+    /// Frontiers: the zones outside and inside.
+    pub between: Option<(String, String)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BlockCatalog {
     pub blocks: BTreeMap<String, BlockInfo>,
+    pub zones: Vec<Zone>,
     /// Pack files that could not be read completely: (path, reason).
     pub failed: Vec<(String, String)>,
 }
@@ -234,7 +251,23 @@ impl BlockCatalog {
     /// All block infos of all packs, or only those whose collection is `environment`.
     pub fn load(set: &PackSet, environment: Option<&str>) -> Result<Self> {
         let mut cat = BlockCatalog::default();
+        let mut names: HashMap<FileRef, String> = HashMap::new();
+        // Zones name the files of their blocks, whose names can differ from the blocks' (`Grass` is `IslandGrass`).
+        let mut files: Vec<[Option<FileRef>; 2]> = Vec::new();
+        // Units name the files of their clips; one is misspelt inside (`AlpineRoadChaletClipPillar`).
+        let mut clip_files: HashMap<String, String> = HashMap::new();
         for e in set.list() {
+            if matches!(e.class_id, 0x0305_D000 | 0x0305_E000) && environment.is_some_and(|env| e.pack.eq_ignore_ascii_case(env)) {
+                let a = read_archive(set.open_stream_ref(e.file_ref)?);
+                match zone(&a) {
+                    Some(z) => {
+                        cat.zones.push(z);
+                        files.push(zone_files(&a).map(|r| set.resolve(&format!("{}:{}\\{}", e.pack, e.pack, a.refs.declared_path(a.refs.by_node(r?)?)?))));
+                    }
+                    None => cat.failed.push((format!("{}:{}", e.pack, e.path), a.stop.map(|s| s.message).unwrap_or_default())),
+                }
+                continue;
+            }
             if !is_block_info_class(e.class_id) {
                 continue;
             }
@@ -250,10 +283,37 @@ impl BlockCatalog {
                     if !a.complete {
                         cat.failed.push((label, a.stop.map(|s| s.message).unwrap_or_default()));
                     }
+                    names.insert(e.file_ref, b.name.clone());
+                    for p in a.refs.refs.iter().filter_map(|r| a.refs.declared_path(r)) {
+                        let stem = p.rsplit(['\\', '/']).next().and_then(|f| f.split('.').next()).unwrap_or_default();
+                        if b.units(true).iter().chain(b.units(false)).any(|u| u.clips.iter().flatten().any(|c| c == stem)) {
+                            clip_files.entry(stem.to_string()).or_insert_with(|| format!("{}:{}\\{p}", e.pack, e.pack));
+                        }
+                    }
                     cat.blocks.insert(b.name.clone(), b);
                 }
                 Some(_) => {}
                 None => cat.failed.push((label, a.stop.map(|s| s.message).unwrap_or_else(|| "no block info".into()))),
+            }
+        }
+        let known: HashMap<String, String> = clip_files
+            .iter()
+            .filter(|(stem, _)| !cat.blocks.contains_key(*stem))
+            .filter_map(|(stem, p)| Some((stem.clone(), names.get(&set.resolve(p)?)?.clone())))
+            .collect();
+        for u in cat.blocks.values_mut().flat_map(|b| b.ground.iter_mut().chain(&mut b.air)) {
+            for c in u.clips.iter_mut().flatten() {
+                if let Some(n) = known.get(c) {
+                    c.clone_from(n);
+                }
+            }
+        }
+        for (z, [block, clip]) in cat.zones.iter_mut().zip(files) {
+            if let Some(n) = block.and_then(|f| names.get(&f)) {
+                z.block.clone_from(n);
+            }
+            if let Some(n) = clip.and_then(|f| names.get(&f)) {
+                z.clip = Some(n.clone());
             }
         }
         Ok(cat)
@@ -338,6 +398,33 @@ fn spawn(v: &[f32]) -> Option<[f32; 12]> {
     v.try_into().ok()
 }
 
+const ZONE_OWN: [u32; 4] = [0x0305_D001, 0x0305_D000, 0x0305_E001, 0x0305_E000];
+
+/// External references of a zone's block and clip.
+fn zone_files(a: &Archive) -> [Option<u32>; 2] {
+    ["block", "clip"].map(|f| {
+        let root = a.root()?;
+        match ZONE_OWN.iter().find_map(|&c| root.chunk(c)?.field(f))?.as_node()? {
+            NodeRef::External(i) => Some(i),
+            _ => None,
+        }
+    })
+}
+
+fn zone(a: &Archive) -> Option<Zone> {
+    let root = a.root()?;
+    let field = |ids: &[u32], f: &str| ids.iter().find_map(|&c| root.chunk(c)?.field(f));
+    const COMMON: [u32; 3] = [0x0305_C003, 0x0305_C002, 0x0305_C001];
+    let text = |f: &str| field(&ZONE_OWN, f).and_then(Value::as_str).map(str::to_string);
+    Some(Zone {
+        name: field(&COMMON, "name")?.as_str()?.to_string(),
+        height: field(&COMMON, "height").and_then(Value::as_u32).unwrap_or(0) as i32,
+        block: ref_name(a, field(&ZONE_OWN, "block")?)?,
+        clip: field(&ZONE_OWN, "clip").and_then(|v| ref_name(a, v)),
+        between: text("parent").zip(text("child")),
+    })
+}
+
 fn block_info(a: &Archive, label: &str) -> Option<BlockInfo> {
     let root = a.root()?;
     let name = str_field(root, 0x0301_A00B, "name").or_else(|| str_field(root, 0x0304_E005, "name"))?;
@@ -345,7 +432,11 @@ fn block_info(a: &Archive, label: &str) -> Option<BlockInfo> {
         .chunks
         .iter()
         .find(|c| matches!(c.id, 0x0304_E000 | 0x0304_E001 | 0x0304_E004 | 0x0304_E005 | 0x0304_E008))?;
-    let variants = |f: &str| info.field(f).and_then(Value::as_list).map_or(0, <[Value]>::len);
+    let kind = BlockKind::from_class(a.class_id());
+    let mobils = |v: &Value| v.as_struct().and_then(|s| s.iter().find(|f| f.name == "mobils")?.value.as_list().map(<[Value]>::to_vec)).unwrap_or_default();
+    // A clip's list can hold an empty first model: it has none then.
+    let empty = |v: &Value| kind == BlockKind::Clip && !mobils(v).first().and_then(Value::as_node).is_some_and(|r| !matches!(r, NodeRef::Null));
+    let variants = |f: &str| info.field(f).and_then(Value::as_list).filter(|l| !l.first().is_some_and(empty)).map_or(0, <[Value]>::len);
     let isos = root.chunk(0x0304_E00C).and_then(|c| c.field("isos")).and_then(Value::as_floats);
     let collector_words: [u32; 6] = words(a, root, 0x0301_A007, 6).and_then(|v| v.try_into().ok()).unwrap_or_default();
     Some(BlockInfo {
@@ -354,11 +445,16 @@ fn block_info(a: &Archive, label: &str) -> Option<BlockInfo> {
         folder: str_field(root, 0x0301_A009, "page_name").unwrap_or_default().replace('\\', "/"),
         catalog_position: collector_words[2],
         collector_words,
-        kind: BlockKind::from_class(a.class_id()),
+        kind,
         ground: units(a, info.field("ground_units")),
         air: units(a, info.field("air_units")),
         ground_variants: variants("ground_mobils"),
         air_variants: variants("air_mobils"),
+        ground_models: info
+            .field("ground_mobils")
+            .and_then(Value::as_list)
+            .map(|l| l.iter().map(|v| v.as_struct().and_then(|s| s.iter().find(|f| f.name == "mobils")?.value.as_list()).map_or(0, <[Value]>::len)).collect())
+            .unwrap_or_default(),
         waypoint: root
             .chunk(0x0304_E00E)
             .and_then(|c| c.field("value"))

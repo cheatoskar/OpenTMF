@@ -1,6 +1,6 @@
 [package]
 name = "tmf-launcher"
-version = "0.4.0"
+version = "0.4.1-beta.1"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -26,6 +26,13 @@ tmf-paths = { path = "../tmf-paths" }
 tmf-shell = { path = "../tmf-shell" }
 tmf-library = { path = "../tmf-library" }
 tmf-ui = { path = "../tmf-ui" }
+# Servers page (src/servers.rs): administration, invitations and the search in the local network; what a track needs.
+tmf-admin = { path = "../tmf-admin" }
+tmf-mp = { path = "../tmf-mp" }
+tmf-modes = { path = "../tmf-modes" }
+tmf-editor = { path = "../tmf-editor" }
+tmf-track3d = { path = "../tmf-track3d" }
+serde = { version = "1", features = ["derive"] }
 # Update check and direct update (src/update): release check, downloads and checksums shared with the Android app;
 # ZIP reader as in tmf-audio.
 tmf-update = { path = "../tmf-update" }

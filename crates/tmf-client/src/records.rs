@@ -2,7 +2,7 @@
 //! Only what rating and comparing need is stored (score parts, lap times, best medal); splits are not.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tmf_rules::{GameMode, Medal, PersonalBest, RunResult};
 
 const VERSION: u32 = 1;
@@ -16,6 +16,10 @@ pub struct RecordStore {
 impl RecordStore {
     pub fn new(dir: Option<PathBuf>) -> RecordStore {
         RecordStore { dir }
+    }
+
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     #[cfg(test)]

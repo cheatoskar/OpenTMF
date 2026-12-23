@@ -14,6 +14,9 @@ pub fn force(spec: Option<&str>) {
 impl App {
     pub(crate) fn shader_pack_frame(&mut self) {
         if !tmf_plugins::active() {
+            if let Some(gfx) = self.gfx.as_mut() {
+                gfx.scene.look_frame();
+            }
             return;
         }
         let update = tmf_plugins::shader::take_update().map(|l| l.into_iter().map(|(pack, state)| tmf_render::ActivePack { pack, state }).collect());
@@ -28,10 +31,19 @@ impl App {
         gfx.scene.set_shader_frame_mode(mode);
         tmf_plugins::shader::set_mood(gfx.scene.shader_mood());
         if let Some(list) = update {
-            for (id, why) in gfx.scene.set_shader_packs(list) {
-                tmf_plugins::shader::report_failed(&id, &why);
-            }
+            gfx.scene.request_shader_packs(list);
+            // A pack brings its own shadows, glow, haze and grade; both together only wash the picture out.
+            gfx.set_improved(self.applied.as_ref().is_some_and(|g| g.improved_look));
         }
+        for (id, why) in gfx.scene.look_frame() {
+            tmf_plugins::shader::report_failed(&id, &why);
+        }
+        // Behind the loading screen nobody waits for the picture to change.
+        let long = gfx.scene.look_takes_long() && !matches!(&self.phase, Phase::Loading { .. }) && !matches!(&self.phase, Phase::Race(r) if r.settle.is_some());
+        if long && !self.look_told {
+            tmf_plugins::shader::toast_preparing();
+        }
+        self.look_told = long;
         for (id, why) in gfx.scene.take_shader_pack_failures() {
             tmf_plugins::shader::report_failed(&id, &why);
         }

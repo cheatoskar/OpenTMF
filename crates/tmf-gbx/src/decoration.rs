@@ -24,6 +24,8 @@ pub struct DecorationMood {
     pub skin: Option<String>,
     pub remap_folder: Option<String>,
     pub pack_light_map: Option<String>,
+    /// Most lights that throw a shadow of a player's car (chunk 0x0303a002).
+    pub shadow_count_car: Option<u32>,
     pub shadow_car_intensity: Option<f32>,
     /// `Engines\HmsAmbientOcc\TMOAmbOcc<Mood>.AmbientOcc.Gbx`, plain path.
     pub ambient_occ: Option<String>,
@@ -55,6 +57,7 @@ impl DecorationMood {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             pack_light_map: p("pack_light_map"),
+            shadow_count_car: u("shadow_count_car_human"),
             shadow_car_intensity: f("shadow_car_intensity"),
             ambient_occ: p("ambient_occlusion"),
         })

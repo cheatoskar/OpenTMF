@@ -2,6 +2,8 @@
 //! profile and the chunk stream of the system configuration.
 
 const FACADE: u32 = 0xFACA_DE01;
+/// Largest unpacked body; a prepared file could otherwise fill the memory.
+const MAX_BODY: usize = 256 << 20;
 
 pub struct Container<'a> {
     pub class_id: u32,
@@ -56,7 +58,7 @@ impl<'a> Container<'a> {
                 let unpacked = u32_at(self.bytes, at)? as usize;
                 let packed = u32_at(self.bytes, at + 4)? as usize;
                 let data = self.bytes.get(at + 8..(at + 8).checked_add(packed)?)?;
-                let out = lzokay_native::decompress_all(data, Some(unpacked)).ok()?;
+                let out = lzokay_native::decompress_all_bounded(data, unpacked.min(MAX_BODY)).ok()?;
                 (out.len() == unpacked).then_some(out)
             }
             b'U' => Some(self.bytes.get(at..)?.to_vec()),

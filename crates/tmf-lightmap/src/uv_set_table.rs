@@ -4,6 +4,8 @@
 //! This table holds, per material, the set the game's own atlases select most often: `lightmap-bake` with
 //! `LM_SET_DUMP` over the 65 Nations campaign tracks that ship a cache (`GameData\LightmapsCache\Nations`), majority
 //! of 69 485 meshes. Materials missing here fall back to [`crate::bake::choose_uv_set`].
+//! Not by majority: the small parts of the fabric tents (awnings, stands, road details). Their set 0 is that of the texture and
+//! lies on the tent's own island, which looked like a match; the game's atlases hold the tent's light there.
 
 /// `(material file stem, lower case; TEXCOORD index)`, sorted by stem.
 const TABLE: &[(&str, u8)] = &[
@@ -40,15 +42,15 @@ const TABLE: &[(&str, u8)] = &[
     ("stadiumfabric", 2),
     ("stadiumfabricauvent", 1),
     ("stadiumfabricauvent2", 2),
-    ("stadiumfabricauventalpha", 0),
+    ("stadiumfabricauventalpha", 2),
     ("stadiumfabricborderrubber", 2),
     ("stadiumfabricfloornoocc", 0),
     ("stadiumfabricinterior", 2),
     ("stadiumfabricplatformfloor", 2),
     ("stadiumfabricpool", 2),
-    ("stadiumfabricroaddetails", 0),
+    ("stadiumfabricroaddetails", 2),
     ("stadiumfabricspots", 0),
-    ("stadiumfabricstands", 0),
+    ("stadiumfabricstands", 2),
     ("stadiumfabricstands2", 2),
     ("stadiumfabricstructure", 2),
     ("stadiumfan", 0),

@@ -181,3 +181,38 @@ fn united_campaign_maps_round_trip() {
     // Only the LZO compression of the body differs from the original files.
     assert_eq!((same_body, same_headers), (maps.len(), maps.len()));
 }
+
+#[test]
+fn track_music_is_set_and_removed_also_behind_media_tracker_clips() {
+    use tmf_editor::challenge::RawTail;
+    use tmf_editor::ids::FileRef;
+    let song = |n: &str| FileRef { version: 2, checksum: None, path: format!("ChallengeMusics\\{n}.ogg"), locator: Some(format!("http://example.org/{n}.ogg")) };
+    let mut map = Map::new("Stadium", "Day", "Music", "tmnf-rust");
+    assert_eq!(map.challenge.music(), None);
+    map.challenge.set_music(Some(song("a"))).unwrap();
+    let back = Challenge::parse(&map.to_bytes().unwrap()).unwrap();
+    assert_eq!(back.music(), Some(song("a")));
+    let mut c = map.challenge;
+
+    let mut w = Writer::new();
+    w.u32(0x0304_3021);
+    // Clip data that happens to hold the chunk's id.
+    w.u32(0x0304_3024);
+    w.bytes(&[9; 40]);
+    let head = w.out.len();
+    w.u32(0x0304_3024);
+    FileRef::default().write(&mut w);
+    w.u32(0x0304_3025);
+    w.bytes(&[7; 16]);
+    c.tail = Some(RawTail { bytes: w.out, ids_before: IdTable::default(), next_node_before: 1 });
+    assert_eq!(c.music(), None);
+    let before = c.tail.clone();
+    for m in [Some(song("b")), Some(song("longer name")), None] {
+        c.set_music(m.clone()).unwrap();
+        assert_eq!(c.music(), m);
+        let t = &c.tail.as_ref().unwrap().bytes;
+        assert_eq!(t[..head], before.as_ref().unwrap().bytes[..head]);
+        assert!(t.ends_with(&[7; 16]));
+    }
+    assert_eq!(c.tail, before);
+}

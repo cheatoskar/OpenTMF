@@ -23,7 +23,7 @@ pub(super) struct Fsr {
 }
 
 impl Fsr {
-    pub fn new(device: &wgpu::Device, adapter: Option<&wgpu::Adapter>, format: wgpu::TextureFormat, own_samples: u32) -> Self {
+    pub fn new(device: &crate::dev::Dev, adapter: Option<&wgpu::Adapter>, format: wgpu::TextureFormat, own_samples: u32) -> Self {
         // msaa.cpp:66 `samplesFor`: the frame's and the float image's format both have to do it.
         let level = |n| supported_samples(device, adapter, GAME_HDR_FORMAT, supported_samples(device, adapter, format, n));
         Fsr { full: (1, 1), own_samples, levels: [2, 4, 8].map(level), keep_world: false, up: None }
@@ -71,6 +71,9 @@ impl SceneRenderer {
     /// `Globals::scale`: the textures' lod bias (plugin.cpp:2978, AMD's advice for FSR 1) and the same as a factor for
     /// explicit gradients. Deviation: also in the water mirror's pass, which shares the globals.
     pub(super) fn scale_globals(&self) -> [f32; 4] {
+        if let Some(n) = &self.nested {
+            return n.scale;
+        }
         if self.size == self.fsr.full {
             return FULL_SCALE;
         }
@@ -154,7 +157,7 @@ struct Targets {
 }
 
 impl Upscaler {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &crate::dev::Dev, format: wgpu::TextureFormat) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tmf-render-fsr"),
@@ -216,7 +219,7 @@ impl Upscaler {
         }
     }
 
-    fn ensure(&mut self, device: &wgpu::Device, sizes: ((u32, u32), (u32, u32))) {
+    fn ensure(&mut self, device: &crate::dev::Dev, sizes: ((u32, u32), (u32, u32))) {
         if self.targets.as_ref().is_some_and(|t| t.sizes == sizes) {
             return;
         }

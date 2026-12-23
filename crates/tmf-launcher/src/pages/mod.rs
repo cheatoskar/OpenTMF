@@ -1,5 +1,6 @@
 //! Launcher pages and shared setting-filtering helper.
 
+pub mod addons;
 pub mod audio;
 pub mod controls;
 pub mod graphics;
@@ -7,6 +8,8 @@ pub mod info;
 pub mod mods;
 pub mod paths;
 pub mod play;
+pub mod servers;
+pub mod tracks;
 
 use egui::Ui;
 

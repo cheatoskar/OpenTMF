@@ -10,11 +10,12 @@ use super::{Catalog, MenuFront, Request};
 impl MenuFront {
     /// `GameData\Tracks`, listed by the hot seat mode's browser only: the original merges it with the player's folder.
     pub(super) fn game_tracks(&self) -> Option<PathBuf> {
-        let game = &self.data.as_ref().filter(|_| self.hotseat_pick)?.game;
+        let game = &self.data.as_ref().filter(|_| self.hotseat_pick || self.nav.current() == super::menu_cup::CUP_FRAME)?.game;
         tmf_paths::resolve_ci(game, "GameData/Tracks")
     }
 
-    pub(super) fn playlist_screen(&mut self, catalog: &Catalog) -> Option<Screen> {
+    /// Reads the series this player can drive.
+    pub(super) fn load_playlists(&mut self, catalog: &Catalog) {
         let user = if self.anonymous { None } else { tmf_paths::tracks_dirs_for(self.packs_dir.as_deref()).into_iter().find(|d| d.is_dir()) };
         let roots: Vec<PathBuf> = self.game_tracks().into_iter().chain(user).collect();
         let game = self.game_tracks();
@@ -26,6 +27,10 @@ impl MenuFront {
             campaign.is_none_or(|c| super::playable_campaign(&self.entitlement, &c.as_os_str().to_string_lossy()))
         };
         self.playlists.retain(|p| p.tracks.iter().all(allowed));
+    }
+
+    pub(super) fn playlist_screen(&mut self, catalog: &Catalog) -> Option<Screen> {
+        self.load_playlists(catalog);
         let pages = self.playlists.len().div_ceil(screens::PLAYLIST_PAGE).max(1);
         self.playlist_page = self.playlist_page.min(pages - 1);
         let shown: Vec<(String, Vec<PathBuf>)> =
@@ -39,7 +44,9 @@ impl MenuFront {
                 screens::PlaylistRow { name, tracks: tracks.len(), banner: self.banner_texture(banner) }
             })
             .collect();
-        screens::playlist_choose(&self.data.as_ref()?.set, &rows, self.playlists.len(), (self.playlist_page as u32 + 1, pages as u32))
+        let mut s = screens::playlist_choose(&self.data.as_ref()?.set, &rows, self.playlists.len(), (self.playlist_page as u32 + 1, pages as u32))?;
+        self.pick_header(&mut s);
+        Some(s)
     }
 
     /// Environment of a track file as the collection its banner is stored under.
@@ -62,7 +69,7 @@ impl MenuFront {
                 } else if p.incomplete {
                     self.show_hotseat_message("Series incomplete:\nsome challenges are missing.", catalog);
                 } else {
-                    return self.start_series(p.tracks.clone());
+                    return self.start_series(p.tracks.clone(), catalog);
                 }
             }
             "CardOfficialTracks" => self.open_series_browser(self.game_tracks().map(|g| tmf_paths::child_ci(&g, "Campaigns")), catalog),
@@ -85,7 +92,10 @@ impl MenuFront {
         Vec::new()
     }
 
-    pub(super) fn start_series(&mut self, tracks: Vec<PathBuf>) -> Vec<Request> {
+    pub(super) fn start_series(&mut self, tracks: Vec<PathBuf>, catalog: &Catalog) -> Vec<Request> {
+        if self.net.pick {
+            return self.net_host(tracks, catalog);
+        }
         self.raced = true;
         self.sounds.push(UiSound::StartChallenge);
         vec![Request::HotSeat { tracks, players: self.hotseat_names(), setup: self.hotseat_setup }]

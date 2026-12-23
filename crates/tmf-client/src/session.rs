@@ -156,6 +156,8 @@ pub struct Loaded {
     /// Car of each medal ghost slot (0 author .. 3 bronze) with its skin ([`crate::skin::ghost_cars`]); `textures`
     /// answers their materials.
     pub ghost_cars: [Option<CarModel>; crate::skin_files::CAR_SLOTS],
+    /// Live races: the car without the player's skin, for ghosts with their own ([`crate::skin::replay_ghost_car`]).
+    pub stock_car: Option<CarModel>,
     pub fx: Option<crate::fx::ClientFx>,
     pub ghost: Option<Ghost>,
     pub audio: Option<AudioEngine>,
@@ -405,8 +407,15 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
     };
     let t_skin_body0 = Instant::now();
     #[cfg(feature = "fv")]
+    let stock_car = car.as_ref().filter(|_| mode == Mode::Live && ghost_cars.is_some()).cloned();
+    #[cfg(not(feature = "fv"))]
+    let stock_car = None;
+    #[cfg(feature = "fv")]
+    let mut skin_lamps = None;
+    #[cfg(feature = "fv")]
     let car = match (car, preloaded_skin.found.as_mut().and_then(|s| s.body.take())) {
         (Some(car), Some(body)) => {
+            skin_lamps = req.packs.get().ok().map(|p| tmf_render::pak::skin_lamps(&p, &body.lights));
             if let Some(s) = &preloaded_skin.found {
                 println!("Skin body: {} ({}, {} parts)", s.zip.display(), body.entry, body.parts.len());
             }
@@ -463,7 +472,7 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
     let stock_textures = textures.clone();
     #[cfg(feature = "fv")]
     let textures = match (preloaded_skin.found, car.as_ref()) {
-        (Some(s), Some(car)) => apply_preloaded_skin(textures, s, car, &mut warnings),
+        (Some(s), Some(car)) => apply_preloaded_skin(textures, s, car, skin_lamps, &mut warnings),
         _ => textures,
     };
     let t_skin_tex = t_skin_tex0.elapsed();
@@ -473,6 +482,7 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         Some((track, packs)) => crate::modpack::wrap(textures, track, packs, &mut warnings),
         None => textures,
     };
+    let textures = crate::track3d::wrap(textures, req.track.path.as_deref());
     let t_modpack = t_modpack0.elapsed();
     #[cfg(feature = "fv")]
     let (textures, ghost_cars) = match ghost_cars {
@@ -521,6 +531,7 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         mood_note,
         car,
         ghost_cars,
+        stock_car,
         fx,
         ghost,
         audio,
@@ -555,6 +566,8 @@ fn block_skins(
         return None;
     }
     let names = sim.instance_block_names().ok().flatten()?;
+    #[cfg(feature = "fv")]
+    warnings.extend(crate::modpack::fetch_signs(&blocks, packs));
     let s = tmf_bink::map::map_skins(&env, &blocks, &names, scene, packs);
     for (p, why) in &s.missing {
         eprintln!("Block skin {p}: {why}");
@@ -638,6 +651,7 @@ fn apply_preloaded_skin(
     textures: Arc<dyn TextureSource>,
     skin: SkinFiles,
     car: &CarModel,
+    lamps: Option<Vec<tmf_render::CarLamp>>,
     warnings: &mut Vec<String>,
 ) -> Arc<dyn TextureSource> {
     let image = match skin.image {
@@ -650,7 +664,7 @@ fn apply_preloaded_skin(
     match crate::skin::SkinnedTextures::wrap(textures.clone(), car, image) {
         Some(s) => {
             println!("Skin: {} ({})", skin.zip.display(), skin.why);
-            Arc::new(s)
+            Arc::new(s.with_lamps(lamps))
         }
         None => {
             warnings.push("Skin: car model without skin material".into());

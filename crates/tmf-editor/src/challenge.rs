@@ -159,6 +159,21 @@ pub struct RawTail {
     pub next_node_before: u32,
 }
 
+const MUSIC_CHUNK: u32 = 0x0304_3024;
+
+/// The music reference in a raw tail. The chunk is not skippable and lies behind clips we do not parse, so it is found by
+/// its id followed by a reference that ends exactly at the id of the next chunk.
+fn find_music(tail: &[u8]) -> Option<(std::ops::Range<usize>, FileRef)> {
+    let id = MUSIC_CHUNK.to_le_bytes();
+    tail.windows(4).enumerate().filter(|(_, w)| **w == id).find_map(|(i, _)| {
+        let start = i + 4;
+        let mut r = Reader::new(&tail[start..]);
+        let f = FileRef::read(&mut r).ok().filter(|f| f.version <= 3)?;
+        let end = start + r.pos;
+        (tail.get(end..end + 4)? == 0x0304_3025u32.to_le_bytes()).then_some((start..end, f))
+    })
+}
+
 /// Header chunk 0x03043002.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderInfo {
@@ -358,6 +373,31 @@ impl Challenge {
             tail: None,
             num_nodes: 3,
         }
+    }
+
+    /// The track's own music, also when it lies in the raw tail behind MediaTracker clips.
+    pub fn music(&self) -> Option<FileRef> {
+        match &self.tail {
+            Some(t) => find_music(&t.bytes).map(|(_, f)| f).filter(|f| !f.path.is_empty()),
+            None => self.custom_music.clone(),
+        }
+    }
+
+    /// Sets or removes the track's own music.
+    pub fn set_music(&mut self, music: Option<FileRef>) -> Result<()> {
+        let Some(tail) = self.tail.as_mut() else {
+            self.custom_music = music;
+            if !self.order.contains(&Slot::Known(MUSIC_CHUNK)) {
+                let at = self.order.iter().rposition(|s| matches!(s, Slot::Known(0x0304_3021 | 0x0304_3022))).map_or(self.order.len(), |i| i + 1);
+                self.order.insert(at, Slot::Known(MUSIC_CHUNK));
+            }
+            return Ok(());
+        };
+        let (range, _) = find_music(&tail.bytes).ok_or_else(|| Error::Unsupported("no music chunk behind the MediaTracker clips".into()))?;
+        let mut w = Writer::new();
+        music.unwrap_or_default().write(&mut w);
+        tail.bytes.splice(range, w.out);
+        Ok(())
     }
 
     /// Removes the MediaTracker clips kept as raw tail; the chunks stored after them (custom music,
@@ -1061,7 +1101,8 @@ impl BodyWriter {
 
     fn write(&mut self, ch: &Challenge) -> Result<()> {
         let legacy = ch.class_id != CLASS_CHALLENGE;
-        let cid = |id: u32| if legacy { (ch.class_id & 0xFFFF_F000) | (id & 0xFFF) } else { id };
+        // Chunks of other classes (`mode_chunk`) keep their id.
+        let cid = |id: u32| if legacy && id & 0xFFFF_F000 == CLASS_CHALLENGE { (ch.class_id & 0xFFFF_F000) | (id & 0xFFF) } else { id };
         for slot in &ch.order {
             let id = match slot {
                 Slot::Raw { id, data } => {

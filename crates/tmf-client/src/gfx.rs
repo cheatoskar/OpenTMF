@@ -11,6 +11,23 @@ use winit::window::Window;
 /// Background of the menus while no track is loaded (from ui-demo).
 const MENU_CLEAR: wgpu::Color = wgpu::Color { r: 0.012, g: 0.030, b: 0.062, a: 1.0 };
 
+/// An editor that draws the whole window itself.
+pub trait Embedded {
+    fn draw(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView);
+}
+
+impl Embedded for tmf_editor_app::App {
+    fn draw(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        tmf_editor_app::App::draw(self, enc, view);
+    }
+}
+
+impl Embedded for crate::workshop::Workshop {
+    fn draw(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        crate::workshop::Workshop::draw(self, enc, view);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GfxOptions {
     pub vsync: bool,
@@ -47,12 +64,62 @@ pub enum FrameResult {
     Skipped,
 }
 
+/// The renderer's part of [`Gfx::load_track`]. `planned`: lightmap UVs for a track without a lightmap.
+#[allow(clippy::too_many_arguments)]
+pub fn load_into(
+    scene: &mut SceneRenderer,
+    track: &RenderScene,
+    extras: Option<&RenderSceneExtras>,
+    lightmap: Option<&crate::lightmap::TrackLightmap>,
+    mood: Option<&tmf_mood::MoodParams>,
+    textures: Arc<dyn tmf_render::TextureSource>,
+    car: Option<&CarModel>,
+    planned: Option<&tmf_render::SceneExtras>,
+) -> (TrackGpu, Option<String>) {
+    scene.clear_dynamic_meshes();
+    // Consumed by the next load: set before every track.
+    if let Some(e) = extras {
+        if e.mesh_uv_sets.iter().any(|s| !s.is_empty()) {
+            scene.set_mesh_uv_sets(e.mesh_uv_sets.clone());
+        } else {
+            scene.set_texture_uv1(e.mesh_uv1.clone());
+        }
+        scene.set_instance_blocks(tmf_render::block_order(e));
+        scene.set_sprites(e.sprites.clone());
+        scene.set_linked_solids(e.linked_solids.clone());
+    }
+    let block_lights = extras.map(|e| tmf_render::blocklight::place(track, e, &|p| textures.solid_lights(p)).0);
+    scene.set_block_lights(block_lights.unwrap_or_default());
+    let block_flares = extras.map(|e| tmf_render::blocklight::place_flares(track, e, &|p| textures.solid_lights(p)));
+    scene.set_block_flares(block_flares.unwrap_or_default());
+    // Mood first: the load picks mood textures and night shader variants from it.
+    scene.set_mood(mood);
+    let mut lightmap_error = None;
+    match lightmap {
+        Some(lm) => {
+            scene.load_scene_with(track, textures, &lm.extras);
+            lightmap_error = scene.set_lightmap(Some(&lm.data)).err();
+        }
+        None => {
+            scene.load_scene_with(track, textures, planned.unwrap_or(&Default::default()));
+        }
+    }
+    let sphere = scene.add_dynamic_mesh(
+        &tmf_render::synth::sphere_mesh(12, 24),
+        DynamicMaterial { class: MaterialClass::Opaque, color: [1.0; 4], texture: None },
+    );
+    let car = car.map(|m| scene.add_car_model(m)).filter(|h| h.part_count() > 0);
+    (TrackGpu { car, sphere, ghost_cars: Default::default(), replay_cars: Vec::new() }, lightmap_error)
+}
+
 /// Dynamic meshes of the loaded track. The ghost reuses `car` with a translucent tint.
 pub struct TrackGpu {
     pub car: Option<CarHandle>,
     pub sphere: DynamicMeshId,
     /// Cars of the medal ghost slots, uploaded on first use (`crate::skin::ghost_cars`).
     pub ghost_cars: [Option<CarHandle>; crate::skin_files::CAR_SLOTS],
+    /// Cars of the ghosts from ordinary replays by replay file (`crate::skin::replay_ghost_car`).
+    pub replay_cars: Vec<(std::path::PathBuf, Option<CarHandle>)>,
 }
 
 /// What to draw below the UI: a loaded track seen from a camera, or the plain menu background.
@@ -133,6 +200,10 @@ pub struct Gfx {
     pub menu_bg_on: bool,
     menu_bg_t0: Instant,
     pub has_track: bool,
+    /// Lightmap UVs for the next track loaded without a lightmap because its bake still runs.
+    pub planned_uvs: Option<Arc<tmf_render::SceneExtras>>,
+    /// Hash of the lightmap UVs in the track's vertex buffer.
+    uvs_shown: u64,
     /// Black instead of the scene (under the quick opponent choice after loading).
     pub blank: bool,
     pub times: PhaseTimes,
@@ -156,6 +227,8 @@ pub struct Gfx {
     /// Photo mode's compare split for the next frames (`enable_split` first).
     pub compare: Option<Compare>,
     compare_gpu: Option<CompareGpu>,
+    /// Portals of the next frames (experiment `portal`).
+    pub portals: crate::portal_view::PortalFrame,
 }
 
 /// The size the frame is drawn at in a `window` sized window: `res` if it is smaller with the window's aspect ratio
@@ -251,8 +324,9 @@ fn improved_strength(s: &tmf_ui::settings::ImprovedStrength) -> tmf_render::Impr
         night_sky: s.night_sky,
         ao: s.ao,
         grade: s.grade,
-        haze: s.haze,
         spot_shadows: s.spot_shadows,
+        clouds: s.clouds,
+        beams: s.beams,
     }
 }
 
@@ -278,6 +352,16 @@ fn render_settings(o: &GfxOptions) -> tmf_render::Settings {
             .unwrap_or(tmf_render::Settings::default().texture_slots),
         ..Default::default()
     }
+}
+
+pub(crate) fn uv_hash(e: &tmf_render::SceneExtras) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    for m in &e.mesh_uv1 {
+        h.write_usize(m.len());
+        m.iter().flatten().for_each(|v| h.write_u32(v.to_bits()));
+    }
+    h.finish()
 }
 
 impl Gfx {
@@ -333,7 +417,10 @@ impl Gfx {
         config.desired_maximum_frame_latency = o.frame_latency.clamp(1, 3);
         let forced_present = o.present.filter(|m| caps.present_modes.contains(m));
         config.present_mode = forced_present.unwrap_or_else(|| pick_present_mode(&caps.present_modes, o.vsync));
-        surface.configure(&device, &config);
+        {
+            let _driver = tmf_lightmap::gpu::driver_lock();
+            surface.configure(&device, &config);
+        }
 
         let mut scene = SceneRenderer::new(&device, &queue, format, render_settings(&o), Some(&adapter));
         scene.resize(config.width, config.height);
@@ -374,6 +461,8 @@ impl Gfx {
             menu_bg_on: false,
             menu_bg_t0: Instant::now(),
             has_track: false,
+            planned_uvs: None,
+            uvs_shown: 0,
             blank: false,
             times: PhaseTimes::default(),
             scene_time: Duration::ZERO,
@@ -388,6 +477,7 @@ impl Gfx {
             split_blur: false,
             compare: None,
             compare_gpu: None,
+            portals: Default::default(),
         })
     }
 
@@ -419,7 +509,7 @@ impl Gfx {
         if can && plain != self.config.format && !self.config.view_formats.contains(&plain) {
             self.pending = None;
             self.config.view_formats.push(plain);
-            self.surface.configure(&self.device, &self.config);
+            self.configure();
         }
     }
 
@@ -508,7 +598,7 @@ impl Gfx {
         let changed = (w, h) != (self.config.width, self.config.height);
         self.config.width = w;
         self.config.height = h;
-        self.surface.configure(&self.device, &self.config);
+        self.configure();
         if changed {
             self.scene.resize(w, h);
             self.ui.resize(w, h);
@@ -605,7 +695,7 @@ impl Gfx {
         if mode != self.config.present_mode {
             self.pending = None;
             self.config.present_mode = mode;
-            self.surface.configure(&self.device, &self.config);
+            self.configure();
         }
     }
 
@@ -630,9 +720,13 @@ impl Gfx {
         self.scene.set_settings(s, Some(&self.adapter));
     }
 
-    /// Improved look (graphics option): all effects or the original look.
+    /// Improved look (graphics option): all effects or the original look. While a shader pack draws its own light only
+    /// the order of blocks built into each other stays (TMVS's OverlapFix, which the packs here do not have). Prepared in
+    /// the background; the picture changes in the `look_frame` that finds it ready, together with the shader packs asked
+    /// for in the same frame.
     pub fn set_improved(&mut self, on: bool) {
-        self.scene.set_improved(if on { tmf_render::IMPROVED_ALL } else { 0 });
+        let all = if self.scene.hdr_pack() { tmf_render::IMPROVED_DEPTH_ORDER } else { tmf_render::IMPROVED_ALL };
+        self.scene.request_improved(if on { all } else { 0 });
     }
 
     /// The window's new size; the frame size follows ([`target_size`]).
@@ -645,7 +739,7 @@ impl Gfx {
         self.pending = None;
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        self.configure();
         self.scene.resize(width, height);
         self.ui.resize(width, height);
     }
@@ -697,46 +791,27 @@ impl Gfx {
         textures: Arc<dyn tmf_render::TextureSource>,
         car: Option<&CarModel>,
     ) -> (TrackGpu, Option<String>) {
-        self.scene.clear_dynamic_meshes();
-        // Consumed by the next load: set before every track.
-        if let Some(e) = extras {
-            if e.mesh_uv_sets.iter().any(|s| !s.is_empty()) {
-                self.scene.set_mesh_uv_sets(e.mesh_uv_sets.clone());
-            } else {
-                self.scene.set_texture_uv1(e.mesh_uv1.clone());
-            }
-            self.scene.set_sprites(e.sprites.clone());
-            self.scene.set_linked_solids(e.linked_solids.clone());
-        }
-        let block_lights = extras.map(|e| tmf_render::blocklight::place(scene, e, &|p| textures.solid_lights(p)).0);
-        self.scene.set_block_lights(block_lights.unwrap_or_default());
-        let block_flares = extras.map(|e| tmf_render::blocklight::place_flares(scene, e, &|p| textures.solid_lights(p)));
-        self.scene.set_block_flares(block_flares.unwrap_or_default());
-        // Mood first: the load picks mood textures and night shader variants from it.
-        self.scene.set_mood(mood);
-        let mut lightmap_error = None;
-        match lightmap {
-            Some(lm) => {
-                self.scene.load_scene_with(scene, textures, &lm.extras);
-                lightmap_error = self.scene.set_lightmap(Some(&lm.data)).err();
-            }
-            None => {
-                self.scene.load_scene_with(scene, textures, &tmf_render::SceneExtras::default());
-            }
-        }
-        let sphere = self.scene.add_dynamic_mesh(
-            &tmf_render::synth::sphere_mesh(12, 24),
-            DynamicMaterial { class: MaterialClass::Opaque, color: [1.0; 4], texture: None },
-        );
-        let car = car.map(|m| self.scene.add_car_model(m)).filter(|h| h.part_count() > 0);
+        let planned = self.planned_uvs.take();
+        self.uvs_shown = uv_hash(lightmap.map(|lm| &lm.extras).or(planned.as_deref()).unwrap_or(&Default::default()));
         self.has_track = true;
-        (TrackGpu { car, sphere, ghost_cars: Default::default() }, lightmap_error)
+        load_into(&mut self.scene, scene, extras, lightmap, mood, textures, car, planned.as_deref())
+    }
+
+    /// The loaded track has the lightmap UVs this lightmap needs: only the atlas has to change.
+    pub fn has_uvs_of(&self, lm: &crate::lightmap::TrackLightmap) -> bool {
+        self.has_track && self.uvs_shown == uv_hash(&lm.extras)
     }
 
     pub fn unload_track(&mut self) {
         self.has_track = false;
         self.scene.set_media_fx(None);
         self.scene.set_headlight_pose(None);
+    }
+
+    fn draw_main_portals(&mut self, scene: Option<&SceneView>) {
+        if let Some(s) = scene.filter(|_| self.has_track && !self.blank) {
+            self.draw_portals(0, &s.camera, s.dynamic);
+        }
     }
 
     /// The other side of the compare split, in its own submission (the renderer stages its buffers on the queue).
@@ -855,15 +930,31 @@ impl Gfx {
         crate::android::render_overlay(&self.device, &self.queue, self.config.format, enc, window, [self.config.width, self.config.height]);
     }
 
+    /// This, [`Self::next_texture`] and [`Self::present`] are the only swapchain calls: `driver_lock` says why.
+    fn configure(&self) {
+        let _driver = tmf_lightmap::gpu::driver_lock();
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    fn next_texture(&self) -> wgpu::CurrentSurfaceTexture {
+        let _driver = tmf_lightmap::gpu::driver_lock();
+        self.surface.get_current_texture()
+    }
+
+    fn present(&self, frame: wgpu::SurfaceTexture) {
+        let _driver = tmf_lightmap::gpu::driver_lock();
+        self.queue.present(frame);
+    }
+
     fn take_surface_texture(&mut self) -> Option<wgpu::SurfaceTexture> {
-        match self.surface.get_current_texture() {
+        match self.next_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => Some(f),
             wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                self.surface.configure(&self.device, &self.config);
+                self.configure();
                 Some(f)
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                self.configure();
                 None
             }
             wgpu::CurrentSurfaceTexture::Timeout
@@ -895,7 +986,7 @@ impl Gfx {
         }
         self.pending = None;
         self.config.usage |= wgpu::TextureUsages::COPY_DST;
-        self.surface.configure(&self.device, &self.config);
+        self.configure();
         self.split_copy = true;
         true
     }
@@ -937,6 +1028,7 @@ impl Gfx {
             self.scene.select_view(k);
             self.scene.skip_frame_updates(k > 0);
             before(&mut self.scene, k);
+            self.draw_portals(k, &v.scene.camera, v.scene.dynamic);
             let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("split view") });
             self.scene.set_ghost_glass(v.scene.ghost_glass.clone());
             self.scene.set_ghost_cars(v.scene.ghost_cars.clone());
@@ -1020,7 +1112,7 @@ impl Gfx {
         let t2 = Instant::now();
         self.queue.submit(Some(commands));
         let t3 = Instant::now();
-        self.queue.present(frame);
+        self.present(frame);
         let t4 = Instant::now();
         self.times = PhaseTimes {
             acquire: early.unwrap_or(t1 - t0),
@@ -1099,6 +1191,7 @@ impl Gfx {
         };
         let t1 = Instant::now();
         self.draw_other(scene);
+        self.draw_main_portals(scene);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         self.encode(&mut enc, &frame.texture, scene, ui);
         let t_rec = Instant::now();
@@ -1106,7 +1199,7 @@ impl Gfx {
         let t2 = Instant::now();
         self.queue.submit(Some(commands));
         let t3 = Instant::now();
-        self.queue.present(frame);
+        self.present(frame);
         let t4 = Instant::now();
         self.times = PhaseTimes {
             acquire: early.unwrap_or(t1 - t0),
@@ -1124,17 +1217,21 @@ impl Gfx {
         ed.attach_gpu(self.device.clone(), self.queue.clone(), self.config.format, self.size(), Some(&self.adapter));
     }
 
+    pub fn attach_workshop(&self, w: &mut crate::workshop::Workshop, textures: Arc<dyn tmf_render::TextureSource>) {
+        w.attach_gpu(&self.device, &self.queue, self.config.format, self.size(), &self.adapter, self.scene.settings(), textures);
+    }
+
     /// One frame of the embedded editor straight into the swap chain (no menu, no tmf-ui).
-    pub fn render_editor(&mut self, ed: &mut tmf_editor_app::App) -> FrameResult {
+    pub fn render_editor(&mut self, ed: &mut impl Embedded) -> FrameResult {
         self.pending = None;
-        let frame = match self.surface.get_current_texture() {
+        let frame = match self.next_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
             wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                self.surface.configure(&self.device, &self.config);
+                self.configure();
                 f
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                self.configure();
                 return FrameResult::Skipped;
             }
             wgpu::CurrentSurfaceTexture::Timeout
@@ -1144,11 +1241,11 @@ impl Gfx {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("editor-frame") });
         self.encode_editor(&mut enc, &frame.texture, ed);
         self.queue.submit(Some(enc.finish()));
-        self.queue.present(frame);
+        self.present(frame);
         FrameResult::Presented
     }
 
-    fn encode_editor(&mut self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, ed: &mut tmf_editor_app::App) {
+    fn encode_editor(&mut self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, ed: &mut impl Embedded) {
         let (window, raw) = (&tex.create_view(&wgpu::TextureViewDescriptor::default()), self.raw_view(tex));
         let own = self.begin_plugin_view(false, raw.is_some());
         ed.draw(enc, own.as_ref().map_or(window, |o| &o.1));
@@ -1156,7 +1253,7 @@ impl Gfx {
     }
 
     /// The editor's frame as an image (plugin scripts), as [`Self::capture`] does for the game.
-    pub fn capture_editor(&mut self, ed: &mut tmf_editor_app::App) -> Result<Screenshot, String> {
+    pub fn capture_editor(&mut self, ed: &mut impl Embedded) -> Result<Screenshot, String> {
         self.capture_with(|g, enc, tex| g.encode_editor(enc, tex, ed))
     }
 
@@ -1173,6 +1270,7 @@ impl Gfx {
     /// Renders the same frame into an own texture and reads it back; never captures the desktop.
     pub fn capture(&mut self, scene: Option<&SceneView>, ui: bool) -> Result<Screenshot, String> {
         self.draw_other(scene);
+        self.draw_main_portals(scene);
         self.capture_with(|g, enc, tex| g.encode(enc, tex, scene, ui))
     }
 

@@ -188,7 +188,7 @@ pub(super) struct Trail {
 }
 
 impl TrailGpu {
-    fn new(device: &wgpu::Device, g: &Gpu) -> TrailGpu {
+    fn new(device: &crate::dev::Dev, g: &Gpu) -> TrailGpu {
         use wgpu::util::DeviceExt;
         // pipeline.cpp:2243-2256 (indices of the last quad end at 65535).
         let idx: Vec<u16> = (0..POINTS).flat_map(|q| [0, 1, 2, 2, 1, 3].map(|k| (q * 4 + k) as u16)).collect();
@@ -247,7 +247,7 @@ impl TrailGpu {
         TrailGpu { bgl2, ib, pipes }
     }
 
-    fn ring(&self, device: &wgpu::Device) -> RingGpu {
+    fn ring(&self, device: &crate::dev::Dev) -> RingGpu {
         // The points in the upper half, the car's up at each point in the lower half.
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tmvs-trail-points"),
@@ -302,7 +302,7 @@ impl Trail {
     pub(super) fn draw(
         &mut self,
         g: &mut Gpu,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         s: &TmvsValues,

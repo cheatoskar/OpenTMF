@@ -222,6 +222,7 @@ struct Model {
     bool blur = true;                          // General -> Display -> Blur (host.json ui.blur)
     unsigned long long blurTex = 0;            // the blurred game (ImTextureID), 0: none (plain tint)
     bool welcome = false;                      // the first-start screen instead of the menu
+    std::string hostPage;                      // the host's own page before the mods (Actions::drawHostPage), "" none
     // Shared setup (General): one setup for every game install of this Windows user
     bool setupAvailable = false;               // false in the test program (no shared folder)
     bool setupShared = false;                  // the switch (applies after a restart)
@@ -242,6 +243,7 @@ void drawToasts(const std::vector<ToastView>& toasts);
 struct Actions {
     std::function<void(const std::string& id, bool enabled)> setPluginEnabled;
     std::function<void(const std::string& id)> drawPluginPage;   // calls the plugin's DrawMenu (inside a child)
+    std::function<void()> drawHostPage;                           // Model::hostPage (inside a child)
     std::function<void(int handle)> beginKeyCapture;              // next key combo pressed is for this hotkey
     std::function<bool(int handle, std::string& keyOut)> pollKeyCapture; // true once a key was taken ("" = cancelled)
     std::function<bool(int handle, const std::string& key)> rebindHotkey; // false: not a valid key / taken

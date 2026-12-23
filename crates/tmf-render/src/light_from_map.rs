@@ -31,6 +31,29 @@ struct Candidate {
     rect: [f32; 4],
 }
 
+/// Red channel of a lightmap atlas.
+pub(crate) struct RedChannel {
+    px: Vec<u8>,
+    w: usize,
+    h: usize,
+}
+
+impl RedChannel {
+    pub(crate) fn of(atlas: &TextureImage) -> Option<Self> {
+        let base = atlas.mips.first()?;
+        let decoded;
+        let px: &[u8] = match atlas.format {
+            TexFormat::Rgba8 => base,
+            f => {
+                decoded = crate::texture::decode_bc(f, base, atlas.width, atlas.height)?;
+                &decoded
+            }
+        };
+        let (w, h) = (atlas.width as usize, atlas.height as usize);
+        (px.len() >= w * h * 4).then(|| RedChannel { px: px.iter().step_by(4).copied().collect(), w, h })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LightFromMap {
     pos: Vec<[f32; 3]>,
@@ -54,29 +77,11 @@ impl LightFromMap {
     }
 
     /// Lightmapped opaque instances and the red channel of the atlas; `None` clears (no lightmap: white).
-    pub(crate) fn set_lightmap(&mut self, atlas: Option<&TextureImage>, instances: &[GpuInstance], groups: &[DrawGroup]) {
+    pub(crate) fn set_lightmap(&mut self, red: Option<RedChannel>, instances: &[GpuInstance], groups: &[DrawGroup]) {
         self.cands.clear();
         self.red.clear();
-        let Some(atlas) = atlas else { return };
-        let Some(base) = atlas.mips.first() else { return };
-        let decoded;
-        let px: &[u8] = match atlas.format {
-            TexFormat::Rgba8 => base,
-            f => match crate::texture::decode_bc(f, base, atlas.width, atlas.height) {
-                Some(d) => {
-                    decoded = d;
-                    &decoded
-                }
-                None => return,
-            },
-        };
-        let (w, h) = (atlas.width as usize, atlas.height as usize);
-        if px.len() < w * h * 4 {
-            return;
-        }
-        self.red = px.iter().step_by(4).copied().collect();
-        self.w = w;
-        self.h = h;
+        let Some(red) = red else { return };
+        (self.red, self.w, self.h) = (red.px, red.w, red.h);
         for g in groups {
             if !matches!(g.class, MaterialClass::Opaque | MaterialClass::AlphaTest) {
                 continue;

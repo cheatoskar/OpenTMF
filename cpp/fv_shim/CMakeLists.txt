@@ -31,6 +31,7 @@ add_subdirectory("${FV_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/forevervalidator" EXCLU
 
 add_library(fv_shim SHARED
     fv_shim.cpp fv_shim_vehicle.cpp fv_shim_camera.cpp fv_shim_materials.cpp fv_shim_profile.cpp fv_shim_assets.cpp fv_shim_decoded_cache.cpp fv_shim.h
+    fv_shim_motion.cpp fv_shim_mesh.cpp
     fv_shim_internal.h)
 target_include_directories(fv_shim PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 # The car model and camera collision use FV internals (pack, solid decoder, CPlugTree).

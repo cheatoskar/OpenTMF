@@ -1,0 +1,1585 @@
+//! Network play (docs/netzspiel.md): from the menu (`menu_net`), or `--host` and `--join`. The own car is driven by the own
+//! simulation as always (`net_sim`); the other cars are drawn from the states the server passes on. What is played,
+//! with which modes, is the server's word, not the add-ons of this computer.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::f32::consts::TAU;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use glam::{Mat4, Quat, Vec3};
+use tmf_menu::screens::{PositionCard, RaceHudValues};
+use tmf_modes::items::Flight;
+use tmf_modes::options::RaceModes;
+use tmf_modes::portals::Change;
+use tmf_mp::admin::{Reply, Request, Role, Settings, TrackRow};
+use tmf_mp::client::{ClientConfig, ClientEvent};
+use tmf_mp::clock::Stamper;
+use tmf_mp::cup::Table;
+use tmf_mp::flow::{Mode as NetMode, Phase as NetPhase, RaceResult};
+use tmf_mp::game::{Choice, Game, Lobby, Modes as NetModes, presets};
+use tmf_mp::identity;
+use tmf_mp::interp::RemoteCar;
+use tmf_mp::invite::Invite;
+use tmf_mp::known::Known;
+use tmf_mp::modes::{Tag, collision, portal, rules};
+use tmf_mp::msg::{PhaseInfo, Reason, ScoreRow, ToServer, TrackOffer, digest};
+use tmf_mp::secure::{Id, Identity};
+use tmf_mp::server::{Server, ServerConfig};
+use tmf_mp::track::Track;
+use tmf_mp::udp::{self, ClientHandle, ServerHandle};
+use tmf_mp::verify::Verifier;
+use tmf_render::{CarHandle, DynamicMeshId, DynamicObject, SceneRenderer};
+use tmf_scene::*;
+use tmf_track3d::grid::{Place, Placed};
+use tmf_ui::{LoadingInfo, Screen};
+
+use crate::catalog::Catalog;
+use crate::ghost::OPPONENT_TINT;
+use crate::input::{KeyMap, Pad};
+use crate::modes::Modes;
+use crate::net_sim::{self, BumperSim, Online, lock};
+use crate::net_track::{Finder, Local};
+use crate::cup_table::{Area, Sheet};
+use crate::podium::Podium;
+use crate::sim_factory::TrackRequest;
+use crate::sim_thread::{Cmd, StartPhase};
+use crate::{App, Phase, collision as cars, course, experiment, modes, name_tag, race_hud, start_grid, track3d};
+
+// -------------------------------------------------------------------- command line
+
+#[derive(Clone, Debug, Default)]
+pub struct NetArgs {
+    host: bool,
+    join: Option<String>,
+    mode: NetMode,
+    modes: NetModes,
+    port: Option<u16>,
+    /// The password comes in the first line of the standard input: other programs can read a command line.
+    password: bool,
+    name: Option<String>,
+    check: bool,
+}
+
+impl NetArgs {
+    pub fn option(&mut self, arg: &str, value: impl FnOnce() -> Result<String, String>) -> Result<(), String> {
+        match arg {
+            "--host" => self.host = true,
+            "--join" => {
+                let v = value()?;
+                Invite::parse(&v)?;
+                self.join = Some(v);
+            }
+            "--net-mode" => {
+                let v = value()?;
+                self.mode = NetMode::from_word(&v).ok_or_else(|| format!("--net-mode: expected timeattack, rounds, cup or coop, got '{v}'"))?;
+            }
+            "--net-modes" => {
+                let v = value()?;
+                self.modes = NetModes::named(v.split(',').map(str::trim).filter(|m| !m.is_empty())).map_err(|m| format!("--net-modes: unknown mode '{m}'"))?;
+            }
+            "--net-port" => {
+                let v = value()?;
+                self.port = Some(v.parse().ok().filter(|p| *p != 0).ok_or_else(|| format!("--net-port: invalid port '{v}'"))?);
+            }
+            "--net-password-stdin" => self.password = true,
+            "--net-name" => self.name = Some(value()?),
+            "--net-check" => self.check = true,
+            _ => return Err(format!("unknown option '{arg}'")),
+        }
+        Ok(())
+    }
+
+    fn wanted(&self) -> bool {
+        self.host || self.join.is_some()
+    }
+
+    /// `track`: the file of `--track`; `alone`: another option that rules network play out.
+    pub fn check(&self, track: Option<&Path>, alone: bool) -> Result<(), String> {
+        if !self.wanted() {
+            return Ok(());
+        }
+        if self.host && self.join.is_some() {
+            return Err("--host already takes part, --join is for the others".into());
+        }
+        if alone {
+            return Err("--host and --join do not go together with --split or --mock".into());
+        }
+        if self.host && !track.is_some_and(tmf_mp::track::is_track) {
+            return Err("--host needs a track (--track <file.Challenge.Gbx>)".into());
+        }
+        Ok(())
+    }
+
+    fn read_password(&self) -> Result<Option<String>, String> {
+        use std::io::{BufRead, Read};
+        if !self.password {
+            return Ok(None);
+        }
+        let mut line = String::new();
+        let most = tmf_mp::admin::MAX_PASSWORD_BYTES as u64 + 2;
+        std::io::stdin().lock().take(most).read_line(&mut line).map_err(|e| format!("--net-password-stdin: {e}"))?;
+        Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()).filter(|p| !p.is_empty()))
+    }
+}
+
+// -------------------------------------------------------------------- the session
+
+struct Other {
+    car: RemoteCar,
+    /// Rolled angle of the wheels; only shown, so it is not sent.
+    spin: f32,
+    drawn: Option<Instant>,
+    state: CarState,
+}
+
+/// Stadium car; for the wheels of the other cars.
+const WHEEL_RADIUS_M: f32 = 0.364;
+/// Before a start without own places all cars stand on the same spot as the own one.
+const START_SPOT_M: f32 = 3.0;
+/// Rows of the result beside the road.
+const MAX_ROWS: usize = 12;
+
+pub struct NetPlay {
+    // Dropped in this order: the goodbye still reaches the own server.
+    link: ClientHandle,
+    host: Option<ServerHandle>,
+    /// Settings of the own game, for changes from the lobby.
+    settings: Option<Settings>,
+    /// The tracks this computer hosts, or the file of `--track`.
+    given: Vec<PathBuf>,
+    /// Session of the menu: it has a lobby.
+    menu: Option<Room>,
+    /// Automated runs show and print no player names.
+    anonymous: bool,
+    me: u8,
+    role: Role,
+    state_hz: u8,
+    offer: Option<TrackOffer>,
+    finder: Finder,
+    searching: bool,
+    /// Path of the track `start_load` is about to be called with.
+    loading: Option<PathBuf>,
+    /// Checksum and laps of the track loaded for the session, and the modes that run with it.
+    loaded: Option<([u8; 32], Option<u32>)>,
+    /// Laps to drive when they are not the track's own.
+    pub laps: Option<u32>,
+    ready_sent: bool,
+    phase: Option<PhaseInfo>,
+    go: Option<u64>,
+    /// Start place from 0.
+    place: Option<u8>,
+    places: Vec<CarMotion>,
+    spot: Place,
+    /// A start signal was given on this track.
+    launched: bool,
+    run: u16,
+    /// Attempt that was announced last, and whether its finish still counts.
+    announced: Option<u32>,
+    open: bool,
+    start_ms: u64,
+    gave_up: bool,
+    stamper: Stamper,
+    next_state: Instant,
+    online: Arc<Online>,
+    /// Shapes and cards of items and co-op on the current track.
+    pub modes: Option<Modes>,
+    /// Body of the own car, for the collisions.
+    body: Option<Vec<u8>>,
+    /// The race on the track is over: the portals of the next one start anew.
+    fresh: bool,
+    cars: BTreeMap<u8, Other>,
+    names: BTreeMap<u8, String>,
+    ready: BTreeSet<u8>,
+    scores: BTreeMap<u8, ScoreRow>,
+    offline: BTreeSet<u8>,
+    delays: BTreeMap<u8, u16>,
+    /// Finished this race.
+    done: BTreeSet<u8>,
+    table: Table,
+    result: Option<RaceResult>,
+    podium: Option<Podium>,
+    /// Shape for the podium, on the current track.
+    cube: Option<DynamicMeshId>,
+    lobby: Lobby,
+    tracks: Vec<TrackRow>,
+}
+
+/// A game to open from the menu.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostSetup {
+    pub name: String,
+    /// Empty: none.
+    pub password: String,
+    pub max_players: usize,
+    pub port: u16,
+    pub game: Game,
+    pub tracks: Vec<PathBuf>,
+}
+
+impl Default for HostSetup {
+    fn default() -> Self {
+        let game = Game { session: NetMode::TimeAttack, modes: NetModes::default(), ..Game::default() };
+        HostSetup { name: String::new(), password: String::new(), max_players: 8, port: tmf_mp::DEFAULT_PORT, game, tracks: Vec::new() }
+    }
+}
+
+/// What the network pages of the menu ask for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetRequest {
+    /// Open a game on this computer.
+    Host(HostSetup),
+    /// `trust`: the player has confirmed that the server under this address is another one now.
+    Join { address: String, password: String, trust: bool },
+    /// Host and admins: the first start, the next track.
+    Start,
+    Next,
+    /// From the lobby into the running race.
+    Drive,
+    Ready(bool),
+    /// Another game: chosen by who may, otherwise proposed to the others.
+    Choose(Game),
+    Vote(u8),
+    /// Get the missing track from the server.
+    Fetch,
+    /// Host: pass the own tracks on to players who lack them.
+    Share(bool),
+    /// Leave the session; the host ends it.
+    Leave,
+    /// Clear the addresses joined last and the keys known with them.
+    Forget,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlayerLine {
+    pub name: String,
+    /// `false` while a lost connection is being restored.
+    pub online: bool,
+    pub ready: bool,
+    /// Round trip, in steps of 10 ms.
+    pub ping_ms: u16,
+    pub points: u32,
+}
+
+/// What the lobby shows. Texts are msgids unless they are names.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub connected: bool,
+    pub online: bool,
+    /// UDP port of the own game; `None` as a guest.
+    pub port: Option<u16>,
+    /// Tracks of the own game.
+    pub tracks: usize,
+    pub server: String,
+    pub track: String,
+    pub session: NetMode,
+    pub modes: NetModes,
+    /// Races over and of the game; 0 = no end.
+    pub races: (u8, u8),
+    /// The game has started.
+    pub running: bool,
+    /// The player is in the lobby by choice (or without the track) while the others drive.
+    pub sitting: bool,
+    pub note: Option<String>,
+    pub players: Vec<PlayerLine>,
+    /// Owner or admin of the server.
+    pub admin: bool,
+    pub ready: bool,
+    pub lobby: Lobby,
+    pub list: Vec<TrackRow>,
+    /// The missing track can be had from the server: its size.
+    pub fetch: Option<u32>,
+    /// Bytes that have arrived, of how many.
+    pub fetched: Option<(u32, u32)>,
+    /// Author and licence of the 3D model.
+    pub credit: Option<String>,
+    /// The own tracks are passed on; `None` as a guest.
+    pub share: Option<bool>,
+    /// For others, without the address: only the router knows that one.
+    pub key: Option<Id>,
+}
+
+/// Part of a session that was started from the menu.
+#[derive(Debug, Default)]
+struct Room {
+    /// Address joined and whether a password was given; empty for the own game.
+    address: String,
+    password: bool,
+    connected: bool,
+    online: bool,
+    server: String,
+    key: Option<Id>,
+    sitting: bool,
+    note: Option<String>,
+    /// The offered track was looked for already.
+    looked: bool,
+    /// In the lobby only because the track is not here.
+    absent: bool,
+    /// Connected, address not kept yet.
+    keep: bool,
+}
+
+impl Drop for NetPlay {
+    fn drop(&mut self) {
+        net_sim::set_active(false);
+    }
+}
+
+#[cfg(feature = "fv")]
+fn verifier(packs: Option<&Path>) -> Result<Box<dyn Verifier>, String> {
+    let packs = packs.ok_or("--net-check needs the game data (--packs)")?.to_path_buf();
+    let open = move |track: &Path| -> SimResult<Box<dyn Simulation>> { Ok(Box::new(tmf_physics::ForeverSimulation::open(&packs, track, Mode::Live)?)) };
+    Ok(Box::new(tmf_mp::verify::SimVerifier::new(open).map_err(|e| e.to_string())?))
+}
+
+#[cfg(not(feature = "fv"))]
+fn verifier(_packs: Option<&Path>) -> Result<Box<dyn Verifier>, String> {
+    Err("--net-check needs the real physics (feature fv)".into())
+}
+
+/// The host's program has the game data, so its server knows the walls of every track.
+#[cfg(feature = "fv")]
+fn scenes(packs: Option<&Path>) -> Option<tmf_mp::walls::Scenes> {
+    let packs = packs?.to_path_buf();
+    Some(Box::new(move |track: &Path| {
+        let sim = tmf_physics::ForeverSimulation::open(&packs, track, Mode::Live).map_err(|e| e.to_string())?;
+        sim.render_scene().map_err(|e| e.to_string())
+    }))
+}
+
+#[cfg(not(feature = "fv"))]
+fn scenes(_packs: Option<&Path>) -> Option<tmf_mp::walls::Scenes> {
+    None
+}
+
+/// The player's key. An automated run gets one for this run only: several of them play against each other on one
+/// computer, and the same key twice on a server is the same player.
+fn own_key(anonymous: bool) -> Result<Identity, String> {
+    if anonymous {
+        return Ok(Identity::new());
+    }
+    identity::load_or_create(&tmf_paths::data_dir().ok_or("no data folder")?.join(identity::FILE))
+}
+
+/// Key of a game opened here; the launcher's server on this computer has the same, so friends always find the same server.
+fn server_key(anonymous: bool) -> Result<Identity, String> {
+    if anonymous {
+        return Ok(Identity::new());
+    }
+    identity::load_or_create(&tmf_paths::data_dir().ok_or("no data folder")?.join("server").join("server.key"))
+}
+
+fn known(anonymous: bool) -> Option<Known> {
+    tmf_paths::data_dir().filter(|_| !anonymous).map(|d| Known::load(&d))
+}
+
+/// Whom to expect at an address. `Err`: another one than last time, said by its address.
+fn expected(to: &Invite, trust: bool, anonymous: bool) -> Result<Option<Id>, String> {
+    let Some(mut k) = known(anonymous) else { return Ok(to.server) };
+    match k.expected(to) {
+        Ok(id) => Ok(id),
+        Err(who) if trust => {
+            if let Err(e) = k.forget(&who.address) {
+                eprintln!("Network: {e}");
+            }
+            Ok(to.server)
+        }
+        Err(who) => Err(who.address),
+    }
+}
+
+/// The session of `--host` or `--join`; `None` without them.
+pub fn start(args: &crate::args::Args, nickname: &str, packs: Option<&Path>) -> Result<Option<NetPlay>, String> {
+    let a = &args.net;
+    if !a.wanted() {
+        return Ok(None);
+    }
+    let anonymous = args.automated();
+    let name = a.name.clone().unwrap_or_else(|| player_name(nickname, anonymous));
+    let password = a.read_password()?;
+    let me = own_key(anonymous)?;
+    let given: Vec<PathBuf> = args.replay.clone().filter(|p| tmf_mp::track::is_track(p)).into_iter().collect();
+    let mut opened = None;
+    let (to, server) = match (&a.join, given.first()) {
+        (Some(j), _) => {
+            let to = Invite::parse(j)?;
+            let server = expected(&to, false, anonymous).map_err(|_| "This is not the server known under this address. Join from the menu to look into it.".to_string())?;
+            (to, server)
+        }
+        (None, Some(path)) => {
+            let track = Track::read(path)?;
+            // It starts by itself, with whoever is there.
+            let game = Game { session: a.mode, modes: a.modes, ..Game::default() };
+            let settings = Settings { name: name.clone(), password: password.clone(), game, choice: Choice::Rotation, ..Default::default() };
+            let checks = if a.check { Some(verifier(packs)?) } else { None };
+            let port = a.port.unwrap_or(tmf_mp::DEFAULT_PORT);
+            let sockets = udp::bind(port).map_err(|e| format!("UDP port {port}: {e}"))?;
+            let (host, key) = serve(settings.clone(), vec![track], (checks, scenes(packs)), sockets, &me, anonymous)?;
+            println!("Network: hosting on UDP port {}", host.port);
+            let own = Invite { host: "127.0.0.1".into(), port: host.port, server: Some(key) };
+            opened = Some((host, settings));
+            (own, Some(key))
+        }
+        (None, None) => return Err("--host needs a track (--track <file.Challenge.Gbx>)".into()),
+    };
+    let link = ClientHandle::connect(&to.address(), ClientConfig { name, password, me, server, desk: false })?;
+    Ok(Some(session(link, opened, given, anonymous, None)))
+}
+
+type Helpers = (Option<Box<dyn Verifier>>, Option<tmf_mp::walls::Scenes>);
+
+fn serve(settings: Settings, tracks: Vec<Track>, (checks, scenes): Helpers, sockets: Vec<std::net::UdpSocket>, me: &Identity, anonymous: bool) -> Result<(ServerHandle, Id), String> {
+    let port = sockets.first().and_then(|s| s.local_addr().ok()).map_or(0, |a| a.port());
+    let per_address = settings.max_players;
+    let cfg = ServerConfig { settings, me: server_key(anonymous)?, owner: Some(me.id()), per_address, port, ..Default::default() };
+    let mut server = Server::new(cfg, tracks, checks)?;
+    if let Some(s) = scenes {
+        server.read_scenes(s);
+    }
+    let key = server.key();
+    Ok((ServerHandle::spawn(server, sockets, |_| {})?, key))
+}
+
+/// Name shown to the others.
+fn player_name(nickname: &str, anonymous: bool) -> String {
+    if anonymous { "Player".into() } else { tmf_ui::colorcode::strip(nickname) }
+}
+
+/// Opens a game on this computer and joins it. The error is a msgid and its argument.
+fn open_game(setup: &HostSetup, nickname: &str, packs: Option<&Path>, anonymous: bool) -> Result<NetPlay, (&'static str, String)> {
+    const FAILED: &str = "The game could not be opened: %1";
+    let mut tracks: Vec<Track> = Vec::new();
+    for p in &setup.tracks {
+        match Track::read(p) {
+            Ok(t) => tracks.push(t),
+            Err(e) => eprintln!("Network: left out {e}"),
+        }
+    }
+    if tracks.is_empty() {
+        return Err(("None of these tracks can be played over the network.", String::new()));
+    }
+    let given = tracks.iter().map(|t| t.path.clone()).collect();
+    let password = Some(setup.password.clone()).filter(|p| !p.is_empty());
+    let settings = Settings { name: setup.name.clone(), password: password.clone(), max_players: setup.max_players, game: setup.game.clone(), ..Default::default() };
+    let failed = |e: String| (FAILED, e);
+    let sockets = udp::bind(setup.port).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AddrInUse => ("Port %1 is already in use. Choose another one.", setup.port.to_string()),
+        _ => (FAILED, e.to_string()),
+    })?;
+    let me = own_key(anonymous).map_err(failed)?;
+    let (host, key) = serve(settings.clone(), tracks, (None, scenes(packs)), sockets, &me, anonymous).map_err(failed)?;
+    let cfg = ClientConfig { name: player_name(nickname, anonymous), password, me, server: Some(key), desk: false };
+    let link = ClientHandle::connect(&format!("127.0.0.1:{}", host.port), cfg).map_err(failed)?;
+    Ok(session(link, Some((host, settings)), given, anonymous, Some(Room::default())))
+}
+
+/// Why joining did not even begin.
+enum NoJoin {
+    /// Not the server known under this address.
+    Stranger,
+    Error(String),
+}
+
+fn join_game(address: &str, password: &str, trust: bool, nickname: &str, anonymous: bool) -> Result<NetPlay, NoJoin> {
+    let to = Invite::parse(address).map_err(NoJoin::Error)?;
+    let server = expected(&to, trust, anonymous).map_err(|_| NoJoin::Stranger)?;
+    let password = Some(password.to_string()).filter(|p| !p.is_empty());
+    let room = Room { address: address.trim().to_string(), password: password.is_some(), ..Default::default() };
+    let me = own_key(anonymous).map_err(NoJoin::Error)?;
+    let link = ClientHandle::connect(&to.address(), ClientConfig { name: player_name(nickname, anonymous), password, me, server, desk: false }).map_err(NoJoin::Error)?;
+    Ok(session(link, None, Vec::new(), anonymous, Some(room)))
+}
+
+/// Msgid of a session's end for the menu.
+fn end_text(reason: Reason) -> &'static str {
+    match reason {
+        Reason::Version => "The game runs another version of OpenTMF.",
+        Reason::Password => "Wrong password, try again",
+        Reason::Full => "The game is full.",
+        Reason::Blocked => "Too many wrong passwords. Wait a minute.",
+        Reason::Closed => "The game was closed.",
+        Reason::Timeout => "No answer. Is the address right, the game open\nand the port open in the router?",
+        Reason::Protocol => "The connection broke down.",
+        Reason::Banned => "You are banned from this server.",
+        Reason::NotInvited => "Only friends of the owner can join here.",
+        Reason::Replaced => "You have joined from another computer.",
+        Reason::Kicked => "You were removed from the game.",
+        Reason::ServerKey => STRANGER,
+        Reason::Delay => "Your connection to this server is too slow.",
+    }
+}
+
+/// Without a frame for this long the session goes on by itself.
+pub const HIDDEN: Duration = Duration::from_millis(100);
+
+/// Asked before a server with another key is joined.
+pub const STRANGER: &str = "This is not the server you know under this address.\nIt was set up anew, or somebody pretends to be it.\nAsk its owner. Join all the same?";
+
+fn session(link: ClientHandle, opened: Option<(ServerHandle, Settings)>, given: Vec<PathBuf>, anonymous: bool, menu: Option<Room>) -> NetPlay {
+    net_sim::set_active(true);
+    let (host, settings) = opened.unzip();
+    NetPlay {
+        link,
+        host,
+        settings,
+        given,
+        menu,
+        anonymous,
+        me: 0,
+        role: Role::Player,
+        state_hz: 30,
+        offer: None,
+        finder: Finder::default(),
+        searching: false,
+        loading: None,
+        loaded: None,
+        laps: None,
+        ready_sent: false,
+        phase: None,
+        go: None,
+        place: None,
+        places: Vec::new(),
+        spot: Place::default(),
+        launched: false,
+        run: 0,
+        announced: None,
+        open: false,
+        start_ms: 0,
+        gave_up: false,
+        stamper: Stamper::default(),
+        next_state: Instant::now(),
+        online: Online::new(),
+        modes: None,
+        body: None,
+        fresh: false,
+        cars: BTreeMap::new(),
+        names: BTreeMap::new(),
+        ready: BTreeSet::new(),
+        scores: BTreeMap::new(),
+        offline: BTreeSet::new(),
+        delays: BTreeMap::new(),
+        done: BTreeSet::new(),
+        table: Table::default(),
+        result: None,
+        podium: None,
+        cube: None,
+        lobby: Lobby::default(),
+        tracks: Vec::new(),
+    }
+}
+
+const NO_TRACK: &str = "You do not have this track.";
+const OTHER_FILE: &str = "Your file of this track is a different one.";
+const NO_TRACK_YET: &str = "The server has no track yet.";
+const UNKNOWN_MODE: &str = "This game needs a newer version of OpenTMF.";
+
+enum Search {
+    /// The track in use is the one offered.
+    Same,
+    Load(PathBuf),
+    Missing(String),
+}
+
+impl NetPlay {
+    fn name(&self, id: u8) -> String {
+        self.names.get(&id).filter(|_| !self.anonymous).cloned().unwrap_or_else(|| format!("Player {}", u32::from(id) + 1))
+    }
+
+    fn mode(&self) -> NetMode {
+        self.offer.as_ref().map(|o| o.mode).unwrap_or_default()
+    }
+
+    fn mode_index(&self, name: &str) -> Option<u8> {
+        self.offer.as_ref()?.modes.iter().position(|t| t.name == name).map(|i| i as u8)
+    }
+
+    /// Modes and options of the race about to be loaded, as the server announced them.
+    pub fn announced_modes(&self) -> RaceModes {
+        self.offer.as_ref().map(|o| RaceModes { modes: o.modes.iter().map(|t| t.name.clone()).collect(), options: o.options.clone() }).unwrap_or_default()
+    }
+
+    /// The host has not started: nobody loads the track yet.
+    fn in_lobby(&self) -> bool {
+        self.phase.is_none_or(|p| p.phase == NetPhase::Lobby)
+    }
+
+    fn sitting(&self) -> bool {
+        self.menu.as_ref().is_some_and(|m| m.sitting)
+    }
+
+    /// From the car to the lobby; the others go on. Without a lobby `false`.
+    pub fn sit(&mut self) -> bool {
+        let Some(m) = self.menu.as_mut() else { return false };
+        m.sitting = true;
+        (self.searching, self.loading, self.loaded, self.go) = (false, None, None, None);
+        (self.launched, self.open, self.modes, self.podium) = (false, false, None, None);
+        if let Some(round_of) = self.offer.as_ref().map(|o| o.round_of) {
+            self.ready_sent = true;
+            self.link.send(ToServer::NoTrack { round_of });
+        }
+        true
+    }
+
+    /// Back from the lobby into the car.
+    fn drive(&mut self) {
+        if let Some(m) = self.menu.as_mut().filter(|m| m.sitting) {
+            (m.sitting, m.absent, m.note) = (false, false, None);
+            (self.searching, self.ready_sent, self.gave_up) = (self.offer.is_some(), false, false);
+        }
+    }
+
+    fn status(&self) -> Option<Status> {
+        let m = self.menu.as_ref()?;
+        let offer = self.offer.as_ref();
+        let running = !self.in_lobby();
+        // In the lobby the game that comes next counts, in the race the one that runs.
+        let (session, modes) = match offer.filter(|_| running) {
+            Some(o) => (o.mode, named(&o.modes)),
+            None => (self.lobby.game.session, offer.map_or(self.lobby.game.modes, |o| self.lobby.game.modes.and(named(&o.modes)))),
+        };
+        let row = offer.and_then(|o| self.tracks.iter().find(|t| t.sha256 == hex(&o.sha256)));
+        Some(Status {
+            connected: m.connected,
+            online: m.online,
+            port: self.host.as_ref().map(|h| h.port),
+            tracks: self.given.len(),
+            server: m.server.clone(),
+            track: offer.map(|o| tmf_ui::colorcode::strip(&o.title)).unwrap_or_default(),
+            session,
+            modes,
+            races: (self.table.races() as u8, offer.map_or(0, |o| o.races)),
+            running,
+            sitting: m.sitting,
+            note: m.note.clone(),
+            players: self
+                .names
+                .keys()
+                .map(|id| PlayerLine {
+                    name: self.name(*id),
+                    online: !self.offline.contains(id),
+                    ready: self.ready.contains(id),
+                    ping_ms: self.delays.get(id).map_or(0, |d| (d + 5) / 10 * 10),
+                    points: self.scores.get(id).map_or(0, |s| s.points),
+                })
+                .collect(),
+            admin: self.role >= Role::Admin,
+            ready: self.ready.contains(&self.me),
+            lobby: self.lobby.clone(),
+            list: self.tracks.clone(),
+            fetch: offer.and_then(|o| o.size).filter(|_| self.finder.missing()),
+            fetched: self.link.fetched(),
+            credit: row.and_then(|r| r.credit.clone()),
+            share: self.settings.as_ref().map(|s| s.share_tracks),
+            key: m.key,
+        })
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        if let Some(m) = self.menu.as_mut() {
+            m.note = Some(text.into());
+        }
+    }
+
+    /// Whether this program can take part at all; `Some`: why not.
+    fn hopeless(&self) -> Option<&'static str> {
+        let o = self.offer.as_ref()?;
+        if o.uid.is_empty() {
+            Some(NO_TRACK_YET)
+        } else {
+            (!o.unknown_modes().is_empty()).then_some(UNKNOWN_MODE)
+        }
+    }
+
+    /// In the lobby: says early whether the track is here.
+    fn look(&mut self, catalog: &Catalog) {
+        if self.menu.as_ref().is_none_or(|m| m.looked) || !(self.in_lobby() || self.sitting()) {
+            return;
+        }
+        let Some(offer) = &self.offer else { return };
+        let note = match self.hopeless() {
+            Some(why) => Some(why),
+            None => match self.finder.find(&self.given, catalog, offer) {
+                Local::Searching => return,
+                Local::Here(_) => None,
+                Local::Other => Some(OTHER_FILE),
+                Local::Missing => Some(NO_TRACK),
+            },
+        };
+        if let Some(m) = self.menu.as_mut() {
+            (m.looked, m.note) = (true, note.map(String::from));
+        }
+    }
+
+    /// Runs count between the start command and the end of the race.
+    fn racing(&self) -> bool {
+        self.phase.is_some_and(|p| matches!(p.phase, NetPhase::Countdown | NetPhase::Race))
+    }
+
+    /// Whether `start_load` was called for the session; any other track ends it.
+    pub fn loads(&mut self, path: Option<&Path>) -> bool {
+        self.loading.take().is_some_and(|p| Some(p.as_path()) == path)
+    }
+
+    /// Takes in what came from the server; `Some` = the session is over.
+    fn events(&mut self, now: Instant, portals: &mut Vec<Change>) -> Option<Reason> {
+        while let Some(e) = self.link.poll() {
+            match e {
+                ClientEvent::Connected(j) => {
+                    (self.me, self.state_hz, self.role) = (j.player, j.state_hz, j.role);
+                    let again = !j.resumed;
+                    if let Some(m) = self.menu.as_mut() {
+                        m.keep |= !m.connected && !m.address.is_empty();
+                        (m.connected, m.online, m.key) = (true, true, Some(j.server_key));
+                        m.server.clone_from(&j.server);
+                    }
+                    println!("Network: {} {}", if j.resumed { "back on" } else { "connected to" }, j.server);
+                    if again {
+                        self.cars.clear();
+                        self.names.clear();
+                        self.ready.clear();
+                        self.scores.clear();
+                        self.offline.clear();
+                        self.delays.clear();
+                        self.table = Table::default();
+                    }
+                    if self.menu.is_some() {
+                        self.link.request(Request::Tracks);
+                        self.link.request(Request::Lobby);
+                    }
+                }
+                ClientEvent::Interrupted => {
+                    println!("Network: connection lost, trying again");
+                    if let Some(m) = self.menu.as_mut() {
+                        m.online = false;
+                    }
+                }
+                ClientEvent::Closed(reason) => return Some(reason),
+                ClientEvent::Track(t) => self.take_offer(t),
+                ClientEvent::TrackFile { round_of, bytes } => {
+                    if let Some(o) = self.offer.as_ref().filter(|o| o.round_of == round_of) {
+                        self.finder.take_file(o, bytes);
+                        if let Some(m) = self.menu.as_mut() {
+                            (m.looked, m.note) = (false, None);
+                            // Whoever asked for the track wants to drive on it.
+                            if std::mem::take(&mut m.absent) {
+                                m.sitting = false;
+                                (self.searching, self.ready_sent) = (true, false);
+                            }
+                        }
+                    }
+                }
+                ClientEvent::Player(p) => {
+                    if p.online {
+                        self.offline.remove(&p.id);
+                    } else {
+                        self.offline.insert(p.id);
+                    }
+                    if p.ready {
+                        self.ready.insert(p.id);
+                    } else {
+                        self.ready.remove(&p.id);
+                    }
+                    if p.id == self.me {
+                        self.role = p.role;
+                    }
+                    let before = self.names.insert(p.id, p.name);
+                    self.table.join(p.id);
+                    if p.id != self.me && (before.is_none() || !p.online) {
+                        println!("Network: {} {}", self.name(p.id), if p.online { "is here" } else { "lost the connection" });
+                    }
+                }
+                ClientEvent::Left { id } => {
+                    println!("Network: {} left", self.name(id));
+                    self.cars.remove(&id);
+                    self.names.remove(&id);
+                    self.ready.remove(&id);
+                    self.scores.remove(&id);
+                    self.offline.remove(&id);
+                    self.delays.remove(&id);
+                    self.table.leave(id);
+                    self.online.gone(id);
+                }
+                ClientEvent::Phase(p) => {
+                    let new = self.phase.is_none_or(|o| (o.phase, o.round) != (p.phase, p.round));
+                    self.phase = Some(p);
+                    if new {
+                        self.new_phase(p);
+                    }
+                }
+                ClientEvent::Go { go_ms, place, .. } => (self.go, self.place) = (Some(go_ms), place.map(|(k, _)| k)),
+                ClientEvent::Score(s) => {
+                    let finish = s.last_ms.filter(|t| self.scores.get(&s.player).is_none_or(|o| o.last_ms != Some(*t)));
+                    if let Some(t) = finish {
+                        println!("Network: {} finished in {}", self.name(s.player), tmf_ui::format_time(t));
+                        self.done.insert(s.player);
+                    }
+                    self.scores.insert(s.player, s);
+                }
+                ClientEvent::Rejected { player, time_ms } => println!("Network: {} of {} does not count", tmf_ui::format_time(time_ms), self.name(player)),
+                ClientEvent::Result(r) => {
+                    if self.mode() == NetMode::Cup {
+                        self.table.enter(&r.rows);
+                    }
+                    self.result = Some(r);
+                }
+                ClientEvent::Mode { index, data } => self.mode_news(index, &data, portals),
+                ClientEvent::Reply(r) => self.answer(r),
+                ClientEvent::States(states) => {
+                    let Some(at) = self.link.session_ms(now) else { continue };
+                    for (id, s) in states {
+                        // Only of players that were announced, so a server cannot fill the memory with cars.
+                        if id != self.me && self.names.contains_key(&id) {
+                            let hz = self.state_hz;
+                            self.online.other(collision::state(id, &s, self.racing() && !self.done.contains(&id)));
+                            self.cars.entry(id).or_insert_with(|| Other { car: RemoteCar::new(hz), spin: 0.0, drawn: None, state: CarState::default() }).car.push(s, at);
+                        }
+                    }
+                }
+                ClientEvent::Delays(d) => self.delays.extend(d.into_iter().filter(|(id, _)| self.names.contains_key(id))),
+            }
+        }
+        None
+    }
+
+    fn take_offer(&mut self, t: TrackOffer) {
+        println!("Network: track {} ({:?}{})", t.title, t.mode, t.modes.iter().map(|m| format!(", {}", m.name)).collect::<String>());
+        let round_of = t.round_of;
+        self.offer = Some(t);
+        self.finder = Finder::default();
+        (self.searching, self.ready_sent, self.launched, self.open, self.gave_up) = (true, false, false, false, false);
+        (self.go, self.result) = (None, None);
+        self.fresh = true;
+        if self.hopeless().is_some() {
+            self.searching = false;
+            self.link.send(ToServer::NoTrack { round_of });
+            self.ready_sent = true;
+        }
+        if let Some(m) = self.menu.as_mut() {
+            (m.looked, m.note) = (false, None);
+            if std::mem::take(&mut m.absent) {
+                m.sitting = false;
+            }
+            // Who sits out has said so for the last track only.
+            if m.sitting {
+                (self.searching, self.ready_sent) = (false, false);
+                self.report(false);
+            }
+            self.link.request(Request::Tracks);
+        }
+    }
+
+    fn new_phase(&mut self, p: PhaseInfo) {
+        self.print_phase(p);
+        match p.phase {
+            NetPhase::Lobby => {
+                self.podium = None;
+                self.table.clear();
+                self.result = None;
+            }
+            NetPhase::Countdown => {
+                self.done.clear();
+                self.podium = None;
+                self.result = None;
+                // The last game ended with its podium.
+                if self.mode() == NetMode::Cup && self.offer.as_ref().is_some_and(|o| usize::from(o.races) <= self.table.races()) {
+                    self.table.clear();
+                }
+            }
+            NetPhase::Results | NetPhase::MatchOver => {
+                self.online.clear();
+                self.fresh = true;
+                if p.phase == NetPhase::MatchOver && self.mode() == NetMode::Cup {
+                    self.podium = Some(Podium::new(self.ranking().into_iter().take(3).collect()));
+                }
+            }
+            NetPhase::Loading | NetPhase::Race => {}
+        }
+    }
+
+    fn mode_news(&mut self, index: u8, data: &[u8], portals: &mut Vec<Change>) {
+        let Some(name) = self.offer.as_ref().and_then(|o| o.modes.get(usize::from(index))).map(|t| t.name.clone()) else { return };
+        let known = match name.as_str() {
+            "items" | "coop" => match rules::News::read(data) {
+                Ok(rules::News::Flight(f)) => {
+                    self.answer_flight(index, &f);
+                    true
+                }
+                Ok(n) => {
+                    self.online.news(name == "coop", n);
+                    true
+                }
+                Err(_) => false,
+            },
+            "portal" => portal::read(data).map(|c| portals.push(c)).is_ok(),
+            "collision" => collision::Message::read(data).is_ok_and(|m| self.online.collision(m).is_ok()),
+            _ => true,
+        };
+        if !known {
+            eprintln!("Network: a message of '{name}' cannot be read");
+        }
+    }
+
+    /// The server does not know the track and asks where the own projectile ends.
+    fn answer_flight(&self, index: u8, f: &Flight) {
+        if let (Some(ticks), Some(o)) = (self.modes.as_ref().and_then(|m| m.first_wall(f)), &self.offer) {
+            let wall = rules::Wall { id: f.id, ticks: ticks.min(u32::from(u8::MAX)) as u8 };
+            self.link.send(ToServer::Mode { round_of: o.round_of, index, data: wall.write() });
+        }
+    }
+
+    fn answer(&mut self, r: Reply) {
+        match r {
+            Reply::Lobby { lobby } => self.lobby = lobby,
+            Reply::Tracks { tracks } => self.tracks = tracks,
+            Reply::Error { text, .. } => {
+                eprintln!("Network: the server refuses: {text}");
+                self.note(text);
+            }
+            _ => {}
+        }
+    }
+
+    /// Best first, as the session type counts.
+    fn ranking(&self) -> Vec<u8> {
+        let mut all: Vec<u8> = self.names.keys().copied().collect();
+        let score = |id: &u8| self.scores.get(id).copied().unwrap_or_default();
+        let last = |id: &u8| score(id).last_ms.filter(|_| self.done.contains(id)).unwrap_or(u32::MAX);
+        match self.mode() {
+            NetMode::TimeAttack => all.sort_by_key(|id| score(id).best_ms.unwrap_or(u32::MAX)),
+            NetMode::Coop => all.sort_by_key(last),
+            NetMode::Rounds => all.sort_by_key(|id| (std::cmp::Reverse(score(id).points), last(id))),
+            NetMode::Cup => {
+                // The table breaks ties, the server's points count: whoever joined late does not know all races.
+                let order = self.table.standings();
+                all.sort_by_key(|id| (std::cmp::Reverse(score(id).points), order.iter().position(|o| o == id)));
+            }
+        }
+        all
+    }
+
+    fn print_phase(&self, p: PhaseInfo) {
+        match p.phase {
+            NetPhase::Lobby | NetPhase::Race => {}
+            NetPhase::Loading => println!("Network: waiting until everybody has loaded the track"),
+            NetPhase::Countdown => println!("Network: start {}", p.round),
+            NetPhase::Results | NetPhase::MatchOver => {
+                println!("Network: {}", if p.phase == NetPhase::MatchOver { "final result" } else { "result of the round" });
+                for (i, id) in self.ranking().into_iter().enumerate() {
+                    let s = self.scores.get(&id).copied().unwrap_or_default();
+                    let time = if self.mode() == NetMode::TimeAttack { s.best_ms } else { s.last_ms };
+                    let time = time.map_or_else(|| "--".into(), tmf_ui::format_time);
+                    println!("  {}. {}  {time}  {} points (+{})", i + 1, self.name(id), s.points, s.last_points);
+                }
+            }
+        }
+    }
+
+    /// Finds the offered track on this computer.
+    fn search(&mut self, catalog: &Catalog) -> Option<Search> {
+        let offer = self.offer.as_ref().filter(|_| self.searching && !self.in_lobby())?;
+        if self.loaded == Some((offer.sha256, offer.laps)) && self.same_modes(offer) {
+            self.searching = false;
+            return Some(Search::Same);
+        }
+        let found = self.finder.find(&self.given, catalog, offer);
+        if found == Local::Searching {
+            return None;
+        }
+        self.searching = false;
+        let why = match found {
+            Local::Here(p) => {
+                // A 3D track is driven through the track that carries it.
+                let p = if offer.model { track3d::choose(track3d::Choice::File(p)) } else { Some(p) };
+                match p {
+                    Some(p) => {
+                        (self.loaded, self.laps, self.announced) = (Some((offer.sha256, offer.laps)), offer.laps, None);
+                        self.loading = Some(p.clone());
+                        return Some(Search::Load(p));
+                    }
+                    None => "The game data for 3D tracks is missing.",
+                }
+            }
+            Local::Other => OTHER_FILE,
+            _ => NO_TRACK,
+        };
+        let text = format!("{why} {} (UID {})", offer.title, offer.uid);
+        self.loaded = None;
+        if let Some(m) = self.menu.as_mut() {
+            (m.looked, m.absent, m.note) = (true, true, Some(why.into()));
+        }
+        Some(Search::Missing(text))
+    }
+
+    /// The race that is loaded has the modes of this offer; they are built in when the track is loaded.
+    fn same_modes(&self, offer: &TrackOffer) -> bool {
+        experiment::options() == offer.options && NetModes::NAMES.iter().all(|n| experiment::on(n) == offer.modes.iter().any(|t| t.name == *n))
+    }
+
+    fn report(&mut self, ready: bool) {
+        let Some(offer) = self.offer.as_ref().filter(|_| !self.ready_sent) else { return };
+        let round_of = offer.round_of;
+        let message = match self.loaded.filter(|_| ready) {
+            // What really runs here, not what was offered.
+            Some((sha256, laps)) => ToServer::Ready { round_of, digest: digest(&sha256, laps, &experiment::options(), NetModes::NAMES.into_iter().filter(|n| experiment::on(n))) },
+            None => ToServer::NoTrack { round_of },
+        };
+        self.ready_sent = true;
+        self.link.send(message);
+    }
+
+    /// The simulation of the race that begins, with everything the server and the other cars do to it.
+    pub fn wrap(&mut self, sim: Box<dyn Simulation>, scene: &RenderScene, triggers: &[RaceTrigger], track: Option<&Path>) -> (Box<dyn Simulation>, Option<Modes>) {
+        (self.modes, self.podium) = (None, None);
+        self.online = Online::new();
+        let Some(tap) = net_sim::tap().filter(|_| sim.mode() == Mode::Live) else { return (sim, None) };
+        self.body = experiment::on("collision")
+            .then(|| tmf_collide::outline(&*sim).inspect_err(|e| eprintln!("Collisions: {e}")).ok())
+            .flatten()
+            .map(|o| collision::Message::Outline(o).write());
+        let spots: Vec<_> = course::current().objects.grid().collect();
+        self.places = if self.mode() == NetMode::Cup || self.mode() == NetMode::Coop { start_grid::online(&*sim, scene, &spots) } else { Vec::new() };
+        self.spot = Place::default();
+        let sim: Box<dyn Simulation> = if self.places.is_empty() {
+            sim
+        } else {
+            match Placed::later(sim, self.spot.clone()) {
+                Ok(p) => Box::new(p),
+                Err((sim, e)) => {
+                    eprintln!("Start grid: {e}");
+                    sim
+                }
+            }
+        };
+        let gates = modes::gates(2);
+        let sim = cars::gates_only(sim, &gates);
+        let sim: Box<dyn Simulation> = if self.body.is_some() { Box::new(BumperSim::new(sim, self.online.clone(), tap, self.me)) } else { sim };
+        modes::attach_online(sim, self.online.clone(), usize::from(self.me), &gates, track, triggers, self.anonymous)
+    }
+
+    /// Player of this computer on the server.
+    pub fn me(&self) -> u8 {
+        self.me
+    }
+
+    pub fn set_modes(&mut self, modes: Option<Modes>) {
+        self.modes = modes;
+    }
+
+    /// After every load of the track.
+    pub fn load_shapes(&mut self, scene: &mut SceneRenderer) {
+        self.cube = Some(crate::podium::block_mesh(scene, &crate::mesh_gen::cube()));
+        if let Some(m) = self.modes.as_mut() {
+            m.load_shapes(scene);
+        }
+    }
+
+    pub fn item_key(&self, code: winit::keyboard::KeyCode, map: &KeyMap) {
+        if let Some(m) = &self.modes {
+            m.solo_key(code, map);
+        }
+    }
+
+    pub fn item_pad(&self, pad: &mut Pad, blocked: bool) {
+        if let Some(m) = &self.modes {
+            m.solo_pad(pad, blocked);
+        }
+    }
+
+    pub fn spinning(&self) -> bool {
+        self.modes.as_ref().is_some_and(|m| m.spinning(usize::from(self.me)))
+    }
+
+    /// Start signal, once it is less than the countdown away.
+    fn due_start(&mut self, now: Instant, countdown: Duration) -> Option<Instant> {
+        let at = self.link.instant_of(self.go?)?;
+        if at.saturating_duration_since(now) > countdown {
+            return None;
+        }
+        self.go = None;
+        (self.launched, self.open, self.gave_up) = (true, false, false);
+        *lock(&self.spot) = self.place.filter(|_| !self.places.is_empty()).map(|k| self.places[usize::from(k) % self.places.len()]);
+        if let (Some(index), Some(data), Some(o)) = (self.mode_index("collision"), &self.body, &self.offer) {
+            self.link.send(ToServer::Mode { round_of: o.round_of, index, data: data.clone() });
+        }
+        if let (Some(index), Some(rows), Some(o)) = (self.mode_index("items"), self.modes.as_ref().and_then(Modes::reported_rows), &self.offer) {
+            for data in rules::Rows::write(rows) {
+                self.link.send(ToServer::Mode { round_of: o.round_of, index, data });
+            }
+        }
+        Some(at)
+    }
+
+    /// Portals placed on this computer.
+    fn send_portals(&self, placed: Vec<Change>) {
+        if let (Some(index), Some(o)) = (self.mode_index("portal"), &self.offer) {
+            for c in placed {
+                self.link.send(ToServer::Mode { round_of: o.round_of, index, data: c.to_bytes().to_vec() });
+            }
+        }
+    }
+
+    /// Passes on what the own simulation did since the last frame.
+    fn own_run(&mut self, now: Instant) {
+        let Some(tap) = net_sim::tap() else { return };
+        let mut t = lock(&tap);
+        if let Some((time, inputs)) = t.finish.take()
+            && std::mem::take(&mut self.open)
+        {
+            let end = self.phase.and_then(|p| p.end_ms).unwrap_or(u64::MAX);
+            if self.racing() && self.start_ms + u64::from(time) <= end {
+                self.link.finished(self.run, time, inputs);
+            }
+        }
+        if let Some(started) = t.started.filter(|_| self.launched && self.announced != Some(t.attempt))
+            && let Some(start) = self.link.session_ms(started)
+        {
+            self.announced = Some(t.attempt);
+            if self.racing() {
+                (self.run, self.start_ms, self.open) = (self.run.wrapping_add(1), start.round() as u64, !t.finished);
+                self.link.send(ToServer::RunStart { run: self.run, start_ms: self.start_ms });
+            }
+        }
+        self.online.set_racing(self.open);
+        if now < self.next_state || self.gave_up || !self.launched {
+            return;
+        }
+        self.next_state = now + Duration::from_secs(1) / u32::from(self.state_hz.max(1));
+        // A held simulation gives no new states, but the car is still there.
+        let at = t.at.filter(|a| now.saturating_duration_since(*a) < Duration::from_millis(100)).unwrap_or(now);
+        let Some(session) = self.link.session_ms(at) else { return };
+        let sim_ms = t.tick * u64::from(TICK_MS);
+        let at_ms = self.stamper.stamp(session.round() as u64, sim_ms);
+        // All cars are compared by this count, so the simulation has to use the same.
+        self.online.set_base(t.attempt, (at_ms / u64::from(TICK_MS)).saturating_sub(t.tick));
+        self.link.state(t.stamped(at_ms, self.online.presses()));
+        drop(t);
+        if let Some(index) = self.mode_index("collision").filter(|_| self.body.is_some()) {
+            let touches = self.online.touches();
+            if !touches.is_empty() {
+                self.link.send_loose(index, collision::Message::Touches(touches).write());
+            }
+        }
+    }
+
+    /// The other players' cars and their names, and what the modes put on the track. `alpha`: how far the frame is
+    /// between the last two ticks of the own car, `me`.
+    pub fn draw(&mut self, now: Instant, me: &CarState, started: bool, alpha: f32, car: Option<&CarHandle>, sphere: DynamicMeshId, out: &mut Vec<DynamicObject>, tags: &mut Vec<name_tag::Source>) {
+        if let Some(p) = &self.podium {
+            for (place, id) in p.cars() {
+                let (at, state) = p.car(place);
+                if let Some(car) = car {
+                    car.objects(&state, None, if id == self.me { [1.0; 4] } else { OPPONENT_TINT }, out);
+                }
+                tags.push(name_tag::Source { pos: at + Vec3::Y * 1.6, name: self.name(id), msgid: false, avatar: name_tag::Avatar::None });
+            }
+            if let Some(cube) = self.cube {
+                p.draw(cube, out);
+            }
+            return;
+        }
+        let Some(session) = self.link.session_ms(now) else { return };
+        let own_pos = Vec3::from_array(me.position);
+        let ids: Vec<u8> = self.cars.keys().copied().collect();
+        for id in ids {
+            let name = self.name(id);
+            let Some(o) = self.cars.get_mut(&id) else { continue };
+            let dt = o.drawn.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+            let Some(p) = o.car.sample(session) else { continue };
+            let (pos, rot) = (Vec3::from_array(p.position), Quat::from_array(p.rotation));
+            let speed = Vec3::from_array(p.velocity).dot(rot * Vec3::Z);
+            o.spin = (o.spin + speed * dt / WHEEL_RADIUS_M).rem_euclid(TAU);
+            o.state = CarState { position: p.position, rotation: p.rotation, linear_velocity: p.velocity, signed_speed: speed, wheel_contact: p.wheel_contact, ..Default::default() };
+            if !started && pos.distance(own_pos) < START_SPOT_M {
+                continue;
+            }
+            match car {
+                Some(car) => {
+                    // Order FL, FR, RR, RL.
+                    let wheels = [p.steer, p.steer, 0.0, 0.0].map(|steer| WheelState { spin: o.spin, steer, suspension: 0.0 });
+                    car.objects(&o.state, Some(wheels), OPPONENT_TINT, out);
+                }
+                None => out.push(DynamicObject { mesh: sphere, transform: Mat4::from_scale_rotation_translation(Vec3::new(0.9, 0.5, 2.0), rot, pos), tint: [0.1, 0.8, 1.0, 1.0] }),
+            }
+            tags.push(name_tag::Source { pos: pos + Vec3::Y, name, msgid: false, avatar: name_tag::Avatar::None });
+        }
+        if let Some(m) = self.modes.as_mut() {
+            let nobody = CarState::default();
+            let cars: Vec<&CarState> = (0..tmf_mp::MAX_PLAYERS as u8).map(|id| if id == self.me { me } else { self.cars.get(&id).map_or(&nobody, |o| &o.state) }).collect();
+            m.frame(now, alpha, &cars, std::slice::from_mut(out));
+        }
+    }
+
+    /// Between two races of a cup and at its end.
+    fn table_up(&self) -> bool {
+        self.mode() == NetMode::Cup && self.table.races() > 0 && self.phase.is_some_and(|p| matches!(p.phase, NetPhase::Results | NetPhase::MatchOver))
+    }
+
+    /// The table of the cup while it is up. `total`: word over the sums.
+    pub fn sheet(&self, total: String) -> Option<Sheet> {
+        let area = if self.podium.is_some() { Area::Below } else { Area::Middle };
+        self.table_up().then(|| Sheet::new(&self.table, &self.ranking(), |p| p == self.me, |p| self.name(p), total, area))?
+    }
+
+    /// Cards beside the road: the others and how they stand, and what the modes have to say.
+    pub fn hud(&self, v: &mut RaceHudValues, now: Instant, tr: impl Fn(&str) -> String) {
+        v.positions.clear();
+        // Best times of the player have no meaning in a session.
+        (v.best, v.previous) = (None, None);
+        let over = self.phase.is_some_and(|p| matches!(p.phase, NetPhase::Results | NetPhase::MatchOver));
+        let mode = self.mode();
+        let mut card = |name: String, score: String, active: bool| v.positions.push(PositionCard { name, score, active, medal: None, icon: None });
+        if let Some(o) = self.offer.as_ref().filter(|o| mode == NetMode::Cup && o.races > 0) {
+            let race = self.table.races() + usize::from(!over);
+            card(tr(if self.podium.is_some() { "|Net|Final standings" } else { "|Net|Race" }), format!("{}/{}", race.min(usize::from(o.races)), o.races), false);
+        }
+        if let Some(t) = self.result.as_ref().filter(|_| over).and_then(|r| r.team_ms) {
+            card(tr("|Net|Team"), tmf_ui::format_time(t), true);
+        }
+        // The table of the cup says it all.
+        let rows = if self.table_up() { 0 } else { MAX_ROWS };
+        for (i, id) in self.ranking().into_iter().take(rows).enumerate() {
+            let s = self.scores.get(&id).copied().unwrap_or_default();
+            let time = |t: Option<u32>| t.map_or_else(|| "--".to_string(), tmf_ui::format_time);
+            let last = s.last_ms.filter(|_| self.done.contains(&id));
+            let score = match mode {
+                NetMode::TimeAttack => time(s.best_ms),
+                NetMode::Coop => time(last),
+                _ if self.podium.is_some() => s.points.to_string(),
+                _ if over => format!("+{}  {}", s.last_points, s.points),
+                _ => last.map_or_else(|| s.points.to_string(), tmf_ui::format_time),
+            };
+            card(format!("{}. {}", i + 1, self.name(id)), score, id == self.me);
+        }
+        if self.phase.is_some_and(|p| matches!(p.phase, NetPhase::Loading)) {
+            card(tr("|Net|Waiting for the others"), String::new(), false);
+        } else if self.racing() && !self.launched && self.go.is_none() {
+            card(tr("|Net|You drive in the next race"), String::new(), false);
+        }
+        if let Some(m) = &self.modes {
+            m.hud(usize::from(self.me), v, now, tr);
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn named(tags: &[Tag]) -> NetModes {
+    NetModes::named(tags.iter().map(|t| t.name.as_str()).filter(|n| NetModes::NAMES.contains(n))).unwrap_or_default()
+}
+
+/// Name of a game as a msgid: that of its preset, else the session type.
+pub fn game_title(session: NetMode, modes: NetModes) -> String {
+    let preset = presets().into_iter().find(|p| p.game.session == session && p.game.modes == modes);
+    preset.map(|p| p.name).unwrap_or_else(|| session_title(session).into())
+}
+
+pub fn session_title(m: NetMode) -> &'static str {
+    match m {
+        NetMode::TimeAttack => "Time Attack",
+        NetMode::Rounds => "Rounds",
+        NetMode::Cup => "Cup",
+        NetMode::Coop => "Co-op",
+    }
+}
+
+// -------------------------------------------------------------------- in the client
+
+impl App {
+    /// Once per frame, after the HUD took over the simulation's state.
+    pub(crate) fn net_frame(&mut self, now: Instant) {
+        let Some(net) = self.net.as_mut() else { return };
+        let mut portals = Vec::new();
+        if let Some(reason) = net.events(now, &mut portals) {
+            self.net_end(reason);
+            return;
+        }
+        if std::mem::take(&mut net.fresh) {
+            self.sicht.clear_placed();
+        }
+        portals.into_iter().for_each(|c| self.sicht.received(c));
+        net.send_portals(self.sicht.take_placed());
+        net.look(&self.catalog);
+        if let Some((a, key)) = net.menu.as_mut().and_then(|l| std::mem::take(&mut l.keep).then(|| (l.address.clone(), l.key))) {
+            self.ui.settings.network.joined(&a);
+            self.save_settings();
+            if let (Some(mut k), Ok(to), Some(key)) = (known(self.args.automated()), Invite::parse(&a), key)
+                && let Err(e) = k.learn(&to, key)
+            {
+                eprintln!("Network: {e}");
+            }
+        }
+        let Some(net) = self.net.as_mut() else { return };
+        if matches!(self.phase, Phase::Menu)
+            && let (Some(st), Some(m)) = (net.status(), self.menu.as_mut())
+        {
+            m.net_status(st, &self.catalog);
+        }
+        match net.search(&self.catalog) {
+            Some(Search::Load(path)) => {
+                self.hotseat = None;
+                if let Some(m) = self.menu.as_mut() {
+                    m.close_race_menu();
+                }
+                let req = TrackRequest { path: Some(path), mode: Some(Mode::Live), packs: self.packs.clone(), mock: self.args.mock, autopilot: false, record: false, match_run: false };
+                let from_menu = net.menu.is_some();
+                if let Some(m) = self.menu.as_mut() {
+                    m.raced |= from_menu;
+                }
+                self.start_load(req, None, from_menu);
+                return;
+            }
+            // The session goes on: the next track may be there.
+            Some(Search::Missing(text)) => {
+                if net.menu.is_some() {
+                    eprintln!("Network: {text}");
+                    self.net_to_lobby();
+                } else {
+                    net.report(false);
+                    self.net_page(text);
+                }
+                return;
+            }
+            Some(Search::Same) | None => {}
+        }
+        if net.loaded.is_none() {
+            return;
+        }
+        let race = match &mut self.phase {
+            Phase::Race(race) => race,
+            Phase::Loading { .. } => return,
+            // The track could not be loaded; the page with the reason is up.
+            Phase::Menu | Phase::Editor(_) | Phase::Workshop(_) => {
+                if !net.sit() {
+                    net.report(false);
+                    net.loaded = None;
+                }
+                return;
+            }
+        };
+        if race.settle.is_some() || race.frames < 3 {
+            return;
+        }
+        net.report(true);
+        if let Some(p) = net.podium.as_mut() {
+            p.stand(Vec3::from_array(self.interp.car.position), now);
+            let (from, to) = p.camera(now);
+            self.camera.look_at(from, to);
+            race.podium = true;
+        } else if std::mem::take(&mut race.podium) {
+            self.camera.set_mode(self.preferred_cam);
+            self.camera.snap_chase();
+        }
+        if let Some(at) = net.due_start(now, self.args.countdown_duration()) {
+            race.begin_sent = true;
+            race.finished_at = None;
+            self.restart_with(Cmd::StartAt(at));
+            return;
+        }
+        net.own_run(now);
+        // Back in the lobby after the last race: everybody chooses what comes next.
+        if net.in_lobby() && net.menu.is_some() && net.launched {
+            (net.launched, net.loaded, net.searching, net.ready_sent) = (false, None, true, false);
+            self.net_leave_race();
+            return;
+        }
+        let again = net.mode() == NetMode::TimeAttack && net.launched && net.racing();
+        if again && race.finished_at.is_some_and(|t| now >= t + race_hud::RESULT_DELAY) && self.camera.finish_clip_done() {
+            race.finished_at = None;
+            self.restart_run();
+        }
+    }
+
+    /// A restart by the player: free in time attack once started; in rounds it gives the round up. In a cup and on a
+    /// co-op track there is only the respawn: one wrong key must not end the race.
+    pub(crate) fn net_allows_restart(&mut self) -> bool {
+        let Some(net) = self.net.as_mut() else { return true };
+        match net.mode() {
+            NetMode::TimeAttack => return net.launched,
+            NetMode::Cup | NetMode::Coop => return false,
+            NetMode::Rounds => {}
+        }
+        if net.open
+            && let (Some(p), Phase::Race(race)) = (net.phase, &mut self.phase)
+            && race.sim.shared.start_phase(Instant::now()) == StartPhase::Running
+        {
+            (net.open, net.gave_up) = (false, true);
+            net.link.send(ToServer::GiveUp { round: p.round });
+            // The car stands still until the next round and the others no longer see it.
+            race.sim.send(Cmd::Pause(true));
+            race.paused = true;
+            println!("Network: round given up");
+        }
+        false
+    }
+
+    fn net_end(&mut self, reason: Reason) {
+        let Some(room) = self.net.take().and_then(|mut n| n.menu.take()) else {
+            self.net_page(format!("Network: {}", reason.text()));
+            return;
+        };
+        println!("Network: {}", reason.text());
+        self.net_leave_race();
+        let Some(m) = self.menu.as_mut() else { return };
+        match reason {
+            Reason::Password => m.net_password(room.address, room.password, &self.catalog),
+            Reason::ServerKey => m.net_stranger(room.address, &self.catalog),
+            r => m.net_closed(Some(end_text(r)), &self.catalog),
+        }
+    }
+
+    /// From the race, or a track being loaded, to the menus.
+    fn net_leave_race(&mut self) {
+        if matches!(self.phase, Phase::Menu) {
+            return;
+        }
+        self.leave_race();
+        self.ui.loading = None;
+        self.ui.screen = Screen::MainMenu;
+        if let Some(m) = self.menu.as_mut() {
+            m.close_race_menu();
+            m.raced = false;
+        }
+    }
+
+    /// The player leaves the race: a session of the menu goes on in its lobby, any other ends.
+    pub(crate) fn net_to_lobby(&mut self) {
+        if self.net.as_mut().is_some_and(NetPlay::sit) {
+            self.net_leave_race();
+        } else {
+            self.net = None;
+        }
+    }
+
+    /// What the network pages of the menu ask for.
+    pub(crate) fn net_request(&mut self, r: NetRequest) {
+        let (nickname, anonymous) = (self.ui.settings.profile.nickname.clone(), self.args.automated());
+        if matches!(r, NetRequest::Host(_) | NetRequest::Join { .. }) {
+            // Before the new one: its end switches the tap of the simulation off.
+            self.net = None;
+        }
+        match r {
+            NetRequest::Host(setup) => match open_game(&setup, &nickname, self.packs.as_deref(), anonymous) {
+                Ok(n) => self.net = Some(n),
+                Err((text, arg)) => {
+                    if let Some(m) = self.menu.as_mut() {
+                        let text = m.translate(text).replace("%1", &arg);
+                        m.show_note(&text, &self.catalog);
+                    }
+                }
+            },
+            NetRequest::Join { address, password, trust } => match join_game(&address, &password, trust, &nickname, anonymous) {
+                Ok(n) => self.net = Some(n),
+                Err(NoJoin::Stranger) => {
+                    if let Some(m) = self.menu.as_mut() {
+                        m.net_stranger(address, &self.catalog);
+                    }
+                }
+                Err(NoJoin::Error(e)) => {
+                    eprintln!("Network: {e}");
+                    if let Some(m) = self.menu.as_mut() {
+                        m.net_closed(Some("This is not a valid address."), &self.catalog);
+                    }
+                }
+            },
+            NetRequest::Leave => self.net = None,
+            NetRequest::Forget => {
+                self.ui.settings.network.last_addresses.clear();
+                self.save_settings();
+                if let Some(Err(e)) = known(anonymous).map(|mut k| k.clear()) {
+                    eprintln!("Network: {e}");
+                }
+            }
+            r => {
+                if let Some(net) = self.net.as_mut() {
+                    net.wish(r);
+                }
+            }
+        }
+    }
+
+    /// The page for tracks that could not be loaded, with this text.
+    fn net_page(&mut self, why: String) {
+        eprintln!("{why}");
+        if self.args.automated() {
+            (self.failed, self.exit) = (true, true);
+        }
+        if let Some(m) = self.menu.as_mut() {
+            m.close_race_menu();
+        }
+        self.leave_race();
+        self.ui.loading = Some(LoadingInfo { error: Some(why), ..Default::default() });
+        self.ui.screen = Screen::Loading;
+    }
+}
+
+impl NetPlay {
+    /// What the player wants in a running session.
+    fn wish(&mut self, r: NetRequest) {
+        match r {
+            NetRequest::Start => {
+                self.link.request(Request::Start);
+                self.drive();
+            }
+            NetRequest::Next => {
+                self.link.request(Request::Next);
+                self.drive();
+            }
+            NetRequest::Drive => self.drive(),
+            NetRequest::Ready(ready) => self.link.send(ToServer::Mark { ready }),
+            NetRequest::Choose(game) => {
+                let choose = self.lobby.choice != Choice::Vote && self.role >= Role::Admin;
+                self.link.request(if choose { Request::Choose { game } } else { Request::Propose { game } });
+            }
+            NetRequest::Vote(proposal) => self.link.request(Request::Vote { proposal }),
+            NetRequest::Fetch => {
+                if let Some(round_of) = self.offer.as_ref().map(|o| o.round_of) {
+                    self.link.send(ToServer::Fetch { round_of });
+                }
+            }
+            NetRequest::Share(on) => {
+                if let Some(s) = self.settings.as_mut() {
+                    s.share_tracks = on;
+                    self.link.request(Request::ChangeSettings { settings: s.clone() });
+                }
+            }
+            NetRequest::Host(_) | NetRequest::Join { .. } | NetRequest::Leave | NetRequest::Forget => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<NetArgs, String> {
+        let mut a = NetArgs::default();
+        let mut it = list.iter().map(|s| s.to_string());
+        while let Some(o) = it.next() {
+            a.option(&o, || it.next().ok_or_else(|| "value".to_string()))?;
+        }
+        Ok(a)
+    }
+
+    #[test]
+    fn options() {
+        let a = args(&["--host", "--net-mode", "cup", "--net-modes", "items,collision", "--net-port", "5000", "--net-password-stdin"]).unwrap();
+        assert!(a.host && a.mode == NetMode::Cup && a.port == Some(5000) && a.password && a.modes.items && a.modes.collision && !a.modes.portal);
+        assert!(args(&["--join", "[::1"]).is_err() && args(&["--net-mode", "laps"]).is_err() && args(&["--net-port", "0"]).is_err() && args(&["--net-modes", "chess"]).is_err());
+        assert!(args(&["--net-password", "x"]).is_err(), "other programs could read it");
+        assert!(NetArgs::default().check(None, true).is_ok(), "nothing changes without --host or --join");
+        assert!(args(&["--join", "192.168.0.5"]).unwrap().check(None, false).is_ok(), "no switch needed");
+        let to = Invite { host: "example.org".into(), port: 5000, server: Some(Identity::new().id()) };
+        assert!(args(&["--join", &to.to_string()]).is_ok(), "an invitation with the server's key");
+    }
+
+    #[test]
+    fn a_game_is_named_like_its_preset() {
+        for p in presets() {
+            assert_eq!(game_title(p.game.session, p.game.modes), p.name);
+        }
+        assert_eq!(game_title(NetMode::Rounds, NetModes { items: true, ..Default::default() }), "Rounds");
+    }
+}

@@ -37,6 +37,7 @@ pub mod nav {
         CONTROLS = "Inputs";
         PATHS = "Paths";
         MODS = "Mods";
+        SERVERS = "Servers";
         INFO = "Info";
 
         PLAY_SUB = "Start the game, check the status and open recent replays or tracks";
@@ -45,7 +46,279 @@ pub mod nav {
         CONTROLS_SUB = "Input devices, gamepad response, key bindings and camera";
         PATHS_SUB = "Game data, physics library, cache and own data folders";
         MODS_SUB = "Plugins, shader packs and scripts: switch them on and off, install and update";
+        SERVERS_SUB = "Play with friends: host a server, join one, manage one elsewhere";
         INFO_SUB = "Build version, system detection, notes and keyboard shortcuts";
+    }
+}
+
+pub mod servers {
+    text! {
+        TAB_HOST = "Host a server";
+        TAB_JOIN = "Join";
+        TAB_REMOTE = "Manage another server";
+
+        STEP_GAME = "1. What to play";
+        STEP_TRACKS = "2. Tracks";
+        STEP_PEOPLE = "3. Who can join";
+        BACK = "Back";
+        NEXT_STEP = "Next";
+        START_ANY = "You can start right away: everything has a sensible default, and tracks are chosen for you.";
+        HELP_GAME = "Pick a card: it sets everything needed for that kind of evening. The line below the picture says what happens and for how many people it works. You can change it at any time, also while the server is running.";
+        HELP_TRACKS = "These are the tracks your server plays, from left to right. Take a ready-made cup, let the launcher draw four, or click tracks one by one. Your friends need the same tracks; the ones that came with the game are on every computer.";
+        HELP_PEOPLE = "Only people who have your invitation can find you over the internet. A password keeps out anybody the invitation was passed on to. In your own network others see the server without an invitation.";
+        HELP_START = "Without these switches the players wait together until you press start. That is fine if you play along. Switch something on if the server should look after itself.";
+        HELP_RUNNING = "Copy an invitation below and send it to your friends; they paste it under Join. Press Join yourself to play along. The server runs until you stop it or close the launcher.";
+        HELP_CUP = "One click sends all tracks of that cup to the server and plays them one after the other. A race that is being driven is finished first.";
+        HELP_PLAYERS = "Friend marks somebody who may always join, also when only friends are let in. Kick sends somebody away, but they may come back. Ban keeps them out for good. The number behind the name is the delay to them: below 100 is good.";
+        HELP_SERVER_TRACKS = "Tracks your server has. The green one is being played. Remove only takes the copy off the server, never your own file.";
+        HELP_FAVOURITES = "Servers you visit often. Add one below and join it from here with one click.";
+        HELP_JOIN = "Paste the invitation your friend sent you, it begins with opentmf://. If the server has a password, your friend has to tell you that as well.";
+        HELP_LAN = "Finds servers on computers in the same house or on the same Wi-Fi. It asks your own network only, nothing goes out to the internet.";
+        HELP_REMOTE = "Only for people who run a server on another computer, for example a rented one that is on day and night. For an evening with friends, use Host a server instead.";
+        T_KART = "Items, bumps and points over several races. The last one of a race starts the next in front.";
+        T_KART_SOFT = "Items and points as in the Kart Cup, but cars drive through each other.";
+        T_CRASH = "Cars push each other around. No extras, points decide.";
+        T_KART_PORTALS = "Everything at once: items, bumps and portals you place yourself.";
+        T_PORTALS = "Place two portals and take the short way. The fastest wins.";
+        T_COOP = "Solve the track together: gates open when somebody stands on the switch.";
+        T_TIME = "Everybody drives as often as they like; the best time counts.";
+        T_ROUNDS = "All start together, points for every round. The classic.";
+        T_OWN = "Your own template on this server.";
+        FOR_GROUP = "Best with 2 to 8 players";
+        FOR_COOP = "Best with 2 to 4 players";
+        FOR_ANY = "Any number, also alone";
+        CUSTOMIZE = "Customize";
+        CUSTOMIZE_HINT = "Every single value of the chosen card. Nothing here has to be changed.";
+        CHANGE_GAME = "Change the game";
+        CHANGE_PEOPLE = "Change who can join";
+        ADVANCED = "Advanced";
+        ADVANCED_HINT = "The defaults suit almost everybody.";
+        DRAW_TRACKS = "4 random tracks";
+        DRAW_TRACKS_HINT = "Suit what you play, and only come from what the filter below shows.";
+        KEEP_CUP = "Laps, and keep this choice as a cup";
+        SEC_START = "Starting by itself";
+        START_WITH_LAUNCHER = "Start the server when the launcher opens";
+        START_WITH_LAUNCHER_HINT = "With the settings and tracks of the last time. A password is never stored: with one, you are asked for it first.";
+        GUIDE = "How friends get onto your server";
+        GUIDE_1 = "Start the server and copy the invitation. Send the line to your friends, for example in a chat. They open the launcher, go to Servers, Join and paste it.";
+        GUIDE_2 = "Same house or same Wi-Fi: that is all.";
+        GUIDE_3 = "Over the internet: your router keeps strangers out, and at first your friends too. Once the server runs, the launcher asks the router and shows a button that opens the way, if the router can do that.";
+        GUIDE_4 = "Otherwise whoever has the password of the router opens port {port} (UDP) in it. The launcher then shows every step.";
+        START = "Start server";
+        START_HINT = "The server runs on this computer and ends with the launcher.";
+        NO_TRACK = "Nothing chosen yet.";
+        NOT_POSSIBLE = "Not possible";
+        NEEDS = "needs";
+        NOT_ALLOWED = "not allowed on this server:";
+        TRACKS_3D = "3D Tracks";
+        TRACK_3D = "3D track";
+        TRACK_WORD = "track";
+        TRACKS_WORD = "tracks";
+        LAP_WORD = "lap";
+        LAPS_WORD = "laps";
+        CUPS = "Cups";
+        CUPS_HINT = "One click chooses all their tracks.";
+        MISSING_TRACKS = "not installed";
+        NOT_INSTALLED = "Not installed:";
+        ORDER_CHOSEN = "Chosen order";
+        CUP_NAME = "Name of the cup";
+        SAVE_CUP = "Save cup";
+        SAVE_CUP_NEW = "Save as new cup";
+        CUP_SAVED = "Cup saved:";
+        DELETE_CUP = "Delete cup";
+        DELETE_CUP_ASK = "Delete this cup?";
+        DELETE_CUP_HINT = "The tracks themselves stay.";
+        ALL_TRACKS = "All tracks";
+        ALL_TRACKS_HINT = "One click adds a track, another one removes it.";
+        FIND = "Name, author, environment";
+        CIRCUITS = "Circuits";
+        ANY_ENVIRONMENT = "Every environment";
+        ANY_LENGTH = "Any length";
+        SHORT = "Under 1 minute";
+        MEDIUM = "1 to 3 minutes";
+        LONG = "Over 3 minutes";
+        LISTING = "Listing your tracks…";
+        NOTHING_FOUND = "No track found.";
+        PLAY_CUP = "Play a cup";
+        PLAY_CUP_HINT = "One click sends all its tracks and makes them the next game.";
+        PLAY_CUP_SENDS = "The tracks are being sent…";
+        REMOVE = "Remove";
+        UP = "Up";
+        DEFAULT = "Default";
+        CLOSE = "Close";
+
+        SEC_RUNNING = "Your server";
+        STARTING = "Starting…";
+        STOPPING = "Stopping…";
+        PLAYERS = "Players";
+        NOBODY = "Nobody is here yet.";
+        RACE = "race";
+        CHECKED = "times are driven again";
+        READY = "ready";
+        KICK = "Kick";
+        BAN = "Ban";
+        REACH = "Can your friends get in?";
+        HELP_REACH = "Green means your friends can join from there. In your own network that needs nothing. Over the internet your router has to let them in, and only its owner can change that. Whether it truly works is certain once somebody from outside has joined.";
+        REACH_HOME = "In your network:";
+        REACH_HOME_TEXT = "Works for everybody in the same house or on the same Wi-Fi.";
+        REACH_NO_NETWORK = "This computer is in no network";
+        COPY_HOME = "Copy invitation for your network";
+        COPY_NET = "Copy invitation for the internet";
+        COPY_VALUE = "Copy";
+        NET_PROVEN = "Internet: reachable";
+        NET_PROVEN_TEXT = "Somebody from outside has joined. Everything is set up.";
+        NET_SHOULD = "Internet: should be reachable";
+        NET_DIRECT_TEXT = "This computer is on the internet itself, no router is in between. It is certain once a friend has joined.";
+        NET_OPEN_TEXT = "Your router lets your friends through to this computer, until the server stops. It is certain once a friend has joined.";
+        NET_ASKING = "Internet: asking your router";
+        NET_OPENING = "Internet: opening the port";
+        NET_ASKING_TEXT = "This takes a few seconds.";
+        NET_CLOSED = "Internet: not open yet";
+        NET_CAN_OPEN_TEXT = "Your router keeps strangers out, and your friends too. It can open the port for this server by itself; when the server stops, it is closed again. If you have opened it yourself before, your friends can already join.";
+        NET_BY_HAND_TEXT = "Your router does not open the port by itself. If you have not done it yet, it takes three steps:";
+        NET_TAKEN_TEXT = "Another computer in your network already uses this port. Stop the server and choose another port under Advanced, for example 23601, or change it in the router:";
+        NET_SHARED = "Internet: your provider prevents it";
+        NET_SHARED_TEXT = "Your router has no address of its own on the internet; your provider shares one among many customers. Opening a port does not help then. These ways are left:";
+        SHARED_1 = "Ask your provider for a public IPv4 address, or for IPv6 if your friends have it too.";
+        SHARED_2 = "Rent a small server and run the server program there; then manage it with Manage another server.";
+        SHARED_3 = "Join a virtual private network together with your friends, and invite them with its address.";
+        NET_NO_ANSWER = "Internet: your router did not answer";
+        NET_NO_ANSWER_TEXT = "It was asked to open the port and said nothing. Try again, or do it yourself:";
+        OPEN_AGAIN = "Try again";
+        OPEN_PORT = "Open the port in the router";
+        NO_ADDRESS = "Your address on the internet is still missing. Your router shows it; enter it below under Network.";
+        HAND_WHO = "Whoever has the password of the router can do this.";
+        HAND_1 = "Open the page of your router in the browser and log in:";
+        HAND_2 = "Look for port forwarding (in some routers: port sharing, virtual server). Choose UDP and this port:";
+        HAND_3 = "Send it to this computer, then save:";
+        WALL = "Windows Firewall";
+        WALL_OPEN = "Lets the server through.";
+        WALL_ASKS = "Has no rule for the server yet. If Windows asks, choose Allow access.";
+        WALL_PARTLY = "Lets the server through in some networks only. If friends cannot join: Windows Security, Firewall, Allow an app through firewall, and tick both boxes at opentmf-server.";
+        WALL_SHUT = "Blocks the server. Windows Security, Firewall, Allow an app through firewall, and tick opentmf-server there. The launcher does not change this for you.";
+        JOIN_OWN = "Join";
+        START_RACE = "Start the race";
+        NEXT = "Next track";
+        END = "End this race";
+        STOP = "Stop server";
+        SAVE = "Apply";
+        SAVE_HINT = "Changes to the track count from the next one on.";
+        SERVER_TRACKS = "Tracks on the server";
+        PHASE_LOBBY = "in the lobby";
+        PHASE_LOADING = "loading";
+        PHASE_COUNTDOWN = "starting";
+        PHASE_RACE = "racing";
+        PHASE_RESULTS = "results";
+        PHASE_OVER = "over";
+
+        SEC_MODES = "Allowed on this server";
+        MODES_HINT = "What the next game may use, whoever chooses it.";
+        ADDON_SETTINGS = "Settings";
+        WHICH_ITEMS = "Which items";
+        WHICH_ITEMS_HINT = "A track can narrow this down further.";
+        KIND = "Kind";
+        KIND_HINT = "Best times, points per round, points over several races, or together.";
+        TIME_ATTACK = "Time attack";
+        ROUNDS = "Rounds";
+        CUP = "Cup";
+        COOP = "Co-op";
+        LAPS = "Laps";
+        LAPS_HINT = "0: as the track says";
+        TIME_LIMIT = "Minutes per track";
+        POINTS_LIMIT = "Points that win";
+        ZERO_OFF = "0: off";
+        RACES = "Races in a cup";
+        ORDER = "Start order";
+        ORDER_REVERSE = "Last of the race before starts first";
+        ORDER_STANDINGS = "Leader starts first";
+        ORDER_JOINED = "Who joined first";
+        POINTS = "Points by place";
+        POINTS_HINT = "Empty: 15, 12, 10 ... with items, else 10, 6, 4 ...";
+        POINTS_RULE = "Points";
+        POINTS_AUTO = "Kart with items, else as in the game";
+        POINTS_GAME = "As in the game (10, 6, 4 ...)";
+        POINTS_KART = "Kart (15, 12, 10 ...)";
+        POINTS_OWN = "Own list";
+        CHOICE = "Who chooses what is played next";
+        CHOICE_HINT = "Between two games, in the lobby.";
+        CHOICE_HOST = "Owner and admins";
+        CHOICE_VOTE = "Everybody votes";
+        CHOICE_NOBODY = "Nobody, always this game";
+        VOTE_SECONDS = "Seconds to vote";
+        VOTE_SECONDS_HINT = "Counted from the first proposal on.";
+        START_READY = "Start when enough players are ready";
+        START_READY_HINT = "Players say so in the lobby. Enter how many you expect.";
+        PLAYERS_READY = "players ready";
+        START_AFTER = "Start after a while";
+        START_AFTER_HINT = "Counted from the first player who comes in.";
+        SECONDS = "seconds";
+        NAME = "Name of the server";
+        NAME_HINT = "Your friends see it in their list.";
+        MAX_PLAYERS = "Players at most";
+        MAX_PLAYERS_HINT = "More need a faster connection on this computer.";
+        MAX_PING = "Longest delay in milliseconds";
+        MAX_PING_HINT = "Players with a slower connection are not let in. 0: everybody.";
+        PASSWORD = "Password";
+        PASSWORD_HINT = "Recommended over the internet. Do not use one you also use elsewhere.";
+        PASSWORD_KEPT = "unchanged";
+        FRIENDS = "Friends only";
+        FRIENDS_HINT = "Only players marked as friends get in. Let them join once, mark them in the list of players, then switch this on.";
+        FRIEND = "Friend";
+        LAN = "Shown in the local network";
+        LAN_HINT = "Others in your house or Wi-Fi find it without an invitation.";
+        SHARE = "Send tracks to players who lack them";
+        SHARE_HINT = "Only share tracks you may pass on.";
+        SEC_NETWORK = "Network";
+        PORT = "UDP port";
+        PORT_HINT = "The door your friends come in through. Only change it if another program uses it.";
+        ADDRESS = "Your address on the internet";
+        ADDRESS_HINT = "For the invitation over the internet. Only needed if the launcher does not find it by itself; your router shows it.";
+        OWN_ADDRESS = "Address in your network";
+        OWN_ADDRESS_HINT = "This computer has several; friends have to be in the same network.";
+        ADDRESS_EXAMPLE = "203.0.113.7 or a name";
+        SEC_LOG = "Log";
+        SEC_LAST_LOG = "Log of the last server";
+
+        SEC_FAVOURITES = "Favourites";
+        NO_FAVOURITES = "Servers you add stay here.";
+        SEC_JOIN = "Join by address";
+        JOIN = "Join";
+        JOIN_ADDRESS = "Invitation or address";
+        JOIN_ADDRESS_HINT = "As your friend sent it.";
+        FAVOURITE_NAME = "Name for the favourite";
+        ADD_FAVOURITE = "Add to favourites";
+        SEC_LAN = "In your network";
+        SEARCH_LAN = "Search";
+        OTHER_VERSION = "A game of another version";
+
+        GAME_RUNS = "The game is already running. Join from its menu, or close it first.";
+
+        STRANGER_TITLE = "This is not the server you know under this address";
+        STRANGER = "Its key is another one than last time. Either the server was set up anew, or somebody else pretends to be it. Ask its owner before you go on.";
+        STRANGER_TRUST = "The owner confirmed it: trust the new one";
+        STRANGER_CANCEL = "Cancel";
+
+        SEC_KEY = "Your key";
+        KEY_ID = "Your id";
+        KEY_ID_HINT = "Servers recognise you by a key that only this computer has. There is no account and no password.";
+        KEY_LOST = "Nobody can restore a lost key, not even we. With it you lose your names and the servers you own. Keep a backup.";
+        KEY_PASSPHRASE = "Passphrase of the backup";
+        KEY_PASSPHRASE_HINT = "At least 8 characters. Whoever has the file and the passphrase can play as you.";
+        KEY_FILE = "Backup file to restore";
+        KEY_FILE_HINT = "Full path of a backup from this or another computer.";
+        KEY_EXPORT = "Save a backup";
+        KEY_IMPORT = "Restore from the file";
+        KEY_EXPORTED = "Backup saved:";
+        KEY_IMPORTED = "The key was restored. Restart the game if it is running.";
+
+        SEC_REMOTE = "A server somewhere else";
+        REMOTE_HINT = "For a server you run on a rented computer: its address and the one-time code it printed.";
+        CODE = "One-time code";
+        CODE_HINT = "Only the first time. Works once; the server prints a new one when asked.";
+        REMOTE_PASSWORD_HINT = "Only if the server has one.";
+        CONNECT = "Connect";
+        DISCONNECT = "Disconnect";
+        SEND_TRACKS = "Send the tracks chosen under Host a server";
     }
 }
 
@@ -144,8 +417,8 @@ pub mod graphics {
 
         POST_FX = "FX post-processing (PostFX)";
         POST_FX_HINT = "Post-processing after the world pass (PostFxEnable)";
-        IMPROVED_LOOK = "Improved look";
-        IMPROVED_LOOK_HINT = "Soft shadows, light shafts, glow, night sky; off = original look";
+        IMPROVED_LOOK = "Improved visuals";
+        IMPROVED_LOOK_HINT = "Soft shadows, clouds, light shafts, lamp beams, night sky; off = original look. Pauses while TMVS is on";
         FORCE_BLOOM = "Force Bloom";
         FORCE_BLOOM_HINT = "Force glow of bright surfaces (ForceFxBloom)";
         DYNAMIC_COLORS = "Force Dynamic Colors";
@@ -226,6 +499,8 @@ pub mod controls {
         CAM_DISTANCE = "Chase camera distance";
         CAM_HEIGHT = "Chase camera height";
         CAM_SMOOTHING = "Camera inertia";
+        CAM3_SEAT = "First person as camera 3";
+        CAM3_SEAT_HINT = "Camera 3 becomes the view from the driver's seat, instead of the game's own camera 3";
         CAM_SHAKE = "Camera shake";
         SHOW_GHOSTS = "Show ghosts";
         SHOW_GHOSTS_HINT = "Off: ghosts drive invisibly (while racing: G)";
@@ -475,6 +750,16 @@ pub mod info {
 
 pub mod mods {
     text! {
+        SEC_ADDONS = "ADD-ONS";
+        ADDONS_HINT = "Game modes that come with OpenTMF. Adding one puts its tools and choices into the game; normal races and records stay as they are. A track built for a mode runs without adding it. Click a picture for keys, settings and where it works.";
+        ADD = "Add";
+        ADDED = "Added";
+        EXAMPLE_TRACK = "Example track";
+        EXAMPLE_GET = "Get";
+        EXAMPLE_LOADING = "Loading…";
+        EXAMPLE_HERE = "In your 3D tracks";
+        EXAMPLE_FAILED = "The example track could not be loaded";
+
         SEC_INSTALLED = "INSTALLED MODS";
         SEC_AVAILABLE = "AVAILABLE IN THE INDEX";
         SEC_SOURCES = "INDEX SOURCES";
@@ -583,5 +868,167 @@ pub mod mods {
             "shader" => KIND_SHADER(),
             other => other,
         }
+    }
+}
+
+/// The page of each add-on (`tmf_ui::addons`): what the client does, as its code says it.
+pub mod addon {
+    text! {
+        BACK = "Back";
+        DOES = "WHAT IT DOES";
+        TURN_ON = "HOW TO SWITCH IT ON";
+        KEYS = "KEYS AND CONTROLLER";
+        PLACES = "WHERE IT WORKS";
+        SETTINGS = "SETTINGS IN THE GAME";
+        NO_SETTINGS = "None.";
+        NO_KEYS = "No keys of its own.";
+
+        IN_LAUNCHER = "Launcher";
+        IN_LAUNCHER_TEXT = "Add it with the switch above. That puts its choices into the game.";
+        ALONE = "Alone";
+        SPLIT = "Split screen";
+        SERVER = "Server";
+        TRACK = "Track";
+        PICK_ALONE = "Choose a track, tick it in the window \"Add-ons\" and press Start.";
+        PICK_SPLIT = "Party Play, Split screen: tick it in the field \"Add-ons\".";
+        PICK_SERVER = "Tick it when the game is set up: here on the page \"Servers\" or in the game. The server decides for everybody.";
+        PICK_TRACK = "A track built for it switches it on by itself, even when it is not added here.";
+        NO_RECORD = "Races with it do not count as records.";
+        YES = "Yes.";
+        KEYBOARD = "Keyboard";
+        KEYBOARD_SHARED = "Shared keyboard";
+        MOUSE = "Mouse";
+        CONTROLLER = "Controller";
+
+        KART_1 = "Drive through an item box and your empty hand gets one of twelve items: Boost, Brake trap, Shield, Tracer, Dart, Comet, Oil slick, Surge, Volley, Recoil, Winch and Fence. The further behind you are, the more it helps you to catch up.";
+        KART_2 = "On a track without boxes the checkpoints give the items. The track editor gets tools for item boxes and rows of them.";
+        KART_KEYBOARD = "Q uses the item. If you gave Q another job it is X, then the key left of the right Shift key.";
+        KART_SHARED = "Q for the player on W A S D, the key left of the right Shift key for the one on the arrows.";
+        KART_PAD = "LB uses the item. If you gave LB another job it is RB, then Back.";
+        KART_WHICH = "Which items";
+        KART_WHICH_TEXT = "Each of the twelve on or off.";
+        KART_TIME = "Box returns after";
+        KART_TIME_TEXT = "2, 5, 10, 20 or 30 seconds. At first 5.";
+        KART_AT = "Item boxes at";
+        KART_AT_TEXT = "Every checkpoint, every second or every third one, on tracks without boxes of their own.";
+
+        PORTAL_1 = "Place two portals on road or walls. What drives in at one comes out at the other. You also fall into one that lies in the floor while your car stands still or lies on its roof or side.";
+        PORTAL_2 = "The crosshair shows both portals in your colours: a half is filled while that portal stands, and it turns pale where none fits. On a track with portals of its own you place none. The track editor gets a tool for them.";
+        PORTAL_AIM = "Aim";
+        PORTAL_AIM_TEXT = "Look around with the mouse or the right stick; the portal goes where the crosshair points.";
+        PORTAL_MOUSE = "The left button places the first portal, the right button the second.";
+        PORTAL_PAD = "LB places the first portal, RB the second, unless you gave them another job.";
+        PORTAL_ZOOM = "Zoom";
+        PORTAL_ZOOM_TEXT = "Hold C to see three times closer while aiming with the mouse. Not while somebody drives with W A S D on a shared keyboard.";
+        PORTAL_SPLIT = "Yes, everybody has two portals. The mouse belongs to the player on the keyboard, on a shared one to W A S D; the other one there needs a controller to aim.";
+        PORTAL_SERVER = "Yes, everybody has two portals.";
+        PORTAL_REACH = "Reach";
+        PORTAL_REACH_TEXT = "How far away you can place one: unlimited, 50, 100 or 200 m. At first unlimited.";
+        PORTAL_OWN = "Only own portals";
+        PORTAL_OWN_TEXT = "You go only through your own portals and those of the track. In split screen and on servers. At first off.";
+
+        COOP_1 = "Tracks with plates, gates and meeting points: a plate opens gates while a car stands on it or for good, and a meeting point waits until everybody is there. The race counts when all have finished.";
+        COOP_2 = "The track editor gets the tools to build such tracks.";
+        COOP_ALONE = "No. You can drive such a track alone, but all its gates are open.";
+        COOP_SERVER = "Yes, except in Time Attack and without fire and water.";
+        COOP_FIRE = "Fire and water";
+        COOP_FIRE_TEXT = "Players 1 and 3 are fire, 2 and 4 water; on a divided field each may only drive on the own half. In split screen only. At first off.";
+        COOP_HELP = "Way opens after";
+        COOP_HELP_TEXT = "After 1, 3, 5 or 10 respawns without getting on, or never. At first 3.";
+
+        SEAT_1 = "Camera 3 shows the race from the driver's seat, and you can turn your head. When you let go, the view returns to the front.";
+        SEAT_ON = "Add it with the switch above. It is then on in every race; there is nothing to choose before the start. It changes only the view, so records count.";
+        SEAT_KEYBOARD = "3 switches to camera 3.";
+        SEAT_MOUSE = "Move it to look around.";
+        SEAT_PAD = "Look around with the right stick. Press it to go through the cameras, unless you changed that button.";
+        SEAT_SPLIT = "Yes. The mouse belongs to the player on the keyboard, on a shared one to W A S D; the other one there needs a controller to look around.";
+
+        MODEL_1 = "Turn a 3D model (.glb) into a race track: import it, set its size and surfaces and place start, checkpoints and finish. Tracks others shared with you (.otm3d) can be imported too.";
+        MODEL_PLACE = "Game";
+        MODEL_ON = "In the game open Editors, 3D Tracks. There you import, change, race and share your tracks.";
+        MODEL_CAMERA = "Camera in the editor";
+        MODEL_CAMERA_TEXT = "W A S D or the arrows move, the right mouse button turns, Alt and the left button drag the track, the wheel zooms. Esc goes back.";
+        MODEL_ALONE = "Yes. Best time and ghost are kept apart from the records of the game.";
+        MODEL_SPLIT = "Yes, for up to four players: set the number under Players in 3D Tracks. Also in a cup.";
+        MODEL_SERVER = "Yes, if the server allows 3D tracks.";
+        MODEL_PLAYERS = "Players";
+        MODEL_PLAYERS_TEXT = "1 to 4, for races started in 3D Tracks.";
+        MODEL_TRACK = "For each track";
+        MODEL_TRACK_TEXT = "Scale, surfaces, laps, which items come out of its boxes and whether cars hit each other.";
+
+        HIT_1 = "Cars touch and push each other instead of driving through one another. That begins once they have driven apart after the start.";
+        HIT_ALONE = "No, it needs a second car.";
+        HIT_BOUNCE = "Bounce";
+        HIT_BOUNCE_TEXT = "How hard cars bounce off each other: none, normal or strong. At first normal.";
+        HIT_SPIN = "Spin";
+        HIT_SPIN_TEXT = "How much a hit turns the car: none, normal or strong. At first normal.";
+    }
+
+    pub type Pairs = Vec<(&'static str, &'static str)>;
+
+    /// Names on the left are those of the game's own menu where it has the thing.
+    pub struct Page {
+        pub does: Vec<&'static str>,
+        pub turn_on: Pairs,
+        pub keys: Pairs,
+        pub places: Pairs,
+        pub settings: Pairs,
+    }
+
+    /// `None` for an add-on without a page; a test keeps that from happening.
+    pub fn page(id: &str) -> Option<Page> {
+        let launcher = (IN_LAUNCHER(), IN_LAUNCHER_TEXT());
+        let (alone, split, server, track) =
+            ((ALONE(), PICK_ALONE()), (SPLIT(), PICK_SPLIT()), (SERVER(), PICK_SERVER()), (TRACK(), PICK_TRACK()));
+        Some(match id {
+            "kart" => Page {
+                does: vec![KART_1(), KART_2(), NO_RECORD()],
+                turn_on: vec![launcher, alone, split, server, track],
+                keys: vec![(KEYBOARD(), KART_KEYBOARD()), (KEYBOARD_SHARED(), KART_SHARED()), (CONTROLLER(), KART_PAD())],
+                places: vec![(ALONE(), YES()), (SPLIT(), YES()), (SERVER(), YES())],
+                settings: vec![(KART_WHICH(), KART_WHICH_TEXT()), (KART_TIME(), KART_TIME_TEXT()), (KART_AT(), KART_AT_TEXT())],
+            },
+            "portal" => Page {
+                does: vec![PORTAL_1(), PORTAL_2(), NO_RECORD()],
+                turn_on: vec![launcher, alone, split, server, track],
+                keys: vec![
+                    (PORTAL_AIM(), PORTAL_AIM_TEXT()),
+                    (MOUSE(), PORTAL_MOUSE()),
+                    (CONTROLLER(), PORTAL_PAD()),
+                    (PORTAL_ZOOM(), PORTAL_ZOOM_TEXT()),
+                ],
+                places: vec![(ALONE(), YES()), (SPLIT(), PORTAL_SPLIT()), (SERVER(), PORTAL_SERVER())],
+                settings: vec![(PORTAL_REACH(), PORTAL_REACH_TEXT()), (PORTAL_OWN(), PORTAL_OWN_TEXT())],
+            },
+            "coop" => Page {
+                does: vec![COOP_1(), COOP_2(), NO_RECORD()],
+                turn_on: vec![launcher, split, server, track],
+                keys: Vec::new(),
+                places: vec![(ALONE(), COOP_ALONE()), (SPLIT(), YES()), (SERVER(), COOP_SERVER())],
+                settings: vec![(COOP_FIRE(), COOP_FIRE_TEXT()), (COOP_HELP(), COOP_HELP_TEXT())],
+            },
+            "firstperson" => Page {
+                does: vec![SEAT_1()],
+                turn_on: vec![(IN_LAUNCHER(), SEAT_ON())],
+                keys: vec![(KEYBOARD(), SEAT_KEYBOARD()), (MOUSE(), SEAT_MOUSE()), (CONTROLLER(), SEAT_PAD())],
+                places: vec![(ALONE(), YES()), (SPLIT(), SEAT_SPLIT()), (SERVER(), YES())],
+                settings: Vec::new(),
+            },
+            "track3d" => Page {
+                does: vec![MODEL_1()],
+                turn_on: vec![launcher, (MODEL_PLACE(), MODEL_ON())],
+                keys: vec![(MODEL_CAMERA(), MODEL_CAMERA_TEXT())],
+                places: vec![(ALONE(), MODEL_ALONE()), (SPLIT(), MODEL_SPLIT()), (SERVER(), MODEL_SERVER())],
+                settings: vec![(MODEL_PLAYERS(), MODEL_PLAYERS_TEXT()), (MODEL_TRACK(), MODEL_TRACK_TEXT())],
+            },
+            "collision" => Page {
+                does: vec![HIT_1(), NO_RECORD()],
+                turn_on: vec![launcher, split, server, track],
+                keys: Vec::new(),
+                places: vec![(ALONE(), HIT_ALONE()), (SPLIT(), YES()), (SERVER(), YES())],
+                settings: vec![(HIT_BOUNCE(), HIT_BOUNCE_TEXT()), (HIT_SPIN(), HIT_SPIN_TEXT())],
+            },
+            _ => return None,
+        })
     }
 }

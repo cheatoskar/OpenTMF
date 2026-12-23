@@ -150,6 +150,7 @@ pub fn show(ui: &mut Ui, st: &mut LauncherState, f: &mut Filter) {
     // 3. Camera & Race defaults
     let mut cprobe = Filter::new(f.query);
     let vc_view = cprobe.visible(S::CAM_VIEW(), None);
+    let vc_seat = cprobe.visible(S::CAM3_SEAT(), Some(S::CAM3_SEAT_HINT()));
     let vc_fov = cprobe.visible(S::CAM_FOV(), None);
     let vc_dist = cprobe.visible(S::CAM_DISTANCE(), None);
     let vc_h = cprobe.visible(S::CAM_HEIGHT(), None);
@@ -160,7 +161,7 @@ pub fn show(ui: &mut Ui, st: &mut LauncherState, f: &mut Filter) {
     let vg_max = cprobe.visible(S::MAX_OPPONENTS(), Some(S::MAX_OPPONENTS_HINT()));
     let vg_ask = cprobe.visible(S::ASK_OPPONENTS(), Some(S::ASK_OPPONENTS_HINT()));
     let vg_hlp = cprobe.visible(S::RACE_HELP(), Some(S::RACE_HELP_HINT()));
-    if vc_view || vc_fov || vc_dist || vc_h || vc_sm || vc_sh || vg_gh || vg_op || vg_max || vg_ask || vg_hlp {
+    if vc_view || vc_seat || vc_fov || vc_dist || vc_h || vc_sm || vc_sh || vg_gh || vg_op || vg_max || vg_ask || vg_hlp {
         section_card(ui, S::SEC_CAMERA(), |ui| {
             if vc_view {
                 f.matches += 1;
@@ -173,6 +174,10 @@ pub fn show(ui: &mut Ui, st: &mut LauncherState, f: &mut Filter) {
                     }
                 });
             }
+            // The same switch as the card on the Mods page.
+            let mut seat = st.settings.addons.has("firstperson");
+            f.toggle(ui, S::CAM3_SEAT(), Some(S::CAM3_SEAT_HINT()), false, &mut seat);
+            st.settings.addons.set_if_changed("firstperson", seat);
             f.slider(ui, S::CAM_FOV(), None, false, &mut st.settings.camera.fov_deg, (40.0, 140.0), 1.0, |v| format!("{v:.0}°"));
             f.slider(ui, S::CAM_DISTANCE(), None, false, &mut st.settings.camera.distance, (2.0, 30.0), 0.5, |v| format!("{v:.1} m"));
             f.slider(ui, S::CAM_HEIGHT(), None, false, &mut st.settings.camera.height, (0.0, 10.0), 0.25, |v| format!("{v:.2} m"));

@@ -278,9 +278,11 @@ fn screens_fill_and_react() {
         "FrameDialogQuitRace emits Bgs1 BgWindow3/BgTitle3_4 Blend::Blur quads"
     );
     // Disabled ButtonSelectOpponents uses BgButtonSmall cell 3 (opaque grey pill, not 0.35 faded),
-    // while CardLan in main_menu (NavButton cells[2] == -1) keeps 0.35 card alpha.
+    // while a disabled NavButton card (cells[2] == -1) keeps 0.35 card alpha.
     assert!(over.quads.iter().all(|q| (q.color[3] - 1.0).abs() < 1e-4));
-    let multi = screens::party(&set).unwrap();
+    let mut multi = screens::party(&set).unwrap();
+    assert!(!multi.runtime.disabled.contains("CardLan"), "network play is reachable");
+    multi.runtime.disabled.insert("CardLan".into());
     let multi_draw = scene::draw(&multi.root, &set.assets, &multi.runtime, 1280, 720);
     assert!(multi_draw.quads.iter().any(|q| (q.color[3] - 0.35).abs() < 1e-4));
     let mut quit = screens::main_menu(&set).unwrap();
@@ -544,10 +546,10 @@ fn hot_seat_seats_are_clickable_where_they_are_drawn() {
     let t = targets(&s.root, &s.runtime);
     let seat = |i: usize| t.iter().find(|t| t.id == format!("GridPlayerProfiles#{i}")).map(|t| t.rect).expect("seat");
     let (a, b) = (seat(0), seat(1));
-    // One cell apart (menu x is mirrored: the second column has the smaller x), same size; the empty seat's model
-    // has no box of its own and so no grid drop (0.0104 higher).
+    // One cell apart (menu x is mirrored: the second column has the smaller x), same size and height (reference
+    // `nacht-2212/hs-01`).
     assert!((a[0] - b[0] - 0.625).abs() < 1e-3 && (a[2] - a[0] - (b[2] - b[0])).abs() < 1e-3, "{a:?} {b:?}");
-    assert!((b[1] - a[1] - 0.0104).abs() < 1e-3, "{a:?} {b:?}");
+    assert!((b[1] - a[1]).abs() < 1e-3, "{a:?} {b:?}");
     // Nothing else lies over the empty seat's centre.
     let c = [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5];
     let over: Vec<&str> = t.iter().filter(|t| t.rect[0] <= c[0] && c[0] <= t.rect[2] && t.rect[1] <= c[1] && c[1] <= t.rect[3]).map(|t| t.id.as_str()).collect();
@@ -585,6 +587,172 @@ fn popup_list_cards() {
 
 /// Split screen (our addition): its card is a copy of `CardHotSeat` one card pitch below it, the LAN card moves one
 /// pitch down; the setup page is `FrameHotSeatCreate` with one seat per player and the layout row.
+/// Pages of network play: every target lies inside the window, and what was added is there.
+#[test]
+#[ignore]
+fn network_pages() {
+    use tmf_menu::set::MenuSet;
+    use tmf_menu::{interact, screens};
+    let dir = tmf_paths::find_packs(None).expect("Packs folder");
+    let packs = tmf_pak::PackSet::open(&dir).expect("packs");
+    let set = MenuSet::load(&packs, &tmf_paths::game_dir_of(&dir), "de").expect("menu set");
+    assert_eq!(set.assets.catalog.tr("Waiting room"), "Warteraum");
+    let ids = |s: &screens::Screen, wanted: &[&str]| {
+        let t = interact::targets(&s.root, &s.runtime);
+        for w in wanted {
+            let hit = t.iter().find(|t| t.id == *w).unwrap_or_else(|| panic!("{w} missing in {:?}", t.iter().map(|t| &t.id).collect::<Vec<_>>()));
+            let [x0, y0, x1, y1] = hit.rect;
+            assert!(hit.enabled && x0 > -1.4 && x1 < 1.4 && y0 > -1.0 && y1 < 1.0, "{w} at {:?}", hit.rect);
+        }
+    };
+    let rows = [
+        screens::ServerRow { name: "Wohnzimmer".into(), players: 3, locked: true, ..Default::default() },
+        screens::ServerRow { name: "192.168.0.9".into(), foreign: true, ..Default::default() },
+    ];
+    let lan = screens::network_lan(&set, &rows, 2, (1, 1), &["192.168.0.5".into()]).unwrap();
+    ids(&lan, &["GridServers#0", "GridPlayers#0", "CardRefresh", "CardCreate", "CardBack", screens::ADDRESS_CARD, screens::CLEAR_CARD]);
+    assert!(lan.runtime.disabled.contains("GridServers#1"), "another version cannot be joined");
+    let server = screens::OnlineRow { name: "$f00A$fffB".into(), players: Some(3), mode: Some("RT_Cup"), light: Some(screens::Light::Green), ..Default::default() };
+    let online = |tab, rows: usize, page| {
+        let v = screens::OnlineValues { tab, rows: vec![server.clone(); rows], total: rows, page, notes: vec!["You have no favourites yet."], filter: "All", search: "x".into() };
+        screens::network_online(&set, &v).unwrap()
+    };
+    let nav = ["CardSuggested", "CardFavorites", "CardAll", screens::ADDRESS_CARD, "CardCreate", "CardBack"];
+    let full = online(screens::OnlineTab::All, screens::ONLINE_PAGE, (2, 3));
+    ids(&full, &nav);
+    ids(&full, &["CardsGrid#0", "CardsGrid#7", "ButtonRefresh", "ButtonSearch", "ButtonFilterGameMode", "ButtonUp", "ButtonPrevPage", "ButtonNextPage"]);
+    for gone in ["FrameScores", "FrameZones", "FrameZonesLadder", "FramePlayersLadder", "FrameLadder", "CardRankings", "ButtonOnlyPaying"] {
+        assert!(full.root.find(gone).is_none(), "{gone} means nothing here");
+    }
+    for tab in [screens::OnlineTab::Favourites, screens::OnlineTab::Suggested] {
+        let s = online(tab, screens::ONLINE_PAGE, (1, 1));
+        ids(&s, &nav);
+        ids(&s, &["CardsGrid#0", "CardsGrid#7", "CardRefresh"]);
+        let cross = interact::targets(&s.root, &s.runtime).iter().any(|t| t.id == format!("CardsGrid#0/{}", screens::NOT_FAVOURITE));
+        assert_eq!(cross, tab == screens::OnlineTab::Favourites);
+        let part = |i: usize, id: &str| s.root.find(&format!("CardsGrid#{i}")).and_then(|c| c.find(id)).and_then(|c| c.extent()).unwrap();
+        for i in 1..screens::ONLINE_PAGE {
+            assert!(part(i, "QuadBgCard")[3] <= part(i - 1, "QuadBgCard")[1] + 1e-3, "card {i} lies on the one above");
+        }
+        // Menu x is mirrored: players, kind of game, name, light from left to right.
+        let line = ["QuadBgHandle", "EnumRaceType", "EntryPureServerName"].map(|id| part(0, id));
+        assert!(line[0][0] >= line[1][2] - 1e-3 && line[1][0] >= line[2][2], "{line:?}");
+        assert!(line[2][2] > part(0, "EnumLevel")[2] + 0.4, "room for the name: {line:?}");
+    }
+    for (favourite, ping_ms) in [(Some(true), None), (Some(false), Some(5))] {
+        let d = screens::network_join(full.clone(), &set, &screens::JoinValues { name: "B".into(), ping_ms, favourite, ..Default::default() }).unwrap();
+        ids(&d, &["ButtonJoin", "ButtonSpectator", "ButtonCancel"]);
+    }
+    let create = screens::network_create(&set, &screens::CreateValues { name: "Wohnzimmer".into(), limit: screens::Limit::Time("5:00".into()), players: "8".into(), port: "23600".into(), ..Default::default() }).unwrap();
+    ids(&create, &["EntryServerName", "EnumGameMode", "EntryTimeAttackLimit", "EntryMaxPlayers", "EntryPassword", "EntryNetPort", "EntryNetModels", "CardOk", "CardBack"]);
+    assert!(create.root.find("EntryRoundPoints").is_none(), "the point limit belongs to rounds");
+    let join = screens::network_join(lan.clone(), &set, &screens::JoinValues { name: "Wohnzimmer".into(), players: (3, 8), ..Default::default() }).unwrap();
+    ids(&join, &["ButtonJoin", "ButtonCancel"]);
+    ids(&screens::network_password(lan.clone(), &set, 3, true).unwrap(), &["ButtonOk", "ButtonCancel"]);
+    let address = screens::network_address(lan.clone(), &set, "_").unwrap();
+    ids(&address, &["ButtonOk", "ButtonCancel"]);
+    assert!(address.runtime.is_literal("/EntryDlg") && address.runtime.editable.contains("/EntryDlg"), "an empty field shows its cursor");
+    let window = address.root.find("FrameAskString").unwrap();
+    let y = |id: &str| window.find(id).and_then(|i| i.extent()).map(|e| (e[1] + e[3]) * 0.5).unwrap();
+    // The buttons have a `QuadBg` each; the window's is the largest.
+    fn quads(i: &tmf_menu::model::Item, out: &mut Vec<[f32; 4]>) {
+        out.extend(i.extent().filter(|_| i.id.as_deref() == Some("QuadBg")));
+        i.children.iter().for_each(|c| quads(c, out));
+    }
+    let mut all = Vec::new();
+    quads(window, &mut all);
+    let quad = all.into_iter().max_by(|a, b| ((a[2] - a[0]) * (a[3] - a[1])).total_cmp(&((b[2] - b[0]) * (b[3] - b[1])))).unwrap();
+    assert!(y("EntryDlg") > y("ButtonOk") && [y("EntryDlg"), y("ButtonOk")].iter().all(|v| (quad[1]..quad[3]).contains(v)), "{} {} in {quad:?}", y("EntryDlg"), y("ButtonOk"));
+    let seats = [Some(screens::ProfileCard { name: "Ada", avatar: None, active: false, account: None }), None, None];
+    let seated = screens::hotseat_create(&set, &seats, &screens::HotSeatLimit::Time("5:00".into())).unwrap();
+    let t = interact::targets(&seated.root, &seated.runtime);
+    let top = |i: usize| t.iter().find(|t| t.id == format!("GridPlayerProfiles#{i}")).unwrap().rect;
+    assert!((top(0)[1] - top(1)[1]).abs() < 0.003 && (top(0)[3] - top(1)[3]).abs() < 0.003, "{:?} {:?}", top(0), top(1));
+    ids(&screens::network_connecting(lan, &set).unwrap(), &["ButtonAbort"]);
+    let v = screens::LobbyValues {
+        title: "Waiting room",
+        list: "Players",
+        back: "Quit",
+        more: vec![(screens::READY_CARD, "Ready", "Launch"), (screens::FETCH_CARD, "Get the track", "Browse")],
+        targets: (vec![1], vec![1], false),
+        server: "Wohnzimmer".into(),
+        rows: vec![("Track:", "A01".into()), ("Mode:", "Runden".into())],
+        notes: vec!["1".into(), "2".into()],
+        players: vec!["Ada".into(), "Bob".into()],
+        total: 2,
+        page: (1, 1),
+        cards: [Some(("Start", "Launch")), None],
+    };
+    let lobby = screens::network_lobby(&set, &v).unwrap();
+    ids(&lobby, &["CardRefresh", "CardBack", screens::READY_CARD, screens::FETCH_CARD, "EntryLobby1", "EntryLobbyNote1"]);
+    assert!(lobby.root.find("EntryLobby1").is_some() && lobby.root.find("EntryLobbyNote1").is_some());
+}
+
+#[test]
+#[ignore]
+fn the_pages_of_a_split_screen_cup() {
+    use tmf_menu::set::MenuSet;
+    use tmf_menu::{interact, screens};
+    let dir = tmf_paths::find_packs(None).expect("Packs folder");
+    let game = tmf_paths::game_dir_of(&dir);
+    let packs = tmf_pak::PackSet::open(&dir).expect("packs");
+    let mut set = MenuSet::load(&packs, &game, "de").expect("menu set");
+    let cup = screens::by_name(&mut set, &packs, &game, "split-cup").unwrap();
+    let next = screens::by_name(&mut set, &packs, &game, "split-cup-next").unwrap();
+    for (s, wanted) in [
+        (&cup, &["EntryLobby0", "EntryLobby3", "EntryLobby4", "GridPlayers#0", "CardRefresh", "CardBack"][..]),
+        (&next, &["GridChallenges#0", "GridChallenges#14", "ButtonNext", screens::CUP_LIST_CARD, "CardBack"][..]),
+    ] {
+        let t = interact::targets(&s.root, &s.runtime);
+        for w in wanted {
+            let hit = t.iter().find(|t| t.id == *w).unwrap_or_else(|| panic!("{w} missing in {:?}", t.iter().map(|t| &t.id).collect::<Vec<_>>()));
+            let [x0, y0, x1, y1] = hit.rect;
+            assert!(hit.enabled && x0 > -1.4 && x1 < 1.4 && y0 > -1.0 && y1 < 1.0, "{w} at {:?}", hit.rect);
+        }
+        assert!(t.iter().all(|t| !t.id.starts_with("CardDifficulty") || t.id == screens::CUP_LIST_CARD), "one card for the list");
+    }
+    // All lines stay in the left window.
+    let floor = cup.root.find("FrameServers").and_then(|f| f.find("QuadBgCardList")).and_then(|q| q.extent()).unwrap()[1];
+    for n in 0..8 {
+        let line = cup.root.find(&format!("EntryLobbyNote{n}")).and_then(|i| i.extent()).unwrap();
+        assert!(line[1] >= floor, "note {n}: {line:?} below {floor}");
+    }
+}
+
+#[test]
+#[ignore]
+fn the_checklist_fits_the_screen_and_every_line_can_be_clicked() {
+    use tmf_menu::set::MenuSet;
+    let dir = tmf_paths::find_packs(None).expect("Packs folder");
+    let packs = tmf_pak::PackSet::open(&dir).expect("packs");
+    let mut set = MenuSet::load(&packs, &tmf_paths::game_dir_of(&dir), "de").expect("menu set");
+    for (screen, rows, grey) in [("checklist", 8, &[3][..]), ("checklist-solo", 4, &[1, 2])] {
+        let s = tmf_menu::screens::by_name(&mut set, &packs, &tmf_paths::game_dir_of(&dir), screen).unwrap();
+        let targets = tmf_menu::interact::targets(&s.root, &s.runtime);
+        let of = |id: String| targets.iter().find(|t| t.id == id).unwrap_or_else(|| panic!("{id}"));
+        let mut boxes = Vec::new();
+        for n in 0..rows {
+            let (row, label) = (of(format!("CheckRow#{n}")), of(format!("LabelRow#{n}")));
+            assert!(!row.pointer_only && label.pointer_only, "with keys every line is one step");
+            assert_eq!((row.enabled, label.enabled), (!grey.contains(&n), !grey.contains(&n)), "row {n}");
+            boxes.extend([row.rect, label.rect]);
+        }
+        let of_item = |id: String| s.root.find(&id).and_then(|i| i.extent()).unwrap_or_else(|| panic!("{id}"));
+        boxes.push(of_item("LabelAbout".into()));
+        boxes.extend(["ButtonOk", "ButtonCancel"].map(|b| of(b.into()).rect));
+        for n in 0..rows {
+            assert_eq!(s.root.find(&format!("LabelWhy#{n}")).is_some(), grey.contains(&n), "a reason under every grey row");
+        }
+        for (i, a) in boxes.iter().enumerate() {
+            assert!(a[0] > -0.75 && a[2] < 0.75 && a[1] > -0.7 && a[3] < 0.7, "{screen} {i} {a:?}");
+            for b in &boxes[i + 1..] {
+                let apart = a[2] <= b[0] + 0.01 || b[2] <= a[0] + 0.01 || a[3] <= b[1] + 0.01 || b[3] <= a[1] + 0.01;
+                assert!(apart, "{screen}: {a:?} lies over {b:?}");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore]
 fn split_screen_card_and_setup_page() {
@@ -603,7 +771,7 @@ fn split_screen_card_and_setup_page() {
         Some(screens::SplitSeat { name: "B", avatar: None, device: None }),
         None,
     ];
-    let v = screens::SplitSettings { mode: "Time Attack", time_limit: Some("5:00"), count: None, layout: "Four views", layout_fixed: true };
+    let v = screens::SplitSettings { mode: "Time Attack", time_limit: Some("5:00"), count: None, layout: "Four views", layout_fixed: true, extra: None, note: None };
     let s = screens::split_create(&set, &seats, &v).unwrap();
     assert_eq!(s.root.find("GridPlayerProfiles").unwrap().children.len(), 3);
     let pos = |id: &str| s.root.find(id).unwrap_or_else(|| panic!("{id}")).pos;
@@ -612,6 +780,22 @@ fn split_screen_card_and_setup_page() {
     assert!(pos("EntryTimeLimit")[1] < pos("EnumGameMode")[1] && !s.runtime.hidden.contains("FrameTimeLimit"));
     assert!(s.runtime.hidden.contains("FrameRounds"), "no count in Time Attack");
     assert!(s.runtime.disabled.contains("EnumSplitLayout"));
+    assert!(s.root.find("EnumSplitExtra").is_none(), "no add-on, no row");
+    let with = screens::split_create(&set, &seats, &screens::SplitSettings { extra: Some("Portale"), ..v }).unwrap();
+    let box_of = |id: &str| with.root.find(id).and_then(|i| i.extent()).unwrap_or_else(|| panic!("{id}"));
+    for (a, b) in [("LabelSplitExtra", "LabelSplitPlayers"), ("EnumSplitExtra", "EnumSplitPlayers"), ("EnumSplitExtra", "EntryTimeLimit")] {
+        let (a, b) = (box_of(a), box_of(b));
+        let apart = a[2] <= b[0] + 1e-3 || b[2] <= a[0] + 1e-3 || a[3] <= b[1] + 1e-3 || b[3] <= a[1] + 1e-3;
+        assert!(apart, "{a:?} lies over {b:?}");
+    }
+    let four = [0; 4].map(|_| Some(screens::SplitSeat { name: "A", avatar: None, device: None }));
+    let noted = screens::split_create(&set, &four, &screens::SplitSettings { note: Some("a\nb"), ..v }).unwrap();
+    let note = noted.root.find("LabelSplitNote").and_then(|i| i.extent()).expect("note");
+    let start = noted.root.find("CardOk").and_then(|i| i.extent()).unwrap();
+    assert!(s.root.find("LabelSplitNote").is_none() && start[3] < note[1]);
+    for t in tmf_menu::interact::targets(&noted.root, &noted.runtime).iter().filter(|t| t.id.starts_with("GridPlayerProfiles")) {
+        assert!(note[3] < t.rect[1], "{} {:?} lies over the note {note:?}", t.id, t.rect);
+    }
     // A profile seat: the card (profile choice), its device line and its remove cross are separate targets, the
     // device line inside the card and on top of it.
     let t = tmf_menu::interact::targets(&s.root, &s.runtime);
@@ -628,4 +812,43 @@ fn split_screen_card_and_setup_page() {
         assert_eq!(top, Some(line), "the device line wins over the card");
     }
     assert!(!ids.contains(&"GridPlayerProfiles#2/EntryLogin"), "an empty seat has no device line");
+}
+
+/// The waiting message keeps text, bar and button inside the frame's own window.
+#[test]
+#[ignore]
+fn wait_message_stays_in_its_window() {
+    let dir = tmf_paths::find_packs(None).expect("Packs folder");
+    let set = tmf_menu::set::MenuSet::load(&packs(), &tmf_paths::game_dir_of(&dir), "de").unwrap();
+    for (progress, abortable) in [(Some(0.5), true), (Some(0.5), false), (None, true), (None, false)] {
+        let s = tmf_menu::screens::wait_message(None, &set, "Computing shadows", progress, abortable).unwrap();
+        let window = s.root.children.iter().find(|c| c.id.as_deref() == Some("QuadBg")).and_then(|w| w.extent()).unwrap();
+        let mut last = window[3];
+        for id in ["LabelMessageDlg", "Progress", "ButtonAbort"] {
+            if id == "Progress" && progress.is_none() || id == "ButtonAbort" && !abortable {
+                continue;
+            }
+            let mut e = s.root.find(id).and_then(|i| i.extent()).unwrap_or_else(|| panic!("{id}"));
+            if id == "LabelMessageDlg" {
+                e[1] = e[3] - 0.036;
+            }
+            println!("{id} {e:?} in {window:?}");
+            assert!(e[0] >= window[0] && e[2] <= window[2] && e[1] >= window[1] && e[3] <= last, "{id}");
+            last = e[1];
+        }
+    }
+}
+
+/// The third editor stands below the original's two, inside the grown window.
+#[test]
+#[ignore]
+fn own_editor_stays_in_the_window() {
+    let dir = tmf_paths::find_packs(None).expect("Packs folder");
+    let set = tmf_menu::set::MenuSet::load(&packs(), &tmf_paths::game_dir_of(&dir), "de").unwrap();
+    let s = tmf_menu::screens::choose_editor(None, &set, true, true).unwrap();
+    let grown = s.runtime.grow["FrameDialogChooseEditor>QuadBg"];
+    let window = s.root.children.iter().find(|c| c.id.as_deref() == Some("QuadBg")).and_then(|w| w.extent()).unwrap();
+    let [simple, advanced, own] = ["ButtonSimple", "ButtonAdvanced", "ButtonOpenTmf"].map(|id| s.root.find(id).and_then(|i| i.extent()).unwrap());
+    println!("{simple:?} {advanced:?} {own:?} in {window:?} grown by {grown}");
+    assert!(own[3] < simple[1].min(advanced[1]) && own[1] > window[1] - grown && own[0] > window[0] && own[2] < window[2]);
 }

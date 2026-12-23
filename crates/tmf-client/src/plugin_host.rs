@@ -1,7 +1,7 @@
 //! The client's side of the native plugin host (`tmf-plugins`, docs/PLUGIN-API.md): starts it, feeds it the game
 //! state and events once per frame, routes input to its Dear ImGui and hands its draw data to `plugin_gfx`.
-//! Without an installed plugin package `tmf_plugins::start` returns false and every call here returns at once, so
-//! the client looks and runs as before.
+//! Without an installed plugin package nothing starts and every call here returns at once, so the client looks and
+//! runs as before, until the player opens the menu for our own page (`modes_page.rs`).
 
 use crate::sim_thread::{PluginTick, PluginTickKind, StartPhase};
 use crate::{App, Phase};
@@ -18,6 +18,10 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 #[derive(Default)]
 pub struct PluginHost {
     on: bool,
+    /// No package is installed: what [`PluginHost::wake`] starts the host with.
+    asleep: Option<(Option<PathBuf>, bool, bool)>,
+    /// At least one package is installed.
+    packages: bool,
     out: tmf_plugins::FrameOutput,
     last: Option<Instant>,
     /// Identity of the race whose MAP_LOADED went out (address of the boxed `Race`).
@@ -77,6 +81,23 @@ fn environments_of(packs: Option<&Path>) -> u32 {
 
 impl PluginHost {
     pub fn start(packs: Option<&Path>, safe_mode: bool, automated: bool) -> PluginHost {
+        let host = PluginHost::start_with(tmf_plugins::start, packs, safe_mode, automated);
+        if host.on || plugin_data_dir(automated).is_none() {
+            return PluginHost { packages: host.on, ..host };
+        }
+        PluginHost { asleep: Some((packs.map(Path::to_path_buf), safe_mode, automated)), ..host }
+    }
+
+    /// The menu is wanted although no package is installed.
+    fn wake(&mut self) {
+        if let Some((packs, safe_mode, automated)) = self.asleep.take() {
+            let keys = (self.ctrl, self.shift, self.alt);
+            *self = PluginHost::start_with(tmf_plugins::start_without_packages, packs.as_deref(), safe_mode, automated);
+            (self.ctrl, self.shift, self.alt) = keys;
+        }
+    }
+
+    fn start_with(start: fn(tmf_plugins::Config) -> bool, packs: Option<&Path>, safe_mode: bool, automated: bool) -> PluginHost {
         let Some(data_dir) = plugin_data_dir(automated) else { return PluginHost::default() };
         let t = crate::platform::timestamp();
         let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_default();
@@ -86,7 +107,7 @@ impl PluginHost {
         tmf_plugins::mods::set_lister(move || {
             tmf_tmx::Dirs::system().map(|d| crate::resource_packs::list(&crate::resource_packs::roots(&user_dirs, &d))).unwrap_or_default()
         });
-        let ok = tmf_plugins::start(tmf_plugins::Config {
+        let ok = start(tmf_plugins::Config {
             data_dir,
             host_version: env!("CARGO_PKG_VERSION").into(),
             language: "en".into(),
@@ -116,6 +137,7 @@ impl PluginHost {
         }
         tmf_plugins::control::set_inspector(inspect_file);
         tmf_plugins::control::set_roots(control_roots(packs));
+        tmf_plugins::page::set(crate::modes_page::NAME, &[]);
         println!("Plugin host: {}", tmf_plugins::log_path().unwrap_or_default());
         // Screenshots of the plugin menu without sending keys to the window.
         if automated && std::env::var_os("TMF_PLUGIN_MENU").is_some() {
@@ -133,14 +155,20 @@ impl PluginHost {
         self.on && self.out.menu_open
     }
 
-    /// The host runs (at least one package installed), so the menu can be opened: the phone's plugin button
-    /// (spec OFFEN-1) is shown only then.
+    /// The plugin menu is open now, also before its first frame: it takes the inputs.
+    pub fn menu_takes_input(&self) -> bool {
+        self.on && tmf_plugins::input::menu_open()
+    }
+
+    /// At least one package is installed: the phone's plugin button (spec OFFEN-1) and the card in the main menu are
+    /// shown only then.
     pub fn can_open_menu(&self) -> bool {
-        self.on
+        self.on && self.packages
     }
 
     /// Opens the plugin menu as the menu key (Insert) does.
-    pub fn open_menu(&self) {
+    pub fn open_menu(&mut self) {
+        self.wake();
         if self.on {
             tmf_plugins::input::set_menu(true);
         }
@@ -158,7 +186,15 @@ impl PluginHost {
 
     /// Routes one window event (spec 5.2). `true`: the game must not use it.
     pub fn window_event(&mut self, event: &WindowEvent) -> bool {
+        if self.asleep.is_some() && is_menu_key(event) && ![self.ctrl, self.shift, self.alt].contains(&true) {
+            self.open_menu();
+            return self.eaten.event(Held::Key(PhysicalKey::Code(KeyCode::Insert)), true, true);
+        }
         if !self.on {
+            if let WindowEvent::ModifiersChanged(m) = event {
+                let s = m.state();
+                (self.ctrl, self.shift, self.alt) = (s.control_key(), s.shift_key(), s.alt_key());
+            }
             return false;
         }
         use tmf_plugins::input;
@@ -219,6 +255,12 @@ impl PluginHost {
             _ => false,
         }
     }
+}
+
+/// The key that opens the menu as long as no package is installed.
+fn is_menu_key(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::KeyboardInput { event: k, .. }
+        if k.physical_key == PhysicalKey::Code(KeyCode::Insert) && k.state == ElementState::Pressed && !k.repeat)
 }
 
 /// winit key -> ImGui-style key name as `otmf_io_key` and hotkey texts use them.
@@ -369,6 +411,9 @@ impl App {
                 Command::SaveReplay { plugin, name } => {
                     let Some(dir) = tmf_paths::own_replays_dir() else { continue };
                     *SAVE_SOURCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(plugin.clone());
+                    if self.save_mod_run(&dir, &name) {
+                        continue;
+                    }
                     match self.write_run_replay(Some((&dir, &name))) {
                         Some(p) => println!("Plugin {plugin}: replay saved: {}", p.display()),
                         None => {
@@ -661,7 +706,7 @@ impl App {
         match &mut self.phase {
             Phase::Menu => state = STATE_MAIN_MENU,
             Phase::Loading { .. } => state = STATE_LOADING,
-            Phase::Editor(_) => state = STATE_EDITOR,
+            Phase::Editor(_) | Phase::Workshop(_) => state = STATE_EDITOR,
             Phase::Race(r) => {
                 let replay = r.mode == tmf_scene::Mode::Replay || r.watching;
                 state = if replay {
@@ -975,7 +1020,7 @@ impl App {
         let Some(l) = self.instance.as_ref() else { return };
         let handoffs = l.poll();
         for h in handoffs {
-            if matches!(self.phase, Phase::Editor(_)) {
+            if matches!(self.phase, Phase::Editor(_) | Phase::Workshop(_)) {
                 eprintln!("{}: not opened while the editor runs", h.file.display());
                 continue;
             }

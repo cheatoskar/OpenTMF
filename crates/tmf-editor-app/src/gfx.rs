@@ -15,6 +15,8 @@ use crate::view;
 pub struct Helpers {
     pub grid: DynamicMeshId,
     pub cube: DynamicMeshId,
+    /// The same, see-through.
+    pub glass: DynamicMeshId,
     /// Additive unit square: faces and lines of the cursor box.
     pub quad: DynamicMeshId,
     /// Direction arrow of the test mode.
@@ -38,11 +40,19 @@ pub struct RenderOptions {
     pub msaa: u32,
     pub anisotropy: u16,
     pub quality: tmf_render::RenderQuality,
+    pub post_fx: bool,
+    pub improved: bool,
 }
 
 impl RenderOptions {
     fn settings(&self) -> tmf_render::Settings {
-        tmf_render::Settings { msaa: self.msaa.max(1), anisotropy: self.anisotropy.max(1), ..Default::default() }
+        tmf_render::Settings { msaa: self.msaa.max(1), anisotropy: self.anisotropy.max(1), post_fx: self.post_fx, ..Default::default() }
+    }
+
+    fn apply(&self, scene: &mut SceneRenderer) {
+        scene.set_quality(self.quality);
+        // Prepared in the background; `look_frame` changes over.
+        scene.request_improved(if self.improved { tmf_render::IMPROVED_ALL } else { 0 });
     }
 }
 
@@ -132,7 +142,7 @@ impl Gfx {
         };
         surface.configure(&device, &config);
         let mut scene = SceneRenderer::new(&device, &queue, format, o.settings(), Some(&adapter));
-        scene.set_quality(o.quality);
+        o.apply(&mut scene);
         scene.resize(config.width, config.height);
         let mut overlay = Overlay::new(&device, &queue, format);
         overlay.resize(config.width, config.height);
@@ -154,7 +164,7 @@ impl Gfx {
         grid: &tmf_editor::catalog::Grid,
     ) -> Gfx {
         let mut scene = SceneRenderer::new(&device, &queue, format, o.settings(), adapter);
-        scene.set_quality(o.quality);
+        o.apply(&mut scene);
         scene.resize(size.0, size.1);
         let mut overlay = Overlay::new(&device, &queue, format);
         overlay.resize(size.0, size.1);
@@ -190,10 +200,12 @@ impl Gfx {
         self.overlay.resize(w, h);
     }
 
+    /// `whole`: the scene `extras` belongs to, of which `scene` may be a part.
     #[allow(clippy::too_many_arguments)]
     pub fn load_scene(
         &mut self,
         scene: &RenderScene,
+        whole: &RenderScene,
         extras: Option<&RenderSceneExtras>,
         mood: Option<&tmf_mood::MoodParams>,
         textures: Arc<dyn tmf_render::TextureSource>,
@@ -201,7 +213,7 @@ impl Gfx {
         grid: &tmf_editor::catalog::Grid,
         ground_y: i32,
     ) {
-        self.load_scene_lit(scene, extras, mood, textures, car, grid, ground_y, None);
+        self.load_scene_lit(scene, whole, extras, mood, textures, car, grid, ground_y, None);
     }
 
     /// [`Gfx::load_scene`] with a baked lightmap (the editor's "Compute shadows"); returns the renderer's complaint, if any.
@@ -209,6 +221,7 @@ impl Gfx {
     pub fn load_scene_lit(
         &mut self,
         scene: &RenderScene,
+        whole: &RenderScene,
         extras: Option<&RenderSceneExtras>,
         mood: Option<&tmf_mood::MoodParams>,
         textures: Arc<dyn tmf_render::TextureSource>,
@@ -226,6 +239,13 @@ impl Gfx {
             }
             self.scene.set_sprites(e.sprites.clone());
         }
+        // As the race does (`tmf-client` `Gfx::load_track`): the lamps' light and their halos.
+        let lamps = extras.map(|e| shown_corpora(whole, e));
+        let solid = |p: &str| textures.solid_lights(p);
+        let lights = lamps.as_ref().map(|e| tmf_render::blocklight::place(whole, e, &solid).0).unwrap_or_default();
+        let free = free_light(scene, mood, &lights);
+        self.scene.set_block_lights(lights);
+        self.scene.set_block_flares(lamps.as_ref().map(|e| tmf_render::blocklight::place_flares(whole, e, &solid)).unwrap_or_default());
         self.scene.set_mood(mood);
         let mut error = None;
         match lightmap {
@@ -235,6 +255,7 @@ impl Gfx {
             }
             None => self.scene.load_scene_with(scene, textures, &tmf_render::SceneExtras::default()),
         }
+        self.scene.set_free_light(free);
         self.helpers = add_helpers(&mut self.scene, grid, ground_y, car);
         self.loads += 1;
         error
@@ -252,6 +273,7 @@ impl Gfx {
     }
 
     fn encode(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, cam: &Camera, dynamic: &[DynamicObject]) {
+        self.scene.look_frame();
         self.scene.render(enc, view, cam, dynamic);
         self.overlay.render(enc, view);
     }
@@ -324,6 +346,37 @@ impl Gfx {
     }
 }
 
+/// The corpora of the instances that are drawn: the start put in for the lighting is hidden and has no lamps.
+fn shown_corpora(scene: &RenderScene, e: &RenderSceneExtras) -> RenderSceneExtras {
+    let shown = |(i, c): (usize, &Option<u32>)| c.filter(|_| scene.instances.get(i).is_some_and(|i| i.visible));
+    RenderSceneExtras { corpora: e.corpora.clone(), instance_corpus: e.instance_corpus.iter().enumerate().map(shown).collect(), ..Default::default() }
+}
+
+/// The original shows a track without computed shadows in the light of its lightmap, only without the shadows.
+#[cfg(feature = "fv")]
+fn free_light(scene: &RenderScene, mood: Option<&tmf_mood::MoodParams>, lights: &[tmf_render::blocklight::BlockLight]) -> Option<tmf_render::FreeLight> {
+    let mood = mood?;
+    let paths = scene.materials.iter().map(|m| m.source_path.as_str());
+    let f = tmf_lightmap::FreeLight::new(&mood.environment, &format!("{:?}", mood.mood), paths)?;
+    let [x, y, _, w] = mood.lightmap_scale_ad_trans_da.value;
+    Some(tmf_render::FreeLight {
+        encoding: if f.sky_and_sun {
+            tmf_render::LightmapEncoding::AmbientSun { amb_min: w, amb_max: x + w, dir_scale: y }
+        } else {
+            tmf_render::LightmapEncoding::Rgb { scale: 1.0 }
+        },
+        sun_cosine: f.sun_cosine,
+        general: f.general,
+        lamp_gain: lights.iter().map(|l| f.lamp_gain(l.radius)).collect(),
+        materials: f.materials,
+    })
+}
+
+#[cfg(not(feature = "fv"))]
+fn free_light(_: &RenderScene, _: Option<&tmf_mood::MoodParams>, _: &[tmf_render::blocklight::BlockLight]) -> Option<tmf_render::FreeLight> {
+    None
+}
+
 fn plain_arrow() -> DynamicMaterial {
     DynamicMaterial { class: MaterialClass::Opaque, color: [1.0; 4], texture: None }
 }
@@ -333,11 +386,60 @@ fn add_helpers(scene: &mut SceneRenderer, grid: &tmf_editor::catalog::Grid, grou
     let g = view::ground_grid(grid, ground_y);
     let grid_id = scene.add_dynamic_mesh(&g, plain.clone());
     let cube = scene.add_dynamic_mesh(&view::unit_cube(), plain);
+    let glass = scene.add_dynamic_mesh(&view::unit_cube(), DynamicMaterial { class: MaterialClass::AlphaBlend, color: [1.0; 4], texture: None });
     let quad = scene.add_dynamic_mesh(&view::unit_quad(), DynamicMaterial { class: MaterialClass::Additive, color: [1.0; 4], texture: None });
     // SArrowParam(colour, no iso, cell size, 0.2, 0.8, 0.2) scaled by ArrowSetTopo: tip at the cell size, head radius
     // 0.2, shaft to 0.8 and shaft radius 0.2 x 0.2 of it.
     let s = grid.square_size;
     let arrow = scene.add_dynamic_mesh(&view::arrow_mesh(s, s * 0.2 * 0.2, s * 0.8, s * 0.2), plain_arrow());
     let car = car.map(|m| scene.add_car_model(m)).filter(|h| h.part_count() > 0);
-    Helpers { grid: grid_id, cube, quad, arrow, car }
+    Helpers { grid: grid_id, cube, glass, quad, arrow, car }
+}
+
+#[cfg(all(test, feature = "fv"))]
+mod tests {
+    use super::*;
+
+    /// The empty stadium of a new track brings the lights and halos of its masts and roofs, and the hidden start none.
+    #[test]
+    #[ignore = "needs the game packs and the ForeverValidator DLL"]
+    fn the_empty_stadium_has_its_lamps() {
+        use tmf_render::TextureSource;
+        let packs = tmf_paths::find_packs(None).expect("packs");
+        let cat = tmf_editor::BlockCatalog::load(&tmf_pak::PackSet::open(&packs).unwrap(), Some("Stadium")).unwrap();
+        let start = crate::blockmesh::start_block(&cat);
+        let (scene, extras) = crate::blockmesh::probe_scene(&packs, "Stadium", &[], start.as_ref()).unwrap();
+        let (src, e) = (tmf_render::pak::PakTextureSource::open(&packs).unwrap(), shown_corpora(&scene, &extras.unwrap()));
+        let flares = tmf_render::blocklight::place_flares(&scene, &e, &|p| src.solid_lights(p));
+        let lights = tmf_render::blocklight::place(&scene, &e, &|p| src.solid_lights(p)).0;
+        for mood in ["Night", "Sunset"] {
+            let f = tmf_lightmap::FreeLight::new("Stadium", mood, ["StadiumGrass.Material.Gbx"]).unwrap();
+            let rows = f.materials[0].unwrap();
+            for at in [[512.0, 9.0, 512.0], [512.0, 9.0, 100.0], [100.0, 9.0, 100.0]] {
+                let mut lamps = [0.0f32; 3];
+                for l in &lights {
+                    let b = tmf_lightmap::BakeLight {
+                        pos: l.pos.to_array(),
+                        dir: l.dir.to_array(),
+                        color: l.diffuse,
+                        radius: l.radius,
+                        cos_inner: l.cos_inner,
+                        cos_outer: l.cos_outer,
+                        source_size: l.source_size,
+                    };
+                    let c = b.unshadowed(at, [0.0, 1.0, 0.0]).0;
+                    (0..3).for_each(|k| lamps[k] += c[k] * f.lamp_gain(l.radius));
+                }
+                let texel: [f32; 3] = std::array::from_fn(|k| rows[0][k] + rows[1][k] + rows[2][k] * 0.6 + rows[3][k] * lamps[k]);
+                println!("{mood}: lamps {lamps:.3?}, grass texel {texel:.3?} at {at:?}");
+                assert!(texel.iter().all(|v| *v > 0.3), "open grass is bright without computed shadows");
+            }
+        }
+        let mut by_texture = std::collections::BTreeMap::new();
+        for f in &flares {
+            *by_texture.entry((f.texture.clone(), f.night_only)).or_insert(0) += 1;
+        }
+        println!("{} lights, {} halos: {by_texture:?}", lights.len(), flares.len());
+        assert!(!lights.is_empty() && flares.iter().any(|f| f.night_only));
+    }
 }

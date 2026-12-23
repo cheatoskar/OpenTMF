@@ -31,7 +31,10 @@ mod gpu_atlas;
 pub mod gbx;
 pub mod locate;
 pub mod prepare;
+#[cfg(feature = "gpu")]
+mod sight;
 mod uv_set_table;
+mod free;
 
 use std::path::{Path, PathBuf};
 
@@ -41,6 +44,7 @@ pub use corpus::{Corpus, CorpusTable, coverage, coverage_above, instance_rects, 
 pub use bake::{BakeLight, BakeOutput, BakeParams, Encoding, bake_scene};
 pub use bakefile::bake_for_map;
 pub use dds::{Format, Texture};
+pub use free::FreeLight;
 pub use gbx::{Error, Result};
 pub use locate::{
     MapIdent, challenge_from_replay, default_search_dirs, find_cache_files, game_cache_dirs, map_ident,

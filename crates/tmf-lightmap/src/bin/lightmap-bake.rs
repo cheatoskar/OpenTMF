@@ -141,7 +141,7 @@ fn run() -> Result<(), String> {
     if let Some(path) = std::env::var_os("LM_SET_DUMP") {
         return set_dump(&scene, &extras, &ident, &packs, Path::new(&path));
     }
-    let mut p = BakeParams::new(&ident.environment, &ident.decoration, mp.light_dir.value);
+    let mut p = BakeParams::new(&ident.environment, &ident.decoration, mp.bake_light_dir());
     if let Some(v) = a.sun {
         p.sun_rays = v;
     }
@@ -157,6 +157,10 @@ fn run() -> Result<(), String> {
     p.progress = true;
     p.want_features = a.compare || ["LM_BAKE_FIT", "LM_BAKE_ORDER"].iter().any(|k| std::env::var_os(k).is_some());
     p.profile = std::env::var_os("LM_GPU_PROFILE").is_some();
+    // Every lamp ray of every texel, to compare against.
+    p.lamp_shortcuts = std::env::var_os("LM_LIGHT_FULL").is_none();
+    // "<cell in metres>,<cells per side of a coarse one>"
+    p.sight_cells = std::env::var("LM_SIGHT").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
     p.gpu = a.gpu;
     p.gpu_raster = std::env::var_os("LM_GPU_LEGACY").is_none();
     if let Some(v) = std::env::var("LM_GPU_BUDGET_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -255,6 +259,13 @@ fn run() -> Result<(), String> {
         let t = Instant::now();
         let prep = tmf_lightmap::prepare::prepare(Ok(lm), &scene, Some(&extras), None, false);
         println!("  prepare (map atlas for the renderer): {:.3} s, {} instances lit", t.elapsed().as_secs_f64(), prep.report.instances_mapped);
+        let t = Instant::now();
+        let planned = tmf_lightmap::prepare::planned_uvs(&scene, &extras, p.outside);
+        let other: Vec<usize> = (0..planned.len()).filter(|&i| planned[i] != prep.mesh_uv[i]).collect();
+        println!("  UVs planned before the bake: {:.3} s, {} of {} meshes differ {:?}", t.elapsed().as_secs_f64(), other.len(), planned.len(), &other[..other.len().min(8)]);
+    }
+    if let (Some(path), Some(game)) = (std::env::var_os("LM_BAKE_OWNERS"), &game) {
+        owners(&scene, &extras, &out, game, Path::new(&path))?;
     }
     if let Some(path) = std::env::var_os("LM_BAKE_INSTDIAG") {
         instance_diag(&scene, &extras, &out, Path::new(&path))?;
@@ -490,6 +501,54 @@ fn lstsq(rows: &[(Vec<f64>, f64)]) -> Vec<f64> {
         }
     }
     a.iter().map(|r| r[n]).collect()
+}
+
+/// `LM_BAKE_OWNERS=<file>`: appends, per material and block kind, how many atlas texels only that material's meshes
+/// cover (their lightmap UV set) and how many of those the game left black, i.e. never wrote.
+fn owners(scene: &tmf_scene::RenderScene, extras: &tmf_scene::RenderSceneExtras, out: &BakeOutput, game: &Lightmap, path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    const NONE: u32 = u32::MAX;
+    const MANY: u32 = u32::MAX - 1;
+    let size = game.atlas.width as usize;
+    let rects = tmf_lightmap::instance_rects(&out.mapping, &out.table.instance_corpus);
+    let mut owner = vec![NONE; size * size];
+    let corpus = |i: usize| out.table.instance_corpus.get(i).copied().flatten().map(|c| &out.table.corpora[c as usize]);
+    let mut uv_of: std::collections::HashMap<u32, Option<Vec<[f32; 2]>>> = Default::default();
+    for (i, it) in scene.instances.iter().enumerate() {
+        let (Some(c), Some(r)) = (corpus(i), rects.get(i).filter(|r| r[0] > 0.0 && it.lod_level == 0)) else { continue };
+        let mesh = &scene.meshes[it.mesh as usize];
+        let uv = uv_of.entry(it.mesh).or_insert_with(|| {
+            let sets = tmf_lightmap::prepare::uv_sets(scene, Some(extras), it.mesh as usize);
+            let tiles = if c.outside { 1 } else { c.tile_count_u.max(1) };
+            let name = &scene.materials[it.material as usize].source_path;
+            tmf_lightmap::bake::baked_uv_set(name, &sets, &mesh.indices, mesh.vertices.len(), tiles).map(|k| sets[k].clone())
+        });
+        let Some(uv) = uv else { continue };
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let px = t.map(|k| {
+                let q = uv[k as usize];
+                [(q[0] * r[0] + r[2]) * size as f32, (q[1] * r[1] + r[3]) * size as f32]
+            });
+            tmf_lightmap::bake::raster_tri(px, size, size, |x, y, _| {
+                let o = &mut owner[y * size + x];
+                *o = if *o == NONE || *o == it.material { it.material } else { MANY };
+            });
+        }
+    }
+    let px = game.atlas.to_rgba8();
+    let mut n = vec![[0u64; 2]; scene.materials.len()];
+    for (o, p) in owner.iter().zip(px.as_chunks::<4>().0) {
+        if *o < MANY {
+            let e = &mut n[*o as usize];
+            e[0] += 1;
+            e[1] += u64::from(p[0].max(p[1]).max(p[2]) == 0);
+        }
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
+    for (m, [all, black]) in scene.materials.iter().zip(n).filter(|(_, n)| n[0] > 0) {
+        writeln!(f, "{}	{}	{all}	{black}", game.cache.decoration, m.source_path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// `LM_BAKE_ORDER=<dir>`: block table with our cells, our raw (undilated) terms and the game atlas,

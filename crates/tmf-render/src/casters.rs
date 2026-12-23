@@ -62,7 +62,7 @@ pub(crate) struct Casters {
     near_half: f32,
 }
 
-fn view(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::TextureView {
+fn view(device: &crate::dev::Dev, label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -97,7 +97,7 @@ fn light_box(lo: Vec3, hi: Vec3, u: Vec3, v: Vec3, f: Vec3) -> [f32; 6] {
 }
 
 impl Casters {
-    pub(crate) fn new(device: &wgpu::Device, pipes: [wgpu::RenderPipeline; 2], globals_size: u64) -> Casters {
+    pub(crate) fn new(device: &crate::dev::Dev, pipes: [wgpu::RenderPipeline; 2], globals_size: u64) -> Casters {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let globals = || {
             device.create_buffer(&wgpu::BufferDescriptor {

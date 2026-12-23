@@ -7,7 +7,8 @@
   "games": ["opentmf"],
   "binaries": {
     "windows-x64": "otmf_example.dll",
-    "linux-x64": "libotmf_example.so"
+    "linux-x64": "libotmf_example.so",
+    "macos": "libotmf_example.dylib"
   },
   "description": "Speed widget, a toast and checkpoint log lines.",
   "author": "OpenTMF",

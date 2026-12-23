@@ -18,6 +18,7 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use tmf_scene::{Mesh, RenderScene};
 use wgpu::util::{DeviceExt, RenderEncoder};
 
+use crate::dev::Dev;
 use crate::env::Environment;
 use crate::loader::Loader;
 use crate::tween::{TweenFrames, TweenLive};
@@ -34,6 +35,8 @@ use crate::texture::{
 };
 
 mod fsr;
+pub mod portal;
+mod warm;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Initial dynamic instance capacity; the buffer grows on demand.
@@ -437,6 +440,20 @@ pub enum LightmapEncoding {
     },
 }
 
+/// Stadium light where an instance has no lightmap rectangle: the texel the lightmap would hold with nothing in the way,
+/// `rows[0] + rows[1] + rows[2] * sun + rows[3] * lamps` ([`SceneRenderer::set_free_light`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FreeLight {
+    pub encoding: LightmapEncoding,
+    /// The sun term falls with N.L.
+    pub sun_cosine: bool,
+    pub general: [[f32; 3]; 4],
+    /// Per scene material, where it differs from `general`.
+    pub materials: Vec<Option<[[f32; 3]; 4]>>,
+    /// Factor on each block light's colour (`set_block_lights`).
+    pub lamp_gain: Vec<f32>,
+}
+
 /// Rect per scene instance as `[scale_u, scale_v, offset_u, offset_v]`,
 /// `atlas_uv = uv1 * scale + offset`; scale 0 = no lightmap (fallback lighting).
 #[derive(Clone, Debug)]
@@ -444,6 +461,48 @@ pub struct LightmapData {
     pub atlas: TextureImage,
     pub instance_rects: Vec<[f32; 4]>,
     pub encoding: LightmapEncoding,
+}
+
+impl LightmapData {
+    /// Takes the hard bright block floors out (`even_light`); for the game's own atlases.
+    pub fn even_out(&mut self, scene: &RenderScene, mesh_uv: &[Vec<[f32; 2]>]) {
+        if matches!(self.encoding, LightmapEncoding::Rgb { .. }) {
+            crate::even_light::even_out(scene, mesh_uv, &self.instance_rects, &mut self.atlas);
+        }
+    }
+}
+
+/// A lightmap whose atlas is on the GPU, for [`SceneRenderer::show_lightmap`].
+pub struct ReadyLightmap {
+    view: wgpu::TextureView,
+    instance_rects: Vec<[f32; 4]>,
+    encoding: LightmapEncoding,
+    ground: [f32; 4],
+    red: Option<crate::light_from_map::RedChannel>,
+}
+
+/// The slow part of [`SceneRenderer::set_lightmap`] for the loaded scene, on any thread.
+pub struct LightmapMaker {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    bc: bool,
+    /// Scene instances of the ground, whose mean light the grass blades take.
+    ground: Vec<u32>,
+}
+
+impl LightmapMaker {
+    pub fn make(&self, lm: &LightmapData) -> Result<ReadyLightmap, String> {
+        let p = prepare_for_gpu(lm.atlas.clone(), self.bc, TextureQuality::Full)?;
+        let tex = upload_texture_in_strips(&self.device, &self.queue, &p, "tmf-render-lightmap");
+        let ground = self.ground.iter().map(|&i| lm.instance_rects.get(i as usize).copied().unwrap_or([0.0; 4]));
+        Ok(ReadyLightmap {
+            view: tex.create_view(&wgpu::TextureViewDescriptor::default()),
+            instance_rects: lm.instance_rects.clone(),
+            encoding: lm.encoding,
+            ground: ground_lightmap_mean(&lm.atlas, ground),
+            red: crate::light_from_map::RedChannel::of(&lm.atlas),
+        })
+    }
 }
 
 /// Lens of the start lights that glows (`StadiumStartSignGlow`); the countdown of the race sets it.
@@ -674,8 +733,12 @@ struct Globals {
     amb_shade: [f32; 4],
     // near cascade: uv rectangle of everything drawn into it (min x, min y, max x, max y), grown by the widest filter reach
     shadow_box: [f32; 4],
-    // near cascade: nearest light-space depth drawn into it, unused x3
+    // near cascade: nearest light-space depth drawn into it; fine static cascade: on, layer, offset towards the sun (m)
     shadow4: [f32; 4],
+    // wide static map: layer (0: none), offset towards the sun (m), unused x2
+    shadow5: [f32; 4],
+    // wide static map: world -> light space
+    shadow_view_projw: [[f32; 4]; 4],
     // car LightFromMap: r' of the day branch below the focus car, 1 by day, unused x2
     car_lfm: [f32; 4],
     // block spot/ball lights of the vertex prelight (`blocklight.rs`): count, unused x3; then per light (pos, radius),
@@ -693,6 +756,32 @@ struct Globals {
     ghost_tint: [f32; 4],
     // render scale (`fsr.rs`): log2 and value, 0 and 1 at full size
     scale: [f32; 4],
+    // shadows of the player's car from block lamps (`CasterLamp`): count, unused x3; light cameras; (position, darkness)
+    car_lamp_n: [f32; 4],
+    car_lamp_vp: [[[f32; 4]; 4]; CAR_LAMPS],
+    car_lamp: [[f32; 4]; CAR_LAMPS],
+    // fine static cascade (`FINE_SHADOW_EXTENT`)
+    shadow_view_proj3: [[f32; 4]; 4],
+    // light without a lightmap rectangle (`FreeLight`): on, sun term by N.L, unused x2; rows of 4, the general ones first
+    free: [f32; 4],
+    free_rows: [[f32; 4]; 4 * FREE_ROWS],
+}
+
+/// Different row sets of a [`FreeLight`]; materials beyond take the general one.
+const FREE_ROWS: usize = 48;
+
+/// Shadows of the player's car from block lamps at a time (`ShadowCountCarHuman` is 4 by night and at sunset).
+const CAR_LAMPS: usize = 4;
+/// Sphere around the car that a lamp's shadow camera covers: radius and height of its centre above the car's origin.
+const CAR_LAMP_RADIUS: f32 = 3.2;
+const CAR_LAMP_CENTRE: f32 = 0.5;
+
+/// A block lamp that throws a shadow of the player's car this frame.
+#[derive(Clone, Copy, Debug)]
+struct CasterLamp {
+    view_proj: Mat4,
+    pos: Vec3,
+    dark: f32,
 }
 
 /// Block lights in the shader at a time: the nearest to the camera.
@@ -763,6 +852,13 @@ const SHADOW_EXTENT: f32 = 4.0;
 /// camera stands in for its splits. Half width, snapping step of the centre, distance of the eye along the sun.
 const STATIC_SHADOW_EXTENT: f32 = 256.0;
 const STATIC_SHADOW_SNAP: f32 = 32.0;
+/// Largest half width of the wide static map, which covers the whole track beyond the static cascade.
+const WIDE_SHADOW_MAX: f32 = 1500.0;
+/// Fine static cascade of the vertex-lit environments: the original's splits end at 4, 10, 27 and 60 m
+/// (analysis of the original executable) with 2048 texels each; the 0.25 m texels of the wide
+/// one lose anything as thin as a lamp head (BayA3).
+const FINE_SHADOW_EXTENT: f32 = 64.0;
+const FINE_SHADOW_SNAP: f32 = 8.0;
 /// Fixed-pipeline draw lists that go through the indirect buffer: water reflection (opaque, cut-out, sky; above
 /// the water), refraction (opaque, underwater, cut-out; below it), each split into the groups wholly on that side
 /// (`water_side`) and the rest, then the static cascade (opaque, cut-out).
@@ -1045,7 +1141,7 @@ struct Bundles {
 }
 
 pub struct SceneRenderer {
-    device: wgpu::Device,
+    device: Dev,
     queue: wgpu::Queue,
     format: wgpu::TextureFormat,
     settings: Settings,
@@ -1065,12 +1161,14 @@ pub struct SceneRenderer {
     sprites: crate::sprites::Sprites,
     /// Sprite batches for the next `load_scene*` (`set_sprites`).
     pending_sprites: Option<Vec<tmf_scene::SpriteBatch>>,
+    pending_blocks: Vec<u32>,
     /// Linked mobils for the next `load_scene*` (`set_linked_solids`).
     pending_linked: Vec<tmf_scene::LinkedSolid>,
     /// Spinning linked parts of the current scene.
     linked: Vec<crate::linked::LinkedLive>,
     /// Block spot lights of the scene (`set_block_lights`).
     block_lights: Vec<crate::blocklight::BlockLight>,
+    beam_lamps: Vec<crate::improved::BeamLamp>,
     /// Lens flares of the block lights (`set_block_flares`) and their textures by path.
     block_flares: Vec<crate::blocklight::BlockFlare>,
     flare_tex: HashMap<String, ParticleTextureId>,
@@ -1144,6 +1242,8 @@ pub struct SceneRenderer {
     car_env_layer: u32,
     has_lightmap: bool,
     lm_encoding: LightmapEncoding,
+    free_light: Option<FreeLight>,
+    free_rows: [[f32; 4]; 4 * FREE_ROWS],
     grass_lm: [f32; 4],
     lfm: crate::light_from_map::LightFromMap,
     car_lfm: f32,
@@ -1212,6 +1312,7 @@ pub struct SceneRenderer {
     /// Effects of the improved look (`crate::improved`), 0 = the original look.
     improved: u32,
     improved_post: Option<crate::improved::ImprovedPost>,
+    improved_sky: Option<crate::improved_sky::ImprovedSky>,
     /// Shader packs (`crate::pack`, docs/PLUGIN-API.md 8): made when the first one is set; the list to rebuild them.
     packs: Option<crate::pack::Packs>,
     pack_list: Vec<crate::pack::ActivePack>,
@@ -1239,16 +1340,16 @@ pub struct SceneRenderer {
     spot_redraw: bool,
     spot_globals: Vec<wgpu::Buffer>,
     spot_binds: Vec<wgpu::BindGroup>,
+    /// Lamps with a shadow of the player's car this frame; globals and pass bind groups per lamp.
+    car_lamps: Vec<CasterLamp>,
+    lamp_globals: Vec<wgpu::Buffer>,
+    lamp_binds: Vec<wgpu::BindGroup>,
     headlight: Option<Headlight>,
     /// Car matrix of this frame (`set_headlight_pose`); `None`: projector off.
     headlight_pose: Option<Mat4>,
     trail_in: crate::tmvs::trail::TrailIn,
     /// The first car model's tyres since the scene load (the player's), for the TMVS spray (`CarPose::wheels`).
     pub(crate) car_wheels: Option<[f32; 4]>,
-    /// One part of every car model with the car's box (-1..1) in the part's space.
-    pub(crate) car_marks: Vec<(DynamicMeshId, Mat4)>,
-    /// The boxes of the frame's cars (`improved::Frame::cars`).
-    car_boxes: Vec<Mat4>,
     /// The video export's samples per frame (1 live): above 1 TMVS turns its edge smoothing and the TAA jitter off.
     pub(crate) export_samples: u32,
     /// A video export renders (TMVS `g_exporting`).
@@ -1263,11 +1364,16 @@ pub struct SceneRenderer {
     other_list: Vec<crate::pack::ActivePack>,
     /// [`Self::render_other`] draws.
     other_side: bool,
+    portals: Option<portal::Portals>,
+    /// The camera behind a portal draws ([`Self::render_portal_view`]).
+    nested: Option<portal::Nested>,
     /// TMVS GameNight and EngineMoon.
     night: crate::tmvs::night::Night,
     /// Scene materials with the horizon painted on, and the groups drawn with them (TMVS GameSkyClouds).
     horizon_materials: Vec<bool>,
     horizon_groups: Vec<u32>,
+    /// Ground height under the grass blades and their length (m); length 0 without blades.
+    blades: [f32; 2],
     /// `s_index` of TMVS's Halton jitter (plugin.cpp:6516) and this frame's jitter in uv (`g_jitterUV`).
     taa_jitter_index: u32,
     taa_jitter_uv: [f32; 2],
@@ -1299,17 +1405,25 @@ pub struct SceneRenderer {
     shadow_box: ([f32; 4], f32),
     globals_far_buf: wgpu::Buffer,
     globals_static_buf: wgpu::Buffer,
+    globals_fine_buf: wgpu::Buffer,
+    /// Fine static cascade (`FINE_SHADOW_EXTENT`), in the last layer; `None`: off.
+    fine: FineShadow,
     /// Sun map of the static scene around the camera; redrawn when its snapped centre or the sun moves.
     shadow_vp_static: Option<Mat4>,
     /// Static cascade casters over an RG lightmap (all but grass blades and the planar grass ground).
     lm_casters: Vec<bool>,
     static_shadow_key: Option<[i32; 6]>,
     static_shadow_redraw: bool,
+    /// One coarse sun map of the whole track over an RG lightmap, and its half width: the original has no baked sun
+    /// where shadows are on, and the lightmap's leaves the Stadium's roofs and masts dark.
+    shadow_vp_wide: Option<(Mat4, f32)>,
+    wide_shadow_redraw: bool,
     shadow_focus: Vec3,
     shadows_on: bool,
     quality: RenderQuality,
     viewport: Option<Viewport>,
-    pipe_cache: Option<PipeCache>,
+    /// A look being prepared (`request_shader_packs`).
+    warm: warm::Warm,
     /// Geometry or materials changed since the last upload.
     dyn_dirty: bool,
     pending_uv2: Option<Vec<Option<Vec<[f32; 2]>>>>,
@@ -1362,6 +1476,13 @@ struct Readback {
     done: Arc<std::sync::atomic::AtomicU8>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct FineShadow {
+    vp: Option<Mat4>,
+    key: Option<[i32; 6]>,
+    redraw: bool,
+}
+
 struct ViewState {
     sun_occ: crate::sunocc::SunOcclusion,
     flare_fade: Vec<f32>,
@@ -1386,6 +1507,9 @@ struct ViewCache {
     shadow_vp_static: Option<Mat4>,
     static_shadow_key: Option<[i32; 6]>,
     static_shadow_redraw: bool,
+    shadow_vp_wide: Option<(Mat4, f32)>,
+    wide_shadow_redraw: bool,
+    fine: FineShadow,
     map_shadow_key: u64,
     blk_sel: Vec<u32>,
     light_mask_buf: wgpu::Buffer,
@@ -1730,6 +1854,13 @@ impl SceneRenderer {
         settings: Settings,
         adapter: Option<&wgpu::Adapter>,
     ) -> Self {
+        let device = Dev::open(device, adapter);
+        let r = Self::with_dev(&device, queue, format, settings, adapter);
+        device.save_cache_later();
+        r
+    }
+
+    fn with_dev(device: &Dev, queue: &wgpu::Queue, format: wgpu::TextureFormat, settings: Settings, adapter: Option<&wgpu::Adapter>) -> Self {
         let features = device.features();
         let limits = device.limits();
         // A device that holds fewer slots (some Android drivers report 21) would show every texture past the
@@ -1868,11 +1999,7 @@ impl SceneRenderer {
             label: Some("tmf-render-shader"),
             source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
         });
-        let pipe_cache = PipeCache::open(device, adapter, &src);
-        let pipes = make_pipelines(device, &shader, &layout, format, &caps, &settings, pipe_cache.as_ref().map(|c| &c.cache), None);
-        if let Some(c) = &pipe_cache {
-            c.save();
-        }
+        let pipes = make_pipelines(device, &shader, &layout, format, &caps, &settings, None);
 
         let globals_buf = empty_buffer(
             device,
@@ -1939,10 +2066,16 @@ impl SceneRenderer {
         .expect("1x1 cube")
         .0;
         let env_views = [grey_cube.clone(), grey_cube, white_view.clone()];
-        let shadow = ShadowMap::new(device, shadow_size(RenderQuality::default().shadows), 3);
+        let shadow = ShadowMap::new(device, shadow_size(RenderQuality::default().shadows), 4);
         let globals_far_buf = empty_buffer(
             device,
             "tmf-render-globals-far",
+            std::mem::size_of::<Globals>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let globals_fine_buf = empty_buffer(
+            device,
+            "tmf-render-globals-fine",
             std::mem::size_of::<Globals>() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
@@ -1999,9 +2132,11 @@ impl SceneRenderer {
             cloud_shift: 0.0,
             sprites,
             pending_sprites: None,
+            pending_blocks: Vec::new(),
             pending_linked: Vec::new(),
             linked: Vec::new(),
             block_lights: Vec::new(),
+            beam_lamps: Vec::new(),
             block_flares: Vec::new(),
             flare_tex: HashMap::new(),
             flare_fade: Vec::new(),
@@ -2053,6 +2188,8 @@ impl SceneRenderer {
             car_env_layer: u32::MAX,
             has_lightmap: false,
             lm_encoding: LightmapEncoding::Rgb { scale: 2.0 },
+            free_light: None,
+            free_rows: [[0.0; 4]; 4 * FREE_ROWS],
             grass_lm: [0.0; 4],
             lfm: Default::default(),
             car_lfm: 1.0,
@@ -2101,6 +2238,7 @@ impl SceneRenderer {
             dyn_car_glass: Vec::new(),
             improved: 0,
             improved_post: None,
+            improved_sky: None,
             packs: None,
             pack_list: Vec::new(),
             tmvs_capture: None,
@@ -2118,12 +2256,13 @@ impl SceneRenderer {
             spot_redraw: false,
             spot_globals: Vec::new(),
             spot_binds: Vec::new(),
+            car_lamps: Vec::new(),
+            lamp_globals: Vec::new(),
+            lamp_binds: Vec::new(),
             headlight: None,
             headlight_pose: None,
             trail_in: Default::default(),
             car_wheels: None,
-            car_marks: Vec::new(),
-            car_boxes: Vec::new(),
             export_samples: 1,
             exporting: false,
             splash_test: 0,
@@ -2134,9 +2273,12 @@ impl SceneRenderer {
             other_packs: None,
             other_list: Vec::new(),
             other_side: false,
+            portals: None,
+            nested: None,
             night: crate::tmvs::night::Night::new(),
             horizon_materials: Vec::new(),
             horizon_groups: Vec::new(),
+            blades: [0.0; 2],
             taa_jitter_index: 0,
             taa_jitter_uv: [0.0; 2],
             headlight_slot: 0,
@@ -2169,12 +2311,16 @@ impl SceneRenderer {
             lm_casters: Vec::new(),
             static_shadow_key: None,
             static_shadow_redraw: false,
+            shadow_vp_wide: None,
+            wide_shadow_redraw: false,
             globals_static_buf,
+            globals_fine_buf,
+            fine: FineShadow::default(),
             globals_far_buf,
             shadow_focus: Vec3::ZERO,
             shadows_on: true,
             viewport: None,
-            pipe_cache,
+            warm: Default::default(),
             quality: RenderQuality::default(),
             dyn_dirty: false,
             pending_uv2: None,
@@ -2260,12 +2406,9 @@ impl SceneRenderer {
             self.format,
             &self.caps,
             &s,
-            self.pipe_cache.as_ref().map(|c| &c.cache),
             None,
         );
-        if let Some(c) = &self.pipe_cache {
-            c.save();
-        }
+        self.device.save_cache_later();
         self.pipes_chain = None;
         self.game_hdr = None;
         self.mat_mask = None;
@@ -2286,6 +2429,7 @@ impl SceneRenderer {
     /// Improved look (graphics option): a mask of `IMPROVED_*` effects, 0 = the original look. Rebuilds the scene
     /// pipelines when the shader effects change.
     pub fn set_improved(&mut self, effects: u32) {
+        self.drop_request(false, true);
         let effects = effects & crate::improved::IMPROVED_ALL;
         if effects == self.improved {
             return;
@@ -2295,6 +2439,11 @@ impl SceneRenderer {
         let depth_changed = (crate::improved::needs_depth(effects) || pd) != (crate::improved::needs_depth(self.improved) || pd);
         let spots_changed = (effects ^ self.improved) & crate::improved::IMPROVED_SPOT_SHADOWS != 0;
         self.improved = effects;
+        if effects & crate::improved::IMPROVED_CLOUDS != 0 {
+            crate::skyclouds::prepare();
+        } else {
+            self.improved_sky = None;
+        }
         if depth_changed {
             (self.depth_view, self.msaa_view) =
                 make_targets(&self.device, self.format, self.size, self.caps.samples, crate::improved::needs_depth(effects) || pd);
@@ -2322,7 +2471,6 @@ impl SceneRenderer {
                 self.format,
                 &self.caps,
                 &self.settings,
-                self.pipe_cache.as_ref().map(|c| &c.cache),
                 None,
             );
             self.pipes_chain = None;
@@ -2336,9 +2484,10 @@ impl SceneRenderer {
         self.improved
     }
 
-    /// Shadow map layers: both car cascades, the static cascade and, with the improved spot shadows, one per spot.
+    /// Shadow map layers: both car cascades, the static cascade, with the improved spot shadows one per spot, and last
+    /// the fine static cascade (scenes without a lightmap) or the wide static map (with one).
     fn shadow_layers(&self) -> u32 {
-        if self.improved & crate::improved::IMPROVED_SPOT_SHADOWS != 0 { 3 + crate::improved::SPOT_MAPS as u32 } else { 3 }
+        if self.improved & crate::improved::IMPROVED_SPOT_SHADOWS != 0 { 4 + crate::improved::SPOT_MAPS as u32 } else { 4 }
     }
 
     /// Picks the floodlights with a shadow map for this frame (improved look, lamps on); marks the maps for
@@ -2369,6 +2518,46 @@ impl SceneRenderer {
         }
     }
 
+    /// The block lamps that throw a shadow of the player's car (`blocklight::car_shadow_lamps`). The sun comes first
+    /// and takes one of the mood's places. Their maps share the layer of the far cascade: the moods of the
+    /// environments with such lamps give other cars no shadow (`ShadowCountCarOpponent` 0).
+    fn update_car_lamps(&mut self, focus: Option<Vec3>, wire: bool) {
+        self.car_lamps.clear();
+        let (Some(at), Some(mood)) = (focus, self.mood.as_ref()) else { return };
+        if !self.shadows_on || wire || self.debug_features & 256 != 0 {
+            return;
+        }
+        let count = (mood.shadow_count_car.value as usize).min(CAR_LAMPS).saturating_sub(usize::from(self.light_casts()));
+        let centre = at + Vec3::Y * CAR_LAMP_CENTRE;
+        let picked = crate::blocklight::car_shadow_lamps(&self.block_lights, centre, self.lights_on(), count, mood.shadow_car_intensity.value);
+        for (k, dark) in picked {
+            let pos = self.block_lights[k].pos;
+            if let Some(view_proj) = car_lamp_view_proj(pos, centre) {
+                self.car_lamps.push(CasterLamp { view_proj, pos, dark });
+            }
+        }
+        while self.lamp_globals.len() < self.car_lamps.len() {
+            let b = empty_buffer(
+                &self.device,
+                "tmf-render-globals-car-lamp",
+                std::mem::size_of::<Globals>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
+            self.lamp_globals.push(b);
+            self.rebuild_bind0();
+        }
+    }
+
+    /// The player's car seen from its lamps, one quarter of layer 1 each.
+    fn encode_car_lamps(&self, encoder: &mut wgpu::CommandEncoder, st: &mut FrameStats) {
+        let mut pass = self.shadow_pass(encoder, 1);
+        let half = (self.shadow.size / 2) as f32;
+        for (k, bind) in self.lamp_binds.iter().enumerate().take(self.car_lamps.len()) {
+            pass.set_viewport((k & 1) as f32 * half, (k >> 1) as f32 * half, half, half, 0.0, 1.0);
+            self.draw_car_casters(&mut pass, bind, CAR_LAMP_RADIUS, false, st);
+        }
+    }
+
     /// The spots' shadow maps from the static scene (cut-outs alpha tested), into layers 3...
     fn encode_spot_shadows(&self, encoder: &mut wgpu::CommandEncoder, st: &mut FrameStats) {
         for (k, &(_, vp)) in self.spots.iter().enumerate() {
@@ -2393,8 +2582,12 @@ impl SceneRenderer {
 
     /// Strengths of the improved look's effects (`RenderQuality::improved`) as scene globals.
     fn improved_globals(&self) -> ([[f32; 4]; 2], [[[f32; 4]; 4]; crate::improved::SPOT_MAPS], [[f32; 4]; 2 * crate::improved::SPOT_MAPS]) {
+        let mut strength = self.quality.improved;
+        if self.tmvs_chain().is_some_and(|t| crate::tmvs::regs::own_sky(&t)) {
+            strength.night_sky = 0;
+        }
         let night = self.env.light_is_moon || self.mood.as_ref().is_some_and(|m| m.is_night);
-        let mut imp = crate::improved::scene_params(self.improved, &self.quality.improved, self.spots.len(), night);
+        let mut imp = crate::improved::scene_params(self.improved, &strength, self.spots.len(), self.lights_on(), night);
         imp[1][1] = 2.0 * STATIC_SHADOW_EYE - 1.0;
         let mut vps = [[[0.0; 4]; 4]; crate::improved::SPOT_MAPS];
         let mut sp = [[0.0; 4]; 2 * crate::improved::SPOT_MAPS];
@@ -2425,15 +2618,20 @@ impl SceneRenderer {
             sun_dir: d,
             night: self.env.light_is_moon || self.mood.as_ref().is_some_and(|m| m.is_night),
             sunset: self.mood.as_ref().is_some_and(|m| m.mood == tmf_mood::Mood::Sunset),
-            fog_color: self.env.fog_color,
             view_proj: proj * camera.view,
             proj,
             cam: camera.position,
-            cars: self.car_boxes.clone(),
+            grass: self.blades,
             effects: self.improved,
             strength: self.quality.improved,
             pack: self.packs.as_ref().and_then(crate::pack::Packs::host_params),
             hdr_out: self.packs.as_ref().is_some_and(|p| p.mode() == crate::pack::Mode::Hdr),
+            beams: if self.improved & crate::improved::IMPROVED_BEAMS != 0 {
+                let night = self.mood.as_ref().is_some_and(|m| m.is_night);
+                crate::improved::beams(&self.beam_lamps, camera.position, if night { 1.0 } else if self.lights_on() { 0.8 } else { 0.15 })
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -2450,6 +2648,7 @@ impl SceneRenderer {
     /// frame is drawn exactly as without this function. Returns the packs whose shaders or pipelines failed: they are
     /// left out (the plugin host switches them off with a message).
     pub fn set_shader_packs(&mut self, list: Vec<crate::pack::ActivePack>) -> Vec<(String, String)> {
+        self.drop_request(true, false);
         let before = self.sampled_depth();
         self.pack_list = list.clone();
         let mut failed = Vec::new();
@@ -2467,6 +2666,14 @@ impl SceneRenderer {
                 make_targets(&self.device, self.format, self.size, self.caps.samples, self.sampled_depth());
         }
         failed
+    }
+
+    /// A pack draws its own light, sky and grade (hdr slot), or will with the look being prepared.
+    pub fn hdr_pack(&self) -> bool {
+        if let Some(list) = self.requested_packs() {
+            return list.iter().any(|p| p.pack.has_slot(tmf_shaderpack::Slot::Hdr) && !p.pack.host_params(&p.state).tmvs.off());
+        }
+        self.packs.as_ref().is_some_and(|p| p.mode() == crate::pack::Mode::Hdr)
     }
 
     /// The mood for the shader packs' looks: 0 Sunrise, 1 Day, 2 Sunset, 3 Night.
@@ -2564,6 +2771,7 @@ impl SceneRenderer {
             proj: f.proj,
             cam: camera.position,
             size: self.size,
+            painted_sky: self.clouds.is_none(),
             time: (t % 100_000.0) as f32,
             sun_dir: match cap {
                 Some(c) => c.sun_dir.map(Vec3::from),
@@ -2838,7 +3046,7 @@ impl SceneRenderer {
     /// discard-free pipelines of the water passes, 4194304 the per-instance block light masks (every slot again),
     /// 8388608 the lightmap G as sun limit inside the static cascade too (the rule before light2), 33554432 the material's
     /// own Fresnel table on block shaders (read at scene load; the rule before light3), 67108864 the depth pre-pass,
-    /// 134217728 the water refraction pass even where no water reads it.
+    /// 134217728 the water refraction pass even where no water reads it, 536870912 the fine static cascade.
     #[doc(hidden)]
     pub fn set_debug_features(&mut self, bits: u32) {
         self.debug_features = bits;
@@ -2965,7 +3173,7 @@ impl SceneRenderer {
                 (&self.shadow.view, &self.shadow.sampler),
             );
         }
-        for (k, globals) in [&self.globals_buf, &self.globals_far_buf, &self.globals_static_buf].into_iter().enumerate() {
+        for (k, globals) in [&self.globals_buf, &self.globals_far_buf, &self.globals_static_buf, &self.globals_fine_buf].into_iter().enumerate() {
             self.shadow.pass_bind[k] = Some(make_bind0(
                 &self.device,
                 &self.bgl0,
@@ -2977,21 +3185,21 @@ impl SceneRenderer {
             ));
         }
         self.make_caster_binds();
-        self.spot_binds = self
-            .spot_globals
-            .iter()
-            .map(|globals| {
-                make_bind0(
-                    &self.device,
-                    &self.bgl0,
-                    (globals, &self.material_buf),
-                    [&self.sampler, &self.lm_sampler, &self.lin_sampler],
-                    [&self.lm_view, &self.white_view, &self.white_view],
-                    &self.env_views,
-                    (&self.shadow.dummy, &self.shadow.sampler),
-                )
-            })
-            .collect();
+        let bind = |globals: &wgpu::Buffer| {
+            make_bind0(
+                &self.device,
+                &self.bgl0,
+                (globals, &self.material_buf),
+                [&self.sampler, &self.lm_sampler, &self.lin_sampler],
+                [&self.lm_view, &self.white_view, &self.white_view],
+                &self.env_views,
+                (&self.shadow.dummy, &self.shadow.sampler),
+            )
+        };
+        let spots = self.spot_globals.iter().map(bind).collect();
+        let lamps = self.lamp_globals.iter().map(bind).collect();
+        self.spot_binds = spots;
+        self.lamp_binds = lamps;
         self.bundles = None;
     }
 
@@ -3108,8 +3316,20 @@ impl SceneRenderer {
         self.start_lights = lights;
     }
 
+    /// The improved look draws the clouds: where the original has cloud sprites (elsewhere they are painted on the
+    /// panorama), not at night.
+    fn improved_clouds(&self) -> bool {
+        self.improved & crate::improved::IMPROVED_CLOUDS != 0
+            && self.quality.improved.clouds > 0
+            && self.clouds.is_some()
+            && !self.env.light_is_moon
+            && self.debug_features & 2048 == 0
+            && self.settings.debug_view == DebugView::None
+    }
+
     fn update_clouds(&mut self, camera: &Camera) {
         let hidden = self.debug_features & 2048 != 0 || self.game_clouds_hidden();
+        let own_sky = self.improved_clouds() || self.improved & crate::improved::IMPROVED_NIGHT_SKY != 0 && self.env.light_is_moon;
         let Some(c) = &mut self.clouds else { return };
         if hidden {
             self.particles.set_clouds(&self.device, &self.queue, &[]);
@@ -3121,8 +3341,8 @@ impl SceneRenderer {
         let cam = crate::clouds::Camera3 { position: camera.position };
         let rebuilt = c.cache.update(&c.data, &cam, t, self.env.cloud_range, self.env.sun_dir, rgb);
         if rebuilt || std::mem::take(&mut self.clouds_reupload) {
-            // Improved night sky: it brings its own night clouds (TMVS replaces the whole sky), the original's go.
-            let thin = (self.improved & crate::improved::IMPROVED_NIGHT_SKY != 0 && self.env.light_is_moon).then(Vec::new);
+            // The improved skies bring their own clouds.
+            let thin = own_sky.then(Vec::new);
             let batch = ParticleBatch {
                 texture: c.tex,
                 blend: crate::particles::ParticleBlend::Alpha,
@@ -3140,7 +3360,7 @@ impl SceneRenderer {
     /// Clouds write no depth, so the cloud sprites' opacity on the sun ray dims it [V: the
     /// original's clouds and the query; the fade in/out over time (3 per second) is left out].
     fn update_sun(&mut self, camera: &Camera) {
-        let hidden = self.debug_features & 512 != 0 || self.sun_flare_hidden();
+        let hidden = self.debug_features & 512 != 0 || self.sun_flare_hidden() || self.nested.is_some_and(|n| n.plain);
         let Some(s) = self.sun.as_ref().filter(|_| !hidden) else {
             self.particles.set_sun(&self.device, &self.queue, &[]);
             self.particles.set_sun_probe(&self.device, &self.queue, &[]);
@@ -3166,7 +3386,10 @@ impl SceneRenderer {
             return;
         }
         let radius = SUN_DISTANCE * self.env.flare_deg.to_radians().tan();
-        let seen = 1.0 - self.clouds.as_ref().filter(|_| !self.game_clouds_hidden()).map_or(0.0, |c| c.cover(camera.position, self.env.sun_dir, self.cloud_shift));
+        let seen = match self.improved_sky.as_ref().filter(|_| self.improved_clouds()) {
+            Some(s) => s.sun_through(camera.position, self.env.sun_dir, self.time.unwrap_or_else(|| self.clock.elapsed().as_secs_f64())),
+            None => 1.0 - self.clouds.as_ref().filter(|_| !self.game_clouds_hidden()).map_or(0.0, |c| c.cover(camera.position, self.env.sun_dir, self.cloud_shift)),
+        };
         let c = self.env.sun_color.map(|v| v.clamp(0.0, 1.0) * seen);
         let p = Particle {
             position: (camera.position + self.env.sun_dir * SUN_DISTANCE).to_array(),
@@ -3376,6 +3599,9 @@ impl SceneRenderer {
             shadow_vp_static: None,
             static_shadow_key: None,
             static_shadow_redraw: false,
+            shadow_vp_wide: None,
+            wide_shadow_redraw: false,
+            fine: FineShadow::default(),
             map_shadow_key: 0,
             blk_sel: Vec::new(),
             light_mask_buf: all_lights_buffer(&self.device, 1),
@@ -3401,6 +3627,9 @@ impl SceneRenderer {
             shadow_vp_static: std::mem::replace(&mut self.shadow_vp_static, inc.shadow_vp_static),
             static_shadow_key: std::mem::replace(&mut self.static_shadow_key, inc.static_shadow_key),
             static_shadow_redraw: std::mem::replace(&mut self.static_shadow_redraw, inc.static_shadow_redraw),
+            shadow_vp_wide: std::mem::replace(&mut self.shadow_vp_wide, inc.shadow_vp_wide),
+            wide_shadow_redraw: std::mem::replace(&mut self.wide_shadow_redraw, inc.wide_shadow_redraw),
+            fine: std::mem::replace(&mut self.fine, inc.fine),
             map_shadow_key: std::mem::replace(&mut self.map_shadow_key, inc.map_shadow_key),
             blk_sel: std::mem::replace(&mut self.blk_sel, inc.blk_sel),
             light_mask_buf: std::mem::replace(&mut self.light_mask_buf, inc.light_mask_buf),
@@ -3481,6 +3710,38 @@ impl SceneRenderer {
         self.pending_uv_sets = sets;
     }
 
+    /// The block of every scene instance, later placed = higher (`crate::block_order`), for the next `load_scene*`;
+    /// without it consecutive instances of one origin count as a block. Only the improved look reads the ranks made of it.
+    pub fn set_instance_blocks(&mut self, blocks: Vec<u32>) {
+        self.pending_blocks = blocks;
+    }
+
+    /// Ranks of blocks with faces in one plane (`crate::tie`) into the instances.
+    fn rank_blocks(&mut self, scene: &RenderScene) {
+        let mut blocks = std::mem::take(&mut self.pending_blocks);
+        if blocks.len() != scene.instances.len() {
+            blocks = blocks_by_origin(&scene.instances);
+        }
+        let mut at = Vec::new();
+        let mut parts = Vec::new();
+        for g in self.groups.iter().filter(|g| !matches!(g.class, MaterialClass::Sky | MaterialClass::Water)) {
+            for k in g.first_instance..g.first_instance + g.count {
+                let si = self.scene_index[k as usize] as usize;
+                let (Some(i), Some(&block)) = (scene.instances.get(si), blocks.get(si)) else { continue };
+                at.push(k as usize);
+                parts.push(crate::tie::Part {
+                    block,
+                    mesh: i.mesh,
+                    transform: Mat4::from_cols_array_2d(&i.transform),
+                    two_sided: g.class != MaterialClass::Opaque,
+                });
+            }
+        }
+        for (k, rank) in at.into_iter().zip(crate::tie::ranks(&parts, &scene.meshes)) {
+            self.instances[k].misc[3] |= u32::from(rank) << crate::tie::SHIFT;
+        }
+    }
+
     /// Sprite batches (`RenderSceneExtras::sprites`, the Rally tree leaves) of the next `load_scene*`,
     /// Drawn as camera-facing quads by the sprite pipeline; without this call a scene has none.
     /// Mobils the blocks link in (`RenderSceneExtras::linked_solids`, the Rally windmill blades) for the
@@ -3492,6 +3753,7 @@ impl SceneRenderer {
 
     /// Spot and ball lights of the block solids (`blocklight::place`); they add to the vertex prelight outside the Stadium.
     pub fn set_block_lights(&mut self, lights: Vec<crate::blocklight::BlockLight>) {
+        self.beam_lamps = crate::improved::beam_lamps(&lights);
         self.block_lights = lights;
         self.light_reach.clear();
         self.light_masks_stale = true;
@@ -3506,7 +3768,7 @@ impl SceneRenderer {
     /// The lit block lights nearest to the camera (indices into `block_lights`), at most `BLOCK_LIGHTS_MAX`.
     fn block_light_selection(&self, cam: Vec3) -> Vec<u32> {
         // The Stadium bakes its lights into the lightmap (VertexLighting mode 2).
-        if self.mood.as_ref().is_none_or(|m| m.environment.eq_ignore_ascii_case("Stadium"))
+        if self.free_light.is_none() && self.mood.as_ref().is_none_or(|m| m.environment.eq_ignore_ascii_case("Stadium"))
             || self.debug_features & 524288 != 0
         {
             return Vec::new();
@@ -3520,6 +3782,20 @@ impl SceneRenderer {
             .map(|(i, l)| ((l.pos - cam).length() - l.radius, i as u32))
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if self.free_light.is_some() {
+            // A solid placed twice at one spot lights once, as in the bake (`tmf_lightmap::bake::unique_lights`).
+            let mut kept: Vec<(f32, u32)> = Vec::new();
+            for n in near {
+                let l = &self.block_lights[n.1 as usize];
+                if !kept.iter().any(|k| self.block_lights[k.1 as usize] == *l) {
+                    kept.push(n);
+                    if kept.len() == BLOCK_LIGHTS_MAX {
+                        break;
+                    }
+                }
+            }
+            near = kept;
+        }
         near.truncate(BLOCK_LIGHTS_MAX);
         near.into_iter().map(|(_, i)| i).collect()
     }
@@ -3529,6 +3805,14 @@ impl SceneRenderer {
         let mut blk = [[0.0; 4]; 4 * BLOCK_LIGHTS_MAX];
         for (i, l) in self.blk_sel.iter().map(|&k| &self.block_lights[k as usize]).enumerate() {
             blk[4 * i] = l.pos.extend(l.radius).to_array();
+            if let Some(f) = &self.free_light {
+                // The falloff of the lightmap pass (`LightSpot PC3`): 1 - (d/r)^2 and a linear cone.
+                let gain = f.lamp_gain.get(self.blk_sel[i] as usize).copied().unwrap_or(1.0);
+                blk[4 * i + 1] = l.dir.extend(1.0).to_array();
+                blk[4 * i + 2] = [l.diffuse[0] * gain, l.diffuse[1] * gain, l.diffuse[2] * gain, 0.0];
+                blk[4 * i + 3] = [l.cos_inner, l.cos_outer, 0.0, 1.0];
+                continue;
+            }
             blk[4 * i + 1] = l.dir.extend(l.falloff).to_array();
             blk[4 * i + 2] = [l.diffuse[0], l.diffuse[1], l.diffuse[2], l.k2];
             blk[4 * i + 3] = [l.cos_inner, l.cos_outer, l.k1, f32::from(u8::from(l.one_minus_d2))];
@@ -3816,6 +4100,7 @@ impl SceneRenderer {
         self.scene_aux.clear();
         self.source = Some(Arc::clone(&source));
         self.has_lightmap = false;
+        self.free_light = None;
         self.static_shadow_key = None;
         self.lm_view = self.white_view.clone();
 
@@ -3922,7 +4207,7 @@ impl SceneRenderer {
                 _ if desc.as_ref().is_some_and(MaterialDesc::fence) => &[(AuxMap::Lighting, "FadeXZ")],
                 _ if desc.as_ref().is_some_and(MaterialDesc::self_illum) => &[(AuxMap::Occlusion, "SelfIllum")],
                 _ if desc.as_ref().is_some_and(MaterialDesc::island_windows) => &[(AuxMap::Fresnel, "Fresnel")],
-                // the sea's "Normal" is a height map (SeaHeightPC3), the shader derives the normal
+                // the sea's "Normal" names a height map (SeaHeightPC3); `sea_normal_map` makes the normals at load
                 _ if class == Some(MaterialClass::Water) => {
                     &[(AuxMap::Normal, "Normal"), (AuxMap::Fresnel, "Fresnel")]
                 }
@@ -4057,7 +4342,7 @@ impl SceneRenderer {
             self.materials.push(GpuMaterial {
                 color: [c[0], c[1], c[2], 1.0],
                 slot,
-                class: class.index() | desc.as_ref().map_or(0, crate::matmask::of_desc),
+                class: class.index() | desc.as_ref().map_or(0, |d| crate::matmask::of_desc(d) | crate::improved::light_class(d)),
                 flags: crate::env::material_flags(&m.source_path)
                     | if src_one { crate::env::MATERIAL_FLAG_SRC_ONE } else { 0 }
                     | if flat_lake { crate::env::MATERIAL_FLAG_FLAT_LAKE } else { 0 }
@@ -4306,6 +4591,7 @@ impl SceneRenderer {
                 Some(crate::linked::LinkedLive { gpu_instance: gi as u32, base: *base, part: part.clone() })
             })
             .collect();
+        self.blades = [0.0; 2];
         for g in &self.groups {
             if matches!(g.class, MaterialClass::Opaque | MaterialClass::AlphaTest) {
                 for inst in &mut self.instances[g.first_instance as usize..(g.first_instance + g.count) as usize] {
@@ -4319,12 +4605,14 @@ impl SceneRenderer {
             }
             let first = &self.instances[g.first_instance as usize];
             if self.materials.get(first.misc[0] as usize).is_some_and(|m| m.flags & crate::env::MATERIAL_FLAG_FENCE != 0) {
+                let up = first.rows[1];
+                self.blades = [up[3], up[1] * self.ranges[g.mesh as usize].hi.y];
                 for inst in &mut self.instances[g.first_instance as usize..(g.first_instance + g.count) as usize] {
                     inst.misc[3] |= INSTANCE_FENCE;
                 }
             }
         }
-        tie_ranks(&mut self.instances, &self.scene_index);
+        self.rank_blocks(scene);
         self.horizon_groups = (0..self.groups.len() as u32)
             .filter(|&gi| {
                 let g = &self.groups[gi as usize];
@@ -4374,7 +4662,7 @@ impl SceneRenderer {
         self.load_env_textures(source.as_ref(), &amb_paths, &refl_paths, fresnel.as_deref(), car_env);
         let mut loader = Loader::new(
             source,
-            (self.device.clone(), self.queue.clone()),
+            ((*self.device).clone(), self.queue.clone()),
             self.settings.loader_threads,
             self.caps.bc,
             self.settings.texture_quality,
@@ -4673,7 +4961,7 @@ impl SceneRenderer {
             self.rebuild_bind0();
         }
         if self.sea_pc2() && !self.materials.is_empty() {
-            // No bump map: the white slot 0 gives `water_normal` a flat height field, the normal straight up.
+            // No bump map: the white slot 0 gives `sea_normal` and `water_normal` the normal straight up.
             let water = MaterialClass::Water.index();
             let flat: Vec<GpuMaterial> =
                 self.materials.iter().map(|m| GpuMaterial { normal_slot: if m.class & 0xff == water { 0 } else { m.normal_slot }, ..*m }).collect();
@@ -4722,8 +5010,62 @@ impl SceneRenderer {
         m.and_then(|m| self.mat_binds.get(m as usize)).unwrap_or(&self.white_bind)
     }
 
+    /// Lights whatever has no lightmap rectangle as the lightmap would without shadows. For the loaded scene: call it after
+    /// `load_scene*`, `set_block_lights` and `set_lightmap`, before dynamic meshes take over scene materials.
+    pub fn set_free_light(&mut self, light: Option<FreeLight>) {
+        let rows4 = |r: &[[f32; 3]; 4]| r.map(|c| [c[0], c[1], c[2], 0.0]);
+        let mut sets = Vec::new();
+        if let Some(f) = &light {
+            sets.push(f.general);
+            for (i, m) in self.materials.iter_mut().take(self.scene_material_count).enumerate() {
+                let own = f.materials.get(i).copied().flatten().unwrap_or(f.general);
+                let k = sets.iter().position(|s| *s == own).or_else(|| {
+                    (sets.len() < FREE_ROWS).then(|| {
+                        sets.push(own);
+                        sets.len() - 1
+                    })
+                });
+                // The row set rides in the whole part of the alpha reference.
+                m.alpha_ref = m.alpha_ref.fract() + k.unwrap_or(0) as f32;
+            }
+            self.lm_encoding = f.encoding;
+        }
+        self.free_rows = [[0.0; 4]; 4 * FREE_ROWS];
+        for (to, set) in self.free_rows.chunks_exact_mut(4).zip(&sets) {
+            to.copy_from_slice(&rows4(set));
+        }
+        self.free_light = light;
+        self.static_shadow_key = None;
+        self.light_masks_stale = true;
+        self.views.clear();
+        self.upload_materials();
+        self.drop_bundles();
+    }
+
     /// Rects are indexed like `RenderScene::instances`.
     pub fn set_lightmap(&mut self, lm: Option<&LightmapData>) -> Result<(), String> {
+        let ready = match lm {
+            Some(lm) => Some(self.lightmap_maker().make(lm)?),
+            None => None,
+        };
+        self.show_lightmap(ready);
+        Ok(())
+    }
+
+    pub fn lightmap_maker(&self) -> LightmapMaker {
+        let planar = |i: &GpuInstance| {
+            self.materials.get(i.misc[0] as usize).is_some_and(|m| m.flags & crate::env::MATERIAL_FLAG_GRASS_PLANAR != 0)
+        };
+        LightmapMaker {
+            device: (*self.device).clone(),
+            queue: self.queue.clone(),
+            bc: self.caps.bc,
+            ground: self.instances.iter().zip(&self.scene_index).filter(|(i, _)| planar(i)).map(|(_, &s)| s).collect(),
+        }
+    }
+
+    /// Shows a lightmap made for the loaded scene (`None`: no lightmap).
+    pub fn show_lightmap(&mut self, lm: Option<ReadyLightmap>) {
         self.views.clear();
         match lm {
             None => {
@@ -4738,9 +5080,7 @@ impl SceneRenderer {
                 }
             }
             Some(lm) => {
-                let p = prepare_for_gpu(lm.atlas.clone(), self.caps.bc, TextureQuality::Full)?;
-                let tex = upload_texture(&self.device, &self.queue, &p, "tmf-render-lightmap");
-                self.lm_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                self.lm_view = lm.view;
                 self.has_lightmap = true;
                 self.static_shadow_key = None;
                 self.lm_encoding = lm.encoding;
@@ -4751,11 +5091,8 @@ impl SceneRenderer {
                         .copied()
                         .unwrap_or([0.0; 4]);
                 }
-                let ground = self.instances.iter().filter(|i| {
-                    self.materials.get(i.misc[0] as usize).is_some_and(|m| m.flags & crate::env::MATERIAL_FLAG_GRASS_PLANAR != 0)
-                });
-                self.grass_lm = ground_lightmap_mean(&lm.atlas, ground.map(|i| i.lm));
-                self.lfm.set_lightmap(Some(&lm.atlas), &self.instances, &self.groups);
+                self.grass_lm = lm.ground;
+                self.lfm.set_lightmap(lm.red, &self.instances, &self.groups);
                 self.car_lfm_at = Vec3::NAN;
                 // Grass blades (VDep Fence) collapse only in their own vertex shader; the ground cannot shade itself.
                 let no_cast = crate::env::MATERIAL_FLAG_FENCE | crate::env::MATERIAL_FLAG_GRASS_PLANAR;
@@ -4773,7 +5110,6 @@ impl SceneRenderer {
         }
         self.upload_instances();
         self.rebuild_bind0();
-        Ok(())
     }
 
     /// Car paint for a dynamic mesh of `add_car_model`: the shader's Fresnel table (aux map) and
@@ -4949,11 +5285,19 @@ impl SceneRenderer {
         DynamicMeshId(self.dyn_meshes.len() as u32 - 1)
     }
 
+    /// Clear glass: the vertex colours carry the opacity, and each face shows from its front only.
+    pub fn set_vertex_glass(&mut self, id: DynamicMeshId) {
+        let Some(dm) = self.dyn_meshes.get(id.0 as usize) else { return };
+        if let Some(m) = self.materials.get_mut(self.scene_material_count + dm.material as usize) {
+            m.flags |= crate::env::MATERIAL_FLAG_VERTEX_ALPHA | crate::env::MATERIAL_FLAG_ONE_SIDED;
+            self.dyn_dirty = true;
+        }
+    }
+
     /// Removes all dynamic meshes and their materials; ids handed out before become invalid.
     /// Textures stay cached for the scene.
     pub fn clear_dynamic_meshes(&mut self) {
         self.dyn_meshes.clear();
-        self.car_marks.clear();
         self.dyn_verts.clear();
         self.dyn_idx.clear();
         self.dyn_materials.clear();
@@ -4971,6 +5315,11 @@ impl SceneRenderer {
             s.aux_users.retain(|&(m, _)| m < n);
         }
         self.dyn_dirty = true;
+    }
+
+    /// Index count of a dynamic mesh; `None` for an id from before [`Self::clear_dynamic_meshes`].
+    pub fn dynamic_mesh_indices(&self, id: DynamicMeshId) -> Option<u32> {
+        self.dyn_meshes.get(id.0 as usize).map(|m| m.range.index_count)
     }
 
     pub fn dynamic_mesh_count(&self) -> usize {
@@ -5431,7 +5780,12 @@ impl SceneRenderer {
                 [1.0, a.shade_min_y, 1.0 / (a.shade_max_y - a.shade_min_y).max(1e-3), 0.0]
             }),
             shadow_box: self.shadow_box.0,
-            shadow4: [self.shadow_box.1, 0.0, 0.0, 0.0],
+            shadow4: [
+                self.shadow_box.1,
+                f32::from(u8::from(self.fine.vp.is_some())),
+                (self.shadow.layers.len() - 1) as f32,
+                2.5 * FINE_SHADOW_EXTENT / self.shadow.size as f32,
+            ],
             car_lfm: [self.car_lfm, f32::from(u8::from(self.car_lfm_on())), 0.0, 0.0],
             blk_n,
             blk,
@@ -5441,11 +5795,29 @@ impl SceneRenderer {
             tmvs: self.tmvs_engine_globals(),
             ghost_tint: self.ghost_tint().unwrap_or_default(),
             scale: self.scale_globals(),
+            car_lamp_n: [self.car_lamps.len() as f32, 0.0, 0.0, 0.0],
+            car_lamp_vp: std::array::from_fn(|k| self.car_lamps.get(k).map_or([[0.0; 4]; 4], |l| l.view_proj.to_cols_array_2d())),
+            car_lamp: std::array::from_fn(|k| self.car_lamps.get(k).map_or([0.0; 4], |l| l.pos.extend(l.dark).to_array())),
+            shadow5: [
+                self.shadow_vp_wide.map_or(0.0, |_| (self.shadow_layers() - 1) as f32),
+                self.shadow_vp_wide.map_or(0.0, |(_, e)| 2.5 * e / self.shadow.size as f32),
+                0.0,
+                0.0,
+            ],
+            shadow_view_projw: self.shadow_vp_wide.map_or(Mat4::IDENTITY, |(vp, _)| vp).to_cols_array_2d(),
+            shadow_view_proj3: self.fine.vp.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
+            free: self.free_light.as_ref().map_or([0.0; 4], |f| [1.0, f32::from(u8::from(f.sun_cosine)), 0.0, 0.0]),
+            free_rows: self.free_rows,
         };
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&g));
         // The light maps' passes have their own size.
         let g = Globals { scale: fsr::FULL_SCALE, ..g };
+        for (l, buf) in self.car_lamps.iter().zip(&self.lamp_globals) {
+            let mut lamp_g = g;
+            lamp_g.shadow_view_proj = l.view_proj.to_cols_array_2d();
+            self.queue.write_buffer(buf, 0, bytemuck::bytes_of(&lamp_g));
+        }
         if let Some(far) = self.shadow_vp_far {
             let mut far_g = g;
             far_g.shadow_view_proj = far.to_cols_array_2d();
@@ -5457,6 +5829,17 @@ impl SceneRenderer {
             st_g.shadow_view_proj = vp.to_cols_array_2d();
             self.queue
                 .write_buffer(&self.globals_static_buf, 0, bytemuck::bytes_of(&st_g));
+        }
+        if self.wide_shadow_redraw && let Some((vp, _)) = self.shadow_vp_wide {
+            let mut w_g = g;
+            w_g.shadow_view_proj = vp.to_cols_array_2d();
+            self.queue
+                .write_buffer(&self.globals_fine_buf, 0, bytemuck::bytes_of(&w_g));
+        }
+        if self.fine.redraw && let Some(vp) = self.fine.vp {
+            let mut fine_g = g;
+            fine_g.shadow_view_proj = vp.to_cols_array_2d();
+            self.queue.write_buffer(&self.globals_fine_buf, 0, bytemuck::bytes_of(&fine_g));
         }
         if let Some(c) = self.casters.as_ref().filter(|_| self.casters_on) {
             for k in [crate::casters::NEAR, crate::casters::FAR].into_iter().filter(|&k| c.redraw[k]) {
@@ -5740,17 +6123,19 @@ impl SceneRenderer {
             None => camera,
         };
         self.sky_proj = camera.proj;
-        self.car_boxes.clear();
-        if self.improved & crate::improved::IMPROVED_GLOW != 0 {
-            let marks = &self.car_marks;
-            let boxed = |o: &DynamicObject| marks.iter().find(|(m, _)| *m == o.mesh).map(|(_, b)| o.transform * *b);
-            self.car_boxes.extend(dynamic.iter().filter_map(boxed));
-        }
         let limited;
         let camera = match self.view_distance() {
             Some(far) => {
                 limited = Camera { proj: limit_far(camera.proj, far), ..*camera };
                 &limited
+            }
+            None => camera,
+        };
+        let cut;
+        let camera = match self.nested {
+            Some(n) => {
+                cut = Camera { proj: portal::oblique(camera.proj, camera.view, n.plane), ..*camera };
+                &cut
             }
             None => camera,
         };
@@ -5804,15 +6189,18 @@ impl SceneRenderer {
             self.car_lfm_at = p;
         }
         self.shadow_vp = focus
-            .filter(|_| self.shadows_on && !wire && self.debug_features & 256 == 0)
+            .filter(|_| self.shadows_on && self.light_casts() && !wire && self.debug_features & 256 == 0)
             .filter(|_| {
                 let (c, r) = shadow_reach(self.env.sun_dir, self.shadow_focus);
                 Frustum::from_view_proj(camera.proj * camera.view).sphere_visible(c, r)
             })
             .and_then(|_| shadow_view_proj(self.env.sun_dir, self.shadow_focus, SHADOW_EXTENT, self.shadow.size));
+        let at = focus.map(|o| o.transform.w_axis.truncate());
+        self.update_car_lamps(at, wire);
         // Other cars (ghosts, opponents) beyond the near box get their shadows from the far cascade.
         self.shadow_vp_far = self
             .shadow_vp
+            .filter(|_| self.car_lamps.is_empty())
             .filter(|_| self.quality.shadows >= QualityLevel::Medium)
             .filter(|_| {
                 dynamic.iter().enumerate().any(|(i, o)| {
@@ -5842,6 +6230,8 @@ impl SceneRenderer {
         if map_key != self.map_shadow_key {
             self.map_shadow_key = map_key;
             self.static_shadow_redraw |= self.shadow_vp_static.is_some();
+            self.wide_shadow_redraw |= self.shadow_vp_wide.is_some();
+            self.fine.redraw |= self.fine.vp.is_some();
         }
         self.update_block_lights(camera.position);
         self.write_globals(camera, reflection);
@@ -6023,10 +6413,23 @@ impl SceneRenderer {
         if self.shadow_vp_far.is_some() {
             self.encode_shadow(encoder, &mut st, 1);
         }
+        if !self.car_lamps.is_empty() {
+            self.encode_car_lamps(encoder, &mut st);
+        }
         if self.static_shadow_redraw && self.shadow_vp_static.is_some() {
             let runs = (mode == DrawMode::Indirect).then(|| [fixed_runs[FIXED_STATIC], fixed_runs[FIXED_STATIC + 1]]);
             self.encode_static_shadow(encoder, &mut st, runs);
             self.static_shadow_redraw = false;
+        }
+        if self.wide_shadow_redraw && let Some((vp, _)) = self.shadow_vp_wide {
+            self.encode_static_map(encoder, &mut st, None, vp, 3, self.shadow_layers() as usize - 1);
+            self.wide_shadow_redraw = false;
+        }
+        if self.fine.redraw {
+            if let Some(vp) = self.fine.vp {
+                self.encode_static_map(encoder, &mut st, None, vp, 3, self.shadow_layers() as usize - 1);
+            }
+            self.fine.redraw = false;
         }
         self.encode_casters(encoder, &mut st);
         if self.spot_redraw {
@@ -6103,10 +6506,11 @@ impl SceneRenderer {
                 }
             }
         }
-        let debug_none = self.settings.debug_view == DebugView::None;
+        // The picture in a portal gets its post-processing with the image around it.
+        let debug_none = self.settings.debug_view == DebugView::None && self.nested.is_none();
         let media_post = debug_none && self.media.needs_post();
         let improved_post = debug_none && crate::improved::has_post(self.improved);
-        let post = (self.settings.post_fx && debug_none) || self.bloom.backdrop_on() || media_post || improved_post;
+        let post = (self.settings.post_fx && debug_none) || self.bloom.backdrop_on() && self.nested.is_none() || media_post || improved_post;
         if let Some(p) = &mut self.packs {
             p.set_samples(&self.device, self.caps.samples);
         }
@@ -6120,6 +6524,7 @@ impl SceneRenderer {
             Some(p) if debug_none => p.mode(),
             _ => crate::pack::Mode::Off,
         };
+        let own_glow = improved_post && self.improved & crate::improved::IMPROVED_GLOW != 0;
         self.bloom.set_media(
             &self.queue,
             if media_post {
@@ -6127,8 +6532,10 @@ impl SceneRenderer {
             } else {
                 Default::default()
             },
-            // A pack in the hdr slot does its own bloom (tmvs-needs H2).
-            !self.settings.post_fx && !(media_post && self.media.bloom.is_some()) || pack_mode == crate::pack::Mode::Hdr,
+            // A pack in the hdr slot does its own bloom (tmvs-needs H2). The original's glow is every bright pixel's, so
+            // with the improved look's own glow only a clip that asks for bloom gets it.
+            !(media_post && self.media.bloom.is_some()) && (!self.settings.post_fx || own_glow) || pack_mode == crate::pack::Mode::Hdr,
+            improved_post,
         );
         self.bloom.show_overlay = self.debug_features & 1024 != 0;
         let scene_view = post.then(|| self.bloom.scene_view(&self.device, &self.queue, self.size).clone());
@@ -6202,7 +6609,6 @@ impl SceneRenderer {
                     format,
                     &self.caps,
                     &self.settings,
-                    self.pipe_cache.as_ref().map(|c| &c.cache),
                     tag_shader,
                 );
                 self.pipes_chain = Some(((game_hdr, tag), pipes));
@@ -6213,6 +6619,24 @@ impl SceneRenderer {
         }
         if post {
             self.bloom.set_hdr_source(&self.device, hdr_views.as_ref().map(|h| &h.1));
+        }
+        self.prepare_portals(game_hdr);
+        let own_sky = !wire && !chain_main && self.improved_clouds();
+        if own_sky {
+            if self.improved_sky.as_ref().is_none_or(|s| !s.fits(self.format, self.caps.samples)) {
+                self.improved_sky = Some(crate::improved_sky::ImprovedSky::new(&self.device, &self.queue, self.format, self.caps.samples));
+            }
+            let frame = crate::improved_sky::Frame {
+                view_proj: REVERSE_Z * camera.proj * camera.view,
+                cam: camera.position,
+                env: &self.env,
+                time: self.time.unwrap_or_else(|| self.clock.elapsed().as_secs_f64()),
+                strength: f32::from(self.quality.improved.clouds) / 100.0,
+                fresh: self.viewport.is_some(),
+            };
+            if let Some(s) = self.improved_sky.as_mut() {
+                s.encode(&self.device, &self.queue, encoder, self.size, &frame);
+            }
         }
         let mut sun_queried = false;
         {
@@ -6262,6 +6686,9 @@ impl SceneRenderer {
             if let Some(v) = self.viewport.map(|v| v.clamped(self.size)) {
                 pass.set_viewport(v.x as f32, v.y as f32, v.width as f32, v.height as f32, 0.0, 1.0);
                 pass.set_scissor_rect(v.x, v.y, v.width, v.height);
+            }
+            if let Some([x, y, w, h]) = self.nested.and_then(|n| n.rect) {
+                pass.set_scissor_rect(x, y, w, h);
             }
             let mark = |pass: &mut wgpu::RenderPass<'_>, t: &Option<Timing>, index| {
                 if let Some(t) = t {
@@ -6324,6 +6751,9 @@ impl SceneRenderer {
                 }
                 mark(&mut pass, &self.timing, TS_OPAQUE);
                 self.encode_dynamic(&mut pass, false, &mut st);
+                if let Some(p) = self.portals.as_ref().filter(|_| self.nested.is_none()) {
+                    st.draw_calls += p.encode(&mut pass, &self.bind0, false);
+                }
                 if !self.sprites.is_empty() {
                     st.draw_calls += self.sprites.encode(&mut pass, &self.bind0, false, |m| {
                         self.mat_bind(Some(m))
@@ -6360,6 +6790,9 @@ impl SceneRenderer {
                     sun_queried = true;
                 }
                 // Clouds and sun belong to the sky: glass and other blended surfaces draw over them.
+                if own_sky && let Some(s) = &self.improved_sky {
+                    st.draw_calls += s.draw(&mut pass);
+                }
                 if self.debug_features & 4096 == 0 {
                     st.draw_calls += self.particles.encode_sky(&mut pass, &self.bind0);
                 }
@@ -6383,6 +6816,9 @@ impl SceneRenderer {
                     });
                 }
                 self.encode_dynamic(&mut pass, true, &mut st);
+                if let Some(p) = self.portals.as_ref().filter(|_| self.nested.is_none()) {
+                    st.draw_calls += p.encode(&mut pass, &self.bind0, true);
+                }
                 if self.debug_features & 4096 != 0 {
                     st.draw_calls += self.particles.encode_sky(&mut pass, &self.bind0);
                 }
@@ -6565,13 +7001,13 @@ impl SceneRenderer {
         }
     }
 
-    /// Opaque dynamic objects into the sun shadow map (cleared to far = 1).
-    fn encode_shadow(&self, encoder: &mut wgpu::CommandEncoder, st: &mut FrameStats, cascade: usize) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    /// A depth pass into a layer of the shadow map, cleared to far = 1.
+    fn shadow_pass<'e>(&self, encoder: &'e mut wgpu::CommandEncoder, layer: usize) -> wgpu::RenderPass<'e> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("tmf-render-shadow"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.shadow.layers[cascade],
+                view: &self.shadow.layers[layer],
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,
@@ -6581,9 +7017,19 @@ impl SceneRenderer {
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
-        });
+        })
+    }
+
+    /// Opaque dynamic objects into the sun shadow map.
+    fn encode_shadow(&self, encoder: &mut wgpu::CommandEncoder, st: &mut FrameStats, cascade: usize) {
+        let mut pass = self.shadow_pass(encoder, cascade);
         let Some(bind) = &self.shadow.pass_bind[cascade] else { return };
         let reach = if cascade == 0 { SHADOW_EXTENT } else { SHADOW_FAR_EXTENT };
+        self.draw_car_casters(&mut pass, bind, reach, true, st);
+    }
+
+    /// The cars within `reach` of the focus car; `tinted`: also the translucent ghost cars.
+    fn draw_car_casters(&self, pass: &mut wgpu::RenderPass<'_>, bind: &wgpu::BindGroup, reach: f32, tinted: bool, st: &mut FrameStats) {
         pass.set_pipeline(&self.pipes.shadow);
         pass.set_bind_group(0, bind, &[]);
         pass.set_bind_group(1, self.mat_bind(None), &[]);
@@ -6601,7 +7047,8 @@ impl SceneRenderer {
             // the translucent ghost cars (opaque materials drawn with a tint) do.
             for i in first..end {
                 let inst = &self.dyn_scratch[i as usize];
-                if self.dyn_roles[i as usize] != ROLE_CAR || class.is_transparent() && inst.misc[3] & INSTANCE_ALPHA_FROM_TINT == 0 {
+                let ghost = inst.misc[3] & INSTANCE_ALPHA_FROM_TINT != 0;
+                if self.dyn_roles[i as usize] != ROLE_CAR || class.is_transparent() && !ghost || ghost && !tinted {
                     continue;
                 }
                 let t = &inst.rows;
@@ -6625,6 +7072,12 @@ impl SceneRenderer {
             && self.debug_features & 65536 == 0
     }
 
+    /// The original clears the shadow flag of the directional light while it is the moon (analysis of the original executable,
+    /// `GxLight` flag 4). A moon moved by a TMVS look keeps its shadows: TMVS moves the light that has them.
+    fn light_casts(&self) -> bool {
+        !self.env.light_is_moon || self.night.applied().moon != crate::tmvs::night::Moon::Game
+    }
+
     /// Picks the static cascade for this frame, centred on the camera snapped to `STATIC_SHADOW_SNAP`; marks it for
     /// redrawing when the centre or the sun changed. Also over an RG lightmap: with shadows on, the original's TOcc
     /// and grass shaders take the sun from the shadow buffer instead of the lightmap, which lacks e.g. the flag poles
@@ -6633,6 +7086,8 @@ impl SceneRenderer {
     fn update_static_shadow(&mut self, camera: &Camera, wire: bool) {
         let baked = self.has_lightmap && self.settings.lightmap;
         let on = self.shadows_on
+            && self.light_casts()
+            && !(self.free_light.is_some() && matches!(self.lm_encoding, LightmapEncoding::Rgb { .. }))
             && (!baked
                 || (matches!(self.lm_encoding, LightmapEncoding::AmbientSun { .. })
                     && self.debug_features & 131072 == 0
@@ -6646,13 +7101,49 @@ impl SceneRenderer {
         if !on {
             self.shadow_vp_static = None;
             self.static_shadow_key = None;
+            self.shadow_vp_wide = None;
+            self.fine = FineShadow::default();
             return;
         }
+        if self.static_shadow_key.is_none_or(|k| k[3..] != key[3..]) {
+            self.shadow_vp_wide = if baked { self.wide_shadow_view(d) } else { None };
+            self.wide_shadow_redraw = self.shadow_vp_wide.is_some();
+        }
         if self.static_shadow_key != Some(key) {
+            // Also after a reset of the key (new scene, new maps).
+            self.fine.key = None;
             self.static_shadow_key = Some(key);
-            self.shadow_vp_static = static_shadow_view_proj(d, centre, self.shadow.size);
+            self.shadow_vp_static = static_shadow_view_proj(d, centre, STATIC_SHADOW_EXTENT, self.shadow.size);
             self.static_shadow_redraw = self.shadow_vp_static.is_some();
         }
+        // Not over a lightmap: there the wide cascade is matched to the captures.
+        if baked || self.quality.shadows < QualityLevel::Medium || self.debug_features & 536870912 != 0 {
+            self.fine = FineShadow::default();
+            return;
+        }
+        let snap = (camera.position / FINE_SHADOW_SNAP).round();
+        let key = [snap.x as i32, snap.y as i32, snap.z as i32, key[3], key[4], key[5]];
+        if self.fine.key != Some(key) {
+            let vp = static_shadow_view_proj(d, snap * FINE_SHADOW_SNAP, FINE_SHADOW_EXTENT, self.shadow.size);
+            self.fine = FineShadow { vp, key: Some(key), redraw: vp.is_some() };
+        }
+    }
+
+    /// View of the wide static map over all its casters; `None` when the static cascade already covers them.
+    fn wide_shadow_view(&self, sun_dir: Vec3) -> Option<(Mat4, f32)> {
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for (g, _) in self.groups.iter().zip(&self.lm_casters).filter(|(g, c)| **c && g.class == MaterialClass::Opaque) {
+            lo = lo.min(g.center - Vec3::splat(g.radius));
+            hi = hi.max(g.center + Vec3::splat(g.radius));
+        }
+        if !(lo.is_finite() && hi.is_finite()) {
+            return None;
+        }
+        let extent = ((hi - lo) * 0.5).max_element().min(WIDE_SHADOW_MAX);
+        (extent > STATIC_SHADOW_EXTENT)
+            .then(|| static_shadow_view_proj(sun_dir, (lo + hi) * 0.5, extent, self.shadow.size))
+            .flatten()
+            .map(|vp| (vp, extent))
     }
 
     /// TMVS CasterShadows (pipeline.cpp:3489-3500): the maps the chain's long shadows and volumetric light read,
@@ -6762,13 +7253,27 @@ impl SceneRenderer {
 
     /// Static opaque and cut-out scene groups inside the static cascade into its layer.
     fn encode_static_shadow(&self, encoder: &mut wgpu::CommandEncoder, st: &mut FrameStats, runs: Option<[(u64, u32); 2]>) {
-        let Some(vp) = self.shadow_vp_static else { return };
-        let Some(bind) = &self.shadow.pass_bind[2] else { return };
+        if let Some(vp) = self.shadow_vp_static {
+            self.encode_static_map(encoder, st, runs, vp, 2, 2);
+        }
+    }
+
+    /// The static casters inside `vp` into shadow map layer `layer`, with the globals of `pass_bind[bind]`.
+    fn encode_static_map(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        st: &mut FrameStats,
+        runs: Option<[(u64, u32); 2]>,
+        vp: Mat4,
+        bind: usize,
+        layer: usize,
+    ) {
+        let (Some(bind), Some(view)) = (&self.shadow.pass_bind[bind], self.shadow.layers.get(layer)) else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("tmf-render-shadow-static"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.shadow.layers[2],
+                view,
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                 stencil_ops: None,
             }),
@@ -7149,7 +7654,7 @@ struct GameHdr {
 }
 
 impl GameHdr {
-    fn new(device: &wgpu::Device, size: (u32, u32), samples: u32) -> Self {
+    fn new(device: &Dev, size: (u32, u32), samples: u32) -> Self {
         GameHdr {
             size,
             samples,
@@ -7160,7 +7665,7 @@ impl GameHdr {
     }
 }
 
-fn game_hdr_target(device: &wgpu::Device, label: &str, size: (u32, u32), samples: u32) -> wgpu::TextureView {
+fn game_hdr_target(device: &Dev, label: &str, size: (u32, u32), samples: u32) -> wgpu::TextureView {
     let usage = if samples > 1 {
         wgpu::TextureUsages::RENDER_ATTACHMENT
     } else {
@@ -7520,11 +8025,11 @@ struct ShadowMap {
     sampler: wgpu::Sampler,
     /// `bind0` with `dummy` in place of the map, for the shadow passes of cascade 0 and 1
     /// (each with its own globals).
-    pass_bind: [Option<wgpu::BindGroup>; 3],
+    pass_bind: [Option<wgpu::BindGroup>; 4],
 }
 
 impl ShadowMap {
-    fn new(device: &wgpu::Device, size: u32, count: u32) -> Self {
+    fn new(device: &Dev, size: u32, count: u32) -> Self {
         let depth = |label, size| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -7565,7 +8070,7 @@ impl ShadowMap {
                 compare: Some(wgpu::CompareFunction::LessEqual),
                 ..Default::default()
             }),
-            pass_bind: [None, None, None],
+            pass_bind: [None, None, None, None],
         }
     }
 }
@@ -7578,6 +8083,20 @@ fn shadow_reach(sun_dir: Vec3, focus: Vec3) -> (Vec3, f32) {
     let len = (2.5 * flat.length() / d.y.max(0.03)).min(80.0);
     let away = -flat.normalize_or_zero() * (len * 0.5);
     (focus + away, len * 0.5 + SHADOW_EXTENT * std::f32::consts::SQRT_2)
+}
+
+/// Camera of a lamp at `pos` that sees the sphere around the car's `centre`; `None` from inside it.
+fn car_lamp_view_proj(pos: Vec3, centre: Vec3) -> Option<Mat4> {
+    let d = pos.distance(centre);
+    if d <= CAR_LAMP_RADIUS * 1.1 {
+        return None;
+    }
+    let up = if ((pos - centre) / d).y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let view = glam::camera::rh::view::look_at_mat4(pos, centre, up);
+    // 1.05: the shader leaves a margin for the filter.
+    let fov = 2.0 * (CAR_LAMP_RADIUS / d).asin() * 1.05;
+    let proj = glam::camera::rh::proj::directx::perspective(fov, 1.0, (d - CAR_LAMP_RADIUS).max(0.1), d + CAR_LAMP_RADIUS);
+    Some(proj * view)
 }
 
 /// Orthographic sun view around `focus`, snapped to whole shadow texels against shimmering.
@@ -7628,16 +8147,15 @@ fn shadow_view_proj(sun_dir: Vec3, focus: Vec3, extent: f32, size: u32) -> Optio
     Some(fix * proj * view)
 }
 
-/// Orthographic sun view of the static cascade around `centre`; the eye sits far up the sun direction so that
+/// Orthographic sun view of a static sun map around `centre`, half width `e`; the eye sits far up the sun direction so that
 /// casters towards a low sun stay inside the depth range. `None` with the sun at or below the horizon.
-fn static_shadow_view_proj(sun_dir: Vec3, centre: Vec3, size: u32) -> Option<Mat4> {
+fn static_shadow_view_proj(sun_dir: Vec3, centre: Vec3, e: f32, size: u32) -> Option<Mat4> {
     let d = sun_dir.normalize_or_zero();
     if d.y < 0.03 {
         return None;
     }
     let up = if d.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     let view = glam::camera::rh::view::look_at_mat4(centre + d * STATIC_SHADOW_EYE, centre, up);
-    let e = STATIC_SHADOW_EXTENT;
     let proj = glam::camera::rh::proj::directx::orthographic(-e, e, -e, e, 1.0, 2.0 * STATIC_SHADOW_EYE);
     let o = (proj * view).project_point3(Vec3::ZERO);
     let half = size as f32 * 0.5;
@@ -7646,37 +8164,23 @@ fn static_shadow_view_proj(sun_dir: Vec3, centre: Vec3, size: u32) -> Option<Mat
     Some(fix * proj * view)
 }
 
-/// Rank of each depth-ordered instance among the blocks placed at the same spot (bits 24..26 of `misc[3]`), read
-/// only by the improved look (`IMPROVED_DEPTH_ORDER`): instances sharing an origin are grouped, runs of consecutive
-/// scene indices count as one block, and the later placed block gets the higher rank, so it wins the coplanar
-/// tie (TMVS BlockOrder: the block placed last is pushed towards the camera). Single blocks keep rank 0.
-fn tie_ranks(instances: &mut [crate::scene::GpuInstance], scene_index: &[u32]) {
-    let mut by_origin: HashMap<[i32; 3], Vec<(u32, usize)>> = HashMap::new();
-    for (gi, inst) in instances.iter().enumerate() {
-        if inst.misc[3] & INSTANCE_TIE_ORDER == 0 {
-            continue;
-        }
-        let r = &inst.rows;
-        let key = [(r[0][3] * 20.0).round() as i32, (r[1][3] * 20.0).round() as i32, (r[2][3] * 20.0).round() as i32];
-        by_origin.entry(key).or_default().push((scene_index.get(gi).copied().unwrap_or(gi as u32), gi));
-    }
-    for mut group in by_origin.into_values() {
-        if group.len() < 2 {
-            continue;
-        }
-        group.sort_unstable();
-        let mut rank = 0u32;
-        for k in 0..group.len() {
-            if k > 0 && group[k].0 > group[k - 1].0 + 1 {
-                rank = (rank + 1).min(7);
-            }
-            instances[group[k].1].misc[3] |= rank << 24;
-        }
-    }
+/// The block of every scene instance by its place: runs of consecutive instances with one origin.
+fn blocks_by_origin(instances: &[tmf_scene::Instance]) -> Vec<u32> {
+    let mut block = 0;
+    let mut last = None;
+    instances
+        .iter()
+        .map(|i| {
+            let t = i.transform[3];
+            let at = [t[0], t[1], t[2]].map(|v| (v * 20.0).round() as i32);
+            block += u32::from(last.replace(at).is_some_and(|l| l != at));
+            block
+        })
+        .collect()
 }
 
 fn make_targets(
-    device: &wgpu::Device,
+    device: &Dev,
     format: wgpu::TextureFormat,
     size: (u32, u32),
     samples: u32,
@@ -7896,6 +8400,16 @@ pub(crate) fn upload_texture(
     p: &PreparedTexture,
     label: &str,
 ) -> wgpu::Texture {
+    upload_texture_by(device, queue, p, label, usize::MAX)
+}
+
+/// [`upload_texture`] for a large texture beside a running frame loop: 16 MiB per submission, so no frame waits for all
+/// of it.
+fn upload_texture_in_strips(device: &wgpu::Device, queue: &wgpu::Queue, p: &PreparedTexture, label: &str) -> wgpu::Texture {
+    upload_texture_by(device, queue, p, label, 16 << 20)
+}
+
+fn upload_texture_by(device: &wgpu::Device, queue: &wgpu::Queue, p: &PreparedTexture, label: &str, strip: usize) -> wgpu::Texture {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -7923,25 +8437,26 @@ pub(crate) fn upload_texture(
             None => (w * 4, h, w, h),
         };
         debug_assert!(p.format != TexFormat::Rgba8 || data.len() >= (w * h * 4) as usize);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: level as u32,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(rows),
-            },
-            wgpu::Extent3d {
-                width: ew,
-                height: eh,
-                depth_or_array_layers: 1,
-            },
-        );
+        // `rows` counts rows of blocks for the compressed formats.
+        let texels = eh / rows;
+        let step = (strip / bytes_per_row as usize).clamp(1, rows as usize) as u32;
+        for y in (0..rows).step_by(step as usize) {
+            let n = step.min(rows - y);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d { x: 0, y: y * texels, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data[y as usize * bytes_per_row as usize..],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(n) },
+                wgpu::Extent3d { width: ew, height: n * texels, depth_or_array_layers: 1 },
+            );
+            if step < rows {
+                queue.submit([]);
+            }
+        }
     }
     tex
 }
@@ -7966,52 +8481,6 @@ struct PipeDesc<'a> {
     color_writes: wgpu::ColorWrites,
     /// One sample into `crate::added::FORMAT` instead of the scene target.
     added: bool,
-}
-
-/// On-disk pipeline cache (Vulkan only): the driver's compiled pipelines, keyed by adapter and by the
-/// shader source so that stale entries do not pile up. Lives in the cache folder of `tmf-paths`.
-struct PipeCache {
-    cache: wgpu::PipelineCache,
-    path: std::path::PathBuf,
-    loaded: usize,
-}
-
-impl PipeCache {
-    fn open(device: &wgpu::Device, adapter: Option<&wgpu::Adapter>, shader_src: &str) -> Option<Self> {
-        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-            return None;
-        }
-        let key = wgpu::util::pipeline_cache_key(&adapter?.get_info())?;
-        let hash = shader_src.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-        let dir = tmf_paths::cache_dir()?.join("pipeline-cache");
-        let path = dir.join(format!("{key}_{hash:016x}.bin"));
-        let data = std::fs::read(&path).ok();
-        // SAFETY: the data is only ever written by `save` from `PipelineCache::get_data`; the file name
-        // carries the adapter key and wgpu/the driver validate the rest (fallback: empty cache).
-        let cache = unsafe {
-            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                label: Some("tmf-render-pipelines"),
-                data: data.as_deref(),
-                fallback: true,
-            })
-        };
-        Some(PipeCache { cache, path, loaded: data.map_or(0, |d| d.len()) })
-    }
-
-    /// Writes the cache back when it grew (a failure only costs the next start's compile time).
-    fn save(&self) {
-        let Some(data) = self.cache.get_data() else { return };
-        if data.len() <= self.loaded {
-            return;
-        }
-        let tmp = self.path.with_extension("tmp");
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if std::fs::write(&tmp, &data).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
-    }
 }
 
 /// Reflection at the plane y = `level`.
@@ -8098,7 +8567,7 @@ fn scene_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 3] {
 
 /// TMVS caster maps (`crate::casters`): the static cascade's shaders writing the depth into an R32F target, both
 /// faces, no bias (casters.cpp:1390-1404).
-fn caster_pipelines(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout) -> [wgpu::RenderPipeline; 2] {
+fn caster_pipelines(device: &Dev, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout) -> [wgpu::RenderPipeline; 2] {
     let buffers = scene_buffers();
     let make = |label, vs, fs| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -8128,16 +8597,14 @@ fn caster_pipelines(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: 
 }
 
 fn make_pipelines(
-    device: &wgpu::Device,
+    device: &Dev,
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
     caps: &Caps,
     settings: &Settings,
-    cache: Option<&wgpu::PipelineCache>,
     tag: Option<&wgpu::ShaderModule>,
 ) -> Pipelines {
-    crate::activity::pipelines();
     let buffers = scene_buffers();
     let samples = caps.samples;
     let make = |d: PipeDesc| {
@@ -8148,7 +8615,8 @@ fn make_pipelines(
             Some(wgpu::ColorTargetState {
                 format: if d.added { crate::added::FORMAT } else { format },
                 blend: d.blend,
-                write_mask: d.color_writes,
+                // The coverage is no colour: left out, the target's alpha stays free for the improved look's light mask.
+                write_mask: if d.a2c && tagged.is_none() { d.color_writes & wgpu::ColorWrites::COLOR } else { d.color_writes },
             }),
             Some(crate::matmask::tag_of(d.fs).target()),
         ];
@@ -8192,7 +8660,7 @@ fn make_pipelines(
                 alpha_to_coverage_enabled: d.a2c && !d.added,
             },
             multiview_mask: None,
-            cache,
+            cache: None,
         })
     };
     let base = PipeDesc {
@@ -8259,7 +8727,7 @@ fn make_pipelines(
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache,
+            cache: None,
         })
     };
     let transparent = |label, fs, blend| PipeDesc {
@@ -8384,7 +8852,7 @@ fn make_pipelines(
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache,
+            cache: None,
         }),
         shadow_cut: device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tmf-render-shadow-cut"),
@@ -8411,7 +8879,7 @@ fn make_pipelines(
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache,
+            cache: None,
         }),
         reflect: reflect_pipe("vs_background_refl", "fs_background", None, false),
         reflect_opaque: reflect_pipe("vs_world_refl", "fs_reflect", Some(wgpu::Face::Front), true),
@@ -8464,7 +8932,8 @@ fn base_copy<'a>(b: &PipeDesc<'a>) -> PipeDesc<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ambient_shade_y, shader_source};
+    use super::{ambient_shade_y, car_lamp_view_proj, shader_source, CAR_LAMP_RADIUS};
+    use glam::Vec3;
 
     #[test]
     fn ambient_shade_y_per_environment() {
@@ -8566,9 +9035,6 @@ mod tests {
         let car = r.add_car_model(&model);
         assert_eq!(car.part_count(), 1);
         assert_eq!(r.car_skin_slots(), 1);
-        // The mesh is a point at the origin: the car box is only the margin around it.
-        assert_eq!(r.car_marks.len(), 1);
-        assert!(r.car_marks[0].1.transform_point3(glam::Vec3::ONE).abs_diff_eq(glam::Vec3::splat(0.12), 1e-5));
         assert!(r.car_skin_view.is_none());
 
         assert!(r.set_car_skin(&tmf_skin::Rgba8 { width: 4, height: 4, data: vec![0; 10] }).is_err());
@@ -8682,6 +9148,17 @@ mod tests {
         assert!(s != 0 && r.slots[s as usize].state == super::SlotState::Loaded);
         assert_eq!(r.materials[2].slot, s);
         assert_eq!(r.materials[0].slot, screen_slot);
+    }
+
+    #[test]
+    fn car_lamp_camera_holds_the_car() {
+        let c = Vec3::new(100.0, 20.0, 50.0);
+        let vp = car_lamp_view_proj(c + Vec3::new(9.0, 12.0, 14.0), c).unwrap();
+        for v in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z] {
+            let p = vp.project_point3(c + v * CAR_LAMP_RADIUS * 0.95);
+            assert!(p.x.abs() < 1.0 && p.y.abs() < 1.0 && (0.0..1.0).contains(&p.z), "{v} -> {p}");
+        }
+        assert!(car_lamp_view_proj(c + Vec3::Y, c).is_none());
     }
 
     #[test]

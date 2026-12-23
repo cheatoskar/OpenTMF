@@ -71,9 +71,13 @@ struct Globals {
     amb_grad: array<vec4<f32>, 17>,
     // on, ShadeMinY, 1 / (ShadeMaxY - ShadeMinY)
     amb_shade: vec4<f32>,
-    // near cascade: uv rectangle of its casters grown by the widest filter reach; nearest caster depth in shadow4.x
+    // near cascade: uv rectangle of its casters grown by the widest filter reach; nearest caster depth in shadow4.x;
+    // shadow4.yzw: fine static cascade on, its layer, offset towards the sun (m)
     shadow_box: vec4<f32>,
     shadow4: vec4<f32>,
+    // wide static map: layer (0: none), offset towards the sun (m); its camera (one sun map of the whole track)
+    shadow5: vec4<f32>,
+    shadow_view_projw: mat4x4<f32>,
     // lightmap red below the car (1 without), 1 by day
     car_lfm: vec4<f32>,
     // block spot/ball lights (renderer BLOCK_LIGHTS_MAX): count; per light (pos, radius), (dir, falloff),
@@ -92,6 +96,15 @@ struct Globals {
     ghost_tint: vec4<f32>,
     // render scale (fsr.rs): log2 and value, 0 and 1 at full size
     scale: vec4<f32>,
+    // shadows of the player's car from block lamps: count; per lamp the light camera and (position, darkness)
+    car_lamp_n: vec4<f32>,
+    car_lamp_vp: array<mat4x4<f32>, 4>,
+    car_lamp: array<vec4<f32>, 4>,
+    // fine static cascade around the camera
+    shadow_view_proj3: mat4x4<f32>,
+    // light without a lightmap rectangle (renderer `FreeLight`): on, sun term by N.L; rows (base, sky, sun, lamps) per set
+    free: vec4<f32>,
+    free_rows: array<vec4<f32>, 192>,
 };
 
 struct Material {
@@ -99,6 +112,7 @@ struct Material {
     slot: u32,
     kind: u32,
     flags: u32,
+    // whole part: row set of the free light
     alpha_ref: f32,
     // 0 until the specular map is loaded
     spec_slot: u32,
@@ -186,6 +200,7 @@ const FLAG_SKY_PANORAMA: u32 = 0x40000000u;
 const FLAG_TRAFFIC_GLOW: u32 = 0x20000000u;
 const FLAG_ROAD_SHEEN: u32 = 0x10000000u;
 const FLAG_ROAD_HORIZON: u32 = 0x08000000u;
+const FLAG_VERTEX_ALPHA: u32 = 0x04000000u;
 
 // Terrain and grass carry a half-float scale in the upper 16 flag bits, so the upper-half flags
 // (sky panorama, traffic glow) only count for other shading models.
@@ -295,7 +310,8 @@ fn transform(v: VIn) -> VOut {
     o.fence_uv = vec2<f32>(BLADE_U_PER_M * dot(o.world, vec3<f32>(v.r0.x, v.r1.x, v.r2.x)) + v.uv0.x, v.uv0.y);
     o.class_lm = vec3<u32>(v.misc.y, select(0u, 1u, v.lm.x > 0.0), v.misc.w);
     o.tint = unpack4x8unorm(v.misc.z);
-    o.prelit = block_prelight(o.world, o.normal, o.mat, v.light_mask);
+    let blade = g.free.x > 0.5 && (materials[o.mat].flags & FLAG_FENCE) != 0u;
+    o.prelit = block_prelight(o.world, select(o.normal, vec3<f32>(0.0, 1.0, 0.0), blade), o.mat, v.light_mask);
     return o;
 }
 
@@ -350,9 +366,9 @@ fn vs_world(v: VIn) -> VOut {
     // with float depth they fight and flicker with the camera. A per-instance step of 3e-6 of the depth (0.3 mm at 100 m, 3 um at 1 m) orders them [M].
     let h = u32(abs(v.r0.w * 7.0 + v.r1.w * 13.0 + v.r2.w * 17.0) * 8.0) * 2654435761u;
     if ((v.misc.w & 8u) != 0u) {
-        //#HOOK tie
         o.clip.z *= 1.0 + f32((h >> 13u) & 7u) * TIE_STEP;
     }
+    //#HOOK tie
     return o;
 }
 
@@ -476,31 +492,88 @@ fn static_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     if (g.shadow3.x == 0.0) {
         return 1.0;
     }
-    let p = g.shadow_view_proj2 * vec4<f32>(world + (g.sun_dir.xyz + 0.6 * n) * g.shadow3.w, 1.0);
+    let to_sun = g.sun_dir.xyz + 0.6 * n;
+    var layer = 2;
+    var metres_per_uv = 2.0 * g.shadow3.z;
+    var p = vec4<f32>(2.0);
+    if (g.shadow4.y > 0.5) {
+        p = g.shadow_view_proj3 * vec4<f32>(world + to_sun * g.shadow4.w, 1.0);
+    }
+    if (all(abs(p.xy) < vec2<f32>(0.96)) && p.z < 1.0) {
+        layer = i32(g.shadow4.z);
+        metres_per_uv = 128.0;
+    } else {
+        p = g.shadow_view_proj2 * vec4<f32>(world + to_sun * g.shadow3.w, 1.0);
+    }
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || p.z >= 1.0) {
+        return wide_shadow(world, n);
+    }
+    if (g.shadow5.x == 0.0) {
+        return cascade_shadow(uv, p.z, layer, metres_per_uv, world);
+    }
+    // Over to the wide map gradually, measured from the camera: the cascade itself moves in steps.
+    let cam = g.shadow_view_proj2 * vec4<f32>(g.cam_pos.xyz, 1.0);
+    let off = abs(p.xy - cam.xy);
+    let w = saturate((0.92 - max(off.x, off.y)) * 4.0);
+    if (w >= 1.0) {
+        return cascade_shadow(uv, p.z, layer, metres_per_uv, world);
+    }
+    let coarse = wide_shadow(world, n);
+    if (w <= 0.0) {
+        return coarse;
+    }
+    return mix(coarse, cascade_shadow(uv, p.z, layer, metres_per_uv, world), w);
+}
+
+fn cascade_shadow(uv: vec2<f32>, z: f32, layer: i32, metres_per_uv: f32, world: vec3<f32>) -> f32 {
+    let t = g.shadow3.y;
+    //#HOOK shadow
+    if (t == 0.0) {
+        return textureSampleCompareLevel(shadow_tex, shadow_samp, uv, layer, z);
+    }
+    var v = textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(-t, -t), layer, z);
+    v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(t, -t), layer, z);
+    v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(-t, t), layer, z);
+    v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(t, t), layer, z);
+    return v * 0.25;
+}
+
+// Beyond the static cascade: one coarse sun map of the whole track (over a lightmap only).
+fn wide_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (g.shadow5.x == 0.0) {
+        return 1.0;
+    }
+    let p = g.shadow_view_projw * vec4<f32>(world + (g.sun_dir.xyz + 0.6 * n) * g.shadow5.y, 1.0);
     let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || p.z >= 1.0) {
         return 1.0;
     }
+    let l = i32(g.shadow5.x);
     let t = g.shadow3.y;
-    //#HOOK shadow
-    if (t == 0.0) {
-        return textureSampleCompareLevel(shadow_tex, shadow_samp, uv, 2, p.z);
-    }
-    var v = textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(-t, -t), 2, p.z);
-    v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(t, -t), 2, p.z);
-    v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(-t, t), 2, p.z);
-    v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(t, t), 2, p.z);
+    var v = textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(-t, -t), l, p.z);
+    v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(t, -t), l, p.z);
+    v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(-t, t), l, p.z);
+    v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(t, t), l, p.z);
     return v * 0.25;
 }
 
-// Whether the static cascade covers `world`: there the original's shadow buffer is complete.
+// Whether a static sun map covers `world`: there the original's shadow buffer is complete.
 fn static_covers(world: vec3<f32>) -> bool {
     if (g.shadow3.x == 0.0) {
         return false;
     }
     let p = g.shadow_view_proj2 * vec4<f32>(world, 1.0);
     let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && p.z < 1.0;
+    if (all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && p.z < 1.0) {
+        return true;
+    }
+    if (g.shadow5.x == 0.0) {
+        return false;
+    }
+    let q = g.shadow_view_projw * vec4<f32>(world, 1.0);
+    let uv3 = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+    return all(uv3 > vec2<f32>(0.0)) && all(uv3 < vec2<f32>(1.0)) && q.z < 1.0;
 }
 
 // Sun factor of the RG-lightmap shaders (TOcc, grass, soil). With a shadow buffer the original takes the sun from
@@ -541,6 +614,34 @@ fn car_shadow(world: vec3<f32>) -> f32 {
     return 1.0;
 }
 
+// Shadows of the player's car from the block lamps (`blocklight::car_shadow_lamps`): the original draws each as a pass
+// of its own that multiplies the lit scene. The maps are quarters of layer 1, which no far cascade uses then.
+const CAR_LAMP_SOFT: f32 = 0.002;
+
+fn car_lamp_shade(world: vec3<f32>, n: vec3<f32>) -> f32 {
+    var v = 1.0;
+    let count = u32(g.car_lamp_n.x);
+    for (var k = 0u; k < count; k++) {
+        let lamp = g.car_lamp[k];
+        let to = lamp.xyz - world;
+        if (dot(n, to) <= 0.0) {
+            continue;
+        }
+        // Towards the lamp against self-shadowing.
+        let p = g.car_lamp_vp[k] * vec4<f32>(world + normalize(to) * 0.04, 1.0);
+        if (p.w <= 0.0) {
+            continue;
+        }
+        let f = vec2<f32>(p.x / p.w * 0.5 + 0.5, 0.5 - p.y / p.w * 0.5);
+        if (any(f < vec2<f32>(3.0 * CAR_LAMP_SOFT)) || any(f > vec2<f32>(1.0 - 3.0 * CAR_LAMP_SOFT))) {
+            continue;
+        }
+        let corner = vec2<f32>(f32(k & 1u), f32(k >> 1u));
+        v *= 1.0 - lamp.w * (1.0 - shadow_disc(1, (corner + f) * 0.5, min(p.z / p.w, 0.99999), CAR_LAMP_SOFT));
+    }
+    return v;
+}
+
 // Full camera transform (sky domes are placed in the world: a high camera sees the terrain horizon
 // below the dome base), depth fixed at 0 = far (reversed depth, drawn with GreaterEqual).
 @vertex
@@ -555,6 +656,7 @@ fn vs_background(v: VIn) -> VOut {
 fn vs_world_refl(v: VIn) -> VOut {
     var o = transform(v);
     o.clip = g.refl_view_proj * vec4<f32>(o.world, 1.0);
+    //#HOOK mirror_tie
     return o;
 }
 
@@ -762,6 +864,13 @@ fn car_glass(i: VOut, m: Material, n: vec3<f32>, tex: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(saturate(c2 / max(a, 1e-3)), a);
 }
 
+// The lightmap's texel with nothing in the way (tmf-lightmap `FreeLight`).
+fn free_texel(i: VOut, m: Material, ndl: f32) -> vec3<f32> {
+    let k = 4u * u32(m.alpha_ref);
+    let sun = select(1.0, ndl, g.free.y > 0.5);
+    return saturate(g.free_rows[k].rgb + g.free_rows[k + 1u].rgb + g.free_rows[k + 2u].rgb * sun + g.free_rows[k + 3u].rgb * i.prelit);
+}
+
 fn surface_plain(i: VOut) -> Surface {
     let m = materials[i.mat];
     var tex: vec4<f32>;
@@ -790,17 +899,22 @@ fn surface_plain(i: VOut) -> Surface {
     } else {
         tex = albedo_tex(m.slot, i.uv0);
     }
-    let lmc = textureSampleBias(lm_tex, lm_samp, i.uv_lm, g.scale.x).rgb;
+    var lmc = textureSampleBias(lm_tex, lm_samp, i.uv_lm, g.scale.x).rgb;
     var s: Surface;
-    let a = select(tex.a * m.color.a, 1.0, (i.class_lm.z & 1u) != 0u);
+    let va = select(1.0, i.color.a, (m.flags & FLAG_VERTEX_ALPHA) != 0u);
+    let a = select(tex.a * m.color.a * va, 1.0, (i.class_lm.z & 1u) != 0u);
     s.albedo = vec4<f32>(to_work(tex.rgb * m.color.rgb * i.tint.rgb), a * i.tint.a);
     let nl = length(i.normal);
     s.n = select(vec3<f32>(0.0, 1.0, 0.0), i.normal / nl, nl > 1e-5);
     let vc = to_work(i.color.rgb);
     let ndl = max(dot(s.n, g.sun_dir.xyz), 0.0);
     let hemi = mix(g.ambient_ground.rgb, g.ambient_sky.rgb, s.n.y * 0.5 + 0.5);
-    s.lm = vec4<f32>(lmc, 1.0);
     s.has_lm = g.modes.y == 1u && i.class_lm.y == 1u;
+    if (g.free.x > 0.5 && !s.has_lm && (m.flags & FLAG_VLIT) == 0u) {
+        lmc = free_texel(i, m, ndl);
+        s.has_lm = true;
+    }
+    s.lm = vec4<f32>(lmc, 1.0);
     if ((i.class_lm.z & CLASS_CAR_SHADOW_ONLY) != 0u) {
         s.vis = car_shadow(i.world);
         s.buffer = false;
@@ -871,7 +985,6 @@ fn surface_plain(i: VOut) -> Surface {
 }
 
 fn fog_at(d: f32) -> f32 {
-    //#HOOK haze
     if (g.fog.w == 0.0) {
         return 0.0;
     }
@@ -935,7 +1048,7 @@ fn car_paint(s: Surface, i: VOut, m: Material, env_tex: vec4<f32>, r: vec3<f32>,
     let facing_sun = select(0.0, 1.0, dot(i.normal, to_sun) > 0.0);
     // LDiffus = ball and spot lights (CarSkinMultiSpecPC3.VHlsl: GbxLight8Ball/Spot, the block lights per vertex)
     // + sun x shadow.
-    let direct = g.sun_color.rgb * max(0.0, dot(s.n, to_sun)) * facing_sun * s.sun + to_work(i.prelit);
+    let direct = g.sun_color.rgb * max(0.0, dot(s.n, to_sun)) * facing_sun * s.sun + select(to_work(i.prelit), vec3<f32>(0.0), g.free.x > 0.5);
     let paint = s.albedo.rgb;
     let a = s.albedo.a;
     if (m.fresnel_slot == 0u) {
@@ -1245,7 +1358,13 @@ fn finish(s: Surface, i: VOut, c: vec3<f32>, alpha: f32) -> vec4<f32> {
         case 4u: { o = vec3<f32>(f32((i.mat % 16u) * 16u + 8u), f32(((i.mat / 16u) % 16u) * 16u + 8u), 0.0) / 255.0; }
         case 5u: { o = s.lm.rgb; }
         case 6u, 7u, 8u, 9u, 10u: { o = c; }
-        default: { o = mix(c, g.fog_color.rgb, fog_factor(i.world)); }
+        default: {
+            o = c;
+            if (g.car_lamp_n.x > 0.0) {
+                o *= car_lamp_shade(i.world, s.n);
+            }
+            o = mix(o, g.fog_color.rgb, fog_factor(i.world));
+        }
     }
     return vec4<f32>(to_out(o), alpha);
 }
@@ -1275,7 +1394,7 @@ fn fs_reflect(i: VOut) -> @location(0) vec4<f32> {
     }
     let s = surface(i);
     let m = materials[i.mat];
-    if ((m.kind & 0xffu) == CLASS_ALPHATEST && s.albedo.a < m.alpha_ref) {
+    if ((m.kind & 0xffu) == CLASS_ALPHATEST && s.albedo.a < fract(m.alpha_ref)) {
         discard;
     }
     return finish(s, i, s.albedo.rgb * s.light, 1.0);
@@ -1299,7 +1418,7 @@ fn fs_refract(i: VOut) -> @location(0) vec4<f32> {
     }
     let s = surface(i);
     let m = materials[i.mat];
-    if ((m.kind & 0xffu) == CLASS_ALPHATEST && s.albedo.a < m.alpha_ref) {
+    if ((m.kind & 0xffu) == CLASS_ALPHATEST && s.albedo.a < fract(m.alpha_ref)) {
         discard;
     }
     // Fogged like every pass of the original: the seabed fades into the fog colour that the water
@@ -1323,10 +1442,11 @@ fn fs_alphatest(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec
         discard;
     }
     let s = surface(i);
-    let r = materials[i.mat].alpha_ref;
+    let r = fract(materials[i.mat].alpha_ref);
     if (s.albedo.a < r) {
         discard;
     }
+    //#HOOK cutout
     return finish(s, i, lit(s, i), 1.0);
 }
 
@@ -1337,7 +1457,7 @@ fn fs_alphatest_a2c(i: VOut, @builtin(front_facing) front: bool) -> @location(0)
         discard;
     }
     let s = surface(i);
-    let r = materials[i.mat].alpha_ref;
+    let r = fract(materials[i.mat].alpha_ref);
     var a = clamp((s.albedo.a - r) / max(fwidth(s.albedo.a), 1e-4) + 0.5, 0.0, 1.0);
     // Blades: the plain alpha is the coverage. Their shader has neither the alpha-test nor the blend bit, and the
     // original shows them translucent, with less contrast the smaller they get.
@@ -1347,6 +1467,7 @@ fn fs_alphatest_a2c(i: VOut, @builtin(front_facing) front: bool) -> @location(0)
     if (a <= 0.0) {
         discard;
     }
+    //#HOOK coverage
     return finish(s, i, lit(s, i), a);
 }
 
@@ -1446,18 +1567,27 @@ fn road_horizon(d: vec3<f32>) -> f32 {
     return mix(0.7, 1.0, smoothstep(0.05, 0.3, abs(normalize(d).y)));
 }
 
-// Water map texel (512 x 512) and the height-to-normal amplitude of
-// the engine's conversion (CPlugBitmap parameter 4.0; the exact difference scheme is assumed).
+// Normal of the sea (y up) from the map the game computes at load (texture.rs `sea_normal_map`), read with the
+// anisotropic sampler (bitmap filter 3 in SeaTransPC3.Shader): at grazing view it keeps the fine levels whose ripples
+// break up the mirror image. The white stand-in texture (b = 1) is flat.
+fn sea_normal(slot: u32, uv: vec2<f32>) -> vec3<f32> {
+    let t = albedo_tex(slot, uv);
+    let d = (t.rg * 2.0 - vec2<f32>(256.0 / 255.0)) * step(t.b, 0.5);
+    return vec3<f32>(d.x, sqrt(max(1.0 - dot(d, d), 0.0)), d.y);
+}
+
+// Smooth ripples of the improved look and of TMVS WaterCalm, from the height in alpha: water map texel (512 x 512)
+// and the amplitude of the engine's conversion.
 const WATER_TEXEL: f32 = 1.0 / 512.0;
 const WATER_AMPLITUDE: f32 = 4.0;
 // Reflected rays are projected at this distance: the reflection holds only the far background.
 const WATER_REFL_DIST: f32 = 2000.0;
 
-// Unnormalized normal (y up) from forward differences of the height map (r).
+// Normal (y up) from forward differences of the height.
 fn water_normal(slot: u32, uv: vec2<f32>) -> vec3<f32> {
-    let h = aux_tex(slot, uv).r;
-    let hx = aux_tex(slot, uv + vec2<f32>(WATER_TEXEL, 0.0)).r;
-    let hz = aux_tex(slot, uv + vec2<f32>(0.0, WATER_TEXEL)).r;
+    let h = aux_tex(slot, uv).a;
+    let hx = aux_tex(slot, uv + vec2<f32>(WATER_TEXEL, 0.0)).a;
+    let hz = aux_tex(slot, uv + vec2<f32>(0.0, WATER_TEXEL)).a;
     let d = vec2<f32>(hx - h, hz - h) * WATER_AMPLITUDE;
     return normalize(vec3<f32>(-d.x, 1.0, -d.y));
 }
@@ -1467,9 +1597,9 @@ fn water_normal(slot: u32, uv: vec2<f32>) -> vec3<f32> {
 // level is set through the gradients (lin_samp has no anisotropy: the longer one picks it). Deviation: our height map's
 // softer levels instead of the game's normal map's; their slopes agree to first order.
 fn water_normal_calm(slot: u32, uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>) -> vec3<f32> {
-    let h = aux_grad(slot, uv, gx, gy).r;
-    let hx = aux_grad(slot, uv + vec2<f32>(WATER_TEXEL, 0.0), gx, gy).r;
-    let hz = aux_grad(slot, uv + vec2<f32>(0.0, WATER_TEXEL), gx, gy).r;
+    let h = aux_grad(slot, uv, gx, gy).a;
+    let hx = aux_grad(slot, uv + vec2<f32>(WATER_TEXEL, 0.0), gx, gy).a;
+    let hz = aux_grad(slot, uv + vec2<f32>(0.0, WATER_TEXEL), gx, gy).a;
     let d = vec2<f32>(hx - h, hz - h) * WATER_AMPLITUDE * g.tmvs.w;
     return normalize(vec3<f32>(-d.x, 1.0, -d.y));
 }
@@ -1504,8 +1634,9 @@ fn fs_water(i: VOut) -> @location(0) vec4<f32> {
         n0 = water_normal_calm(m.normal_slot, uv0, gx * k, gy * k);
         n1 = water_normal_calm(m.normal_slot, uv1, gx * k, gy * k);
     } else {
-        n0 = water_normal(m.normal_slot, uv0);
-        n1 = water_normal(m.normal_slot, uv1);
+        n0 = sea_normal(m.normal_slot, uv0);
+        n1 = sea_normal(m.normal_slot, uv1);
+        //#HOOK sea
     }
     var n = normalize(n0 + n1);
     let e = normalize(g.cam_pos.xyz - i.world);
@@ -1755,7 +1886,7 @@ fn sprite_shade(i: SpriteOut, tex: vec4<f32>) -> vec4<f32> {
 @fragment
 fn fs_sprite_cutout(i: SpriteOut) -> @location(0) vec4<f32> {
     let c = sprite_color(i);
-    if (c.a < materials[i.mat].alpha_ref) {
+    if (c.a < fract(materials[i.mat].alpha_ref)) {
         discard;
     }
     return vec4<f32>(c.rgb, 1.0);
@@ -1776,7 +1907,7 @@ fn fs_sprite_blend(i: SpriteOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_sprite_a2c(i: SpriteOut) -> @location(0) vec4<f32> {
     let c = sprite_color(i);
-    let a = clamp((c.a - materials[i.mat].alpha_ref) / max(fwidth(c.a), 1e-4) + 0.5, 0.0, 1.0);
+    let a = clamp((c.a - fract(materials[i.mat].alpha_ref)) / max(fwidth(c.a), 1e-4) + 0.5, 0.0, 1.0);
     if (a <= 0.0) {
         discard;
     }

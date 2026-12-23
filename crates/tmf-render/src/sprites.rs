@@ -65,7 +65,7 @@ fn bbox_mad(b: &SpriteBatch) -> ([f32; 3], [f32; 3]) {
 
 impl Sprites {
     pub fn new(
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         bgl0: &wgpu::BindGroupLayout,
         bgl1: &wgpu::BindGroupLayout,
         shader: &wgpu::ShaderModule,
@@ -124,7 +124,7 @@ impl Sprites {
         }
     }
 
-    pub fn retarget(&mut self, device: &wgpu::Device, t: &Target) {
+    pub fn retarget(&mut self, device: &crate::dev::Dev, t: &Target) {
         (self.cutout, self.blend) = Self::pipelines(device, &self.layout, &self.shader, t);
         self.target = t.clone();
         self.chain = None;
@@ -148,7 +148,7 @@ impl Sprites {
 
     /// While the TMVS chain runs: the main pass's format and the scene shader with tags (`crate::matmask`) when
     /// it has the tag target; `None`: the frame's pipelines again.
-    pub fn set_chain(&mut self, device: &wgpu::Device, chain: Option<(wgpu::TextureFormat, Option<&wgpu::ShaderModule>)>) {
+    pub fn set_chain(&mut self, device: &crate::dev::Dev, chain: Option<(wgpu::TextureFormat, Option<&wgpu::ShaderModule>)>) {
         if self.chain_on {
             let h = &mut self.chain.as_mut().expect("swapped in").1;
             std::mem::swap(&mut self.cutout, &mut h.0);
@@ -169,7 +169,7 @@ impl Sprites {
     }
 
     fn pipelines(
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         layout: &wgpu::PipelineLayout,
         module: &wgpu::ShaderModule,
         t: &Target,
@@ -178,7 +178,7 @@ impl Sprites {
     }
 
     fn pipelines_tagged(
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         layout: &wgpu::PipelineLayout,
         module: &wgpu::ShaderModule,
         t: &Target,
@@ -214,7 +214,8 @@ impl Sprites {
                         Some(wgpu::ColorTargetState {
                             format: t.format,
                             blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
+                            // As in the scene pipelines: coverage never reaches the target's alpha.
+                            write_mask: if a2c && !tag { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL },
                         }),
                         Some(crate::matmask::tag_of(fs).target()),
                     ][..if tag { 2 } else { 1 }],
@@ -256,7 +257,7 @@ impl Sprites {
     /// `blend[mi]`/`drawn[mi]`: class and visibility of scene material `mi`.
     pub fn load(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         batches: &[SpriteBatch],
         near: &[f32],
         blend: &[bool],

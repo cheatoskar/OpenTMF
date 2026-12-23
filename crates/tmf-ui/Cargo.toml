@@ -26,6 +26,7 @@ wgpu = { version = "31", default-features = false, features = ["std", "dx12", "v
 winit = "0.30"
 tmf-devwin = { path = "../tmf-devwin" }
 tmf-paths = { path = "../tmf-paths" }
+tmf-modes = { path = "../tmf-modes" }
 tmf-rules = { path = "../tmf-rules" }
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

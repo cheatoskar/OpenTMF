@@ -39,6 +39,19 @@ pub struct OtmfUiPluginRow {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OtmfUiHostRow {
+    pub label: *const c_char,
+    pub value: *const c_char,
+    pub status: *const c_char,
+    pub kind: i32,
+    pub on: i32,
+    pub enabled: i32,
+    pub sub: i32,
+    pub focus: i32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct OtmfUiFrameIn {
     pub display_w: f32,
@@ -73,6 +86,7 @@ pub const UI_WANT_TEXT: u32 = 0x10;
 pub const UI_DRAWN: u32 = 0x20;
 pub const UI_OWN_CURSOR: u32 = 0x40;
 pub const UI_BAR: u32 = 0x80;
+pub const UI_HOST_PAGE: u32 = 0x200;
 
 pub const TEX_ATLAS: u64 = 1;
 pub const TEX_GAME_FONT: u64 = 2;
@@ -110,6 +124,9 @@ unsafe extern "C" {
     pub fn otmf_toast(owner: *const c_char, toast: *const OtmfToast, answer: i32);
     pub fn otmf_ui_log_line(level: i32, text: *const c_char);
     pub fn otmf_ui_set_plugins(rows: *const OtmfUiPluginRow, count: u32);
+    pub fn otmf_ui_set_host_page(name: *const c_char, rows: *const OtmfUiHostRow, count: u32);
+    pub fn otmf_ui_take_host_click(row: *mut u32, step: *mut i32) -> i32;
+    pub fn otmf_ui_show_host_page();
     pub fn otmf_ui_set_info(host_version: *const c_char, menu_key: *const c_char, log_path: *const c_char, safe_mode: i32);
     pub fn otmf_ui_frame_begin(input: *const OtmfUiFrameIn) -> i32;
     pub fn otmf_ui_set_hud_rects(rects: *const crate::abi::OtmfHudRect, count: i32);

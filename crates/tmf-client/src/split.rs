@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use glam::{Quat, Vec3};
+use tmf_modes::options::RaceModes;
 use tmf_render::{CarHandle, DynamicObject};
 use tmf_scene::Input;
 use tmf_ui::{FinishInfo, RaceHud, RacePhase};
@@ -168,6 +169,23 @@ pub fn keyboard_for_open_seats(seats: &mut [Option<Device>], waiting: &[Option<u
     Err(too_few_pads(seats.len(), pads.len()))
 }
 
+/// Seats whose saved gamepad is not connected drive on the keyboard until it is.
+pub fn stand_in(seats: &mut [Option<Device>], waiting: &[Option<usize>], pads: &[usize]) {
+    if waiting.iter().any(Option::is_some) {
+        // Seats that find no half stay open and say so.
+        let _ = keyboard_for_open_seats(seats, &[], pads);
+    }
+}
+
+/// The saved gamepad of a seat is there; the last keyboard player gets the whole keyboard back.
+pub fn end_stand_in(seats: &mut [Option<Device>], seat: usize, pad: Device) {
+    seats[seat] = Some(pad);
+    let mut halves = seats.iter_mut().filter(|s| matches!(s, Some(Device::Wasd | Device::Arrows)));
+    if let (Some(s), None) = (halves.next(), halves.next()) {
+        *s = Some(Device::Keyboard);
+    }
+}
+
 fn too_few_pads(players: usize, pads: usize) -> String {
     format!("{players} players need at least {} gamepads ({pads} connected): one keyboard serves two players at most", players.saturating_sub(2))
 }
@@ -276,6 +294,8 @@ pub struct Setup {
     /// Profile name per player (the seats of the setup page); empty in automated runs, which use "Player n".
     pub names: Vec<String>,
     pub mode: crate::split_mode::Settings,
+    /// Modes of the add-ons picked for this match (`experiment::choices`).
+    pub extra: RaceModes,
     /// Automated runs: player k+1 starts k+1 times this later than player 1 (each with its own countdown), so the
     /// scripted drives (`TMF_DRIVE`) stay in step with their simulations and the cars do not overlap on screen.
     pub stagger_ms: u32,
@@ -506,6 +526,8 @@ pub struct Match {
     pub mode: crate::split_mode::State,
     /// Track name and author, shown once for the whole window.
     pub title: (String, String),
+    /// Fire and water or items (`TMF_EXPERIMENT`).
+    pub modes: Option<crate::modes::Modes>,
 }
 
 impl Match {
@@ -527,6 +549,7 @@ impl Match {
             hud: vec![None; n],
             result_shown: false,
             title: (String::new(), String::new()),
+            modes: None,
         }
     }
 
@@ -612,6 +635,15 @@ impl Match {
         again
     }
 
+    /// Item buttons of the gamepads; a player whose pad stays away gives up a round or lap race.
+    pub fn mode_inputs(&mut self, pad: &mut Pad, blocked: bool) {
+        let Some(g) = self.modes.as_mut() else { return };
+        g.pads(&self.setup.devices, pad, blocked);
+        for k in g.gone() {
+            self.mode.give_up(k);
+        }
+    }
+
     pub fn stop(&mut self) {
         for r in &mut self.riders {
             r.sim.stop();
@@ -645,6 +677,10 @@ pub struct Rider {
     pub split: Option<tmf_ui::Split>,
     /// This player's particles and skid marks (`None` with car particles off).
     pub fx: Option<crate::fx::ClientFx>,
+    /// Looking around, the driver's seat and portals (experiments).
+    pub sight: crate::sicht::Sight,
+    /// The car turns after a hit (`Modes::spinning`).
+    pub spinning: bool,
     scratch: Vec<Input>,
 }
 
@@ -674,6 +710,8 @@ impl Rider {
             begin_at: None,
             split: None,
             fx,
+            sight: Default::default(),
+            spinning: false,
             scratch: Vec::new(),
         }
     }
@@ -735,12 +773,16 @@ impl Rider {
             self.begin_at = None;
             self.sim.send(Cmd::Begin);
         }
-        if self.view.refresh(&self.sim.shared)
-            && let Some(f) = self.fx.as_mut()
-        {
-            let (p, c) = (&self.view.prev, &self.view.curr);
-            f.observe(&p.snap, p.wheels.as_ref(), p.ground.as_ref());
-            f.observe(&c.snap, c.wheels.as_ref(), c.ground.as_ref());
+        if self.view.refresh(&self.sim.shared) {
+            let ported = self.sight.refreshed(&mut self.view, &mut self.camera);
+            if let Some(f) = self.fx.as_mut() {
+                if ported {
+                    f.reset();
+                }
+                let (p, c) = (&self.view.prev, &self.view.curr);
+                f.observe(&p.snap, p.wheels.as_ref(), p.ground.as_ref());
+                f.observe(&c.snap, c.wheels.as_ref(), c.ground.as_ref());
+            }
         }
         if self.view.run_id != self.run_id {
             self.run_id = self.view.run_id;
@@ -762,7 +804,9 @@ impl Rider {
         let car = (Vec3::from_array(self.interp.car.position), Quat::from_array(self.interp.car.rotation));
         match self.camera.mode {
             CamMode::Race(camera::CAM3_INTERNAL) => {
-                let pose = camera::internal_pose(car.0, car.1);
+                let tilt = self.interp.tilt.filter(|_| crate::body_tilt_enabled());
+                let body = self.car.as_ref().map_or(glam::Mat4::IDENTITY, |c| c.body_matrix(tilt));
+                let pose = self.sight.seat_pose(&self.interp.car, body, self.spinning, dt).unwrap_or_else(|| camera::internal_pose(car.0, car.1));
                 self.camera.set_race_pose(&pose);
             }
             CamMode::Race(c) => match self.interp.cams[cam_index(c)] {
@@ -774,6 +818,7 @@ impl Rider {
                 self.camera.update_chase(dt, car.0, car.1, speed);
             }
         }
+        self.sight.turn(&mut self.camera, car.0, dt, self.run_id);
         let s = &self.view.curr.snap;
         if s.race_completed {
             self.camera.start_finish_clip();
@@ -1137,19 +1182,20 @@ pub fn arrange_view(list: &mut tmf_menu::draw::DrawList, virt: (u32, u32), size:
 }
 
 /// The track title of the window from a HUD drawn at `virt` with nothing but the track name and author: its top right
-/// group with the text centred in a frame `width` wide. The plate, which runs from the text to the edge, becomes its left
-/// part up to the centre and a mirrored copy of it, at the original scale. Returns the title's rectangle; the other quads
-/// are dropped.
+/// group with each line of text centred in a frame `width` wide. The plate, which runs from the text to the edge, becomes
+/// its left part up to the centre and a mirrored copy of it, at the original scale; darker than the original's, since the
+/// title lies on the sky of two views. Returns the title's rectangle; the other quads are dropped.
 pub fn centre_title(list: &mut tmf_menu::draw::DrawList, virt: (u32, u32), width: u32) -> Option<[f32; 4]> {
     let vw = virt.0 as f32;
     list.quads.retain(|q| hud_group(q.rect, virt) == (2, 0));
     let t = bounds(list.quads.iter().filter(|q| !at_edge(q, vw)))?;
     let centre = width as f32 * 0.5;
-    let dx = (centre - (t[0] + t[2]) * 0.5).round();
-    let mut out = Vec::with_capacity(list.quads.len() + 1);
+    let lines = text_lines(list.quads.iter().filter(|q| !at_edge(q, vw)).map(|q| q.rect));
+    let mut out = Vec::with_capacity(list.quads.len() + 1 + 2 * TITLE_DARKER);
     for mut q in list.quads.drain(..) {
         if !at_edge(&q, vw) {
-            move_quad(&mut q, dx, 0.0);
+            let l = lines.iter().max_by(|a, b| shared(a, &q.rect).total_cmp(&shared(b, &q.rect))).unwrap_or(&t);
+            move_quad(&mut q, (centre - (l[0] + l[2]) * 0.5).round(), 0.0);
             out.push(q);
             continue;
         }
@@ -1162,11 +1208,39 @@ pub fn centre_title(list: &mut tmf_menu::draw::DrawList, virt: (u32, u32), width
         q.clip = None;
         let mut right = q;
         mirror_quad(&mut right, 2.0 * centre);
-        out.push(q);
-        out.push(right);
+        for side in [q, right] {
+            let mut dark = side;
+            dark.color[..3].fill(0.0);
+            out.extend(std::iter::repeat_n(dark, TITLE_DARKER));
+            out.push(side);
+        }
     }
     list.quads = out;
     bounds(list.quads.iter())
+}
+
+/// Black copies of the plate under the title. The original's plate covers a fifth of what is behind it, with them it is
+/// about three fifths.
+const TITLE_DARKER: usize = 3;
+
+/// Height two rectangles have in common.
+fn shared(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    a[3].min(b[3]) - a[1].max(b[1])
+}
+
+/// Bounds of the text lines glyphs stand in. A descender may reach into the line below.
+fn text_lines(glyphs: impl Iterator<Item = [f32; 4]>) -> Vec<[f32; 4]> {
+    let high = |r: &[f32; 4]| r[3] - r[1];
+    let mut glyphs: Vec<[f32; 4]> = glyphs.collect();
+    glyphs.sort_by(|a, b| high(b).total_cmp(&high(a)));
+    let mut lines: Vec<[f32; 4]> = Vec::new();
+    for g in glyphs {
+        match lines.iter_mut().find(|l| shared(l, &g) > 0.5 * high(&g)) {
+            Some(l) => *l = [l[0].min(g[0]), l[1].min(g[1]), l[2].max(g[2]), l[3].max(g[3])],
+            None => lines.push(g),
+        }
+    }
+    lines
 }
 
 pub fn offset_list(list: &mut tmf_menu::draw::DrawList, r: [u32; 4]) {
@@ -1279,8 +1353,14 @@ mod tests {
         let mut t = list(vec![plate([1000.0, 0.0, 1280.0, 80.0]), quad([1100.0, 10.0, 1270.0, 40.0])]);
         assert_eq!(centre_title(&mut t, (1280, 720), 2560), Some([1095.0, 0.0, 1465.0, 80.0]));
         let r: Vec<[f32; 4]> = t.quads.iter().map(|q| q.rect).collect();
-        assert_eq!(r, [[1095.0, 0.0, 1280.0, 80.0], [1280.0, 0.0, 1465.0, 80.0], [1195.0, 10.0, 1365.0, 40.0]]);
-        assert!((t.quads[0].uv[2] - 185.0 / 280.0).abs() < 1e-6 && t.quads[1].uv[0] == t.quads[0].uv[2] && t.quads[1].uv[2] == 0.0);
+        let (left, right) = (TITLE_DARKER, 2 * TITLE_DARKER + 1);
+        assert_eq!((r[left], r[right], r[right + 1], r.len()), ([1095.0, 0.0, 1280.0, 80.0], [1280.0, 0.0, 1465.0, 80.0], [1195.0, 10.0, 1365.0, 40.0], right + 2));
+        assert!(t.quads[..left].iter().all(|q| q.rect == r[left] && q.color == [0.0, 0.0, 0.0, 1.0]));
+        assert!((t.quads[left].uv[2] - 185.0 / 280.0).abs() < 1e-6 && t.quads[right].uv[0] == t.quads[left].uv[2] && t.quads[right].uv[2] == 0.0);
+        // Name and author end at the same place in the original; here each has its own middle.
+        let mut t = list(vec![quad([1100.0, 10.0, 1180.0, 34.0]), quad([1190.0, 14.0, 1270.0, 38.0]), quad([1250.0, 36.0, 1270.0, 60.0]), quad([1200.0, 40.0, 1240.0, 60.0])]);
+        centre_title(&mut t, (1280, 720), 2560);
+        assert_eq!(rects(&t), [[1195.0, 10.0, 1275.0, 34.0], [1285.0, 14.0, 1365.0, 38.0], [1295.0, 36.0, 1315.0, 60.0], [1245.0, 40.0, 1285.0, 60.0]]);
     }
 
     #[test]
@@ -1318,6 +1398,19 @@ mod tests {
         // A seat kept for its saved gamepad does not take the keyboard.
         let mut seats = vec![Some(Device::Keyboard), None];
         assert_eq!(keyboard_for_open_seats(&mut seats, &[None, Some(2)], &[]), Ok(()));
+        assert_eq!(seats, [Some(Device::Keyboard), None]);
+    }
+
+    #[test]
+    fn a_seat_drives_on_the_keyboard_until_its_saved_gamepad_is_there() {
+        let mut seats = vec![Some(Device::Keyboard), None];
+        stand_in(&mut seats, &[None, Some(0)], &[]);
+        assert_eq!(seats, [Some(Device::Wasd), Some(Device::Arrows)]);
+        end_stand_in(&mut seats, 1, Device::Pad(3));
+        assert_eq!(seats, [Some(Device::Keyboard), Some(Device::Pad(3))]);
+        // Nothing saved: the seat waits for whoever presses a button.
+        let mut seats = vec![Some(Device::Keyboard), None];
+        stand_in(&mut seats, &[None; 2], &[]);
         assert_eq!(seats, [Some(Device::Keyboard), None]);
     }
 
@@ -1381,7 +1474,7 @@ mod tests {
 
     #[test]
     fn ranking_puts_unfinished_players_last() {
-        let mut setup = Setup { layout: Layout::SideBySide, devices: vec![Device::Wasd, Device::Arrows, Device::Pad(0)], names: Vec::new(), mode: Default::default(), stagger_ms: 0 };
+        let mut setup = Setup { layout: Layout::SideBySide, devices: vec![Device::Wasd, Device::Arrows, Device::Pad(0)], names: Vec::new(), mode: Default::default(), extra: Default::default(), stagger_ms: 0 };
         let r = ranking(&setup, "Player", &[None, Some(30_000), Some(29_000)]);
         assert_eq!(r.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Player 3", "Player 2", "Player 1"]);
         setup.names = vec!["Ann".into(), "Bo".into(), String::new()];

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"TMLB";
 /// Bump on every change to `Record`, its subtypes or the layout.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 /// Target records per segment.
 const SEGMENT_RECORDS: usize = 1024;
 const MAX_SEGMENTS: usize = 4096;
@@ -140,6 +140,7 @@ mod tests {
                 environment: Environment::Bay,
                 map_author: "me".into(),
                 autosave: true,
+                mods: Some(crate::model::ModRun { modes: "portal".into(), time_ms: Some(5) }),
             }),
             Record::Other(OtherEntry { file: file("c"), class_id: 0x0309_2000 }),
             Record::Failed(FailedEntry { file: file("d"), kind: ErrorKind::Truncated, detail: "x".into() }),

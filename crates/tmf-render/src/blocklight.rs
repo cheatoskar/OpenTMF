@@ -29,6 +29,20 @@ pub struct SolidLight {
     /// Half extent of the square light source in metres (`GxLightBall` +0x80, fifth float of chunk 0x04002006);
     /// the lightmap pass averages a spot over positions spread over it.
     pub source_size: f32,
+    /// Darkness of the car's shadow at the lamp (largest colour channel × intensity × `GxLight` +0x38); 0: throws
+    /// none (`GxLight` flag 4, `IsShadowGenerator`, not set).
+    pub shadow: f32,
+    /// Range of that shadow (`GxLightBall` +0x70).
+    pub shadow_range: f32,
+    /// Stands for the light of a lit surface ([`is_surface_light`]): no lamp to be seen at its place.
+    pub surface: bool,
+}
+
+/// Lights by their file (`X.Light.Gbx`) that sit in the middle of a screen, sign, glass roof or tent and give off its
+/// light. The Stadium's solids with these have no lamp (`*SpotsGlow`) there.
+pub fn is_surface_light(path: &str) -> bool {
+    let f = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+    ["advert", "screen", "sign", "glass", "inflatable", "neon"].iter().any(|k| f.contains(k))
 }
 
 /// Lights and visuals of a solid: the visuals (vertex count, first vertex, tree chain) find the placement of the
@@ -96,9 +110,23 @@ pub struct BlockLight {
     pub falloff: f32,
     pub night_only: bool,
     pub source_size: f32,
+    /// As in [`SolidLight`].
+    pub shadow: f32,
+    pub shadow_range: f32,
+    pub surface: bool,
 }
 
 impl BlockLight {
+    /// How much this lamp's shadow of a car at `p` darkens (analysis of the original executable), without the
+    /// mood's share. The cone falls off linearly there, without the exponent.
+    fn car_shadow(&self, p: Vec3) -> f32 {
+        let d = self.pos.distance(p);
+        let q = (d / self.shadow_range).min(1.0);
+        let cos = self.dir.dot((p - self.pos) / d.max(1e-5));
+        let cone = if self.cos_outer < -1.5 { 1.0 } else { ((cos - self.cos_outer) / (self.cos_inner - self.cos_outer).max(1e-4)).clamp(0.0, 1.0) };
+        self.shadow * (1.0 - q * q) * cone
+    }
+
     /// Per-vertex contribution with hyperbolic or 1 − (d/r)² attenuation.
     pub fn contribution(&self, p: Vec3, n: Vec3) -> Vec3 {
         let to = self.pos - p;
@@ -128,6 +156,25 @@ impl BlockLight {
     }
 }
 
+/// The lamps that throw a shadow of a car at `p` and its darkness, at most `count` (analysis of the original executable):
+/// the ones with the smallest distance per range whose cone reaches it. A shadow below 0.01 is dropped but uses up
+/// its place.
+pub fn car_shadow_lamps(lights: &[BlockLight], p: Vec3, lights_on: bool, count: usize, intensity: f32) -> Vec<(usize, f32)> {
+    let mut near: Vec<(f32, usize)> = lights
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.shadow > 0.0 && l.shadow_range > 0.0 && (lights_on || !l.night_only))
+        .filter_map(|(k, l)| {
+            let d = l.pos.distance(p);
+            let q = d / l.shadow_range;
+            (q < 1.5 && d > 1e-3 && l.dir.dot((p - l.pos) / d) > l.cos_outer).then_some((q, k))
+        })
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.truncate(count);
+    near.into_iter().map(|(_, k)| (k, (lights[k].car_shadow(p) * intensity).min(1.0))).filter(|(_, s)| *s >= 0.01).collect()
+}
+
 /// Places the lights of every corpus whose solid has some. The solid's world placement is
 /// `instance transform × inverse(visual chain)` of the first instance whose mesh matches a visual of the solid.
 /// Returns the lights and the number of corpora with lights that could not be placed.
@@ -155,6 +202,9 @@ pub fn place(
                 falloff: l.falloff,
                 night_only: l.night_only,
                 source_size: l.source_size,
+                shadow: l.shadow,
+                shadow_range: l.shadow_range,
+                surface: l.surface,
             });
         }
     }
@@ -268,7 +318,24 @@ mod tests {
             falloff: 1.0,
             night_only: true,
             source_size: 0.0,
+            shadow: 1.0,
+            shadow_range: 104.0,
+            surface: false,
         }
+    }
+
+    #[test]
+    fn car_shadow_lamps_are_the_nearest_that_reach_the_car() {
+        let at = |x: f32| BlockLight { pos: Vec3::new(x, 10.0, 0.0), ..lamp() };
+        let away = BlockLight { dir: Vec3::Y, ..at(0.0) };
+        let none = BlockLight { shadow: 0.0, ..at(0.0) };
+        let lights = [at(6.0), away, none, at(0.0), at(3.0), at(200.0)];
+        // Island at night: ShadowCarIntensity 0.404
+        let got = car_shadow_lamps(&lights, Vec3::ZERO, true, 4, 0.404);
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [3, 4, 0]);
+        assert!((got[0].1 - 0.404 * (1.0 - (10.0f32 / 104.0).powi(2))).abs() < 1e-5, "{got:?}");
+        assert_eq!(car_shadow_lamps(&lights, Vec3::ZERO, true, 1, 0.404).len(), 1);
+        assert!(car_shadow_lamps(&lights, Vec3::ZERO, false, 4, 0.404).is_empty(), "night-only lamps are off by day");
     }
 
     #[test]
@@ -294,6 +361,9 @@ mod tests {
             falloff: 0.0,
             night_only: true,
             source_size: 0.0,
+            shadow: 0.0,
+            shadow_range: 0.0,
+            surface: false,
         };
         let p = Vec3::new(-20.0, 0.0, 0.0);
         let d = (400f32 + 16.0).sqrt();

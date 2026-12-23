@@ -25,6 +25,8 @@ use profile::Profile;
 const MAX_SOURCES: usize = 8;
 const MAX_ICON_FILE: u64 = 512 << 10;
 const MAX_ICON_SIDE: u32 = 512;
+const MAX_COVER_FILE: u64 = 2 << 20;
+const MAX_COVER_SIDE: u32 = 2048;
 const MAX_HUB_ICON_SIDE: u32 = 1024;
 const HUB_ICON_SIDE: u32 = 96;
 
@@ -138,6 +140,7 @@ pub struct ModsState {
     pub running: bool,
     running_checked: Option<Instant>,
     icons: HashMap<String, Option<egui::TextureHandle>>,
+    covers: HashMap<String, Option<egui::TextureHandle>>,
     /// Icons of hub entries by link; `None` = not usable.
     offer_icons: HashMap<String, Option<egui::TextureHandle>>,
     icons_requested: BTreeSet<String>,
@@ -186,6 +189,7 @@ impl ModsState {
             running: false,
             running_checked: None,
             icons: HashMap::new(),
+            covers: HashMap::new(),
             offer_icons: HashMap::new(),
             icons_requested: BTreeSet::new(),
             icon_rx: None,
@@ -243,6 +247,7 @@ impl ModsState {
             None => {}
         }
         self.icons.retain(|id, _| self.packages.iter().any(|p| &p.folder == id));
+        self.covers.retain(|id, _| self.packages.iter().any(|p| &p.folder == id));
     }
 
     /// Whether the game runs: a client this launcher started, or a program or library of the install folder held
@@ -693,6 +698,25 @@ impl ModsState {
         }
     }
 
+    /// Loads the pictures of packages whose manifest names a `cover`.
+    pub fn load_covers(&mut self, ctx: &egui::Context) {
+        for pkg in &self.packages {
+            if self.covers.contains_key(&pkg.folder) {
+                continue;
+            }
+            let file = pkg.manifest.as_ref().ok().and_then(|m| m.cover.as_ref());
+            let tex = file
+                .and_then(|f| package::read_capped(&pkg.dir.join(f), MAX_COVER_FILE).ok())
+                .and_then(|b| decode_picture(&b, MAX_COVER_SIDE, crate::pages::addons::PICTURE))
+                .map(|img| ctx.load_texture(format!("mod-cover-{}", pkg.folder), img, egui::TextureOptions::LINEAR));
+            self.covers.insert(pkg.folder.clone(), tex);
+        }
+    }
+
+    pub fn cover_id(&self, folder: &str) -> Option<egui::TextureId> {
+        self.covers.get(folder)?.as_ref().map(egui::TextureHandle::id)
+    }
+
     pub fn icon_id(&self, folder: &str) -> Option<egui::TextureId> {
         self.icons.get(folder)?.as_ref().map(egui::TextureHandle::id)
     }
@@ -790,8 +814,13 @@ fn is_hub_url(u: &str) -> bool {
 const S_LOCAL_INDEX: &str = "local index";
 const S_HUB_BUILT_IN: &str = "The TM Horizon hub is built in; use its switch above.";
 
-/// A hub icon: PNG or JPEG only (by signature), at most 1024 px a side, scaled down for the 40 px tile.
+/// A hub icon, scaled down for the 40 px tile.
 fn decode_hub_icon(bytes: &[u8]) -> Option<egui::ColorImage> {
+    decode_picture(bytes, MAX_HUB_ICON_SIDE, [HUB_ICON_SIDE; 2])
+}
+
+/// PNG or JPEG only (by signature), at most `max_side` px a side.
+pub(crate) fn decode_limited(bytes: &[u8], max_side: u32) -> Option<image::DynamicImage> {
     let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         image::ImageFormat::Png
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -801,13 +830,18 @@ fn decode_hub_icon(bytes: &[u8]) -> Option<egui::ColorImage> {
     };
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_HUB_ICON_SIDE);
-    limits.max_image_height = Some(MAX_HUB_ICON_SIDE);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(16 << 20);
     reader.limits(limits);
-    let img = reader.decode().ok()?;
-    let img = if img.width() > HUB_ICON_SIDE || img.height() > HUB_ICON_SIDE {
-        img.resize(HUB_ICON_SIDE, HUB_ICON_SIDE, image::imageops::FilterType::Triangle)
+    reader.decode().ok()
+}
+
+/// [`decode_limited`], scaled down to fit into `fit`.
+pub(crate) fn decode_picture(bytes: &[u8], max_side: u32, fit: [u32; 2]) -> Option<egui::ColorImage> {
+    let img = decode_limited(bytes, max_side)?;
+    let img = if img.width() > fit[0] || img.height() > fit[1] {
+        img.resize(fit[0], fit[1], image::imageops::FilterType::Triangle)
     } else {
         img
     };
@@ -1456,6 +1490,23 @@ mod tests {
         broken.truncate(40);
         assert!(decode_hub_icon(&broken).is_none());
         assert!(install::MAX_ICON == 256 << 10);
+    }
+
+    #[test]
+    fn covers_come_from_the_package_folder_only() {
+        let t = Temp::new("cover");
+        let with = |id: &str, cover: &str| format!(r#"{{"id": "{id}", "name": "{id}", "kind": "script", "cover": "{cover}"}}"#);
+        put(&t, "good", &with("good", "cover.jpg"));
+        put(&t, "away", &with("away", "../good/cover.jpg"));
+        put(&t, "none", r#"{"id": "none", "name": "none", "kind": "script"}"#);
+        std::fs::write(t.0.join("plugins/good/cover.jpg"), encoded(1280, 720, image::ImageFormat::Jpeg)).unwrap();
+        let mut s = state(&t);
+        s.load_covers(&egui::Context::default());
+        assert!(s.cover_id("good").is_some());
+        assert!(s.cover_id("away").is_none() && s.cover_id("none").is_none());
+        let scaled = decode_picture(&encoded(1280, 720, image::ImageFormat::Jpeg), MAX_COVER_SIDE, [960, 540]).unwrap();
+        assert_eq!(scaled.resolution(), [960, 540]);
+        assert!(decode_picture(&encoded(2049, 8, image::ImageFormat::Png), MAX_COVER_SIDE, [960, 540]).is_none());
     }
 
     fn version_of_in(data: &Path, id: &str) -> String {

@@ -1,8 +1,29 @@
 //! Captures build metadata (git commit hash and build profile) for the launcher UI.
 
+use std::path::Path;
 use std::process::Command;
 
+/// `addon_pictures.rs`: the pictures of the built-in add-ons that exist; the Mods page draws a tile for the others.
+fn addon_pictures() {
+    let dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo")).join("assets/addons");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut files: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    files.retain(|p| p.extension().is_some_and(|e| e == "jpg"));
+    files.sort();
+    let mut code = String::from("pub static PICTURES: &[(&str, &[u8])] = &[\n");
+    for f in &files {
+        println!("cargo:rerun-if-changed={}", f.display());
+        let id = f.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        code += &format!("    ({id:?}, include_bytes!({:?})),\n", f.display().to_string());
+    }
+    code += "];\n";
+    let out = std::env::var("OUT_DIR").expect("set by cargo");
+    std::fs::write(Path::new(&out).join("addon_pictures.rs"), code).expect("write addon_pictures.rs");
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    addon_pictures();
     println!("cargo:rerun-if-env-changed=TMF_BUILD_SHA");
     let sha = std::env::var("TMF_BUILD_SHA").ok().filter(|s| !s.is_empty()).or_else(|| {
         Command::new("git")

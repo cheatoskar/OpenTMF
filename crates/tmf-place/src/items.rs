@@ -1,0 +1,383 @@
+//! What stands on a track, in one list.
+
+use glam::Vec3;
+use tmf_modes::objects::{Course, Object, Spot};
+use tmf_modes::portals::{self, Gate};
+
+use crate::text::Text;
+
+pub fn forward_of(heading: f32) -> Vec3 {
+    let (s, c) = heading.to_radians().sin_cos();
+    Vec3::new(s, 0.0, c)
+}
+
+pub fn left_of(heading: f32) -> Vec3 {
+    let (s, c) = heading.to_radians().sin_cos();
+    Vec3::new(c, 0.0, -s)
+}
+
+/// 0 to 360 degrees; the height of `direction` does not count.
+pub fn heading_of(direction: Vec3) -> f32 {
+    turned(direction.x.atan2(direction.z).to_degrees())
+}
+
+/// Into 0..360.
+pub(crate) fn turned(degrees: f32) -> f32 {
+    let t = degrees.rem_euclid(360.0);
+    // Just below 0 the remainder rounds up to 360.
+    if t >= 360.0 { 0.0 } else { t }
+}
+
+/// Upright box a car drives through; the spot is the middle of its foot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bar {
+    pub spot: Spot,
+    pub width: f32,
+    pub height: f32,
+    pub depth: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item {
+    Start(Spot),
+    Finish(Bar),
+    /// Their order in the list is the order of the lap.
+    Checkpoint(Bar),
+    Object(Object),
+    /// Two of a number lead to each other.
+    Portal(u16, Gate),
+}
+
+impl Item {
+    pub fn ground(&self) -> Vec3 {
+        Vec3::from_array(match self {
+            Item::Start(s) => s.ground,
+            Item::Finish(b) | Item::Checkpoint(b) => b.spot.ground,
+            Item::Object(o) => o.spot().ground,
+            Item::Portal(_, g) => g.center,
+        })
+    }
+
+    /// `None` for what looks the same from everywhere or lies on a surface of any slope.
+    pub fn heading(&self) -> Option<f32> {
+        match self {
+            Item::Start(s) => Some(s.heading),
+            Item::Finish(b) | Item::Checkpoint(b) => Some(b.spot.heading),
+            Item::Object(Object::ItemBox { .. }) | Item::Portal(..) => None,
+            Item::Object(o) => Some(o.spot().heading),
+        }
+    }
+
+    #[must_use]
+    pub fn at(mut self, ground: Vec3) -> Item {
+        let ground = ground.to_array();
+        match &mut self {
+            Item::Start(s) => s.ground = ground,
+            Item::Finish(b) | Item::Checkpoint(b) => b.spot.ground = ground,
+            Item::Object(o) => *o = o.moved(Spot { ground, ..o.spot() }),
+            Item::Portal(_, g) => g.center = ground,
+        }
+        self
+    }
+
+    /// About its own point; a portal about the direction it faces.
+    #[must_use]
+    pub fn turn(mut self, degrees: f32) -> Item {
+        let spin = |s: Spot| Spot { heading: turned(s.heading + degrees), ..s };
+        match &mut self {
+            Item::Start(s) => *s = spin(*s),
+            Item::Finish(b) | Item::Checkpoint(b) => b.spot = spin(b.spot),
+            Item::Object(o) => *o = o.moved(spin(o.spot())),
+            Item::Portal(_, g) => {
+                let q = glam::Quat::from_axis_angle(Vec3::from_array(g.normal), degrees.to_radians());
+                g.up = (q * Vec3::from_array(g.up)).to_array();
+            }
+        }
+        self
+    }
+
+    /// Across the heading; `None` for what has no width.
+    pub fn width(&self) -> Option<f32> {
+        match self {
+            Item::Finish(b) | Item::Checkpoint(b) => Some(b.width),
+            Item::Object(Object::Plate { width, .. } | Object::Gate { width, .. } | Object::Join { width, .. }) => Some(*width),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_width(mut self, w: f32) -> Item {
+        let w = w.clamp(1.0, 200.0);
+        match &mut self {
+            Item::Finish(b) | Item::Checkpoint(b) => b.width = w,
+            Item::Object(Object::Plate { width, .. } | Object::Gate { width, .. } | Object::Join { width, .. }) => *width = w,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn channel(&self) -> Option<u8> {
+        match self {
+            Item::Object(Object::Plate { channel, .. } | Object::Gate { channel, .. } | Object::Join { channel, .. }) => Some(*channel),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    items: Vec<Item>,
+}
+
+impl Plan {
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub fn start(&self) -> Option<Spot> {
+        self.items.iter().find_map(|i| if let Item::Start(s) = i { Some(*s) } else { None })
+    }
+
+    pub fn finish(&self) -> Option<Bar> {
+        self.items.iter().find_map(|i| if let Item::Finish(b) = i { Some(*b) } else { None })
+    }
+
+    pub fn checkpoints(&self) -> impl Iterator<Item = Bar> {
+        self.items.iter().filter_map(|i| if let Item::Checkpoint(b) = i { Some(*b) } else { None })
+    }
+
+    /// Start places in their order.
+    pub fn grid(&self) -> impl Iterator<Item = Spot> {
+        self.items.iter().filter_map(|i| if let Item::Object(Object::Grid { spot }) = i { Some(*spot) } else { None })
+    }
+
+    /// Number from 1 among its kind, for those whose order counts.
+    pub fn number(&self, index: usize) -> Option<usize> {
+        let same = |i: &Item| match self.items.get(index)? {
+            Item::Checkpoint(_) => Some(usize::from(matches!(i, Item::Checkpoint(_)))),
+            Item::Object(Object::Grid { .. }) => Some(usize::from(matches!(i, Item::Object(Object::Grid { .. })))),
+            _ => None,
+        };
+        self.items[..=index.min(self.items.len().checked_sub(1)?)].iter().map(same).sum::<Option<usize>>()
+    }
+
+    /// Returns its place in the list. A second start or finish takes the place of the first.
+    pub fn add(&mut self, item: Item) -> Result<usize, Text> {
+        let old = match item {
+            Item::Start(_) => self.items.iter().position(|i| matches!(i, Item::Start(_))),
+            Item::Finish(_) => self.items.iter().position(|i| matches!(i, Item::Finish(_))),
+            Item::Object(o) => {
+                o.check()?;
+                let mut all = Course::default().objects;
+                self.objects().chain([o]).try_for_each(|o| all.add(o).map(|_| ())).map_err(|_| Text::new("No more of these fit on one track."))?;
+                None
+            }
+            Item::Portal(..) if self.items.iter().filter(|i| matches!(i, Item::Portal(..))).count() >= tmf_modes::objects::MAX_PORTALS => {
+                return Err(Text::new("No more portals fit on one track."));
+            }
+            _ => None,
+        };
+        match old {
+            Some(i) => {
+                self.items[i] = item;
+                Ok(i)
+            }
+            None => {
+                self.items.push(item);
+                Ok(self.items.len() - 1)
+            }
+        }
+    }
+
+    pub fn replace(&mut self, index: usize, item: Item) {
+        if let Some(i) = self.items.get_mut(index) {
+            *i = item;
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) -> Option<Item> {
+        (index < self.items.len()).then(|| self.items.remove(index))
+    }
+
+    pub fn remove_grid(&mut self) {
+        self.items.retain(|i| !matches!(i, Item::Object(Object::Grid { .. })));
+    }
+
+    /// Lets a checkpoint or start place change places with the next (`later`) or previous one of its kind; its new index.
+    pub fn reorder(&mut self, index: usize, later: bool) -> Option<usize> {
+        let number = self.number(index)?;
+        let kind = std::mem::discriminant(self.items.get(index)?);
+        let wanted = if later { number + 1 } else { number.checked_sub(1).filter(|n| *n > 0)? };
+        let other = (0..self.items.len()).find(|&i| std::mem::discriminant(&self.items[i]) == kind && self.number(i) == Some(wanted))?;
+        self.items.swap(index, other);
+        Some(other)
+    }
+
+    /// Moves everything with the ground: a turn about the world's up axis, then a scale. Bars grow with the road.
+    pub fn follow(&mut self, turn_deg: f32, scale: f32) {
+        let q = glam::Quat::from_rotation_y(turn_deg.to_radians());
+        for i in &mut self.items {
+            let to = q * i.ground() * scale;
+            *i = match i {
+                Item::Portal(n, g) => {
+                    let along = |v| (q * Vec3::from_array(v)).to_array();
+                    Item::Portal(*n, Gate { center: to.to_array(), normal: along(g.normal), up: along(g.up) })
+                }
+                _ => i.at(to).turn(turn_deg),
+            };
+            if let Item::Finish(_) | Item::Checkpoint(_) = i {
+                *i = i.with_width(i.width().unwrap_or(1.0) * scale);
+            }
+        }
+    }
+
+    pub fn objects(&self) -> impl Iterator<Item = Object> {
+        self.items.iter().filter_map(|i| if let Item::Object(o) = i { Some(*o) } else { None })
+    }
+
+    /// The gate a further portal of this number needs: the number of the first one without partner, else a free one.
+    pub fn next_portal(&self) -> u16 {
+        let count = |n: u16| self.items.iter().filter(|i| matches!(i, Item::Portal(m, _) if *m == n)).count();
+        (1..=portals::MAX_NUMBER).find(|n| count(*n) == 1).or_else(|| (1..=portals::MAX_NUMBER).find(|n| count(*n) == 0)).unwrap_or(1)
+    }
+
+    /// Complete pairs in the order of their first gates.
+    fn pairs(&self) -> Result<Vec<[Gate; 2]>, Text> {
+        let gates: Vec<_> = self.items.iter().filter_map(|i| if let Item::Portal(n, g) = i { Some((*n, *g)) } else { None }).collect();
+        let mut out = Vec::new();
+        for (k, (n, a)) in gates.iter().enumerate() {
+            if gates[..k].iter().any(|(m, _)| m == n) {
+                continue;
+            }
+            match gates[k + 1..].iter().filter(|(m, _)| m == n).collect::<Vec<_>>()[..] {
+                [(_, b)] => out.push([*a, *b]),
+                _ => return Err(Text::new("%1: needs exactly one partner.").and(Text::new("|Place|Portal %1").with(n))),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Without the portals that lead nowhere yet, which a track cannot carry.
+    #[must_use]
+    pub fn finished(&self) -> Plan {
+        let count = |n: u16| self.items.iter().filter(|i| matches!(i, Item::Portal(m, _) if *m == n)).count();
+        Plan { items: self.items.iter().filter(|i| !matches!(i, Item::Portal(n, _) if count(*n) != 2)).copied().collect() }
+    }
+
+    /// Objects and portals as the track carries them; `needs` are the modes the track asks for by name.
+    pub fn course(&self, needs: &[&str]) -> Result<Course, Text> {
+        let mut c = Course::default();
+        needs.iter().try_for_each(|m| c.need(m))?;
+        self.objects().try_for_each(|o| c.objects.add(o).map(|_| ()))?;
+        portals::store(&mut c, &self.pairs()?)?;
+        Ok(c)
+    }
+
+    /// Adds what [`Plan::course`] wrote.
+    pub fn add_course(&mut self, c: &Course) -> Result<(), String> {
+        self.items.extend(c.objects.iter().copied().map(Item::Object));
+        for (i, pair) in portals::parse(c.portals())?.into_iter().enumerate() {
+            self.items.extend(pair.map(|g| Item::Portal(i as u16 + 1, g)));
+        }
+        Ok(())
+    }
+}
+
+/// The modes a course names itself, without those its objects bring.
+pub fn named_modes(c: &Course) -> Vec<&'static str> {
+    let mut c = c.clone();
+    c.forget_shown();
+    c.clear_portals();
+    while c.objects.remove(0).is_some() {}
+    c.modes().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spot(x: f32, z: f32, heading: f32) -> Spot {
+        Spot { ground: [x, 0.0, z], heading }
+    }
+
+    fn bar(x: f32) -> Bar {
+        Bar { spot: spot(x, 0.0, 90.0), width: 10.0, height: 8.0, depth: 2.0 }
+    }
+
+    fn grid(x: f32) -> Item {
+        Item::Object(Object::Grid { spot: spot(x, 0.0, 0.0) })
+    }
+
+    #[test]
+    fn headings() {
+        assert_eq!(heading_of(Vec3::new(1.0, 5.0, 0.0)), 90.0);
+        assert!((heading_of(forward_of(200.0)) - 200.0).abs() < 1e-3);
+        assert!(left_of(0.0).distance(Vec3::X) < 1e-6);
+        assert_eq!((turned(-1e-9), turned(-90.0)), (0.0, 270.0));
+    }
+
+    #[test]
+    fn numbers_follow_the_order_and_can_be_changed() {
+        let mut p = Plan::default();
+        for i in [Item::Checkpoint(bar(1.0)), grid(1.0), Item::Checkpoint(bar(2.0)), Item::Start(spot(0.0, 0.0, 0.0)), Item::Checkpoint(bar(3.0))] {
+            p.add(i).unwrap();
+        }
+        assert_eq!((0..6).map(|i| p.number(i)).collect::<Vec<_>>(), [Some(1), Some(1), Some(2), None, Some(3), None]);
+        assert_eq!(p.reorder(4, false), Some(2));
+        assert_eq!(p.checkpoints().map(|b| b.spot.ground[0]).collect::<Vec<_>>(), [1.0, 3.0, 2.0]);
+        assert_eq!((p.reorder(4, true), p.reorder(0, false), p.reorder(3, true)), (None, None, None));
+    }
+
+    #[test]
+    fn one_start_and_the_limits_of_the_file() {
+        let mut p = Plan::default();
+        let a = p.add(Item::Start(spot(0.0, 0.0, 0.0))).unwrap();
+        assert_eq!(p.add(Item::Start(spot(5.0, 0.0, 0.0))), Ok(a));
+        assert_eq!((p.items().len(), p.start().unwrap().ground[0]), (1, 5.0));
+        (0..tmf_modes::objects::MAX_GRID).for_each(|i| assert!(p.add(grid(i as f32)).is_ok()));
+        assert!(p.add(grid(0.0)).is_err());
+        p.remove_grid();
+        assert_eq!(p.items().len(), 1);
+    }
+
+    #[test]
+    fn everything_follows_the_ground() {
+        let mut p = Plan::default();
+        p.add(Item::Finish(bar(10.0))).unwrap();
+        p.add(Item::Portal(1, Gate { center: [0.0, 1.0, 2.0], normal: [0.0, 0.0, 1.0], up: [0.0, 1.0, 0.0] })).unwrap();
+        p.follow(90.0, 2.0);
+        // +X turns to -Z, +Z to +X.
+        let f = p.finish().unwrap();
+        assert!(Vec3::from_array(f.spot.ground).distance(Vec3::new(0.0, 0.0, -20.0)) < 1e-4);
+        assert!((f.spot.heading - 180.0).abs() < 1e-3 && f.width == 20.0);
+        let Item::Portal(_, g) = p.items()[1] else { panic!() };
+        assert!(Vec3::from_array(g.normal).distance(Vec3::X) < 1e-6 && Vec3::from_array(g.center).distance(Vec3::new(4.0, 2.0, 0.0)) < 1e-5);
+    }
+
+    #[test]
+    fn portals_come_in_pairs() {
+        let gate = |x: f32| Gate { center: [x, 0.0, 0.0], normal: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0] };
+        let mut p = Plan::default();
+        for x in 0..4 {
+            assert!(p.course(&[]).is_err() == (x % 2 == 1));
+            p.add(Item::Portal(p.next_portal(), gate(x as f32))).unwrap();
+        }
+        p.add(Item::Object(Object::ItemBox { ground: [1.0, 2.0, 3.0] })).unwrap();
+        let c = p.course(&["collision"]).unwrap();
+        assert_eq!(c.modes().collect::<Vec<_>>(), ["collision", "items", "portal"]);
+        let mut back = Plan::default();
+        back.add_course(&c).unwrap();
+        assert_eq!(back.items().len(), 5);
+        assert_eq!(back.course(&["collision"]).unwrap(), c);
+        assert!(p.course(&["wings"]).is_err());
+        p.add(Item::Portal(p.next_portal(), gate(9.0))).unwrap();
+        assert!(p.course(&[]).is_err() && p.finished().course(&["collision"]).unwrap() == c);
+    }
+
+    #[test]
+    fn only_named_modes_are_kept_by_name() {
+        let c = Course::parse("opentmf-mode 1\nneeds collision\nitembox 1 2 3\n").unwrap();
+        assert_eq!(named_modes(&c), ["collision"]);
+        assert_eq!(named_modes(&Course::default()), Vec::<&str>::new());
+    }
+}

@@ -167,6 +167,9 @@ impl VehicleBytes {
     pub fn contact(&self, wheel: usize) -> bool {
         self.flags() >> (7 + 2 * wheel) & 1 != 0
     }
+    pub fn sliding(&self, wheel: usize) -> bool {
+        self.flags() >> (6 + 2 * wheel) & 1 != 0
+    }
     pub fn turbo(&self) -> bool {
         self.0[35] & 0x80 != 0
     }

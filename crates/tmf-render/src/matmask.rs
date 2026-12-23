@@ -218,7 +218,7 @@ pub(crate) struct Mask {
 }
 
 impl Mask {
-    pub(crate) fn new(device: &wgpu::Device, size: (u32, u32), samples: u32) -> Self {
+    pub(crate) fn new(device: &crate::dev::Dev, size: (u32, u32), samples: u32) -> Self {
         let mk = |label, format, samples, usage| {
             device
                 .create_texture(&wgpu::TextureDescriptor {

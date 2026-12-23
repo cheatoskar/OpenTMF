@@ -39,6 +39,8 @@ pub struct Item {
     pub grid: Option<Grid>,
     /// Card model a `CGameControlGridCard` repeats per entry (see [`Item::fill_grid`]).
     pub template: Option<Box<Item>>,
+    /// Fields of this copy that replace those of the data ([`Item::set_field`]).
+    pub own: Vec<(&'static str, Value)>,
 }
 
 /// Cards that carry their own box sit this far below the grid's top edge in the original (measured: campaign tiles
@@ -58,7 +60,15 @@ pub struct Grid {
 }
 
 impl Item {
+    pub fn set_field(&mut self, name: &'static str, value: Value) {
+        self.own.retain(|(n, _)| *n != name);
+        self.own.push((name, value));
+    }
+
     pub fn field(&self, name: &str) -> Option<&Value> {
+        if let Some((_, v)) = self.own.iter().find(|(n, _)| *n == name) {
+            return Some(v);
+        }
         self.node.node().and_then(|n| n.get(name))
     }
 
@@ -287,6 +297,7 @@ fn build_node(
         children: Vec::new(),
         grid: None,
         template: None,
+        own: Vec::new(),
     };
     if !classes::is_kind_of(node.class, classes::CCONTROL_CONTAINER) {
         return Some(item);

@@ -12,7 +12,7 @@ use tmf_plugins::abi::*;
 use tmf_plugins::control::{Command, FileInfo, FileKind, Play};
 
 fn lib_name(stem: &str) -> String {
-    if cfg!(windows) { format!("{stem}.dll") } else { format!("lib{stem}.so") }
+    if cfg!(windows) { format!("{stem}.dll") } else if cfg!(target_os = "macos") { format!("lib{stem}.dylib") } else { format!("lib{stem}.so") }
 }
 
 type Log = Arc<Mutex<Vec<(String, Instant)>>>;
@@ -118,7 +118,7 @@ fn http_and_control_through_a_real_plugin() {
     std::fs::write(
         dir.join("plugin.json"),
         r#"{"id":"nettest","name":"Net test","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],
-            "binaries":{"windows-x64":"otmf_nettest.dll","linux-x64":"libotmf_nettest.so"},
+            "binaries":{"windows-x64":"otmf_nettest.dll","linux-x64":"libotmf_nettest.so","macos":"libotmf_nettest.dylib"},
             "permissions":["read-game","game-control","network"],"network":{"hosts":["127.0.0.1"]}}"#,
     )
     .unwrap();

@@ -5,6 +5,14 @@
 // `noise3`, `fbm`, `stars`, `galaxy`, `orion`, `meteors`, `nightDusk`, `nightClouds`, `shoulderCurve`, `tonemap`,
 // `spaceBackground`, `customSky` mode 2), MIT licence, see docs/release/public/THIRD_PARTY_LICENSES.md.
 
+// Class bit of the lamp lenses (improved.rs `LENS`).
+const IMP_LENS: u32 = 0x2000u;
+// The neon strips' share of their glow outside the night, and green to blue of the blue ones (gamma values).
+const IMP_NEON_DAY: f32 = 0.35;
+const IMP_TURQUOISE: f32 = 0.72;
+// Share of a lens in the glow.
+const IMP_LENS_GLOW: f32 = 0.45;
+
 // Ordered so that the first four and the first six each cover all quadrants.
 const IMP_POISSON = array<vec2<f32>, 12>(
     vec2<f32>(-0.696, 0.457), vec2<f32>(0.473, -0.480), vec2<f32>(0.519, 0.767), vec2<f32>(-0.792, -0.598),
@@ -12,77 +20,102 @@ const IMP_POISSON = array<vec2<f32>, 12>(
     vec2<f32>(0.185, -0.893), vec2<f32>(0.507, 0.064), vec2<f32>(0.896, 0.412), vec2<f32>(-0.322, -0.933),
 );
 
-// Aerial haze on top of the mood's fog, per fragment so that blended foliage gets its own distance. Density as
-// TMVS `hazeAmount` with the Realistic/Replay Cinema fog (0.00025 per metre, from 40 m); thinner with a low sun,
-// whose orange fog colour would otherwise tint the whole far field.
-fn imp_fog(d: f32) -> f32 {
-    var f = 0.0;
-    if (g.fog.w != 0.0) {
-        f = clamp((d - g.fog.x) / max(g.fog.y - g.fog.x, 1.0), 0.0, 1.0) * g.fog.z;
+// How much of the fragment is light of its own: the scene target's alpha is 1 minus this, and the glow takes its
+// sources from there instead of guessing them from the colours (white walls and blue paint are as bright as a lamp).
+var<private> imp_em: f32 = 0.0;
+
+// Neon strips are saturated paint under bright, tinted light in the block's lighting map (the light of lamps on bare metal
+// in the same maps lies on grey paint: taken for a strip it lit up in patches just ahead of the car), lenses of the lamps are the glossy discs on a dark body. The original reads the
+// lighting map only over the sunset and night lightmaps; by day the strips get a part of their light here.
+fn imp_emit(s: Surface, i: VOut, c: vec3<f32>) -> vec3<f32> {
+    let m = materials[i.mat];
+    let lights = g.imp1.z;
+    if ((m.kind & IMP_LENS) != 0u) {
+        // The whole disc: the paint shows a lamp that is off, white in its glints only. The light in front of it is
+        // geometry of its own, which some blocks lack (MultiLap/Air, three dirt roads).
+        let e = smoothstep(0.85, 0.97, aux_tex(m.spec_slot, i.uv0).a) * smoothstep(0.15, 0.3, max(s.albedo.r, max(s.albedo.g, s.albedo.b))) * lights;
+        imp_em = IMP_LENS_GLOW * e * (1.0 - fog_factor(i.world));
+        return max(c, vec3<f32>(e));
     }
-    let low_sun = select(mix(0.55, 1.0, smoothstep(0.1, 0.4, g.sun_dir.y)), 1.0, g.sky.z > 0.5);
-    let h = (1.0 - exp(-max(min(d, 3000.0) - 40.0, 0.0) * 0.00025)) * g.imp1.z * low_sun;
-    return 1.0 - (1.0 - f) * (1.0 - h);
+    let model = shading_model(m);
+    if ((model != SHADING_BLOCK && model != SHADING_BLOCK_NRM) || m.light_slot == 0u || (i.class_lm.z & 2u) == 0u) {
+        return c;
+    }
+    let l = aux_tex(m.light_slot, i.uv2).rgb;
+    let peak = max(l.r, max(l.g, l.b));
+    let paint = max(s.albedo.r, max(s.albedo.g, s.albedo.b));
+    let hue = (paint - min(s.albedo.r, min(s.albedo.g, s.albedo.b))) / max(paint, 0.02);
+    let e = smoothstep(0.06, 0.16, peak - min(l.r, min(l.g, l.b))) * smoothstep(0.65, 0.92, peak) * smoothstep(0.45, 0.7, hue);
+    if (e <= 0.0) {
+        return c;
+    }
+    let power = mix(0.35, 1.0, g.imp1.w);
+    // The light around a strip shows in the dark; under the sun only the strip itself shines.
+    imp_em = e * mix(IMP_NEON_DAY, 1.0, g.imp1.w) * (1.0 - fog_factor(i.world));
+    let o = c + s.albedo.rgb * to_work(l) * select(e * power, 0.0, s.has_lm && g.lm.w < 0.5);
+    // Blue strips a little towards turquoise.
+    let blue = e * smoothstep(0.06, 0.16, l.b - l.r) * step(l.g, l.b);
+    return vec3<f32>(o.r, mix(o.g, max(o.g, o.b * IMP_TURQUOISE), blue), o.b);
+}
+
+// Depth factor of a block's rank (crate::tie), more than the position hash of `vs_world` can add. The plane moves by a
+// part of a millimetre per rank along its normal, a little more with the distance (the rasteriser's snapping), which is
+// d / h of the depth for a plane at the height h over the eye: the same for the whole face, and the outline stays.
+fn imp_tie(flags: u32, o: VOut, eye: vec3<f32>) -> f32 {
+    let rank = f32((flags >> 24u) & 15u);
+    if (rank == 0.0) {
+        return 1.0;
+    }
+    let to = o.world - eye;
+    let h = abs(dot(o.normal, to)) / max(length(o.normal), 1e-5);
+    return 1.0 + rank * (8.0 * TIE_STEP + max(0.0006 + 0.000015 * o.clip.w, 0.0) / max(h, 0.05 + 0.02 * length(to)));
 }
 
 // Static sun shadow with a penumbra that grows with the distance to the blocker (contact hardening, PCSS): sharp
 // where a pole meets the ground, wide and soft under tall stands, instead of the original's four corner taps on
 // 0.25 m texels (stair-stepped edges). Blockers from eight depth reads, then twelve filtered taps, both rotated per
 // position against banding.
-fn imp_shadow(uv: vec2<f32>, z: f32, world: vec3<f32>) -> f32 {
+fn imp_shadow(layer: i32, metres_per_uv: f32, uv: vec2<f32>, z: f32, world: vec3<f32>) -> f32 {
     let dims = vec2<f32>(textureDimensions(shadow_tex).xy);
-    let metres_per_uv = 2.0 * g.shadow3.z;
-    let ang = imp_hash13(floor(world * 41.0)) * 6.2831853;
+    // The turned pattern only where its cells cover more than a pixel; further away it is noise that flickers with every
+    // movement of the camera. It turns back gradually: a sudden end showed as an edge moving ahead of the car.
+    let turn = 1.0 - smoothstep(12.0, 30.0, distance(world, g.cam_pos.xyz));
+    let ang = imp_hash13(floor(world * 41.0)) * 6.2831853 * turn;
     let rot = mat2x2<f32>(cos(ang), sin(ang), -sin(ang), cos(ang));
-    let search = 1.8 / metres_per_uv;
+    let search = 1.4 / metres_per_uv;
     var sum = 0.0;
     var n = 0.0;
     // The point itself decides with: without it, cells whose four turned taps all hit or all missed came out black or
     // lit as single dots (Island's carrier walls).
-    let own = shadow_texel(2, uv, dims);
+    let own = shadow_texel(layer, uv, dims);
     if (own < z - 0.00005) {
         sum = own;
         n = 1.0;
     }
-    // Four blocker taps and six filter taps (from 6 and 8) for the frame budget.
     for (var k = 0; k < 4; k++) {
-        let d = shadow_texel(2, uv + rot * IMP_POISSON[k] * search, dims);
-        if (d < z - 0.00005) {
-            sum += d;
-            n += 1.0;
-        }
-    }
-    // Up close a cell of the turned pattern covers more than a pixel and its grain shows: twice the taps there.
-    let near = distance(world, g.cam_pos.xyz) < 25.0;
-    if (near) {
-        for (var k = 0; k < 4; k++) {
-            let d = shadow_texel(2, uv - rot * IMP_POISSON[k] * search, dims);
-            if (d < z - 0.00005) {
-                sum += d;
-                n += 1.0;
-            }
-        }
+        let o = rot * IMP_POISSON[k] * search;
+        let d = vec2<f32>(shadow_texel(layer, uv + o, dims), shadow_texel(layer, uv - o, dims));
+        let hit = select(vec2<f32>(0.0), vec2<f32>(1.0), d < vec2<f32>(z - 0.00005));
+        sum += dot(d, hit);
+        n += hit.x + hit.y;
     }
     if (n == 0.0) {
         return 1.0;
     }
     let metres = (z - sum / n) * g.imp1.y;
-    let pen = max(clamp(metres * 0.03 * g.imp.x, 0.08, 2.6) / metres_per_uv, 1.0 / dims.x);
+    // The sun's disc blurs an edge over 0.0093 of the distance to the caster (this is half of it); wider filters washed whole shadows and
+    // the sunlit strips between them away.
+    let pen = max(clamp(metres * 0.0047 * g.imp.x, 0.06, 0.8) / metres_per_uv, 1.0 / dims.x);
     // Inside the umbra every search tap hit a caster and the filter would stay within them.
-    if (n == select(5.0, 9.0, near) && pen <= search * 0.5) {
+    if (n == 9.0 && pen <= search * 0.5) {
         return 0.0;
     }
     var v = 0.0;
     for (var k = 0; k < 6; k++) {
-        v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + rot * IMP_POISSON[k] * pen, 2, z);
+        v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + rot * IMP_POISSON[k] * pen, layer, z);
+        v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv - rot * IMP_POISSON[k] * pen, layer, z);
     }
-    if (near) {
-        for (var k = 0; k < 6; k++) {
-            v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv - rot * IMP_POISSON[k] * pen, 2, z);
-        }
-        return v / 12.0;
-    }
-    return v / 6.0;
+    return v / 12.0;
 }
 
 // Shadows of the floodlights (night): the strongest spots near the camera have a shadow map each (layers 3..);
@@ -220,27 +253,30 @@ fn imp_stars(rd: vec3<f32>, density: f32) -> vec3<f32> {
 }
 
 // TMVS `galaxy` (grainy): a band of faint star clouds and gas along a great circle with dust lanes, faint red and
-// blue nebulae. Away from the band only its wide glow (the band's noise is invisible there).
+// blue nebulae. Away from the band only its wide glow (the band's noise is invisible there). The band runs lower than in
+// TMVS and shines stronger: over a stadium only the sky up to 35 degrees is in sight.
 fn imp_galaxy(rd: vec3<f32>) -> vec3<f32> {
-    let band_n = normalize(vec3<f32>(0.35, 0.55, 0.76));
-    let band = dot(rd, band_n);
-    let core = exp(-band * band * 18.0);
-    let wide = exp(-band * band * 4.0);
-    var gl = vec3<f32>(0.55, 0.62, 0.8) * wide * 0.0005;
+    let band_n = normalize(vec3<f32>(0.3, 1.0, 0.64));
+    let warp = imp_fbm(rd * 3.0 + 9.0, 3) - 0.45;
+    let band = dot(rd, band_n) + warp * 0.12;
+    let core = exp(-band * band * 34.0);
+    let wide = exp(-band * band * 5.0);
+    var gl = vec3<f32>(0.5, 0.58, 0.8) * wide * 0.0035;
     if (core > 0.01) {
         let gas = imp_fbm(rd * 5.0 + 3.0, 4);
-        let dust = smoothstep(0.45, 0.75, imp_fbm(rd * 9.0 - 7.0, 4));
+        let rift = imp_fbm(rd * vec3<f32>(6.0, 11.0, 6.0) - 7.0, 4);
+        let dust = smoothstep(0.4, 0.62, rift) * exp(-band * band * 160.0);
         let axis = normalize(cross(band_n, vec3<f32>(0.0, 1.0, 0.0)));
         let bulge = pow(saturate(dot(rd, axis) * 0.5 + 0.5), 6.0);
-        var col = mix(vec3<f32>(0.55, 0.62, 0.8), vec3<f32>(0.74, 0.78, 0.86), gas);
-        col = mix(col, vec3<f32>(0.84, 0.85, 0.88), bulge);
+        var col = mix(vec3<f32>(0.5, 0.58, 0.85), vec3<f32>(0.9, 0.72, 0.86), smoothstep(0.35, 0.65, gas));
+        col = mix(col, vec3<f32>(1.0, 0.84, 0.66), bulge * 0.7);
         var grain = imp_noise3(rd * 70.0) * 0.6 + imp_noise3(rd * 160.0 + 5.0) * 0.4;
-        grain = 0.2 + 1.6 * grain * grain;
-        gl = col * (core * (0.0022 + gas * 0.0105) * (1.0 + bulge * 0.6) * grain + wide * 0.0005);
-        gl *= 1.0 - dust * core * 0.75;
+        grain = 0.45 + 1.1 * grain * grain;
+        gl += col * core * (0.006 + 0.36 * gas * gas * gas) * (1.0 + bulge) * grain;
+        gl *= 1.0 - dust * 0.8;
     }
     let neb = pow(imp_fbm(rd * 2.5 + 11.0, 3), 3.0);
-    gl += vec3<f32>(0.35, 0.12, 0.12) * neb * 0.006 + vec3<f32>(0.1, 0.18, 0.35) * pow(imp_fbm(rd * 3.0 - 5.0, 3), 4.0) * 0.015;
+    gl += vec3<f32>(0.35, 0.12, 0.16) * neb * 0.02 + vec3<f32>(0.1, 0.18, 0.35) * pow(imp_fbm(rd * 3.0 - 5.0, 3), 4.0) * 0.03;
     return gl;
 }
 
@@ -323,7 +359,8 @@ fn imp_night_clouds(c0: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
     if (y > 0.0 && y < 0.7) {
         let h = normalize(rd.xz + 1e-5);
         let d = imp_fbm(vec3<f32>(h.x * 2.2, 0.55 / (y + 0.05) + g.wave.y * 0.002, h.y * 2.2) + vec3<f32>(3.1, 0.0, 7.7), 4);
-        let cover = smoothstep(0.38, 0.62, d) * smoothstep(0.0, 0.03, y) * (1.0 - smoothstep(0.3, 0.7, y));
+        // Higher up the stretched noise shows its cells.
+        let cover = smoothstep(0.42, 0.66, d) * smoothstep(0.0, 0.03, y) * (1.0 - smoothstep(0.12, 0.3, y));
         let cloud = mix(vec3<f32>(0.002, 0.003, 0.006), dusk * 1.4, band * smoothstep(0.6, 0.4, d));
         c = mix(c, cloud, cover * 0.95);
     }

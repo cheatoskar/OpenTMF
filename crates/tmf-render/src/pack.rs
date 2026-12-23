@@ -88,7 +88,7 @@ const FILTERABLE: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { fil
 const UNFILTERABLE: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: false };
 const D2: wgpu::TextureViewDimension = wgpu::TextureViewDimension::D2;
 
-fn make_tex(device: &wgpu::Device, label: &str, size: (u32, u32), format: wgpu::TextureFormat, extra: wgpu::TextureUsages, view_formats: &[wgpu::TextureFormat]) -> wgpu::Texture {
+fn make_tex(device: &crate::dev::Dev, label: &str, size: (u32, u32), format: wgpu::TextureFormat, extra: wgpu::TextureUsages, view_formats: &[wgpu::TextureFormat]) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
@@ -262,7 +262,7 @@ pub(crate) struct Packs {
 }
 
 fn full_pass(
-    device: &wgpu::Device,
+    device: &crate::dev::Dev,
     label: &str,
     module: &wgpu::ShaderModule,
     bgl: &wgpu::BindGroupLayout,
@@ -293,7 +293,7 @@ fn full_pass(
 }
 
 /// The pass that copies the frame's depth, the only one that depends on the MSAA samples.
-fn depth_pass(device: &wgpu::Device, samples: u32) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+fn depth_pass(device: &crate::dev::Dev, samples: u32) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
     let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("tmf-render-pack-depth"),
         entries: &[texture_entry(0, wgpu::TextureSampleType::Depth, D2, samples > 1)],
@@ -318,7 +318,7 @@ fn depth_pass(device: &wgpu::Device, samples: u32) -> (wgpu::BindGroupLayout, wg
 }
 
 impl Packs {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, samples: u32) -> Packs {
+    pub(crate) fn new(device: &crate::dev::Dev, queue: &wgpu::Queue, format: wgpu::TextureFormat, samples: u32) -> Packs {
         let lin_format = format.add_srgb_suffix();
         let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tmf-render-pack-frame"),
@@ -436,7 +436,7 @@ impl Packs {
     }
 
     /// The packs, their targets and the TMVS chain's history outlive a change of the MSAA samples.
-    pub(crate) fn set_samples(&mut self, device: &wgpu::Device, samples: u32) {
+    pub(crate) fn set_samples(&mut self, device: &crate::dev::Dev, samples: u32) {
         if self.samples == samples {
             return;
         }
@@ -489,7 +489,7 @@ impl Packs {
     /// it or for it runs (TMVS returns before it touches the frame, plugin.cpp:5754), and switching back costs no
     /// pipelines, only its targets, which start without history. Packs whose GPU objects fail are left out and returned with
     /// the reason; the caller switches them off.
-    pub(crate) fn set(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut list: Vec<ActivePack>) -> Vec<(String, String)> {
+    pub(crate) fn set(&mut self, device: &crate::dev::Dev, queue: &wgpu::Queue, mut list: Vec<ActivePack>) -> Vec<(String, String)> {
         list.sort_by(|a, b| a.pack.order.cmp(&b.pack.order).then_with(|| a.pack.id.cmp(&b.pack.id)));
         let mut old = std::mem::take(&mut self.list);
         old.append(&mut self.parked);
@@ -542,7 +542,7 @@ impl Packs {
         }
     }
 
-    fn build(&self, device: &wgpu::Device, queue: &wgpu::Queue, ap: ActivePack) -> Result<GpuPack, (String, String)> {
+    fn build(&self, device: &crate::dev::Dev, queue: &wgpu::Queue, ap: ActivePack) -> Result<GpuPack, (String, String)> {
         let pack = ap.pack;
         let id = pack.id.clone();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -702,7 +702,7 @@ impl Packs {
     }
 
     /// Makes the shared and the packs' targets for `size`.
-    pub(crate) fn ensure(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+    pub(crate) fn ensure(&mut self, device: &crate::dev::Dev, size: (u32, u32)) {
         if self.list.is_empty() {
             return;
         }
@@ -790,7 +790,7 @@ impl Packs {
     }
 
     /// GPU timestamps for a renderer pass of the TMVS port (`--tmvs-timing`).
-    pub(crate) fn timing_host(&mut self, device: &wgpu::Device, label: &str) -> Option<(wgpu::QuerySet, u32)> {
+    pub(crate) fn timing_host(&mut self, device: &crate::dev::Dev, label: &str) -> Option<(wgpu::QuerySet, u32)> {
         if !self.tmvs_timing {
             return None;
         }
@@ -818,7 +818,7 @@ impl Packs {
             })
     }
 
-    fn ensure_focus(&mut self, device: &wgpu::Device) {
+    fn ensure_focus(&mut self, device: &crate::dev::Dev) {
         let read = self.chain_input_read(Input::Focus);
         self.tmvs_focus = match self.tmvs.as_mut() {
             Some(chain) if read => Some(chain.focus_view(device)),
@@ -830,7 +830,7 @@ impl Packs {
         };
     }
 
-    fn ensure_lamps(&mut self, device: &wgpu::Device) {
+    fn ensure_lamps(&mut self, device: &crate::dev::Dev) {
         let read = self.chain_input_read(Input::Lamps);
         match (self.tmvs.as_mut(), self.shared.as_ref()) {
             (Some(chain), Some(s)) if read => self.tmvs_lamps = Some(chain.lamps_view(device, s.size)),
@@ -883,7 +883,7 @@ impl Packs {
         }
     }
 
-    fn host_bind(&self, device: &wgpu::Device, src: &wgpu::TextureView, slot: usize) -> wgpu::BindGroup {
+    fn host_bind(&self, device: &crate::dev::Dev, src: &wgpu::TextureView, slot: usize) -> wgpu::BindGroup {
         let s = self.shared.as_ref().expect("ensured");
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tmf-render-pack-host"),
@@ -897,7 +897,7 @@ impl Packs {
     }
 
     /// The ops of one frame. `parity`: start buffer of the persistent targets that flip.
-    fn plan(&self, device: &wgpu::Device, key: &PlanKey, parity: usize) -> Result<(Vec<Op>, bool), String> {
+    fn plan(&self, device: &crate::dev::Dev, key: &PlanKey, parity: usize) -> Result<(Vec<Op>, bool), String> {
         let s = self.shared.as_ref().expect("ensured");
         let mode = self.mode();
         let history = s.history.as_ref();
@@ -1144,7 +1144,7 @@ impl Packs {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &mut self,
-        device: &wgpu::Device,
+        device: &crate::dev::Dev,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
