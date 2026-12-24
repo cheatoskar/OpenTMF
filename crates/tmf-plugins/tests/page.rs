@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use tmf_plugins::input;
 use tmf_plugins::page::{self, Kind, Row};
 
-const SIZE: [f32; 2] = [1280.0, 720.0];
+const SIZE: [f32; 2] = [1280.0, 1000.0];
 
 fn config(data: &Path) -> tmf_plugins::Config {
     tmf_plugins::Config {
@@ -33,11 +33,11 @@ fn row(label: &str, kind: Kind, enabled: bool) -> Row {
     Row { label: label.into(), status: String::new(), kind, enabled, sub: false, focus: false }
 }
 
-/// Every click the page reports for a sweep of the pointer over its right half, where the controls are.
+/// Every click the page reports for a sweep of the pointer over the page: a click beside the menu closes it.
 fn clicks() -> Vec<(usize, i32)> {
     let mut all = Vec::new();
-    for y in (120..660).step_by(12) {
-        for x in (780..1080).step_by(20) {
+    for y in (190..880).step_by(12) {
+        for x in (320..1140).step_by(20) {
             input::mouse_pos(x as f32, y as f32);
             frame();
             input::mouse_button(0, true);
@@ -68,15 +68,18 @@ fn the_page_is_there_without_any_package() {
         row("Value", Kind::Choice("100 m".into()), true),
         row("Button", Kind::Button("Restart".into()), true),
         row("Note", Kind::Note, true),
+        row("Loading", Kind::Tile { on: true, picture: 0 }, true),
+        row("Not here", Kind::Tile { on: false, picture: 0 }, false),
+        row("Package", Kind::Package { on: false, id: "x".into() }, true),
     ];
-    page::set("OpenTMF", &rows);
+    page::set("Mods & Graphics", &rows);
     assert!(!frame().drawn && !page::shown(), "closed: no picture");
     input::set_menu(true);
     assert!(input::menu_open(), "the inputs are the menu's before its first frame");
     // The menu fades in: ImGui skips what is invisible, as in its first frame.
     (0..20).for_each(|_| assert!(frame().menu_open));
     assert!(page::shown(), "no first-start page in front of it");
-    assert_eq!(clicks(), [(1, 1), (3, -1), (3, 1), (4, 1)], "what can be used, and nothing else");
+    assert_eq!(clicks(), [(1, 1), (3, -1), (3, 1), (4, 1), (6, 1), (8, 1), (8, page::OPEN)], "what can be used, and nothing else");
     assert!(page::shown(), "no other tab to go to");
     input::key("Escape", true, false, false, false, false);
     frame();

@@ -83,7 +83,7 @@ pub fn draw_focus_ring(p: &Painter, rect: Rect, radius: u8, focused: bool) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Icon {
     Play,
     Graphics,
@@ -96,6 +96,10 @@ pub enum Icon {
     Power,
     Search,
     Close,
+    Back,
+    Forward,
+    Check,
+    Track,
 }
 
 pub fn icon(p: &Painter, kind: Icon, c: Pos2, s: f32, color: Color32) {
@@ -176,6 +180,23 @@ pub fn icon(p: &Painter, kind: Icon, c: Pos2, s: f32, color: Color32) {
         Icon::Close => {
             p.line_segment([pt(-0.55, -0.55), pt(0.55, 0.55)], st);
             p.line_segment([pt(0.55, -0.55), pt(-0.55, 0.55)], st);
+        }
+        Icon::Back => {
+            p.add(Shape::line(vec![pt(0.3, -0.75), pt(-0.45, 0.0), pt(0.3, 0.75)], st));
+        }
+        Icon::Forward => {
+            p.add(Shape::line(vec![pt(-0.3, -0.75), pt(0.45, 0.0), pt(-0.3, 0.75)], st));
+        }
+        Icon::Track => {
+            let ends = [pt(-0.75, 0.7), pt(0.75, -0.7)];
+            let bend = egui::epaint::CubicBezierShape::from_points_stroke([ends[0], pt(0.9, 0.7), pt(-0.9, -0.7), ends[1]], false, Color32::TRANSPARENT, st);
+            p.add(bend);
+            for c in ends {
+                p.circle_filled(c, s * 0.2, color);
+            }
+        }
+        Icon::Check => {
+            p.add(Shape::line(vec![pt(-0.75, 0.05), pt(-0.2, 0.6), pt(0.8, -0.55)], st));
         }
     }
 }
@@ -338,6 +359,25 @@ pub fn button(ui: &mut Ui, label: &str, size: BtnSize, primary: bool, enabled: b
     enabled && activated(ui, &resp)
 }
 
+/// Square button with an arrow to the left.
+pub fn back_button(ui: &mut Ui, hint: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(H_SMALL, H_SMALL), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
+    let (fill, stroke, tc) = control_colors(false, State::of(&resp, true));
+    let p = ui.painter();
+    p.rect(rect, r(R_CONTROL), fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    draw_focus_ring(p, rect, R_CONTROL, resp.has_focus());
+    icon(p, Icon::Back, rect.center(), 8.0, tc);
+    activated(ui, &resp)
+}
+
+/// One line that ends in "…" where `width` does; `Galley::elided` tells whether it had to.
+pub fn elided(ui: &Ui, s: &str, size: f32, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), font(size), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    ui.painter().layout_job(job)
+}
+
 /// The large primary "Play" button with its icon; same height and radius as `BtnSize::Large`.
 pub fn play_button(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font(ty::PLAY), TEXT);
@@ -381,6 +421,22 @@ pub fn tick(ui: &mut Ui, label: &str, selected: bool) -> bool {
     draw_focus_ring(p, rect, R_CONTROL, resp.has_focus());
     p.galley(rect.center() - galley.size() / 2.0, galley, tc);
     activated(ui, &resp)
+}
+
+pub const H_TAB: f32 = H_REGULAR;
+
+/// One of several views of a page: a word on a line, the chosen one underlined.
+pub fn tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font(ty::BODY), TEXT);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 20.0, H_TAB), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    let color = if selected { Color32::WHITE } else if resp.hovered() { TEXT } else { TEXT_DIM };
+    let line = if selected { Stroke::new(2.0, ACCENT_LIGHT) } else { Stroke::new(1.0, BORDER) };
+    p.hline(rect.x_range(), rect.bottom() - line.width / 2.0, line);
+    draw_focus_ring(p, rect.shrink(2.0), R_CONTROL, resp.has_focus());
+    p.galley(rect.center() - galley.size() / 2.0, galley, color);
+    activated(ui, &resp) && !selected
 }
 
 pub fn toggle(ui: &mut Ui, value: &mut bool) -> bool {

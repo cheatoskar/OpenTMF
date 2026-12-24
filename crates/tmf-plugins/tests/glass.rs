@@ -31,8 +31,9 @@ fn a_plugin_window_lies_on_the_blurred_frame() {
     let json = r#"{"id":"glasswindow","name":"Glass window","version":"1.0.0","kind":"native","abi":1,"games":["opentmf"],"permissions":["ui"],
         "binaries":{"windows-x64":"otmf_glasswindow.dll","linux-x64":"libotmf_glasswindow.so","macos":"libotmf_glasswindow.dylib"}}"#;
     std::fs::write(dir.join("plugin.json"), json).unwrap();
+    // Of the looks Stadium has a menu of glass.
     std::fs::create_dir_all(data.join("plugins/settings")).unwrap();
-    std::fs::write(data.join("plugins/settings/host.json"), r#"{"ui.welcomeDone":1,"ui.welcomeVersion":2}"#).unwrap();
+    std::fs::write(data.join("plugins/settings/host.json"), r#"{"ui.theme":0,"ui.theme_picked":1}"#).unwrap();
     assert!(tmf_plugins::start(tmf_plugins::Config {
         data_dir: data.clone(),
         host_version: "0.0.0-test".into(),

@@ -178,7 +178,9 @@ impl HudFeed {
             positions: t.cards.clone(),
             hotseat: Vec::new(),
             time_left: None,
+            net: None,
             crosshair: None,
+            item: None,
         }
     }
 

@@ -94,7 +94,7 @@ impl Sight {
 
     /// The driver's view is on screen (not a clip or the car from outside): the driver's own head is left out.
     pub fn seated(&self, cam: &Camera) -> bool {
-        seat_on() && cam.mode == CamMode::Race(camera::CAM3_INTERNAL) && cam.pos.distance(self.eye) < 0.3
+        seat_on() && cam.shown_mode() == CamMode::Race(camera::CAM3_INTERNAL) && cam.pos.distance(self.eye) < 0.3
     }
 
     /// Turns the camera of this frame, once it has its pose.
@@ -102,10 +102,10 @@ impl Sight {
         if !look_on() || cam.mode == CamMode::Free {
             return;
         }
-        if self.of.replace((cam.mode, run)) != Some((cam.mode, run)) {
+        if self.of.replace((cam.shown_mode(), run)) != Some((cam.shown_mode(), run)) {
             self.look = Look::default();
         }
-        let inside = cam.mode == CamMode::Race(camera::CAM3_INTERNAL);
+        let inside = cam.shown_mode() == CamMode::Race(camera::CAM3_INTERNAL);
         let aim = if self.input.zoom { ZOOM - 1.0 } else { 0.0 };
         self.closer += (aim - self.closer) * (1.0 - (-dt / ZOOM_EASE).exp());
         if (aim - self.closer).abs() < 0.005 {
@@ -114,7 +114,7 @@ impl Sight {
         let zoom = 1.0 + self.closer;
         self.look.update(dt, &LookInput { inside, aim: portals_on(), mouse: self.input.mouse.map(|m| m / zoom), ..self.input });
         self.input = LookInput::default();
-        let posed = matches!(cam.mode, CamMode::Race(_));
+        let posed = matches!(cam.shown_mode(), CamMode::Race(_));
         let (eye, rot, fov_deg) = if posed {
             cam.eye_pose()
         } else {
@@ -393,11 +393,11 @@ impl Sicht {
             let kick = portal_gun::kick(shot.map(|s| s.1), now);
             let (eye, rot, _) = cam.eye_pose();
             // A clip shows the car from outside in camera 3 too.
-            let inside = cam.mode == CamMode::Race(camera::CAM3_INTERNAL) && eye.distance(Vec3::from_array(car.position)) < 3.0;
+            let inside = cam.shown_mode() == CamMode::Race(camera::CAM3_INTERNAL) && eye.distance(Vec3::from_array(car.position)) < 3.0;
             let at = if inside && k == viewer {
                 portal_gun::unzoomed(portal_gun::held(eye, rot, kick), eye, rot, cam.zoom)
             } else {
-                let looks = matches!(cam.mode, CamMode::Race(_)) && !cam.intro_active();
+                let looks = matches!(cam.shown_mode(), CamMode::Race(_)) && !cam.intro_active();
                 portal_gun::mounted(car, looks.then(|| rot * Vec3::Z), kick)
             };
             gun.push(at, color, out);
@@ -550,7 +550,7 @@ impl App {
             let aim = self.sicht.world.get().filter(|_| !busy).and_then(|w| {
                 let (eye, rot, _) = cam.eye_pose();
                 // From outside the view passes the car first.
-                let skip = if cam.mode == CamMode::Race(camera::CAM3_INTERNAL) { 0.0 } else { eye.distance(Vec3::from_array(car.position)) };
+                let skip = if cam.shown_mode() == CamMode::Race(camera::CAM3_INTERNAL) { 0.0 } else { eye.distance(Vec3::from_array(car.position)) };
                 portal::place(w, eye, rot * Vec3::Z, skip, self.sicht.reach)
             });
             if let Some(p) = &aim {

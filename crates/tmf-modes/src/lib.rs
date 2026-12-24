@@ -93,14 +93,15 @@ pub enum Event {
     NotNow { player: usize },
     Hit { player: usize, by: usize, item: Item },
     Blocked { player: usize },
+    /// Said once per field and player.
     WrongField { player: usize, field: usize },
-    /// The field threw the same player back too often and is free for everyone now.
-    Opened { field: usize },
     /// Everyone was at the join at once: it is open for good.
     Together { join: usize },
     /// Got lost too often: the gates are open for this player until the next checkpoint or gate.
     Freed { player: usize },
     Over(End),
+    /// Everybody starts again: what is gone from the picture did not go off.
+    Restarted,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -144,7 +145,7 @@ pub struct View {
     /// Plates whose channel is on and joins that are open, in the order of the track's objects.
     pub plates: Vec<bool>,
     pub joins: Vec<bool>,
-    /// Fields that are free for everyone.
+    /// Fields that are free for everyone: only in runs recorded up to 0.4.1.
     pub opened: Vec<usize>,
     pub over: Option<End>,
     /// Finish time of the last one, once a team has arrived.
@@ -176,8 +177,15 @@ impl Game {
         self.allow_items(options.items.item_set())
     }
 
+    /// The options together with the list of the track ([`options::ItemOptions::on_track`]).
+    pub fn with_options_on(mut self, options: &Options, course: &objects::Course) -> Game {
+        self.options = options.clone().cleaned();
+        let set = self.options.items.on_track(course.items_allowed());
+        self.allow_items(set)
+    }
+
     pub fn with_fire_water(mut self, fields: Fields) -> Game {
-        self.fire_water = Some(FireWater::new(self.players(), fields, &self.options.coop));
+        self.fire_water = Some(FireWater::new(self.players(), fields));
         self
     }
 
@@ -277,6 +285,20 @@ impl Game {
     /// Items: see [`Items::flights`] and [`Items::shorten`].
     pub fn flights(&self) -> Vec<items::Flight> {
         self.items.as_ref().map(|i| i.flights().collect()).unwrap_or_default()
+    }
+
+    /// See [`items::Items::give`].
+    pub fn give(&mut self, k: usize, item: Item) {
+        if let Some(i) = &mut self.items {
+            i.give(k, item);
+        }
+    }
+
+    /// See [`items::Items::withhold`].
+    pub fn withhold(&mut self, set: items::ItemSet) {
+        if let Some(i) = &mut self.items {
+            i.withhold(set);
+        }
     }
 
     pub fn shorten_flight(&mut self, owner: usize, id: u32, ticks: u32) {

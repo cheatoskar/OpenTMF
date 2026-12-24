@@ -23,10 +23,15 @@ pub const SYSTEM_DIALOGS: &str = r"Menu\Menu\TrackManiaSystemDialogsUnited.Menu.
 pub const RACE_ROOT: (&str, &str) = ("UiDriving2SingleRootCommon", r"Interface\Mobil\Control\UiDriving2SingleRootCommon.Frame.Gbx");
 /// System overlay (`FrameToolBar`: volume sliders, display settings, clock, window mode), drawn over every page.
 pub const SYSTEM_OVERLAY: (&str, &str) = ("FrameSystemOverlay", r"Interface\Mobil\Control\FrameSystemOverlay.Frame.Gbx");
-/// Network part of the in-race interface: only its remaining time is used (`screens::race_hud`).
+/// Network part of the in-race interface: own rank and remaining time (`screens::race_hud`).
 pub const NET_FRAME: (&str, &str) = ("FrameNet", r"Interface\Mobil\Control\Frame\FrameNet.Frame.Gbx");
 /// Place of `FrameNet` in the network interface root (`UiDriving2RootCommon.Frame.Gbx`).
 pub const NET_FRAME_POS: [f32; 2] = [1.265625, 0.75];
+/// Chat of a network race and its place in the same root.
+pub const CHAT_FRAME: (&str, &str) = ("FrameChat", r"Interface\Mobil\Control\Frame\FrameChat.Frame.Gbx");
+pub const CHAT_FRAME_POS: [f32; 2] = [0.99679, 0.375];
+/// A row of the ranking beside the clock (`CTrackManiaControlCheckPointList` of `FrameCheckPointList`).
+pub const RANK_CARD: (&str, &str) = ("CardCheckPointListPlayer", r"Menu\Mobil\Control\Frame\United\CardCheckPointListPlayer.Frame.Gbx");
 const FONT: &str = r"Menu\Media\Font\United.Font.Gbx";
 const FONT_HASHED: &str = r"Menu\Media\412FAF354E18C71A5ECD918EF8634CE7E8";
 const BACKGROUND: &str = r"MenuForever\Media\Texture\Image\BackGround.dds";
@@ -71,7 +76,7 @@ impl MenuSet {
                 .unwrap_or_default();
             frames.extend(nodes.into_iter().filter_map(|f| model::build(&mut lib, NodeRef { archive: file.clone(), index: f })));
         }
-        for (root_id, root_path) in [RACE_ROOT, NET_FRAME, SYSTEM_OVERLAY] {
+        for (root_id, root_path) in [RACE_ROOT, NET_FRAME, CHAT_FRAME, RANK_CARD, SYSTEM_OVERLAY] {
             match lib.load(root_path) {
                 Ok(a) => {
                     if let Some(s) = &a.stop {
@@ -129,6 +134,8 @@ impl MenuSet {
             .unwrap_or_default();
         catalog.add_missing(crate::screens::own_texts(lang));
         catalog.add_missing(crate::screens::network::texts(lang));
+        catalog.add_missing(crate::screens::cup::texts(lang));
+        catalog.add_missing(crate::screens::net_race_texts(lang));
         warnings.extend(tex.errors.iter().cloned());
         let read = (menu.parsed, menu.size);
         Ok(MenuSet {

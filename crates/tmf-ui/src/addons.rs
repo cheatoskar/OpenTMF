@@ -20,7 +20,7 @@ pub static ALL: [Addon; 6] = [
     Addon {
         id: "kart",
         name: "Kart Items",
-        text: "Item boxes on the track: boost, shield, traps and things that fly at the others. On every track with checkpoints, alone, in split screen and online.",
+        text: "Item boxes on the track: drive through one and use what you get. On every track with checkpoints, alone, in split screen and online.",
         modes: &["items"],
         view_only: false,
     },

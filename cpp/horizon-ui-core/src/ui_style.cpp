@@ -52,6 +52,27 @@ unsigned long long logoWordmark(float* aspect) {
 unsigned long long logoMark() { return g_mark; }
 
 namespace {
+MarkFn g_brandMark = nullptr;
+std::string g_brandFooter;
+} // namespace
+
+void setBrand(MarkFn mark, const char* footer) {
+    g_brandMark = mark;
+    g_brandFooter = footer ? footer : "";
+}
+MarkFn brandMark() { return g_brandMark; }
+const char* brandFooter() { return g_brandFooter.c_str(); }
+
+namespace {
+std::map<std::string, std::string> g_texts;
+} // namespace
+void setText(const char* id, const char* text) { g_texts[id] = text; }
+const char* tr(const char* id) {
+    const auto it = g_texts.find(id);
+    return it == g_texts.end() ? id : it->second.c_str();
+}
+
+namespace {
 
 Fonts g_fonts;
 float g_scale = 1.0f;
@@ -361,6 +382,16 @@ void addFonts(float scale) {
         g_fonts.label = addFirst({[](float px) { return addSystem("segoeui.ttf", px); }}, 16.0f * s); // buttons and tabs: the body font
         g_fonts.display = addFirst({[](float px) { return addSystem("bahnschrift.ttf", px); }, [](float px) { return addSystem("seguisb.ttf", px); }},
                                    30.0f * s);
+    } else if (g_theme == kThemeHost) {
+        const auto text = [](float px) { return addBundled(hostTheme().font, px); };
+        const auto bold = [](float px) { return addBundled(hostTheme().fontBold, px); };
+        g_fonts.body = addFirst({text}, 16.0f * s, true);
+        g_fonts.bodyBold = addFirst({bold}, 16.0f * s, true);
+        g_fonts.title = addFirst({bold}, 26.0f * s);
+        g_fonts.small = addFirst({text}, 13.5f * s, true);
+        g_fonts.mono = addFirst({[](float px) { return addSystem("consola.ttf", px); }}, 14.0f * s);
+        g_fonts.label = addFirst({bold}, 15.0f * s);
+        g_fonts.display = addFirst({bold}, 30.0f * s);
     } else if (g_theme == kThemeExchange) {
         g_fonts.body = addFirst({[](float px) { return addSystem("segoeui.ttf", px); }}, 16.0f * s, true);
         g_fonts.bodyBold = addFirst({[](float px) { return addSystem("seguisb.ttf", px); }, [](float px) { return addSystem("segoeui.ttf", px); }},
@@ -436,8 +467,9 @@ void applyStyle(float s) {
     g_scale = s < 0.5f ? 0.5f : s;
     s = g_scale;
     const Tokens& t = tokens();
-    const bool exchange = t.theme == kThemeExchange;
+    const bool exchange = exchangeShapes(t.theme);
     const bool classic = t.theme == kThemeClassic; // the ImGui style of 0.3, as it was
+    const Rgba& title = exchange && t.header.a > 0.0f ? t.header : t.bg2;
     ImGuiStyle& st = ImGui::GetStyle();
     st = ImGuiStyle();
 
@@ -482,9 +514,9 @@ void applyStyle(float s) {
     c[ImGuiCol_FrameBg] = col(t.field);
     c[ImGuiCol_FrameBgHovered] = exchange ? col(t.surface2) : ImVec4(1.0f, 1.0f, 1.0f, 0.11f); // Classic: these two as well
     c[ImGuiCol_FrameBgActive] = exchange ? col(t.surface3) : ImVec4(1.0f, 1.0f, 1.0f, 0.15f);
-    c[ImGuiCol_TitleBg] = col(exchange ? t.header : t.bg2);
-    c[ImGuiCol_TitleBgActive] = col(exchange ? t.header : t.bg2);
-    c[ImGuiCol_TitleBgCollapsed] = col(exchange ? t.header : t.bg2, 0.8f);
+    c[ImGuiCol_TitleBg] = col(title);
+    c[ImGuiCol_TitleBgActive] = col(title);
+    c[ImGuiCol_TitleBgCollapsed] = col(title, 0.8f);
     c[ImGuiCol_MenuBarBg] = col(t.bg2);
     c[ImGuiCol_ScrollbarBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
     c[ImGuiCol_ScrollbarGrab] = ImVec4(1.0f, 1.0f, 1.0f, 0.14f);
@@ -558,7 +590,7 @@ void fillHorizonStyle(HorizonStyle& o) {
     o.font_body = g_fonts.body;
     o.font_title = g_fonts.title;
     o.font_mono = g_fonts.mono;
-    o.theme = t.theme == kThemeExchange ? HORIZON_THEME_EXCHANGE : t.theme == kThemeClassic ? HORIZON_THEME_CLASSIC : HORIZON_THEME_STADIUM;
+    o.theme = exchangeShapes(t.theme) ? HORIZON_THEME_EXCHANGE : t.theme == kThemeClassic ? HORIZON_THEME_CLASSIC : HORIZON_THEME_STADIUM;
     o.style_flags = t.upperLabels ? HORIZON_STYLE_UPPER_LABELS : 0u;
     o.accent_deep = hc(t.accentDeep);
     o.accent_ground = hc(t.accentGround);

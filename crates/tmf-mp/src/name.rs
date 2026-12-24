@@ -6,7 +6,14 @@ pub const MAX_NAME_BYTES: usize = 96;
 
 /// Letters and digits of any script, spaces and ASCII punctuation: no control, direction or invisible characters.
 fn allowed(c: char) -> bool {
-    c.is_alphanumeric() || c == ' ' || c.is_ascii_punctuation()
+    // Letters by the book, but nothing to be seen: with them two names look the same.
+    let blank = matches!(c, '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}');
+    (c.is_alphanumeric() && !blank) || c == ' ' || c.is_ascii_punctuation()
+}
+
+/// The same for running text: also the usual signs, dashes, quotation marks and currencies.
+pub(crate) fn is_visible(c: char) -> bool {
+    allowed(c) || matches!(c, '\u{a1}'..='\u{ac}' | '\u{ae}'..='\u{bf}' | '\u{2010}'..='\u{2027}' | '\u{20a0}'..='\u{20bf}')
 }
 
 /// `None` when nothing readable is left.
@@ -48,6 +55,7 @@ mod tests {
     fn names_are_cleaned() {
         assert_eq!(clean("  Jörg \u{202e} [x]\n").as_deref(), Some("Jörg [x]"));
         assert_eq!(clean("\u{200b}\t"), None);
+        assert_eq!(clean("Ada\u{3164}\u{115f}").as_deref(), Some("Ada"));
         assert_eq!(clean("..."), None);
         assert_eq!(clean(&"a".repeat(99)).unwrap().chars().count(), MAX_NAME_CHARS);
         assert!(clean(&"語".repeat(99)).unwrap().len() <= MAX_NAME_BYTES);

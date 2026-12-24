@@ -18,6 +18,7 @@ pub mod loader;
 pub mod mods;
 pub mod photo;
 pub mod net;
+pub mod packages;
 pub mod page;
 pub mod settings;
 pub mod shader;
@@ -360,6 +361,11 @@ struct Host {
     menu_key: String,
     frame_index: AtomicU64,
     flags: AtomicU32,
+    /// No package was loaded at the start ([`packages::All`]).
+    safe: AtomicBool,
+    from_hub: std::collections::HashSet<String>,
+    /// [`packages::set_all`] since the last frame.
+    all_wanted: Mutex<Option<bool>>,
 }
 
 struct GameInfoC {
@@ -524,6 +530,9 @@ fn start_if(cfg: Config, wanted: fn(usize) -> bool) -> bool {
         menu_key,
         frame_index: AtomicU64::new(0),
         flags: AtomicU32::new(0),
+        safe: AtomicBool::new(safe_mode),
+        from_hub: packages::from_hub(&plugins_dir),
+        all_wanted: Mutex::new(None),
     };
     let _ = HOST.set(h);
     let h = host();
@@ -534,11 +543,7 @@ fn start_if(cfg: Config, wanted: fn(usize) -> bool) -> bool {
     if !ui_ok {
         log_line(LOG_ERROR, "host", "ImGui context not created: plugins run without UI");
     }
-    let info = cstring(&h.cfg.host_version);
-    let key = cstring(&h.menu_key);
-    let lp = cstring(&h.log_path);
-    // SAFETY: the C++ half copies the strings.
-    unsafe { ffi::otmf_ui_set_info(info.as_ptr(), key.as_ptr(), lp.as_ptr(), i32::from(safe_mode)) };
+    set_info();
     for (name, why) in &h.broken {
         log_line(LOG_ERROR, "host", &format!("package \"{name}\" skipped: {why}"));
     }
@@ -595,6 +600,14 @@ fn start_if(cfg: Config, wanted: fn(usize) -> bool) -> bool {
     }
     sync_rows();
     true
+}
+
+/// What the menu says about the host.
+fn set_info() {
+    let h = host();
+    let (info, key, lp) = (cstring(&h.cfg.host_version), cstring(&h.menu_key), cstring(&h.log_path));
+    // SAFETY: the C++ half copies the strings.
+    unsafe { ffi::otmf_ui_set_info(info.as_ptr(), key.as_ptr(), lp.as_ptr(), i32::from(h.safe.load(Ordering::Relaxed))) };
 }
 
 pub fn active() -> bool {
@@ -792,16 +805,28 @@ fn apply_disable_requests() {
     }
 }
 
+fn change_profile(change: impl FnOnce(&mut loader::Profile)) {
+    let h = host();
+    let path = h.plugins_dir.join("profile.json");
+    let mut profile = lock(&h.profile);
+    profile.refresh(&path);
+    change(&mut profile);
+    if let Err(e) = profile.save(&path, &format!("OpenTMF {}", h.cfg.host_version)) {
+        log_line(LOG_WARN, "host", &format!("profile.json not written: {e}"));
+    }
+}
+
 fn apply_toggles() {
+    packages::apply_all();
     let toggles: Vec<(u64, bool)> = std::mem::take(&mut *lock(&host().toggles));
     for (tag, on) in toggles {
         let Some(p) = plugin_by_tag(tag) else { continue };
         {
-            let mut prof = lock(&host().profile);
-            prof.set_enabled(&p.m.id, &p.m.version, on);
-            if let Err(e) = prof.save(&host().plugins_dir.join("profile.json"), &format!("OpenTMF {}", host().cfg.host_version)) {
-                log_line(LOG_WARN, "host", &format!("profile.json not written: {e}"));
-            }
+            change_profile(|prof| prof.set_enabled(&p.m.id, &p.m.version, on));
+        }
+        if host().safe.load(Ordering::Relaxed) && p.status() == Status::Off {
+            host().rows_dirty.store(true, Ordering::Release);
+            continue;
         }
         let live = p.info_flags.load(Ordering::Relaxed) & FLAG_LIVE_TOGGLE != 0;
         let loaded = p.api.load(Ordering::Acquire) != std::ptr::null_mut();
@@ -870,7 +895,7 @@ fn sync_rows() {
         let st = p.status();
         let (status, text, enabled) = match &st {
             Status::On => (ffi::STATUS_ON, String::new(), true),
-            Status::Off => (ffi::STATUS_OFF, String::new(), false),
+            Status::Off => (ffi::STATUS_OFF, String::new(), h.safe.load(Ordering::Relaxed) && packages::wanted(h, p)),
             Status::Paused => (ffi::STATUS_OFF, String::new(), false),
             Status::NeedsRestart(w) => (ffi::STATUS_NEEDS_RESTART, w.clone(), lock(&h.profile).enabled(&p.m.id).unwrap_or(p.m.enabled_by_default)),
             Status::Failed(w) => (ffi::STATUS_FAILED, w.clone(), false),

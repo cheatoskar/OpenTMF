@@ -12,11 +12,13 @@
 
 OpenTMF is a new client for TrackMania Nations/United Forever, written in Rust. The physics is the original one, bit for bit, through [ForeverValidator](https://github.com/Skycrafter-dev/ForeverValidator); tracks, cars, menus, fonts and sounds are read from the game you have installed. Everything around it is new and open: the renderer, the threading, the platforms it runs on, and a mod interface that was not possible in the original.
 
-**[Download the latest release](https://github.com/cheatoskar/OpenTMF/releases/latest)** · [Install](#install-windows) · [Android](#install-android) · [Mods](#mods) · [Make a mod](CONTRIBUTING.md#make-a-mod) · [Features](#features) · [Compared with the original](#compared-with-the-original) · [Ideas](#ideas-wanted) · [Known gaps](#known-gaps) · [Build](#build-from-source)
+**[Download the latest release](https://github.com/cheatoskar/OpenTMF/releases/latest)** · [Install](#install-windows) · [Android](#install-android) · [Mods & Plugins](#mods--plugins) · [Make a mod](CONTRIBUTING.md#make-a-mod) · [Features](#features) · [Compared with the original](#compared-with-the-original) · [Ideas](#ideas-wanted) · [Known gaps](#known-gaps) · [Build](#build-from-source)
 
 > [!IMPORTANT]
 > **No game data included.** You need your own install of TrackMania Nations Forever (free) or United Forever.
 > OpenTMF never writes into the game folder or `Documents\TrackMania`, and it does not go online with Nadeo.
+>
+> **No Competition Patch.** OpenTMF does not support the TMNF Competition Patch. Official Nadeo tracks can be played, but replays driven on them in OpenTMF are currently not supported as official records, for example where the patch is required for an upload.
 
 ---
 
@@ -42,7 +44,9 @@ OpenTMF is a new client for TrackMania Nations/United Forever, written in Rust. 
 
 ---
 
-## Mods
+## Mods & Plugins
+
+> **Work in progress.** These are the first versions of the mods and plugins. Expect rough edges, and rules, settings and track formats that still change.
 
 Everything here is optional and starts switched off. Tick what you want on the launcher's *Mods* page, for a split-screen race or for your own server; most mods can be combined, each has its own settings. Normal races always run on the untouched original physics, and times driven with a game-mode mod never count as normal records.
 
@@ -55,7 +59,9 @@ Part of OpenTMF, nothing to download. **Preview:** the game modes, the servers a
 ![Kart Items: a row of item boxes across a kart circuit at sunset](docs/images/mod-kart.jpg)
 
 - Item boxes on the track, back a few seconds after they were taken
-- Twelve items: Boost, Brake trap, Shield, Tracer, Dart, Comet, Oil slick, Surge, Volley, Recoil, Winch and Fence; the further back you are, the stronger the items
+- Eight items: green, triple, red and blue hubcap, banana peel, star, turbo and bomb; the further back you are, the stronger the items
+- Five extra items, off by default: shield, brake trap, recoil, winch and fence
+- A picture of the item in hand with the key to press, and a tone that warns of what comes at you
 - Works on ordinary tracks too: there a row of boxes hangs at every checkpoint
 - Single races or a cup of four races with points, start order by the last race and a podium, in split-screen or on a server; alone it is a time trial
 - Settings: which items are allowed, how fast the boxes come back
@@ -113,7 +119,7 @@ Part of OpenTMF, nothing to download. **Preview:** the game modes, the servers a
 
 ### Plugins
 
-The TM Horizon family already runs on OpenTMF. The launcher's *Mods* page installs plugins and shader packs from the [TM Horizon](https://github.com/cheatoskar/horizon-client) Hub or from a ZIP file. They list the rights they ask for before you switch them on. In the game, **Insert** opens their menu.
+The TM Horizon family already runs on OpenTMF. The launcher's *Mods* page installs plugins and shader packs from the [TM Horizon](https://github.com/cheatoskar/horizon-client) Hub or from a ZIP file. They list the rights they ask for before you switch them on. In the game, **Insert** opens the OpenTMF menu, where you switch mods and change how they look and work.
 
 | Plugin | What it does |
 |---|---|
@@ -156,7 +162,7 @@ Android 9 or newer, Vulkan or OpenGL ES 3. Other ways to copy, the controls and 
 | **Environments** | All seven: Stadium, Island, Desert, Rally, Coast, Bay, Snow. The original lightmaps, sky domes and clouds, water, particles, sun shadows, bloom, day, sunset and night moods. |
 | **Menus** | The original menus, read from the game's menu files: profiles with statistics, campaigns with medals, race, platform, stunts and puzzle modes, hot seat, options. In the language of your install (`Language=` in `Nadeo.ini`, 16 languages from the game's own translations), English otherwise. |
 | **Split-screen** | 2 to 4 players on one PC: Time Attack, Laps and Rounds with the original rules, keyboard or gamepad per player. |
-| **Mods** | Game modes, native plugins, scripts and shader packs, see [Mods](#mods). Interface: [docs/plugin-api](docs/plugin-api). |
+| **Mods** | Game modes, native plugins, scripts and shader packs, see [Mods & Plugins](#mods--plugins). Interface: [docs/plugin-api](docs/plugin-api). |
 | **Racing** | Original HUD, ghosts, medals and records, keyboard and gamepad with rebindable keys, the original cameras. |
 | **Lists** | Search and sorting in the track and replay lists. |
 | **Replays** | Viewer and saving in the original `.Replay.Gbx` format, MediaTracker editor with time line, camera and effect blocks. |
@@ -204,7 +210,7 @@ All images rendered by OpenTMF from a local install. Game content © Nadeo/Ubiso
 With the whole client open, things become possible that the original never allowed. This is where help and ideas are most welcome:
 
 - **More tracks for the [game modes](#game-modes):** co-op puzzles, portal courses, kart circuits. The game-mode interface and the track workshop are there, tracks are what is missing.
-- **More items and rules:** what should an item do that none of the twelve does yet?
+- **More items and rules:** what should an item do that none of the thirteen does yet?
 - **New kinds of races** beyond the ones above.
 
 One thing stays fixed: normal races always run on the untouched original physics, and times from other modes never count as normal records.

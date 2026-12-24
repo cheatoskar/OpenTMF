@@ -982,6 +982,12 @@ impl Pad {
         }
     }
 
+    /// What the item button of pad `id`, or of any pad, is called.
+    pub fn item_label(&self, id: Option<usize>) -> Option<&'static str> {
+        id.map_or(!self.devices.is_empty(), |id| self.devices.iter().any(|(i, _)| *i == id)).then_some(())?;
+        GpButton::ALL.into_iter().find(|b| Some(gilrs_button(*b)) == self.bindings.item).map(GpButton::label)
+    }
+
     /// Item button pressed since the last call on any pad.
     pub fn take_item(&mut self) -> bool {
         self.devices.iter_mut().fold(false, |any, (_, p)| p.take_item() || any)

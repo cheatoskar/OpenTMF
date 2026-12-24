@@ -5,12 +5,13 @@ pub mod auto;
 pub mod hub;
 pub mod index;
 pub mod install;
+pub mod origin;
 pub mod package;
 pub mod profile;
 #[cfg(test)]
 mod plugtest;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use serde_json::Value;
 use tmf_update::Version;
 
 use index::Offer;
+use origin::Origin;
 use package::{Package, platform_key};
 use profile::Profile;
 
@@ -91,7 +93,8 @@ enum Msg {
 }
 
 enum Finished {
-    Text(String),
+    /// Package id, where it came from, and the line for the player.
+    Installed(String, Origin, String),
     Ask(Box<Ask>),
 }
 
@@ -141,13 +144,15 @@ pub struct ModsState {
     running_checked: Option<Instant>,
     icons: HashMap<String, Option<egui::TextureHandle>>,
     covers: HashMap<String, Option<egui::TextureHandle>>,
-    /// Icons of hub entries by link; `None` = not usable.
+    /// Icons and banners of hub entries by link; `None` = not usable.
     offer_icons: HashMap<String, Option<egui::TextureHandle>>,
     icons_requested: BTreeSet<String>,
     icon_rx: Option<Receiver<(String, Option<egui::ColorImage>)>>,
     pub auto: AutoState,
     /// The running job was started by the automatic update.
     auto_job: bool,
+    /// The running queue is the player's "Update all".
+    by_hand: bool,
     /// Results of the automatic update: `(ok, text)`, shown together when it ends.
     auto_report: Vec<(bool, String)>,
     /// Updates that want more rights than the installed version, one per package.
@@ -155,6 +160,10 @@ pub struct ModsState {
     /// `sources.json` `declined_updates`: package id to the version whose new rights were refused; the automatic
     /// update leaves it alone.
     declined: serde_json::Map<String, Value>,
+    /// `sources.json` `installed`: where each package came from. Packages from before it was kept have no entry.
+    pub origins: BTreeMap<String, Origin>,
+    /// Ids the hub offers (or offered last).
+    hub_ids: Vec<String>,
 }
 
 impl ModsState {
@@ -195,13 +204,18 @@ impl ModsState {
             icon_rx: None,
             auto: AutoState::Pending,
             auto_job: false,
+            by_hand: false,
             auto_report: Vec::new(),
             asks: Vec::new(),
             declined: Default::default(),
+            origins: BTreeMap::new(),
+            hub_ids: Vec::new(),
         };
         let doc = s.sources_doc();
         s.declined = doc.get("declined_updates").and_then(Value::as_object).cloned().unwrap_or_default();
         s.sources = load_sources(&doc);
+        s.origins = origin::load(&doc);
+        s.read_hub_ids();
         // Unit tests never reach the real hub; they set a test source with `with_hub`.
         s.hub_on = hub_on_from(&doc) && !cfg!(test);
         s.refresh();
@@ -305,6 +319,22 @@ impl ModsState {
         self.offers.iter().find(|o| o.id == m.id && o.version > have)
     }
 
+    /// What "Update all" installs: newer versions that fit this OpenTMF and do not wait for an answer.
+    pub fn updates(&self) -> Vec<Offer> {
+        let mut due = auto::due(&self.packages, &self.offers, &host_version());
+        due.retain(|o| !self.asks.iter().any(|a| a.new.id == o.id));
+        due
+    }
+
+    /// Installs all of [`Self::updates`], one after the other, on the player's click. New rights are asked for as ever.
+    pub fn update_all(&mut self) {
+        if self.shot || self.busy() || !self.can_change_files() {
+            return;
+        }
+        self.by_hand = true;
+        self.auto = AutoState::Installing(self.updates());
+    }
+
     /// Entries of the index whose package is not installed.
     pub fn available(&self) -> Vec<&Offer> {
         self.offers.iter().filter(|o| !self.packages.iter().any(|p| p.folder == o.id && p.manifest.is_ok())).collect()
@@ -376,10 +406,43 @@ impl ModsState {
         let Some(dir) = self.plugins_dir.clone() else { return };
         self.asks.retain(|a| a.new.id != id);
         match install::uninstall(&dir, id, with_data) {
-            Ok(()) => self.set_message(true, format!("{id} was removed.")),
+            Ok(()) => {
+                self.set_message(true, format!("{id} was removed."));
+                if self.origins.remove(id).is_some() {
+                    self.save_sources();
+                }
+            }
             Err(e) => self.set_message(false, e),
         }
         self.refresh();
+    }
+
+    fn read_hub_ids(&mut self) {
+        self.hub_ids = self.plugins_dir.as_ref().map(|d| hub::HubState::load(&d.join(hub::STATE_FILE)).ids).unwrap_or_default();
+    }
+
+    /// Whether an installed package came from the TM Horizon hub. Without a record its id decides, which is all there is
+    /// to go by for what an older launcher or the TM Horizon launcher installed.
+    pub fn from_hub(&self, id: &str) -> bool {
+        match self.origins.get(id) {
+            Some(o) => *o == Origin::Hub,
+            None => self.hub_ids.iter().any(|h| h == id),
+        }
+    }
+
+    pub fn offered_by_hub(&self, o: &Offer) -> bool {
+        o.source == self.hub.url
+    }
+
+    /// A ZIP picked by hand that is the very file the hub offers under this id counts as the hub's.
+    fn settle_origins(&mut self) -> bool {
+        let same = |id: &str, sha: &str| self.offers.iter().any(|o| o.id == id && o.source == self.hub.url && o.sha256 == sha);
+        let found: Vec<String> =
+            self.origins.iter().filter(|(id, o)| matches!(o, Origin::Zip(sha) if same(id, sha))).map(|(id, _)| id.clone()).collect();
+        for id in &found {
+            self.origins.insert(id.clone(), Origin::Hub);
+        }
+        !found.is_empty()
     }
 
     fn sources_doc(&self) -> serde_json::Map<String, Value> {
@@ -403,6 +466,7 @@ impl ModsState {
         } else {
             doc.insert("declined_updates".into(), Value::Object(self.declined.clone()));
         }
+        origin::save(&self.origins, &mut doc);
         let text = serde_json::to_string_pretty(&Value::Object(doc)).unwrap_or_default();
         self.source_err = profile::write_atomic(&path, text.as_bytes()).err().map(|e| format!("{}: {e}", path.display()));
     }
@@ -507,9 +571,10 @@ impl ModsState {
         }
         let (Some(plugins), Some(profile)) = (self.plugins_dir.clone(), self.profile_path()) else { return };
         let offer = offer.clone();
+        let origin = if self.offered_by_hub(&offer) { Origin::Hub } else { Origin::Index(offer.source.clone()) };
         self.start_job(offer.name.clone(), move |progress| {
             install::install_offer(&plugins, &offer, &host_version(), &profile, &written_by(), &accepted, progress)
-                .map(|o| finished(o, Some(&offer.name), || Again::Offer(Box::new(offer.clone()))))
+                .map(|o| finished(o, origin, Some(&offer.name), || Again::Offer(Box::new(offer.clone()))))
         });
     }
 
@@ -528,8 +593,10 @@ impl ModsState {
     fn install_zip_with(&mut self, path: PathBuf, accepted: Vec<String>) {
         let (Some(plugins), Some(profile)) = (self.plugins_dir.clone(), self.profile_path()) else { return };
         self.start_job(path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), move |_| {
+            let sha = tmf_update::sums::sha256_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let origin = Origin::Zip(tmf_update::sums::hex(&sha));
             install::install_zip(&plugins, &path, None, &host_version(), &profile, &written_by(), &accepted)
-                .map(|o| finished(o, None, || Again::Zip(path.clone())))
+                .map(|o| finished(o, origin, None, || Again::Zip(path.clone())))
         });
     }
 
@@ -559,14 +626,13 @@ impl ModsState {
         if self.auto != AutoState::Pending || self.busy() {
             return;
         }
-        let enabled = self.packages.iter().filter(|p| p.manifest.is_ok() && self.is_enabled(p)).count();
         let gate = auto::Gate {
             offline: self.shot,
             switch_on,
             updates,
             game_running: self.running,
             sources: self.sources.len() + usize::from(self.hub_on),
-            enabled_packages: enabled,
+            packages: self.packages.iter().filter(|p| p.manifest.is_ok()).count(),
         };
         match auto::gate(&gate) {
             Ok(()) => {
@@ -595,7 +661,7 @@ impl ModsState {
             self.auto = AutoState::Done;
             if !self.auto_report.is_empty() {
                 let ok = self.auto_report.iter().all(|(ok, _)| *ok);
-                let text = std::iter::once(S_AUTO_DONE.to_string())
+                let text = std::iter::once(if self.by_hand { S_ALL_DONE } else { S_AUTO_DONE }.to_string())
                     .chain(self.auto_report.drain(..).map(|(_, t)| t))
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -629,11 +695,15 @@ impl ModsState {
                         for e in &errors {
                             auto_log(e);
                         }
-                        let mut due = auto::due(&self.packages, &offers, |p| self.is_enabled(p), &host_version());
+                        let mut due = auto::due(&self.packages, &offers, &host_version());
                         due.retain(|o| self.declined.get(&o.id).and_then(Value::as_str) != Some(o.version_text.as_str()));
                         self.auto = AutoState::Installing(due);
                     }
                     self.offers = offers;
+                    self.read_hub_ids();
+                    if self.settle_origins() {
+                        self.save_sources();
+                    }
                     self.index_errors = errors;
                     self.index_state = IndexState::Loaded;
                     finished = true;
@@ -651,7 +721,12 @@ impl ModsState {
                 }
                 Msg::Done(res) => {
                     let res = res.map(|f| match f {
-                        Finished::Text(t) => t,
+                        Finished::Installed(id, origin, t) => {
+                            self.origins.insert(id, origin);
+                            self.settle_origins();
+                            self.save_sources();
+                            t
+                        }
                         Finished::Ask(_) => unreachable!("handled above"),
                     });
                     done_ok = res.is_ok();
@@ -721,9 +796,9 @@ impl ModsState {
         self.icons.get(folder)?.as_ref().map(egui::TextureHandle::id)
     }
 
-    /// Fetches the icons of hub entries not loaded yet (one background thread, the shared budget's media lane) and
-    /// turns finished ones into textures.
-    pub fn load_offer_icons(&mut self, ctx: &egui::Context) {
+    /// Fetches the icons of hub entries not loaded yet, and the banner of `shown` when the index names one (one
+    /// background thread, the shared budget's media lane), and turns finished ones into textures.
+    pub fn load_offer_pictures(&mut self, ctx: &egui::Context, shown: Option<&str>) {
         if let Some(rx) = &self.icon_rx {
             let mut done = false;
             loop {
@@ -746,22 +821,21 @@ impl ModsState {
         if self.shot || self.icon_rx.is_some() || self.index_state != IndexState::Loaded {
             return;
         }
-        let want: Vec<String> = self
-            .offers
-            .iter()
-            .filter(|o| hub::icon_allowed(o, &self.hub.url) && !self.icons_requested.contains(&o.icon_link))
-            .map(|o| o.icon_link.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let banner = self.offers.iter().filter(|o| Some(o.id.as_str()) == shown && hub::banner_allowed(o, &self.hub.url)).map(|o| (&o.banner_link, true));
+        let icons = self.offers.iter().filter(|o| hub::icon_allowed(o, &self.hub.url)).map(|o| (&o.icon_link, false));
+        let mut seen = BTreeSet::new();
+        let new = banner.chain(icons).filter(|(l, _)| !self.icons_requested.contains(*l) && seen.insert(*l));
+        let want: Vec<(String, bool)> = new.map(|(l, banner)| (l.clone(), banner)).collect();
         if want.is_empty() {
             return;
         }
-        self.icons_requested.extend(want.iter().cloned());
+        self.icons_requested.extend(want.iter().map(|(l, _)| l.clone()));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for url in want {
-                let img = install::fetch_icon(&url).ok().and_then(|b| decode_hub_icon(&b));
+            for (url, banner) in want {
+                let max = if banner { MAX_COVER_FILE } else { install::MAX_ICON };
+                let decode = |b: Vec<u8>| if banner { decode_picture(&b, MAX_COVER_SIDE, crate::pages::addons::PICTURE) } else { decode_hub_icon(&b) };
+                let img = install::fetch_picture(&url, max).ok().and_then(decode);
                 if tx.send((url, img)).is_err() {
                     return;
                 }
@@ -784,6 +858,10 @@ impl ModsState {
 
     pub fn offer_icon_id(&self, o: &Offer) -> Option<egui::TextureId> {
         self.offer_icons.get(&o.icon_link)?.as_ref().map(egui::TextureHandle::id)
+    }
+
+    pub fn offer_banner_id(&self, o: &Offer) -> Option<egui::TextureId> {
+        self.offer_icons.get(&o.banner_link)?.as_ref().map(egui::TextureHandle::id)
     }
 }
 
@@ -850,15 +928,19 @@ pub(crate) fn decode_picture(bytes: &[u8], max_side: u32, fit: [u32; 2]) -> Opti
 }
 
 const S_AUTO_DONE: &str = "Mods updated automatically:";
+const S_ALL_DONE: &str = "Update of all mods:";
 
 /// A line of the automatic update in the launcher's log (stderr; the Mods page shows the result).
 fn auto_log(text: &str) {
     eprintln!("mods auto-update: {text}");
 }
 
-fn finished(o: install::Outcome, name: Option<&str>, again: impl FnOnce() -> Again) -> Finished {
+fn finished(o: install::Outcome, origin: Origin, name: Option<&str>, again: impl FnOnce() -> Again) -> Finished {
     match o {
-        install::Outcome::Installed(d) => Finished::Text(done_text(name.unwrap_or(&d.id), &d)),
+        install::Outcome::Installed(d) => {
+            let line = done_text(name.unwrap_or(&d.id), &d);
+            Finished::Installed(d.id, origin, line)
+        }
         install::Outcome::Ask(new) => Finished::Ask(Box::new(Ask { new, again: again() })),
     }
 }
@@ -1159,6 +1241,8 @@ mod tests {
             changelog: String::new(),
             min_host: None,
             icon_link: String::new(),
+            banner_link: String::new(),
+            published: None,
             source: String::new(),
         };
         s.offers = vec![o.clone()];
@@ -1211,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_update_installs_newer_versions_of_packages_that_are_on() {
+    fn auto_update_installs_newer_versions_and_keeps_the_switches() {
         let t = Temp::new("autoe2e");
         let mut s = auto_setup(&t, None);
         s.auto_update(true, Some("self"));
@@ -1221,10 +1305,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(t.0.join("plugins/clock/v.txt")).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(t.0.join("plugins").join(install::previous_name("clock")).join("v.txt")).unwrap(), "old");
         assert_eq!(s.status(s.installed("clock").unwrap()), Status::On, "an update keeps the switch");
-        assert_eq!(version_of(&t, "off"), "0.4.0", "a package that is off is left alone");
+        assert_eq!(version_of(&t, "off"), "0.5.0", "a package that is off is updated too");
         assert_eq!(s.status(s.installed("off").unwrap()), Status::Off, "and stays off");
         assert!(
-            s.message.as_ref().is_some_and(|(ok, m)| *ok && m.contains("clock was updated from 0.4.0 to 0.5.0") && !m.contains("off ")),
+            s.message.as_ref().is_some_and(|(ok, m)| *ok && m.contains("clock was updated from 0.4.0 to 0.5.0") && m.contains("off was updated")),
             "{:?}",
             s.message
         );
@@ -1235,6 +1319,56 @@ mod tests {
         s.auto_update(true, Some("self"));
         assert_eq!(s.index_state, IndexState::NotLoaded);
         assert_eq!(s.auto, AutoState::Done);
+    }
+
+    #[test]
+    fn update_all_installs_every_update_with_the_switch_off() {
+        let t = Temp::new("updateall");
+        let mut s = auto_setup(&t, None);
+        s.auto_update(false, Some("self"));
+        assert_eq!((s.auto.clone(), s.updates().len()), (AutoState::Done, 0), "nothing known before the index is read");
+        s.refresh_index();
+        wait(&mut s);
+        assert_eq!(s.updates().iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["clock", "off"]);
+        s.running = true;
+        s.update_all();
+        assert_eq!(s.auto, AutoState::Done, "not while the game runs");
+        s.running = false;
+        s.update_all();
+        wait_auto(&mut s);
+        assert_eq!((version_of(&t, "clock"), version_of(&t, "off")), ("0.5.0".into(), "0.5.0".into()));
+        assert_eq!(s.status(s.installed("off").unwrap()), Status::Off);
+        assert!(s.updates().is_empty());
+        assert!(s.message.as_ref().is_some_and(|(ok, m)| *ok && m.starts_with(S_ALL_DONE)), "{:?}", s.message);
+    }
+
+    #[test]
+    fn update_all_asks_for_new_rights_and_goes_on() {
+        let t = Temp::new("updateallask");
+        let mut s = auto_setup(&t, None);
+        put(&t, "clock", &manifest_json("clock", "0.4.0").replace("[\"ui\"]", "[]"));
+        s.refresh();
+        s.auto_update(false, Some("self"));
+        s.refresh_index();
+        wait(&mut s);
+        s.update_all();
+        wait_auto(&mut s);
+        assert_eq!((version_of(&t, "clock"), version_of(&t, "off")), ("0.4.0".into(), "0.5.0".into()));
+        assert_eq!(s.asks.len(), 1);
+        assert!(s.updates().is_empty(), "the one that waits for an answer is not counted");
+    }
+
+    #[test]
+    fn an_update_never_turns_a_package_on_by_its_default() {
+        let t = Temp::new("autodefault");
+        let mut s = auto_setup(&t, None);
+        put(&t, "clock", &manifest_json("clock", "0.4.0").replacen('{', "{\"enabled_by_default\":false,", 1));
+        s.refresh();
+        assert_eq!(s.status(s.installed("clock").unwrap()), Status::Off);
+        s.auto_update(true, Some("self"));
+        wait_auto(&mut s);
+        assert_eq!(version_of(&t, "clock"), "0.5.0");
+        assert_eq!(s.status(s.installed("clock").unwrap()), Status::Off);
     }
 
     /// A yes or no to the new rights of `clock` 0.5.0.
@@ -1468,6 +1602,56 @@ mod tests {
         assert!(s.index_errors.iter().any(|e| e.starts_with(hub::HUB_NAME) && e.contains("seq 6 < 8")), "{:?}", s.index_errors);
         assert!(s.offers.iter().all(|o| o.id != "clock"), "{:?}", s.offers);
         assert!(s.offers.iter().any(|o| o.id == "other"));
+    }
+
+    #[test]
+    fn packages_are_sorted_by_where_they_came_from() {
+        let t = Temp::new("origin");
+        let (hub_path, foreign, data) = (t.0.join("hub.json"), t.0.join("foreign.json"), t.0.join("data"));
+        let [clock, gate, other, own] = ["clock", "gate", "other", "own"].map(|id| zip_of(&t, id, "1.0.0"));
+        write_hub(&hub_path, 1, Some(hub_block(&[("clock", "1.0.0", &clock), ("gate", "1.0.0", &gate)])));
+        std::fs::write(&foreign, serde_json::to_vec(&hub_block(&[("other", "1.0.0", &other)])).unwrap()).unwrap();
+        let hub_url = index::path_to_file_url(&hub_path);
+        let start = || ModsState::with_hub(Some(data.clone()), source_for(&test_key(3), &hub_url));
+        let zip = |s: &mut ModsState, path: &Path| {
+            s.zip_path = path.display().to_string();
+            s.install_zip();
+            wait(s);
+            assert!(s.message.as_ref().is_some_and(|(ok, _)| *ok), "{:?}", s.message);
+        };
+        let mut s = start();
+        s.new_source = index::path_to_file_url(&foreign);
+        s.add_source();
+        // Before the index is read nobody knows that this ZIP is the hub's.
+        zip(&mut s, &gate);
+        assert!(!s.from_hub("gate"));
+        s.refresh_index();
+        wait(&mut s);
+        assert!(s.from_hub("gate"), "same id and checksum");
+        for id in ["clock", "other"] {
+            let o = s.offers.iter().find(|o| o.id == id).unwrap().clone();
+            s.install_offer(&o);
+            wait(&mut s);
+        }
+        zip(&mut s, &own);
+        let hub = |s: &ModsState| ["clock", "gate", "other", "own"].map(|id| s.from_hub(id));
+        assert_eq!(hub(&s), [true, true, false, false]);
+        assert_eq!(s.origins["other"], Origin::Index(index::path_to_file_url(&foreign)));
+        assert_eq!(hub(&start()), hub(&s), "kept for the next start");
+
+        // Another file under an id of the hub is not the hub's.
+        let changed = t.0.join("changed.zip");
+        make_zip(&changed, &[("plugin.json", manifest_json("clock", "1.0.0").as_bytes()), ("v.txt", b"changed")]);
+        zip(&mut s, &changed);
+        assert!(!s.from_hub("clock") && !start().from_hub("clock"));
+
+        // Installed before the origin was kept: the ids of the hub decide.
+        s.origins.clear();
+        s.save_sources();
+        assert_eq!(hub(&start()), [true, true, false, false]);
+        s.origins.insert("own".into(), Origin::Hub);
+        s.uninstall("own", false);
+        assert!(!s.origins.contains_key("own"));
     }
 
     fn encoded(w: u32, h: u32, format: image::ImageFormat) -> Vec<u8> {

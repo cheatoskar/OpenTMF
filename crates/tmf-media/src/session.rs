@@ -4,7 +4,10 @@
 
 use tmf_gbx::mediatracker::{Clip, MediaClips};
 
-use crate::{Context, Frame, Pose, TriggerWatcher, evaluate};
+use crate::{CarAt, Context, Frame, Pose, TriggerWatcher, evaluate};
+
+/// A car that moves further than this (metres) between two frames of a clip viewer jumped (0analysis of the original executable).
+const VIEWER_JUMP: f32 = 100.0;
 
 /// Which clip of a challenge/replay is playing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +32,8 @@ pub struct Session {
     in_game: TriggerWatcher,
     end_race: TriggerWatcher,
     active: Option<(ClipSource, f32)>,
+    /// Car position of the last [`Session::viewer_moved`].
+    viewed: Option<[f32; 3]>,
     /// [`Context::follow_targets`] for [`Session::frame`].
     pub follow_targets: bool,
 }
@@ -41,6 +46,7 @@ impl Session {
             in_game: TriggerWatcher::default(),
             end_race: TriggerWatcher::default(),
             active: None,
+            viewed: None,
             follow_targets: false,
         }
     }
@@ -109,10 +115,26 @@ impl Session {
         }
     }
 
-    /// Clears trigger state (new race, respawn to the start).
+    /// A new attempt: every zone can fire again.
     pub fn reset_triggers(&mut self) {
         self.in_game.reset();
         self.end_race.reset();
+        self.viewed = None;
+    }
+
+    /// A respawn stops the clip and forgets the last zone (analysis of the original executable).
+    pub fn respawned(&mut self) {
+        self.stop();
+        self.in_game.forget_last();
+        self.end_race.forget_last();
+    }
+
+    /// Whether `source` goes on after its last block: a zone's clip with a track that keeps playing has no end
+    /// (analysis of the original executable), it runs until another zone fires, often one with an empty clip. The
+    /// original does the same with an intro and waits for a key; ours ends, so that no race waits for ever.
+    fn endless(&self, source: ClipSource) -> bool {
+        matches!(source, ClipSource::InGame(_) | ClipSource::EndRace(_))
+            && self.clip(source).is_some_and(|c| c.tracks.iter().any(|t| t.keep_playing))
     }
 
     /// Advances the playing clip by `dt` seconds; a clip that ran past its end stops.
@@ -120,15 +142,24 @@ impl Session {
         let Some((source, t)) = self.active else { return };
         let t = t + dt;
         let end = self.clip(source).map_or(0.0, Clip::duration);
-        self.active = (t <= end).then_some((source, t));
+        self.active = (t <= end || self.endless(source)).then_some((source, t));
     }
 
-    /// Feeds a car position of the running race (or after the finish). The zone of an in-game clip (before the
-    /// finish) or an end-race clip (after it) fires when entered and replaces the playing clip. The trigger
-    /// condition fields are not evaluated (zero in all game files). Returns the clip that started.
-    pub fn car_moved(&mut self, position: [f32; 3], finished: bool) -> Option<ClipSource> {
+    /// Before [`Session::car_moved`] where recorded runs are watched: a jump of the car (the replay starts over) stops
+    /// the clip and forgets the last zone. Driving has no such rule.
+    pub fn viewer_moved(&mut self, position: [f32; 3]) {
+        let far = |a: [f32; 3]| (0..3).map(|i| (a[i] - position[i]).powi(2)).sum::<f32>() > VIEWER_JUMP * VIEWER_JUMP;
+        if self.viewed.replace(position).is_some_and(far) {
+            self.respawned();
+        }
+    }
+
+    /// Feeds the car of the running race (or after the finish). The zone of an in-game clip (before the finish) or an
+    /// end-race clip (after it) fires as [`TriggerWatcher`] says and replaces the playing clip. Returns the clip that
+    /// started.
+    pub fn car_moved(&mut self, car: &CarAt, finished: bool) -> Option<ClipSource> {
         let (group, watcher) = if finished { (self.clips.end_race.as_ref(), &mut self.end_race) } else { (self.clips.in_game.as_ref(), &mut self.in_game) };
-        let i = watcher.update(group?, position, self.cell)?;
+        let i = watcher.update(group?, car, self.cell)?;
         let source = if finished { ClipSource::EndRace(i) } else { ClipSource::InGame(i) };
         self.start(source).then_some(source)
     }

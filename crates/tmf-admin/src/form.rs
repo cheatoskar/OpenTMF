@@ -23,20 +23,7 @@ pub fn mode_name(mode: &str) -> &str {
 
 /// As the menus of the game call them.
 pub fn item_name(i: Item) -> &'static str {
-    match i {
-        Item::Boost => "Boost",
-        Item::Clamp => "Brake trap",
-        Item::Shield => "Shield",
-        Item::Tracer => "Tracer",
-        Item::Dart => "Dart",
-        Item::Comet => "Comet",
-        Item::Oil => "Oil slick",
-        Item::Surge => "Surge",
-        Item::Volley => "Volley",
-        Item::Recoil => "Recoil",
-        Item::Winch => "Winch",
-        Item::Fence => "Fence",
-    }
+    i.name().trim_start_matches("|Modes|")
 }
 
 /// Word, name and whether it is in the game, for every item.

@@ -319,6 +319,21 @@ fn screens_fill_and_react() {
     assert_eq!(hud.root.find("GridPositions").map(|g| g.children.len()), Some(1));
     assert!(draw_hud(&hud).quads.len() > empty + 10, "ghost card with name and time");
 
+    // On a server: the card behind the own rank ends at the left edge of the picture and is round on the right (the original
+    // on a server, 14.11.2026), no rank before the first time, bars of the ranking only with an entry.
+    let on_server = |rank, rows: Vec<screens::RankRow>| {
+        let mut h = screens::race_hud(&set).unwrap();
+        h.set_race_hud(&screens::RaceHudValues { net: Some(screens::NetHud { rank: Some((rank, 3)), rows, ..Default::default() }), ..Default::default() });
+        draw_hud(&h).quads
+    };
+    let first = on_server(None, Vec::new());
+    let card: Vec<_> = first.iter().filter(|q| q.rect[1] > 105.0 && q.rect[3] < 150.0 && q.rect[0] < 400.0 && q.uv[0] > q.uv[2]).collect();
+    let (left, right) = (card.iter().map(|q| q.rect[0]).fold(f32::MAX, f32::min), card.iter().map(|q| q.rect[2]).fold(0.0, f32::max));
+    assert!(!card.is_empty() && left.abs() < 2.0 && (right - 130.0).abs() < 3.0, "{} parts from {left} to {right}", card.len());
+    assert_eq!(on_server(Some(1), Vec::new()).len(), first.len() + 2, "one digit more, with its shadow");
+    let one = on_server(None, vec![screens::RankRow { rank: 1, name: "A".into(), score: "1".into() }]);
+    assert!(one.len() >= first.len() + 12, "six rows of two bars: {} {}", one.len(), first.len());
+
     // Race result: retry and quit react, the medals owned are drawn (one quad each).
     let result = |medals| {
         let v = screens::ResultValues { new_score: "0:48.69".into(), medals, ..Default::default() };
@@ -407,6 +422,27 @@ fn screens_fill_and_react() {
     let mut m = ids(&screens::hotseat_menu(&set).unwrap());
     m.sort();
     assert_eq!(m, ["ButtonGiveUp", "ButtonQuit", "ButtonResume"]);
+
+    // Race menu of a network race: what the original hides is gone, what has no function here cannot be chosen.
+    let guest = screens::NetMenuValues { favourite: Some(false), lobby: true, invitation: Some(false), ..Default::default() };
+    let host = screens::NetMenuValues { admin: true, host: true, ..Default::default() };
+    let sorted = |s: Option<screens::Screen>| {
+        let s = s.unwrap();
+        let mut l: Vec<String> = targets(&s.root, &s.runtime).into_iter().filter(|t| t.enabled).map(|t| t.id).collect();
+        l.sort();
+        l
+    };
+    assert_eq!(sorted(screens::net_race_menu(&set, &guest)), ["ButtonAdvanced", "ButtonExit", "ButtonHelp", "ButtonInvitation", "ButtonLobby", "ButtonMakeFavourite", "ButtonResume"]);
+    assert_eq!(sorted(screens::net_race_menu(&set, &host)), ["ButtonAdvanced", "ButtonExit", "ButtonHelp", "ButtonManage", "ButtonResume"]);
+    assert_eq!(sorted(screens::net_race_menu_advanced(&set, &host)), ["ButtonCancel", "ButtonInputSettings", "ButtonNext", "ButtonStereoscopySettings"]);
+    assert_eq!(sorted(screens::net_race_menu_advanced(&set, &guest)), ["ButtonCancel", "ButtonInputSettings", "ButtonStereoscopySettings"]);
+    let voter = screens::NetMenuValues { ballots: true, ballot: true, ..guest.clone() };
+    assert_eq!(sorted(screens::net_race_menu_advanced(&set, &voter)), ["ButtonCancel", "ButtonInputSettings", "ButtonNext", "ButtonStereoscopySettings", "ButtonVote"]);
+    assert_eq!(sorted(screens::net_race_vote(&set, "Next challenge")), ["ButtonCancel", "ButtonVoteNo", "ButtonVoteYes"]);
+    let y = |s: &screens::Screen, id| s.root.find(id).and_then(tmf_menu::scene::geometry).unwrap().0[1];
+    let s = screens::net_race_menu(&set, &guest).unwrap();
+    let rows = ["ButtonHelp", "ButtonMakeFavourite", "ButtonInvitation", "ButtonSpectator", "ButtonAdvanced", "ButtonLobby"].map(|id| y(&s, id));
+    assert!(rows.windows(2).all(|r| (r[0] - r[1] - 0.066875).abs() < 1e-4), "{rows:?}");
 
     // Profile "Advanced": five check boxes and the trail colour react.
     let adv = ids(&screens::profile_advanced(&set, &screens::AdvancedValues::default()).unwrap());
@@ -700,8 +736,8 @@ fn the_pages_of_a_split_screen_cup() {
     let cup = screens::by_name(&mut set, &packs, &game, "split-cup").unwrap();
     let next = screens::by_name(&mut set, &packs, &game, "split-cup-next").unwrap();
     for (s, wanted) in [
-        (&cup, &["EntryLobby0", "EntryLobby3", "EntryLobby4", "GridPlayers#0", "CardRefresh", "CardBack"][..]),
-        (&next, &["GridChallenges#0", "GridChallenges#14", "ButtonNext", screens::CUP_LIST_CARD, "CardBack"][..]),
+        (&cup, &["EntryLobby0", "EntryLobby3", "GridPlayers#0", "GridPlayers#1/ButtonCupUp", "GridPlayers#0/ButtonCupDown", "GridPlayers#7/ButtonCupRemove", "CardRefresh", "CardCreate", screens::CUP_CLEAR_CARD, "CardBack"][..]),
+        (&next, &["GridChallenges#0", "GridChallenges#14", "ButtonNext", screens::CUP_LIST_CARD, screens::CUP_SEARCH_CARD, "CardBack"][..]),
     ] {
         let t = interact::targets(&s.root, &s.runtime);
         for w in wanted {
@@ -709,11 +745,11 @@ fn the_pages_of_a_split_screen_cup() {
             let [x0, y0, x1, y1] = hit.rect;
             assert!(hit.enabled && x0 > -1.4 && x1 < 1.4 && y0 > -1.0 && y1 < 1.0, "{w} at {:?}", hit.rect);
         }
-        assert!(t.iter().all(|t| !t.id.starts_with("CardDifficulty") || t.id == screens::CUP_LIST_CARD), "one card for the list");
+        assert!(t.iter().all(|t| !t.id.starts_with("CardDifficulty") || [screens::CUP_LIST_CARD, screens::CUP_SEARCH_CARD].contains(&t.id.as_str())), "one card for the list, one for the search");
     }
     // All lines stay in the left window.
     let floor = cup.root.find("FrameServers").and_then(|f| f.find("QuadBgCardList")).and_then(|q| q.extent()).unwrap()[1];
-    for n in 0..8 {
+    for n in 0..2 {
         let line = cup.root.find(&format!("EntryLobbyNote{n}")).and_then(|i| i.extent()).unwrap();
         assert!(line[1] >= floor, "note {n}: {line:?} below {floor}");
     }

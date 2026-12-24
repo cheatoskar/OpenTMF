@@ -257,7 +257,7 @@ pub struct ClipGroup {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipTrigger {
     pub coords: Vec<[i32; 3]>,
-    /// 0 (no condition) in all GameData files.
+    /// 0 none, 1/2 race time below/above, 3 clip already fired, 4/5 speed below/above, 6 clip not fired yet.
     pub condition: u32,
     pub condition_value: f32,
     /// `[-1, -1, -1, 0]` in all GameData files.

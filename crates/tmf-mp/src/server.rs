@@ -7,6 +7,7 @@
 //! What is played and who decides about it is in [`ops`].
 
 mod ops;
+mod talk;
 
 pub use ops::line as log_line;
 
@@ -31,6 +32,7 @@ use crate::verify::{Job, Verdict, Verifier};
 use crate::walls::{Loader, Mesh, Scenes, Solid};
 use crate::{MAX_PLAYERS, PROTOCOL};
 use ops::Play;
+use talk::Talk;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -189,6 +191,10 @@ struct Slot {
     wants_file: bool,
     /// The lobby has changed since it was last sent.
     lobby_due: bool,
+    /// Has asked for chat and ballots.
+    listens: bool,
+    /// The ballot has changed since it was last sent.
+    ballot_due: bool,
     /// Set once the player has to go.
     kick: Option<Reason>,
 }
@@ -271,6 +277,7 @@ pub struct Server {
     people_due: bool,
     next_save_us: u64,
     lobby: Lobby,
+    talk: Talk,
     stream_budget: Bucket,
     start_us: Option<u64>,
     from_outside: bool,
@@ -327,6 +334,7 @@ impl Server {
             people_due: false,
             next_save_us: 0,
             lobby: Lobby::default(),
+            talk: Talk::default(),
             stream_budget: Bucket::full(10.0, 0),
             start_us: None,
             from_outside: false,
@@ -552,6 +560,8 @@ impl Server {
             proofs: Vec::new(),
             wants_file: false,
             lobby_due: true,
+            listens: false,
+            ballot_due: false,
             kick: None,
         };
         self.slots.insert(id, slot);
@@ -569,7 +579,7 @@ impl Server {
 
     fn accept(&mut self, id: u8, resumed: bool) -> Vec<u8> {
         let state_hz = self.state_hz();
-        let modes = self.cfg.settings.modes.names().filter_map(modes::def).map(Tag::of).collect();
+        let modes = self.cfg.settings.modes.names().filter_map(modes::def).map(Tag::of).chain(self.switches().tags()).collect();
         let server = self.cfg.settings.name.clone();
         let Some(s) = self.slots.get_mut(&id) else { return Vec::new() };
         let w = Welcome { conn: s.line.conn, player: if is_player(id) { id } else { 0 }, resume: s.resume, resumed, state_hz, role: self.people.role(&s.key), server, name: s.name.clone(), modes };
@@ -589,12 +599,12 @@ impl Server {
             }
             s.resume = crypto::random_id();
             (s.channel, s.stream) = (Channel::new(QUEUE), Stream::default());
-            (s.state, s.fresh, s.loaded, s.wants_file) = (None, false, false, false);
+            (s.state, s.fresh, s.loaded, s.wants_file, s.listens) = (None, false, false, false, false);
             s.proofs.clear();
             s.kick = None;
         }
         s.line = line;
-        s.lobby_due = true;
+        (s.lobby_due, s.ballot_due) = (true, s.listens);
         s.slow_since_us = None;
         let (name, was_lost) = (s.name.clone(), s.lost_us.take().is_some());
         if !is_player(id) {
@@ -607,6 +617,7 @@ impl Server {
         }
         if was_lost {
             self.flow.set_online(id, true, now_us / 1000);
+            self.ballot_news();
             if goes_on && self.flow.is_racing(id) {
                 self.each_mode(|m, out| m.enter(id, out));
             }
@@ -683,6 +694,7 @@ impl Server {
         self.jobs.retain(|_, (p, _)| *p != id);
         self.flow.leave(id);
         self.play.forget(id);
+        self.vote_left(id);
         self.each_mode(|m, out| m.leave(id, true, out));
         self.broadcast(&ToClient::Left { id });
         self.event(ServerEvent::Left { player: id, name: s.name, reason });
@@ -1029,12 +1041,14 @@ impl Server {
         self.read_files(now_us);
         let now_ms = now_us / 1000;
         self.count_votes(now_ms);
+        self.count_ballot(now_ms);
         self.flow.tick(now_ms);
         self.flow_events(now_ms);
         self.each_mode(|m, out| m.tick(now_ms, out));
         if now_us >= self.next_lobby_us {
             self.next_lobby_us = now_us + 100_000;
             self.tell_lobby();
+            self.tell_talk();
         }
         if self.people_due && now_us >= self.next_save_us {
             self.next_save_us = now_us + SAVE_US;
@@ -1080,6 +1094,7 @@ impl Server {
         }
         for (id, name) in lost {
             self.flow.set_online(id, false, now_us / 1000);
+            self.ballot_news();
             self.each_mode(|m, out| m.leave(id, false, out));
             let p = self.player(id);
             self.broadcast(&ToClient::Player(p));
@@ -1154,6 +1169,7 @@ impl Server {
             (s.loaded, s.wants_file) = (false, false);
             s.stream.cancel(Kind::Track);
         }
+        self.track_changed();
         self.announce_track(now_ms);
         let offer = self.offer();
         self.broadcast(&ToClient::Track(offer));

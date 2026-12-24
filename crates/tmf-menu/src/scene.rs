@@ -350,6 +350,8 @@ pub struct Runtime {
     /// Ids of buttons inside cards that are targets of their own (the remove cross of a profile card)
     /// instead of part of the card.
     pub inner_buttons: HashSet<String>,
+    /// Those of [`Runtime::inner_buttons`] the arrow keys and a gamepad reach too.
+    pub inner_keys: HashSet<String>,
     /// Rows of a `CControlList` (its items are drawn by the original), by list id: action text and
     /// value text per row, shown as the key list of the inputs page.
     pub list_rows: HashMap<String, Vec<[String; 2]>>,
@@ -360,6 +362,9 @@ pub struct Runtime {
     /// Entries whose text carries colour codes (`$f00`): drawn per character in those colours (player names,
     /// reference `profilwahl-start-globus.png`), keyed like [`Runtime::texts`].
     pub coded: HashSet<String>,
+    /// Texts that break at their width and show only so many of their last lines (the chat), keyed like
+    /// [`Runtime::texts`].
+    pub tail: HashMap<String, usize>,
     /// Card a dialog opens focused on when the original picks one inside its grid (target id); `None` = the
     /// rule of [`crate::interact::MenuState::focus_default`].
     pub focus: Option<String>,
@@ -957,9 +962,17 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
         if let Some(atlas) = style.as_ref().and_then(|s| s.atlas.clone()) {
             let (scale, alpha) = cx.runtime.effects.get(&key).copied().unwrap_or((1.0, 1.0));
             let first = cx.out.len();
+            // A negative width turns the picture over the control's place (the card behind the own rank on servers; reference:
+            // the original on a server, 14.11.2026).
+            let turned = it.field("quad_uv").and_then(Value::as_f32).is_some_and(|w| w < 0.0);
+            let c = if turned { [2.0 * it.pos[0] - c[0], c[1]] } else { c };
             draw_icon(cx, z + QUAD_DEPTH, c, [half[0] * scale, half[1] * scale], &atlas, sub, visual);
+            let middle = cx.vp.rect(c, half);
             for (_, q) in &mut cx.out[first..] {
                 q.color[3] *= alpha;
+                if turned {
+                    mirror(q, middle[0] + middle[2]);
+                }
             }
         }
         return;
@@ -990,6 +1003,7 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
         {
             let first = cx.out.len();
             draw_icon(cx, z, c, half, &atlas, name, visual);
+            paint_shape(cx, first, &key);
             for (_, q) in &mut cx.out[first..] {
                 q.turn = it.turn;
             }
@@ -1004,7 +1018,9 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
     if is_enum && !literal_enum && let Some(atlas) = style.as_ref().and_then(|s| s.atlas.clone()) {
         // The icon (enum value) is set by the original.
         if let Some(name) = runtime_value(cx, it, card).cloned() {
+            let first = cx.out.len();
             draw_icon(cx, z, c, half, &atlas, &name, visual);
+            paint_shape(cx, first, &key);
         }
         return;
     }
@@ -1082,7 +1098,24 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
         (Some(f), Some(w), Some(n), true) => wrap_text(f, cx.vp, &text, size, ts.bold(), w, n as usize),
         _ => text,
     };
+    let (text, marks) = match (font, max_width, cx.runtime.tail.get(&key)) {
+        (Some(f), Some(w), Some(n)) => last_lines(&text, &wrap_text(f, cx.vp, &text, size, ts.bold(), w, usize::MAX), marks, *n),
+        _ => (text, marks),
+    };
     draw_text(cx, font, (z - 0.001, anchor), align, &text, size, max_width, &ts, marks.as_deref());
+}
+
+/// The last `n` lines of `wrapped`, and the marks of `text` that belong to them. Wrapping turns spaces into line ends
+/// and may drop one of several.
+fn last_lines(text: &str, wrapped: &str, marks: Option<Vec<crate::codes::Mark>>, n: usize) -> (String, Option<Vec<crate::codes::Mark>>) {
+    let start = wrapped.rmatch_indices('\n').nth(n.max(1) - 1).map_or(0, |(i, _)| i + 1);
+    let gone = wrapped[..start].chars().count();
+    let marks = marks.map(|m| {
+        let mut from = text.chars().zip(m);
+        let carried = wrapped.chars().map(|w| from.find(|(c, _)| *c == w || (w == '\n' && *c == ' ')).map_or_else(Default::default, |(_, m)| m));
+        carried.skip(gone).collect()
+    });
+    (wrapped[start..].to_string(), marks)
 }
 
 /// Breaks `text` at spaces so that each line fits `max_width` (greedy, explicit `\n` kept), at
@@ -1181,6 +1214,14 @@ pub fn slider_travel(half: [f32; 2]) -> f32 {
     (half[0] - half[1] * 2.0 / 3.0).max(0.0)
 }
 
+/// Of the icon drawn since quad `first` only the shape, in the colour set for `key`.
+fn paint_shape(cx: &mut Ctx, first: usize, key: &str) {
+    let Some(color) = cx.runtime.colors.get(key).copied() else { return };
+    for (_, q) in &mut cx.out[first..] {
+        (q.mask, q.mask_uv, q.texture, q.color) = (q.texture, q.uv, None, color);
+    }
+}
+
 /// Atlas icon `name` stretched over the control; icons with a border are drawn as a 9-slice.
 #[allow(clippy::too_many_arguments)]
 fn draw_icon(cx: &mut Ctx, z: f32, c: [f32; 2], half: [f32; 2], atlas: &Atlas, name: &str, visual: Visual) {
@@ -1213,6 +1254,12 @@ fn draw_icon(cx: &mut Ctx, z: f32, c: [f32; 2], half: [f32; 2], atlas: &Atlas, n
         }
         cx.out.push((z, q));
     }
+}
+
+/// Turned over the vertical line at half of `sum`.
+fn mirror(q: &mut Quad, sum: f32) {
+    (q.rect[0], q.rect[2]) = (sum - q.rect[2], sum - q.rect[0]);
+    q.uv.swap(0, 2);
 }
 
 const DISABLED_DIM: f32 = 102.0 / 191.0;
@@ -1303,8 +1350,10 @@ fn draw_text(
             2 => span,
             _ => 0.0,
         };
+        let mut at = 0;
         for (k, l) in lines.iter().enumerate() {
-            draw_text(cx, Some(font), (z, [anchor[0], top - k as f32 * lh]), align, l, size, max_width, ts, None);
+            draw_text(cx, Some(font), (z, [anchor[0], top - k as f32 * lh]), align, l, size, max_width, ts, marks.and_then(|m| m.get(at..)));
+            at += l.chars().count() + 1;
         }
         return;
     }
@@ -1495,6 +1544,17 @@ mod tests {
         assert!(assets.font_of(None).is_none());
         assert!(assets.font_or_main(None).is_some());
         assert!(assets.font_or_main(Some("other\\missing.font.gbx")).is_some());
+    }
+
+    #[test]
+    fn the_last_lines_keep_their_marks() {
+        let (text, marks) = crate::codes::parse("$f00ab\n$0f0cd\n$00fe");
+        let (text, marks) = last_lines(&text, &text, Some(marks), 2);
+        assert_eq!((text.as_str(), marks.unwrap()[0].color), ("cd\ne", Some([0, 255, 0])));
+        assert_eq!(last_lines("a\nb", "a\nb", None, 5).0, "a\nb");
+        let (text, marks) = crate::codes::parse("aa  $f00b");
+        let (text, marks) = last_lines(&text, "aa\nb", Some(marks), 1);
+        assert_eq!((text.as_str(), marks.unwrap()[0].color), ("b", Some([255, 0, 0])), "a space was dropped");
     }
 
     #[test]

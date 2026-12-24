@@ -5315,6 +5315,31 @@ impl SceneRenderer {
         }
     }
 
+    /// The painted parts of all cars added so far once more, by the id of the part: same shape and texture, but in `class`
+    /// and without the reflection of the paint, which no tint changes.
+    pub fn add_unpolished_cars(&mut self, class: MaterialClass) -> HashMap<DynamicMeshId, DynamicMeshId> {
+        let painted: Vec<u32> = self.dyn_car_paint.iter().map(|(m, _)| *m).collect();
+        let mut out = HashMap::new();
+        for i in 0..self.dyn_meshes.len() {
+            let material = self.dyn_meshes[i].material;
+            if !painted.contains(&material) {
+                continue;
+            }
+            let range = self.dyn_meshes[i].range.clone();
+            let copy = DynamicMaterial { class, ..self.dyn_materials[material as usize].clone() };
+            let table = (self.scene_material_count + self.dyn_materials.len()) as u32;
+            let slot = copy.texture.as_deref().map_or(0, |p| self.slot_for(p, table));
+            self.request_if_new(slot);
+            self.materials.push(dyn_gpu_material(&copy, slot));
+            self.dyn_materials.push(copy);
+            self.dyn_tmvs_class.push(0);
+            self.dyn_meshes.push(DynMesh { range, material: self.dyn_materials.len() as u32 - 1 });
+            out.insert(DynamicMeshId(i as u32), DynamicMeshId(self.dyn_meshes.len() as u32 - 1));
+        }
+        self.dyn_dirty = true;
+        out
+    }
+
     /// Removes all dynamic meshes and their materials; ids handed out before become invalid.
     /// Textures stay cached for the scene.
     pub fn clear_dynamic_meshes(&mut self) {

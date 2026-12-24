@@ -471,11 +471,13 @@ pub struct Interface {
     /// Extra factor on the UI size (1.0 = fits the window height).
     pub ui_scale: f32,
     pub show_fps: bool,
+    /// Add-ons and news in the middle of the main menu; off = empty as in the original offline.
+    pub start_pages: bool,
 }
 
 impl Default for Interface {
     fn default() -> Self {
-        Interface { ui_scale: 1.0, show_fps: false }
+        Interface { ui_scale: 1.0, show_fps: false, start_pages: true }
     }
 }
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.4.2 - 2026-12-24
+
+- Kart Items: a new set with pictures and 3D models: green, triple, red and blue hubcap, banana peel, star, turbo and bomb.
+  Shield, brake trap, recoil, winch and fence are extra items, off by default. The item field shows the key to press, and a
+  tone warns of what comes at you, faster the closer it is. Players with 0.4.1 can still join; the bomb is then not dealt.
+- Cup: choose the tracks in a browser with folders, search, sorting and preview pictures; change their order, remove them.
+- Fire and Water: the wrong colour slows you down instead of throwing you back.
+- Main menu: a middle part with news and add-ons.
+- One menu on Insert, called "OpenTMF", in the look of the launcher; the looks of TM Horizon can still be chosen.
+- Split screen with two players at one keyboard: keys for cameras 1, 2 and 3, on 1 2 3 for the left and 8 9 0 for the right half.
+- Launcher: a short start animation, new start page, new symbols of the add-ons, mods in three groups (OpenTMF, Horizon, external), hosting in steps, "Latest replays" with the
+  right track names.
+- Servers: the menu on Escape and the race display of the original, chat and votes.
+- The camera inside loops stays until the loop is done and also changes in split screen, hot seat and on servers (#24).
+- "OK" closes the message on the cup page, and Ctrl+Z and Ctrl+Y in the editor follow the letters on the keyboard.
+
 ## v0.4.1 - 2026-12-23
 
 Windows only; the Android app stays at 0.4.0 for now. The game modes, the servers and the "OpenTMF" editor are a preview.

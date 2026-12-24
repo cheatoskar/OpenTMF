@@ -226,6 +226,8 @@ pub struct Played {
     pub modes: Option<(Modes, Arc<Shown>)>,
     pub portals: Shared,
     stand: Option<usize>,
+    /// Slot of the last picture.
+    at: u32,
     /// All players as shown, the followed one too.
     pub cars: Vec<InterpolatedCar>,
 }
@@ -233,7 +235,7 @@ pub struct Played {
 impl Played {
     pub fn new(show: Arc<Show>, modes: Option<(Modes, Arc<Shown>)>, portals: Shared) -> Played {
         let cars = show.run.players.iter().map(|_| InterpolatedCar::default()).collect();
-        Played { show, modes, portals, stand: None, cars }
+        Played { show, modes, portals, stand: None, at: 0, cars }
     }
 
     /// Name of player `k`; `word`: the game's for "Player".
@@ -250,7 +252,12 @@ impl Played {
     pub fn update(&mut self, before: u64, at: u64, alpha: f32, main: &InterpolatedCar) {
         let (before, at) = (before.min(at) as u32, at as u32);
         set_portals(&self.portals, &self.show.run, at, &mut self.stand);
-        if let Some((_, shown)) = &self.modes {
+        let was = std::mem::replace(&mut self.at, at);
+        if let Some((m, shown)) = &mut self.modes {
+            // Half a second in one picture is a jump, also for a slow computer.
+            if at < was || at > was + 50 {
+                m.forget();
+            }
             shown.set(self.show.run.view(at));
         }
         let follow = self.show.follow();
@@ -274,6 +281,11 @@ impl Played {
             crate::split::push_car(model(k), car, tilt, out);
         }
         self.cars.iter().enumerate().filter(move |(k, _)| *k != follow).map(|(k, c)| (k, Vec3::from_array(c.car.position)))
+    }
+
+    /// Fire, smoke and sparks of the last [`Played::draw_modes`].
+    pub fn puffs(&self) -> Option<&crate::item_fx::Puffs> {
+        self.modes.as_ref()?.0.puffs()
     }
 
     /// Boxes, traps, gates and the like.

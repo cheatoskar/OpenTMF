@@ -84,6 +84,8 @@ void otmf_ui_set_plugins(const OtmfUiPluginRow* rows, uint32_t count);
 #define OTMF_HOST_ROW_CHOICE  2 /* value between two arrows */
 #define OTMF_HOST_ROW_BUTTON  3 /* value is the button's text */
 #define OTMF_HOST_ROW_NOTE    4 /* label only */
+#define OTMF_HOST_ROW_TILE    5 /* a switch as a large tile with a picture, side by side with its neighbours */
+#define OTMF_HOST_ROW_PACKAGE 6 /* a flat one with the icon of plugin `value`; a click beside the switch is step 2 */
 typedef struct OtmfUiHostRow {
     const char* label;
     const char* value;
@@ -91,11 +93,15 @@ typedef struct OtmfUiHostRow {
     int32_t kind, on, enabled;
     int32_t sub;                /* a setting of the row above: indented */
     int32_t focus;              /* the row the controller is on */
+    uint64_t picture;           /* texture of a tile, 16:9; 0: not there yet */
 } OtmfUiHostRow;
 void otmf_ui_set_host_page(const char* name, const OtmfUiHostRow* rows, uint32_t count);
-/* the next click on that page: 1 and the row with the direction (-1 left arrow, else 1) */
+/* the next click on that page: 1 and the row with the direction (-1 left arrow, 2 beside a flat tile's switch, else 1) */
 int32_t otmf_ui_take_host_click(uint32_t* row, int32_t* step);
-void otmf_ui_show_host_page(void);
+/* "host" (that page), "general", "hotkeys", "log", "about" */
+void otmf_ui_show_page(const char* page);
+/* the player's word for one of the menu's own (horizon-ui-core `tr`) */
+void otmf_ui_set_text(const char* id, const char* text);
 void otmf_ui_set_info(const char* host_version, const char* menu_key, const char* log_path, int32_t safe_mode);
 
 /* frame */

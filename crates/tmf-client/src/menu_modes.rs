@@ -53,6 +53,8 @@ pub(crate) enum Line {
     Bounce,
     Spin,
     Item(Item),
+    /// All the extra items at once.
+    Extras,
 }
 
 impl Purpose {
@@ -109,7 +111,7 @@ pub(crate) fn settings(mode: &str, purpose: &Purpose) -> &'static [Line] {
 /// The quick choice, the modes, the settings of the chosen one.
 pub(crate) fn lines(p: &Picker, added: &Addons) -> Vec<Line> {
     if p.items.is_some() {
-        return Item::ALL.map(Line::Item).to_vec();
+        return ItemSet::USUAL.iter().map(Line::Item).chain([Line::Extras]).chain(ItemSet::EXTRA.iter().map(Line::Item)).collect();
     }
     let offers = p.purpose.offers(added);
     let presets = p.purpose == Purpose::Split && !experiment::presets(added, p.play).is_empty();
@@ -140,6 +142,11 @@ pub(crate) fn turn(p: &mut Picker, line: Line, added: &Addons) {
         Line::Help => o.coop.help_after = after(&HELP_AFTER, o.coop.help_after),
         Line::Bounce => o.collision.bounce = after(&BOUNCE, o.collision.bounce),
         Line::Spin => o.collision.spin = after(&SPIN, o.collision.spin),
+        Line::Extras => {
+            let set = o.items.item_set();
+            let on = set.and(ItemSet::EXTRA) == ItemSet::EXTRA;
+            o.items.allow(if on { set.without(ItemSet::EXTRA) } else { set.or(ItemSet::EXTRA) });
+        }
         Line::Item(i) => {
             let set = o.items.item_set();
             let all = Item::ALL.into_iter().filter(|x| set.has(*x) != (*x == i));
@@ -184,22 +191,6 @@ fn next_preset(d: &mut RaceModes, added: &Addons, play: Play) {
     }
 }
 
-fn item_name(i: Item) -> &'static str {
-    match i {
-        Item::Boost => "|Modes|Boost",
-        Item::Clamp => "|Modes|Brake trap",
-        Item::Shield => "|Modes|Shield",
-        Item::Tracer => "|Modes|Tracer",
-        Item::Dart => "|Modes|Dart",
-        Item::Comet => "|Modes|Comet",
-        Item::Oil => "|Modes|Oil slick",
-        Item::Surge => "|Modes|Surge",
-        Item::Volley => "|Modes|Volley",
-        Item::Recoil => "|Modes|Recoil",
-        Item::Winch => "|Modes|Winch",
-        Item::Fence => "|Modes|Fence",
-    }
-}
 
 pub(crate) fn row(p: &Picker, line: Line, added: &Addons, tr: &dyn Fn(&str) -> String) -> CheckRow {
     let d = &p.draft;
@@ -234,7 +225,8 @@ pub(crate) fn row(p: &Picker, line: Line, added: &Addons, tr: &dyn Fn(&str) -> S
         }
         Line::Bounce => ("|Modes|Bounce", text(strength(BOUNCE, o.collision.bounce))),
         Line::Spin => ("|Modes|Spin", text(strength(SPIN, o.collision.spin))),
-        Line::Item(i) => (item_name(i), CheckValue::Lamp(o.items.item_set().has(i))),
+        Line::Extras => ("|Modes|Extra items", CheckValue::Lamp(o.items.item_set().and(ItemSet::EXTRA) == ItemSet::EXTRA)),
+        Line::Item(i) => (i.name(), CheckValue::Lamp(o.items.item_set().has(i))),
     };
     CheckRow { text: tr(label), value }
 }
@@ -320,11 +312,16 @@ fn into_game(d: &RaceModes, g: &mut tmf_mp::game::Game) {
 }
 
 impl MenuFront {
-    fn picker_screen(&self, p: &Picker) -> Option<Screen> {
-        let d = self.data.as_ref()?;
+    fn picker_screen(&mut self, p: &Picker) -> Option<Screen> {
+        let d = self.data.as_mut()?;
+        let art = p.items.map(|_| *self.item_art.get_or_insert_with(|| crate::item_hud::textures(&mut d.set.textures)));
         let tr = |m: &str| d.set.assets.catalog.tr(m).to_string();
         match p.items {
-            Some(_) => screens::checklist(&d.set, &items_window(p, &self.addons, &tr)),
+            Some(_) => {
+                let detail = |l: Line| if let (Line::Item(i), Some((_, first))) = (l, art) { Some((first + i as usize, tr(i.about()))) } else { None };
+                let details: Vec<_> = lines(p, &self.addons).into_iter().map(detail).collect();
+                screens::checklist(&d.set, &items_window(p, &self.addons, &tr), &details)
+            }
             None => screens::picks(&d.set, &window(p, &self.addons, &tr)),
         }
     }
@@ -347,7 +344,7 @@ impl MenuFront {
         shown
     }
 
-    fn show_picker(&mut self, p: Picker, focus: &str, catalog: &Catalog) -> bool {
+    pub(super) fn show_picker(&mut self, p: Picker, focus: &str, catalog: &Catalog) -> bool {
         self.build(catalog);
         let (Some(mut s), Some(d)) = (self.screen.clone(), self.picker_screen(&p)) else { return false };
         s.overlay_screen(d);
@@ -614,13 +611,18 @@ mod tests {
         let a = all();
         let mut p = picker(Purpose::Split);
         turn(&mut p, Line::Items, &a);
-        assert_eq!(lines(&p, &a).len(), Item::ALL.len());
+        assert_eq!(lines(&p, &a).len(), Item::ALL.len() + 1);
         turn(&mut p, Line::Item(Item::Oil), &a);
         turn(&mut p, Line::Item(Item::Dart), &a);
         let set = p.draft.options.items.item_set();
-        assert!(!set.has(Item::Oil) && !set.has(Item::Dart) && set.iter().count() == Item::ALL.len() - 2);
+        assert!(!set.has(Item::Oil) && !set.has(Item::Dart) && set.iter().count() == ItemSet::USUAL.iter().count() - 2);
         turn(&mut p, Line::Item(Item::Oil), &a);
         turn(&mut p, Line::Item(Item::Dart), &a);
+        assert!(p.draft.options.is_default());
+        turn(&mut p, Line::Item(Item::Shield), &a);
+        turn(&mut p, Line::Extras, &a);
+        assert_eq!(p.draft.options.items.item_set(), ItemSet::ALL, "one switch for all of them");
+        turn(&mut p, Line::Extras, &a);
         assert!(p.draft.options.is_default());
     }
 

@@ -54,12 +54,15 @@ mod vehicle_icon;
 mod name_tag;
 mod net_play;
 mod net_sim;
+mod net_talk;
 mod net_track;
 mod podium;
 mod race_meshes;
 mod split_cup;
 mod cup_table;
 mod item_box;
+mod item_fx;
+mod item_hud;
 mod kart_time;
 mod progress;
 #[cfg(all(test, feature = "fv"))]
@@ -1167,8 +1170,13 @@ impl App {
         let t_media0 = Instant::now();
         let media = track_path
             .as_deref()
-            .filter(|_| media_on && !self.args.mock && self.hotseat.is_none() && self.net.is_none() && !split_on)
-            .and_then(|p| media::MediaRun::load(p, mode == Mode::Replay));
+            .filter(|_| media_on && !self.args.mock)
+            .and_then(|p| media::MediaRun::load(p, match mode {
+                Mode::Replay => media::Scope::Replay,
+                Mode::Live if split_on => media::Scope::View,
+                Mode::Live if self.net.is_some() => media::Scope::Server,
+                Mode::Live => media::Scope::Race,
+            }));
         let media = media.map(|mut m| {
             m.start();
             m
@@ -1415,6 +1423,7 @@ impl App {
                 Ok(st) => {
                     let mut r = split::Rider::new(device, st, None, preferred, fx);
                     r.sight = sight;
+                    r.clips = race.media.clone();
                     riders.push(r);
                 }
                 Err(e) => eprintln!("Split screen player {}: {e}", k + 2),
@@ -1499,8 +1508,8 @@ impl App {
             Action::FreeCamera => Some(CamMode::Free),
             _ => None,
         };
-        let view = self.keys.map().actions(code).find_map(view).filter(|_| !split::half_key(&devices, code));
-        let next = devices.iter().any(|d| split::key_role(*d, code) == Some(split::KeyRole::Camera))
+        let view = self.keys.map().actions(code).find_map(view).filter(|_| !split::half_key(&devices, code) && !(m.modes.is_some() && modes::is_item_key(code, &devices, self.keys.map())));
+        let next = devices.iter().any(|d| matches!(split::key_role(*d, code), Some(split::KeyRole::Camera | split::KeyRole::View(_))))
             || devices.contains(&split::Device::Keyboard) && self.keys.map().actions(code).any(|a| a == Action::CameraNext);
         let leaves = m.spectator_full && (next || view.is_some_and(|v| v != CamMode::Free));
         if pressed && !repeat && (leaves || view == Some(CamMode::Free)) {
@@ -1522,7 +1531,8 @@ impl App {
                 let numbered = (full == Some(k))
                     .then(|| self.keys.map().actions(code).find_map(|a| if let Action::Camera(n) = a { camera::view_for_key(n) } else { None }))
                     .flatten()
-                    .filter(|v| *v != CamMode::Free);
+                    .filter(|v| *v != CamMode::Free)
+                    .or_else(|| if let Some(split::KeyRole::View(n)) = role { camera::view_for_key(n) } else { None });
                 match (k, role) {
                     (0, Some(split::KeyRole::GiveUp)) => restart_p1 = m.give_up(0),
                     (0, Some(split::KeyRole::Camera)) => cam_p1 = Some(None),
@@ -1724,6 +1734,7 @@ impl App {
                     g.opponents = !g.opponents;
                     self.save_settings();
                 }
+                Action::Chat | Action::ToggleChat | Action::VoteYes | Action::VoteNo => self.talk_key(action),
                 Action::SwitchInterface => self.hud_hidden = !self.hud_hidden,
                 Action::FreeCamera => self.set_cam_mode(CamMode::Free),
                 Action::ToggleVsync => {
@@ -1936,6 +1947,8 @@ impl App {
                     if let Some(m) = self.menu.as_mut().filter(|m| m.ready() && m.error.is_none()) {
                         if self.hotseat.is_some() {
                             m.open_hotseat_menu();
+                        } else if let Some(n) = &self.net {
+                            m.open_net_menu(n.race_menu());
                         } else {
                             m.open_race_menu();
                         }
@@ -2108,6 +2121,7 @@ impl App {
         m.set_settings(&self.ui.settings);
         m.set_pad_present(pad_present);
         m.set_plugin_card(self.plugins.can_open_menu(), &self.catalog);
+        m.set_start_pages(self.ui.settings.interface.start_pages, &self.catalog);
         if m.capturing_input() {
             pad.clear();
             for (input, axis) in raw {
@@ -2121,6 +2135,7 @@ impl App {
         m.set_clock(&format!("{:02}:{:02}:{:02}", t[3], t[4], t[5]));
         m.poll(&self.catalog);
         m.tick();
+        m.tick_start_pages(&self.catalog);
         if let Some(e) = m.error.take() {
             eprintln!("Original menus unavailable ({e}), egui menus");
             self.menu = None;
@@ -2345,6 +2360,10 @@ impl App {
                 menu::Request::Workshop => self.start_workshop(),
                 menu::Request::Quit => self.finish(el),
                 menu::Request::PluginMenu => self.plugins.open_menu(),
+                menu::Request::AddAddon(id) => {
+                    self.ui.settings.addons.set_if_changed(id, true);
+                    self.save_settings();
+                }
                 #[cfg(target_os = "android")]
                 menu::Request::UpdateNow => self.android_update_now(),
                 menu::Request::UpdateLater(version) => {
@@ -2355,6 +2374,13 @@ impl App {
                 menu::Request::UpdateNow => {}
                 menu::Request::Pause if matches!(self.phase, Phase::Race(_)) => self.handle_actions(el, vec![UiAction::OpenPause]),
                 menu::Request::Pause => {}
+                menu::Request::Item => {
+                    if let Phase::Race(r) = &self.phase {
+                        for m in [r.modes.as_ref(), r.split.as_ref().and_then(|m| m.modes.as_ref()), self.net.as_ref().and_then(|n| n.modes.as_ref())].into_iter().flatten() {
+                            m.press_all();
+                        }
+                    }
+                }
                 menu::Request::Shot(path) => self.shot_request = Some(path),
                 menu::Request::Resume => self.handle_actions(el, vec![UiAction::Resume]),
                 menu::Request::Restart => self.handle_actions(el, vec![UiAction::Restart]),
@@ -3380,8 +3406,8 @@ impl App {
         // Original HUD over the scene while driving (not under the race menu or egui pages). The intro shows no HUD:
         // a video of the original (StadiumA1) has none until the countdown "3" after the camera drive.
         let intro = self.camera.intro_active() || race.media.as_ref().is_some_and(media::MediaRun::intro_active);
-        // The hot seat menu lies over the HUD.
-        let on_screen = self.ui.screen == Screen::Race || self.hotseat.is_some() && self.ui.screen == Screen::Pause;
+        // The menus of a hot seat and of a network race lie over the HUD.
+        let on_screen = self.ui.screen == Screen::Race || (self.hotseat.is_some() || self.net.is_some()) && self.ui.screen == Screen::Pause;
         let want = on_screen && !self.hud_hidden && !held && !intro;
         let name = tmf_ui::colorcode::strip(&self.ui.current_track_name);
         // Automated runs never show player names.
@@ -3426,10 +3452,10 @@ impl App {
             values.hotseat = hotseat_race::cards(h);
         }
         if let Some(n) = &self.net {
-            n.hud(&mut values, now, |t| self.menu.as_ref().map_or_else(|| t.to_string(), |m| m.translate(t)));
+            n.hud(&mut values, now, self.ui.settings.profile.chat, |t| self.menu.as_ref().map_or_else(|| t.to_string(), |m| m.translate(t)), || modes::item_label(None, self.keys.map(), &self.pad));
         }
         if let Some(g) = race.modes.as_ref().filter(|_| !race.watching) {
-            g.hud(0, &mut values, now, |t| self.menu.as_ref().map_or_else(|| t.to_string(), |m| m.translate(t)));
+            g.hud(0, &mut values, now, |t| self.menu.as_ref().map_or_else(|| t.to_string(), |m| m.translate(t)), || modes::item_label(None, self.keys.map(), &self.pad));
         }
         values.crosshair = self.sicht.crosshair(0);
         // Replays show the replay controls instead of the HUD.
@@ -3450,7 +3476,8 @@ impl App {
                     split::mode_values(v, &m.mode, &names, k);
                     v.crosshair = self.sicht.crosshair(k);
                     if let Some(g) = &m.modes {
-                        g.hud(k, v, now, |t| self.menu.as_ref().map_or_else(|| t.to_string(), |m| m.translate(t)));
+                        let device = m.setup.devices.get(k).copied().or(Some(split::Device::Scripted));
+                        g.hud(k, v, now, |t| self.menu.as_ref().map_or_else(|| t.to_string(), |m| m.translate(t)), || modes::item_label(device, self.keys.map(), &self.pad));
                     }
                 }
             }
@@ -3927,6 +3954,9 @@ impl App {
             if let Some(m) = race.split.as_deref() {
                 split::feed_sound(snd, m);
             }
+            for m in [race.modes.as_mut(), race.split.as_mut().and_then(|m| m.modes.as_mut()), self.net.as_mut().and_then(|n| n.modes.as_mut()), race.played.as_mut().and_then(|p| Some(&mut p.modes.as_mut()?.0))].into_iter().flatten() {
+                m.noises().for_each(|n| snd.kart(&n));
+            }
             let sounding = audible || !self.ui.settings.audio.mute_in_background;
             snd.weather(self.gfx.as_ref().and_then(|g| g.scene.tmvs_weather()), dt, sounding);
             if race.mode == Mode::Replay {
@@ -3942,29 +3972,16 @@ impl App {
         }
 
         // Camera
-        let clip_camera = match race.media.as_mut().filter(|_| race.settle.is_none() && !held) {
-            Some(m) => {
-                m.restarted(race.view.run_id);
-                m.update(race.sound.as_mut(), &media::Tick {
-                    dt,
-                    car_position: self.interp.car.position,
-                    car_rotation: self.interp.car.rotation,
-                    finished: matches!(self.ui.race.phase, RacePhase::Finished(_)),
-                    end_replay: race.watching,
-                    race_s: race.view.curr.snap.race_time_ms as f32 / 1000.0,
-                    skip: self.keys.is_held(KeyCode::Space),
-                })
-            }
-            None => None,
+        let clips = race.media.as_mut().filter(|_| race.settle.is_none() && !held);
+        let moment = media::Moment {
+            dt: if race.paused { 0.0 } else { dt },
+            start,
+            finished: matches!(self.ui.race.phase, RacePhase::Finished(_)),
+            end_replay: race.watching,
+            skip: self.keys.is_held(KeyCode::Space),
         };
-        // A clip may name a race camera instead; the free camera keeps the view the player chose.
-        let clip_view = race
-            .media
-            .as_ref()
-            .and_then(media::MediaRun::game_camera)
-            .filter(|_| matches!(self.camera.mode, CamMode::Race(_)) || self.camera.replay_view.is_some())
-            .filter(|&c| c == camera::CAM3_INTERNAL || self.interp.cams[cam_index(c)].is_some());
-        let shown_mode = clip_view.map_or(self.camera.mode, CamMode::Race);
+        let clip_camera = media::follow(clips, race.sound.as_mut(), &race.view, &self.interp, moment, &mut self.camera);
+        let shown_mode = self.camera.shown_mode();
         match shown_mode {
             _ if clip_camera.is_some() => {
                 if let Some(pose) = &clip_camera {
@@ -4053,7 +4070,7 @@ impl App {
         self.ghost_glass = 0..0;
         self.ghost_cars = 0..0;
         // The game hides the own car in the internal view (capture 406 shows no body or wheels).
-        let hide_car = (shown_mode == CamMode::Race(camera::CAM3_INTERNAL) && clip_camera.is_none() && !sicht::seat_on()) || self.photo.hides_cars();
+        let hide_car = (self.camera.inside() && !sicht::seat_on()) || self.photo.hides_cars();
         let seated = self.sicht.me.seated(&self.camera);
         let own_car = self.hotseat.as_ref().and_then(|h| race.gpu.ghost_cars[..].get(h.driving().checked_sub(1)?)?.as_ref());
         let own_car = own_car.or_else(|| race.gpu.ghost_cars.get(race.played.as_ref()?.show.follow().checked_sub(1)?)?.as_ref());
@@ -4198,7 +4215,7 @@ impl App {
             }
             for (j, r) in m.riders.iter().enumerate() {
                 let car = r.car.as_ref().or(race.gpu.car.as_ref());
-                let inside = r.camera.mode == CamMode::Race(camera::CAM3_INTERNAL);
+                let inside = r.camera.inside();
                 for (k, v) in m.views.iter_mut().enumerate() {
                     if !(k == j + 1 && inside) {
                         split::push_car(car, &r.interp, tilt, v);
@@ -4210,7 +4227,10 @@ impl App {
                     }
                 }
             }
+            let size = self.gfx.as_ref().map_or((1, 1), gfx::Gfx::size);
+            let rects: Vec<_> = if m.modes.is_some() { m.shown(size).into_iter().map(|(_, r)| r).collect() } else { Vec::new() };
             if let Some(g) = m.modes.as_mut() {
+                g.set_columns(rects.into_iter(), size.0);
                 let cars: Vec<_> = std::iter::once(&self.interp).chain(m.riders.iter().map(|r| &r.interp)).map(|i| &i.car).collect();
                 g.frame(now, alpha, &cars, &mut m.views);
             }
@@ -4650,10 +4670,13 @@ impl App {
             gfx.scene.set_headlight_pose(lit.then(|| tmf_render::CarHandle::car_matrix(&self.interp.car)));
             gfx.scene.set_trail_run(r.view.run_id, r.view.curr.snap.respawn_count);
         }
-        if let Phase::Race(r) = &mut self.phase
-            && let Some(f) = r.fx.as_mut()
-        {
-            f.draw(&mut gfx.scene, &cam, r.view.alpha(now));
+        if let Phase::Race(r) = &mut self.phase {
+            let items = r.modes.as_ref().or(self.net.as_ref().and_then(|n| n.modes.as_ref())).and_then(modes::Modes::puffs).or_else(|| r.played.as_ref()?.puffs());
+            if let Some(f) = r.fx.as_mut() {
+                f.draw(&mut gfx.scene, &cam, r.view.alpha(now), items);
+            } else if items.is_some() {
+                fx::ClientFx::draw_all(&mut [], &mut gfx.scene, &cam, items);
+            }
         }
         // Split screen: one scene render per player into its rectangle; particles, start lights and the headlight follow
         // each view's camera and car.
@@ -4690,14 +4713,18 @@ impl App {
             }
             _ => Vec::new(),
         };
+        let split_items = match &self.phase {
+            Phase::Race(r) if split_on => r.split.as_ref().and_then(|m| m.modes.as_ref()?.puffs()),
+            _ => None,
+        };
         let mut before = |sc: &mut tmf_render::SceneRenderer, k: usize| {
             if let Some((c, head, lights, (run, respawns))) = split_extra.get(k) {
                 sc.set_start_lights(*lights);
                 sc.set_headlight_pose(*head);
                 sc.set_trail_run(*run, *respawns);
-                if !split_fx.is_empty() {
+                if !split_fx.is_empty() || split_items.is_some() {
                     let mut cars: Vec<(&mut fx::ClientFx, f32)> = split_fx.iter_mut().map(|(_, f, a)| (f, *a)).collect();
-                    fx::ClientFx::draw_all(&mut cars, sc, c);
+                    fx::ClientFx::draw_all(&mut cars, sc, c, split_items);
                 }
             }
         };
@@ -5172,6 +5199,9 @@ impl ApplicationHandler for App {
         }
         if self.load_ready && is_any_key_press(&event) {
             self.load_ack = true;
+            return;
+        }
+        if self.chat_event(&event) {
             return;
         }
         let menu_on = self.original_menu_active() || self.race_menu_active();

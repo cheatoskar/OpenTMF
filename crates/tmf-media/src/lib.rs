@@ -7,6 +7,7 @@
 //! per function; they are the best reading of the data, not ported code.
 
 use tmf_gbx::mediatracker::{
+    ClipTrigger,
     Block, CameraKey, Clip, ClipGroup, Effect, EffectKey, FxColorsKey, Interpolation, OrbitalKey, Triangles,
 };
 
@@ -701,23 +702,63 @@ pub fn trigger_at(group: &ClipGroup, position: [f32; 3], cell: [f32; 3]) -> Opti
     group.triggers.iter().position(|t| t.coords.contains(&c))
 }
 
-/// Edge detection for in-game triggers: a clip fires when the car enters its zone, not while it stays in it.
+/// The car as the trigger zones see it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CarAt {
+    pub position: [f32; 3],
+    /// Race time in seconds.
+    pub race_s: f32,
+    /// Forward speed in km/h.
+    pub speed_kmh: f32,
+}
+
+/// Which zone fires its clip (analysis of the original executable): the zone the car is in, unless it
+/// is the one that fired last. Leaving a zone changes nothing, so it fires again only after another one did.
 #[derive(Clone, Debug, Default)]
 pub struct TriggerWatcher {
-    inside: Option<usize>,
+    last: Option<usize>,
+    /// Every clip fired in this attempt, for the zone conditions 3 and 6.
+    fired: Vec<usize>,
 }
 
 impl TriggerWatcher {
     /// Call once per car position update; returns the clip index that starts now.
-    pub fn update(&mut self, group: &ClipGroup, position: [f32; 3], cell: [f32; 3]) -> Option<usize> {
-        let now = trigger_at(group, position, cell);
-        let fired = now.filter(|&i| self.inside != Some(i));
-        self.inside = now;
-        fired
+    pub fn update(&mut self, group: &ClipGroup, car: &CarAt, cell: [f32; 3]) -> Option<usize> {
+        let i = trigger_at(group, car.position, cell)?;
+        if self.last == Some(i) || !self.condition_ok(&group.triggers[i], car) {
+            return None;
+        }
+        self.last = Some(i);
+        if !self.fired.contains(&i) {
+            self.fired.push(i);
+        }
+        Some(i)
     }
 
+    /// analysis of the original executable; an unknown condition never holds.
+    fn condition_ok(&self, zone: &ClipTrigger, car: &CarAt) -> bool {
+        let v = zone.condition_value;
+        let fired = || usize::try_from(v as i64).is_ok_and(|i| self.fired.contains(&i));
+        match zone.condition {
+            0 => true,
+            1 => car.race_s < v,
+            2 => car.race_s > v,
+            3 => fired(),
+            4 => car.speed_kmh < v,
+            5 => car.speed_kmh > v,
+            6 => !fired(),
+            _ => false,
+        }
+    }
+
+    /// A respawn: the zone that fired last may fire again.
+    pub fn forget_last(&mut self) {
+        self.last = None;
+    }
+
+    /// A new attempt.
     pub fn reset(&mut self) {
-        self.inside = None;
+        *self = TriggerWatcher::default();
     }
 }
 

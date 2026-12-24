@@ -5,12 +5,13 @@ use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
 
 use egui::{Align, Color32, Layout, Pos2, Rect, Stroke, Ui, UiBuilder, vec2};
-use tmf_library::{Library, MapQuery, MapSort, ReplayQuery, ReplaySort};
 use tmf_ui::settings::{BindDevice, Graphics, Settings};
 
 use crate::bindings::{self, BindRow};
 use crate::branding::{self, APP_NAME, CLIENT_EXE};
+use crate::pages::mods::ModKey;
 use crate::pages::{self, Filter};
+use crate::recent::{self, Recent};
 use crate::strings::{app as SA, mods as SM, nav as SN, paths as SP_TXT, play as SP, servers as SV, update as SU};
 use crate::system::{self, GamepadProbe, MonitorInfo, PathsDraft, ShimStatus};
 use crate::theme::{
@@ -103,7 +104,7 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RecentTab {
-    Replays,
+    Driven,
     Maps,
 }
 
@@ -113,81 +114,7 @@ pub enum CaptureTarget {
     Pad(BindRow),
 }
 
-pub struct RecentReplay {
-    pub map: String,
-    pub player: String,
-    pub time_ms: Option<u32>,
-    pub path: PathBuf,
-}
-
-pub struct RecentMap {
-    pub name: String,
-    pub env: String,
-    pub author: String,
-    pub author_ms: Option<u32>,
-    pub path: PathBuf,
-}
-
-#[derive(Default)]
-pub struct Recent {
-    pub replays: Vec<RecentReplay>,
-    pub maps: Vec<RecentMap>,
-}
-
-fn load_recent() -> Recent {
-    let Some(cache) = tmf_paths::library_cache_file() else {
-        return Recent::default();
-    };
-    let lib = Library::load_cached(&cache);
-    let replays = lib
-        .query_replays(&ReplayQuery { sort: ReplaySort::Date, descending: true, limit: Some(30), ..Default::default() })
-        .into_iter()
-        .map(|e| RecentReplay {
-            map: lib
-                .maps_by_uid(&e.map_uid)
-                .first()
-                .map_or_else(|| SP::MAP_UNINDEXED().to_string(), |m| m.name_clean.clone()),
-            player: e.player_clean.clone(),
-            time_ms: e.time_ms,
-            path: e.file.path().to_path_buf(),
-        })
-        .collect();
-    let maps = lib
-        .query_maps(&MapQuery { sort: MapSort::Date, descending: true, unique_uid: true, limit: Some(30), ..Default::default() })
-        .into_iter()
-        .map(|m| RecentMap {
-            name: m.name_clean.clone(),
-            env: m.environment.name().to_string(),
-            author: m.author.clone(),
-            author_ms: m.author_ms,
-            path: m.file.path().to_path_buf(),
-        })
-        .collect();
-    Recent { replays, maps }
-}
-
-fn mock_recent() -> Recent {
-    let replays = (1..=6)
-        .map(|i| RecentReplay {
-            map: format!("Sample track {i:02}"),
-            player: "Driver".into(),
-            time_ms: Some(41_000 + i * 2_345),
-            path: PathBuf::new(),
-        })
-        .collect();
-    let maps = (1..=6)
-        .map(|i| RecentMap {
-            name: format!("Sample track {i:02}"),
-            env: "Stadium".into(),
-            author: "Author".into(),
-            author_ms: Some(38_000 + i * 1_111),
-            path: PathBuf::new(),
-        })
-        .collect();
-    Recent { replays, maps }
-}
-
-const SCROLL_GUTTER: f32 = 12.0;
+pub const SCROLL_GUTTER: f32 = 12.0;
 
 pub fn fmt_time(ms: u32) -> String {
     format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
@@ -232,11 +159,12 @@ pub struct LauncherState {
     pub mods: crate::mods::ModsState,
     pub servers: crate::servers::ServersState,
     pub example: crate::example::Example,
-    /// The add-on whose page the Mods page shows.
-    pub addon_open: Option<&'static str>,
+    pub mods_view: pages::mods::ModsView,
+    pub play: pages::play::PlayView,
     /// `install.json` `updates` at start: `"self"` lets this launcher update the mods (`mods/auto.rs`).
     pub install_updates: Option<String>,
     restarted: bool,
+    pub intro: Option<crate::intro::Intro>,
 }
 
 #[derive(Clone, Copy)]
@@ -269,11 +197,11 @@ impl LauncherState {
         let shim = system::detect_fv_shim(paths_draft.fv_override().as_deref(), &client_exe);
 
         let (recent, recent_rx) = if shot {
-            (Some(mock_recent()), None)
+            (Some(Recent::sample()), None)
         } else {
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(load_recent());
+                let _ = tx.send(recent::load());
             });
             (None, Some(rx))
         };
@@ -292,7 +220,7 @@ impl LauncherState {
 
         Self {
             page: Page::Play,
-            recent_tab: RecentTab::Replays,
+            recent_tab: RecentTab::Driven,
             settings,
             settings_path,
             settings_err,
@@ -325,9 +253,11 @@ impl LauncherState {
             mods: crate::mods::ModsState::new(shot),
             servers: crate::servers::ServersState::new(shot),
             example: crate::example::Example::new(shot),
-            addon_open: None,
+            mods_view: Default::default(),
+            play: Default::default(),
             install_updates: if shot { None } else { tmf_paths::install_file().and_then(|f| crate::mods::auto::updates_value(&f)) },
             restarted: false,
+            intro: if shot { None } else { crate::intro::Intro::new() },
         }
     }
 
@@ -338,8 +268,15 @@ impl LauncherState {
         }
         if !self.search.is_empty() {
             self.search.clear();
-        } else if self.page != Page::Mods || self.addon_open.take().is_none() {
+        } else if self.page != Page::Mods || !(self.mods.confirm.take().is_some() || self.mods_view.back()) {
             self.page = Page::Play;
+        }
+    }
+
+    /// The mouse's back button: one step back on the Mods page.
+    pub fn mouse_back(&mut self) {
+        if self.page == Page::Mods && self.search.is_empty() && self.mods.confirm.take().is_none() {
+            self.mods_view.back();
         }
     }
 
@@ -403,6 +340,10 @@ impl LauncherState {
         }
         self.launch_with(args, Some(password).filter(|p| !p.is_empty()));
         self.servers.message = self.launch_status.clone();
+        if self.child.is_some() {
+            self.servers.last_joined = to.to_string();
+            self.servers.save();
+        }
     }
 
     /// `line`: for the game's standard input.
@@ -429,6 +370,10 @@ impl LauncherState {
             cmd.arg("--packs").arg(packs);
         }
         cmd.args(args);
+        // For the page in the main menu; the game itself never asks the net.
+        if let Some(r) = self.updater.banner_release() {
+            cmd.env("TMF_UPDATE", r.version.to_string());
+        }
         if let Some(fv_dir) = self.shim.found_dir.as_deref() {
             let mut joined = std::ffi::OsString::from(fv_dir.as_os_str());
             if let Some(cur) = std::env::var_os("PATH") {
@@ -633,9 +578,10 @@ impl LauncherState {
         }
     }
 
-    /// An automatic mod update waits for an answer (Mods page), shown on the other pages.
+    /// A mod update waits for an answer, which its details take.
     fn draw_rights_banner(&mut self, ui: &mut Ui) {
-        if self.mods.asks.is_empty() || self.page == Page::Mods {
+        let Some(key) = self.mods.asks.first().map(|a| ModKey::Mod(a.new.id.clone())) else { return };
+        if self.page == Page::Mods && self.mods_view.open.as_ref() == Some(&key) {
             return;
         }
         let inner = ui.available_width() - SCROLL_GUTTER - (ROW_PAD.leftf() + ROW_PAD.rightf()) - 2.0;
@@ -655,6 +601,8 @@ impl LauncherState {
                     });
                     if button(ui, SM::BTN_SHOW(), BtnSize::Small, true, true) {
                         self.page = Page::Mods;
+                        self.search.clear();
+                        self.mods_view.open(key);
                     }
                 });
             });
@@ -686,6 +634,9 @@ impl LauncherState {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         self.poll();
+        if let Some(rc) = &mut self.recent {
+            std::mem::take(&mut rc.fonts).install(ui.ctx());
+        }
         let full = ui.max_rect();
         widgets::background(ui.painter(), full);
 
@@ -712,6 +663,7 @@ impl LauncherState {
             Pos2::new(main_right, full.bottom() - 6.0),
         );
         self.draw_footer(ui, footer);
+        crate::intro::show(&mut self.intro, ui.ctx(), self.shot);
     }
 
     fn draw_sidebar(&mut self, ui: &mut Ui, rect: Rect) {
@@ -745,7 +697,7 @@ impl LauncherState {
                     self.page = page;
                     self.search.clear();
                     self.capture = None;
-                    self.addon_open = None;
+                    while self.mods_view.back() {}
                 }
                 ui.add_space(3.0);
             }
@@ -872,16 +824,19 @@ impl LauncherState {
                 return;
             }
 
-            if self.page == Page::Play {
+            if matches!(self.page, Page::Play | Page::Mods) {
                 // Same right edge as the scrolling pages, which keep a gutter for the scroll bar.
-                // Below any banner above.
+                // Below any banner above. The Mods page scrolls its own parts.
                 let mut body = ui.available_rect_before_wrap();
                 body.max.x -= SCROLL_GUTTER;
-                ui.scope_builder(UiBuilder::new().max_rect(body), |ui| pages::play::show(ui, self));
+                ui.scope_builder(UiBuilder::new().max_rect(body), |ui| match self.page {
+                    Page::Mods => pages::mods::show(ui, self),
+                    _ => pages::play::show(ui, self),
+                });
                 return;
             }
 
-            let mut scroll = egui::ScrollArea::vertical().id_salt(("page_scroll", self.page as u8, self.addon_open.filter(|_| self.page == Page::Mods))).auto_shrink([false, false]);
+            let mut scroll = egui::ScrollArea::vertical().id_salt(("page_scroll", self.page as u8)).auto_shrink([false, false]);
             if let Some(y) = self.shot_scroll {
                 scroll = scroll.vertical_scroll_offset(y);
             }
@@ -889,12 +844,11 @@ impl LauncherState {
                     ui.set_width(ui.available_width() - SCROLL_GUTTER);
                     let mut f = Filter::new("");
                     match self.page {
-                        Page::Play => {}
+                        Page::Play | Page::Mods => {}
                         Page::Graphics => pages::graphics::show(ui, self, &mut f),
                         Page::Audio => pages::audio::show(ui, self, &mut f),
                         Page::Controls => pages::controls::show(ui, self, &mut f),
                         Page::Paths => pages::paths::show(ui, self, &mut f),
-                        Page::Mods => pages::mods::show(ui, self),
                         Page::Servers => pages::servers::show(ui, self),
                         Page::Info => pages::info::show(ui, self),
                     }
@@ -913,13 +867,21 @@ impl LauncherState {
             (Some(Ok(())), _) => (format!("{} {}", SA::SAVED_IN(), self.shown_path(&self.settings_path)), TEXT_DIM),
             (None, _) => (format!("{} {}", SA::AUTO_SAVE_IN(), self.shown_path(&self.settings_path)), TEXT_MUTED),
         };
-        ui.painter().text(
-            Pos2::new(rect.left() + 2.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            msg,
-            font(ty::SMALL),
-            col,
-        );
+        let y = rect.center().y;
+        if self.page != Page::Play || !self.search.trim().is_empty() {
+            ui.painter().text(Pos2::new(rect.left() + 2.0, y), egui::Align2::LEFT_CENTER, msg, font(ty::SMALL), col);
+            return;
+        }
+        let mut x = rect.left() + 2.0;
+        for (i, (name, ok, place)) in pages::play::needs(self).into_iter().enumerate() {
+            ui.painter().circle_filled(Pos2::new(x + 4.0, y), 4.0, if ok { crate::theme::GOOD } else { crate::theme::BAD });
+            let word = if ok { name.to_string() } else { format!("{name}: {}", SP::MISSING()) };
+            let word = ui.painter().text(Pos2::new(x + 14.0, y), egui::Align2::LEFT_CENTER, word, font(ty::SMALL), TEXT_DIM);
+            ui.interact(word.expand(4.0), egui::Id::unique(("play-need", i)), egui::Sense::hover()).on_hover_text(place);
+            x = word.right() + 18.0;
+        }
+        let msg = widgets::elided(ui, &msg, ty::SMALL, col, (rect.right() - SCROLL_GUTTER - x).max(40.0));
+        ui.painter().galley(Pos2::new(rect.right() - SCROLL_GUTTER - msg.size().x, y - msg.size().y / 2.0), msg, col);
     }
 }
 
@@ -930,11 +892,19 @@ mod tests {
     #[test]
     fn escape_closes_the_page_of_an_addon_first() {
         let mut st = LauncherState::new(true);
-        (st.page, st.addon_open, st.search) = (Page::Mods, Some("portal"), "x".into());
+        (st.page, st.search) = (Page::Mods, "x".into());
+        st.mods_view.open(ModKey::Addon("portal"));
+        st.mods.confirm = Some(crate::mods::Confirm::Remove("clock".into()));
         st.escape();
-        assert!(st.search.is_empty() && st.addon_open.is_some());
+        assert!(st.search.is_empty() && st.mods.confirm.is_some());
         st.escape();
-        assert!(st.page == Page::Mods && st.addon_open.is_none());
+        assert!(st.mods.confirm.is_none() && st.mods_view.open.is_some());
+        st.escape();
+        assert!(st.page == Page::Mods && st.mods_view.open.is_none());
+        st.mods_view.open(ModKey::Addon("portal"));
+        st.mouse_back();
+        st.mouse_back();
+        assert!(st.page == Page::Mods && st.mods_view.open.is_none(), "the mouse never leaves the page");
         st.escape();
         assert!(st.page == Page::Play);
     }

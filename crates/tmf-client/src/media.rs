@@ -2,6 +2,12 @@
 //! after the finish, and the clip a replay carries. Camera and shake go to the camera, fades, colour correction,
 //! bloom and overlays to the renderer (`fx`); text blocks are not drawn.
 
+use tmf_scene::CameraPose;
+
+use crate::camera::{self, CamMode, Camera};
+use crate::interp::InterpolatedCar;
+use crate::sim_thread::{SimView, StartPhase, cam_index};
+
 /// Block cell of Stadium, Bay and Rally in metres, for trigger zones.
 #[cfg_attr(not(feature = "fv"), allow(dead_code))]
 pub const CELL: [f32; 3] = [32.0, 8.0, 32.0];
@@ -18,17 +24,86 @@ pub fn cell_of(environment: Option<&str>) -> [f32; 3] {
     }
 }
 
+/// Which clips of a file play.
+#[cfg_attr(not(feature = "fv"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// A viewed replay: the clip it carries.
+    Replay,
+    /// One player on the whole screen, alone or in a hot seat: intro, zones and the end-race replay.
+    Race,
+    /// A race on a server: no intro, which would hold up the common start.
+    Server,
+    /// One view of a split screen: only the cameras of the zones. Intro, sound, fades and overlays are made for the
+    /// whole picture.
+    View,
+}
+
 /// What the host tells a clip about the current frame.
 #[cfg_attr(not(feature = "fv"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Tick {
     pub dt: f32,
+    /// The car as drawn, for cameras that hang on it or aim at it.
     pub car_position: [f32; 3],
     pub car_rotation: [f32; 4],
+    /// The car of the latest physics tick, for the zones: after a respawn the drawn car is still on its way.
+    pub zone_position: [f32; 3],
+    pub speed_kmh: f32,
+    /// The start signal was given.
+    pub running: bool,
     pub finished: bool,
     /// The driven run plays again behind the result dialog (the end-race replay).
     pub end_replay: bool,
     pub race_s: f32,
+    pub run_id: u64,
+    pub respawns: u32,
     pub skip: bool,
+}
+
+/// What a player's frame is like besides its simulation.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    pub dt: f32,
+    pub start: StartPhase,
+    pub finished: bool,
+    pub end_replay: bool,
+    pub skip: bool,
+}
+
+/// One frame of a player's clips, for every player of every kind of race. Returns the pose a clip camera dictates and
+/// puts the race camera a clip names into `cam` ([`Camera::shown_mode`]); a free camera the player chose stays.
+pub fn follow(
+    mut run: Option<&mut MediaRun>,
+    sound: Option<&mut crate::sound::Sound>,
+    view: &SimView,
+    car: &InterpolatedCar,
+    m: Moment,
+    cam: &mut Camera,
+) -> Option<CameraPose> {
+    let s = &view.curr.snap;
+    let tick = Tick {
+        dt: m.dt,
+        car_position: car.car.position,
+        car_rotation: car.car.rotation,
+        zone_position: s.car.position,
+        speed_kmh: s.car.signed_speed * 3.6,
+        running: m.start == StartPhase::Running,
+        finished: m.finished,
+        end_replay: m.end_replay,
+        race_s: s.race_time_ms as f32 / 1000.0,
+        run_id: view.run_id,
+        respawns: s.respawn_count,
+        skip: m.skip,
+    };
+    let pose = run.as_deref_mut().and_then(|r| r.update(sound, &tick));
+    let pose = pose.filter(|_| cam.mode != CamMode::Free || run.as_deref().is_some_and(MediaRun::before_or_after_driving));
+    cam.clip_shot = pose.is_some();
+    cam.clip_view = run
+        .and_then(|r| r.game_camera())
+        .filter(|_| matches!(cam.mode, CamMode::Race(_)) || cam.replay_view.is_some())
+        .filter(|&c| c == camera::CAM3_INTERNAL || car.cams[cam_index(c)].is_some());
+    pose
 }
 
 #[cfg(feature = "fv")]
@@ -45,9 +120,9 @@ pub fn file_roots(packs: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 #[cfg(feature = "fv")]
 mod real {
-    use super::Tick;
+    use super::{Scope, Tick};
     use std::path::Path;
-    use tmf_media::{Camera, ClipSource, Pose, Session};
+    use tmf_media::{Camera, CarAt, ClipSource, Pose, Session};
     use tmf_scene::{CameraPose, RaceCamera};
 
     /// Race camera of a CameraGame block. `None` leaves the player's own camera: `<Default>`, and the names whose
@@ -60,10 +135,12 @@ mod real {
         }
     }
 
+    #[derive(Clone)]
     pub struct MediaRun {
         session: Session,
-        replay: bool,
+        scope: Scope,
         run_id: u64,
+        respawns: u32,
         /// A clip was fed to the audio engine and has not been stopped there yet.
         sounding: bool,
         /// Effects and camera shake of the frame `update` evaluated last (`None`: no clip plays).
@@ -74,19 +151,40 @@ mod real {
 
     impl MediaRun {
         /// Clips of a challenge or replay file; `None` when it carries none that apply (so nothing changes).
-        pub fn load(path: &Path, replay: bool) -> Option<MediaRun> {
+        pub fn load(path: &Path, scope: Scope) -> Option<MediaRun> {
             let bytes = std::fs::read(path).ok()?;
             let mut clips = tmf_gbx::mediatracker::media_clips(&bytes).ok()?;
-            if replay {
+            if scope == Scope::Replay {
                 clips.replay = tmf_replay::clip::read_clip(&bytes).ok().flatten();
             }
-            let usable = if replay { clips.replay.is_some() } else { clips.intro.is_some() || clips.in_game.is_some() || clips.end_race.is_some() };
-            let cell = super::cell_of(crate::packs::track_environment(path));
-            usable.then(|| MediaRun { session: Session::new(clips, cell), replay, run_id: 0, sounding: false, fx: None, shake: None, game_camera: None })
+            Self::new(clips, super::cell_of(crate::packs::track_environment(path)), scope)
+        }
+
+        pub(crate) fn new(mut clips: tmf_gbx::MediaClips, cell: [f32; 3], scope: Scope) -> Option<MediaRun> {
+            if matches!(scope, Scope::Server | Scope::View) {
+                clips.intro = None;
+            }
+            if scope == Scope::View {
+                clips.end_race = None;
+            }
+            let usable = if scope == Scope::Replay { clips.replay.is_some() } else { clips.intro.is_some() || clips.in_game.is_some() || clips.end_race.is_some() };
+            usable.then(|| MediaRun {
+                session: Session::new(clips, cell),
+                scope,
+                run_id: 0,
+                respawns: 0,
+                sounding: false,
+                fx: None,
+                shake: None,
+                game_camera: None,
+            })
         }
 
         /// Gives the audio engine a reader for the clips' sound files ([`super::file_roots`]) and decodes them now.
         pub fn prepare_audio(&self, audio: &mut tmf_audio::AudioEngine, packs: &Path) {
+            if self.scope == Scope::View {
+                return;
+            }
             let mut paths: Vec<&str> = Vec::new();
             for src in self.session.sources() {
                 let Some(clip) = self.session.clip(src) else { continue };
@@ -108,23 +206,29 @@ mod real {
 
         /// Starts what plays first: the intro of a driven race, the clip of a replay.
         pub fn start(&mut self) {
-            let first = if self.replay { ClipSource::Replay } else { ClipSource::Intro };
+            let first = if self.scope == Scope::Replay { ClipSource::Replay } else { ClipSource::Intro };
             self.session.start(first);
         }
 
         /// The intro runs: the race does not start yet.
         pub fn intro_active(&self) -> bool {
-            !self.replay && matches!(self.session.active(), Some((ClipSource::Intro, _)))
+            matches!(self.session.active(), Some((ClipSource::Intro, _)))
         }
 
-        /// A new attempt: clips stop and zones can fire again.
-        pub fn restarted(&mut self, run_id: u64) {
-            if run_id != self.run_id {
-                self.run_id = run_id;
+        /// The clip shown is no part of the drive: an intro, or the clip of a viewed replay.
+        pub fn before_or_after_driving(&self) -> bool {
+            self.scope == Scope::Replay || self.intro_active()
+        }
+
+        /// A new attempt stops the clip and lets every zone fire again, a respawn stops it too.
+        fn begun_again(&mut self, t: &Tick) {
+            if t.run_id != self.run_id {
                 self.session.stop();
                 self.session.reset_triggers();
-                self.game_camera = None;
+            } else if t.respawns != self.respawns && !t.end_replay {
+                self.session.respawned();
             }
+            (self.run_id, self.respawns) = (t.run_id, t.respawns);
         }
 
         /// Race camera the playing clip switches to (the internal view in the loops of the stock tracks).
@@ -159,10 +263,12 @@ mod real {
 
         /// Advances the playing clip and returns the camera it dictates, if any.
         pub fn update(&mut self, sound: Option<&mut crate::sound::Sound>, t: &Tick) -> Option<CameraPose> {
+            self.begun_again(t);
             if t.skip && self.intro_active() {
                 self.session.stop();
             }
-            if self.replay {
+            let car = CarAt { position: t.zone_position, race_s: t.race_s, speed_kmh: t.speed_kmh };
+            if self.scope == Scope::Replay {
                 self.session.seek(t.race_s);
             } else if self.intro_active() {
                 self.session.advance(t.dt);
@@ -171,7 +277,8 @@ mod real {
                 // challenge's ClipGroupEndRace (else ClipGroupInGame) to the replay's clip viewer.
                 self.session.advance(t.dt);
                 let end_group = self.session.clip(ClipSource::EndRace(0)).is_some();
-                self.session.car_moved(t.car_position, end_group);
+                self.session.viewer_moved(car.position);
+                self.session.car_moved(&car, end_group);
             } else if t.finished {
                 // The live run's finish starts the finish clip in place of any running clip (`MediaClipStartCutScene(2)`).
                 if self.session.active().is_some() {
@@ -179,15 +286,18 @@ mod real {
                 }
             } else {
                 self.session.advance(t.dt);
-                self.session.car_moved(t.car_position, false);
+                if t.running {
+                    self.session.car_moved(&car, false);
+                }
             }
             // Clips built from the run's ghosts (a replay, the end-race replay) aim targeted keys at the car.
-            self.session.follow_targets = self.replay || t.end_replay;
+            self.session.follow_targets = self.scope == Scope::Replay || t.end_replay;
             let player = Some(Pose { position: t.car_position, rotation: t.car_rotation });
-            self.feed_audio(sound, player);
+            let whole = self.scope != Scope::View;
+            self.feed_audio(sound.filter(|_| whole), player);
             let frame = self.session.frame(player);
-            self.fx = frame.as_ref().map(tmf_render::MediaFx::from_frame);
-            self.shake = frame.as_ref().and_then(|f| f.shake).map(|s| (s.offset, s.angles));
+            self.fx = frame.as_ref().filter(|_| whole).map(tmf_render::MediaFx::from_frame);
+            self.shake = frame.as_ref().filter(|_| whole).and_then(|f| f.shake).map(|s| (s.offset, s.angles));
             let camera = frame.and_then(|f| f.camera);
             self.game_camera = match &camera {
                 Some(Camera::Game { name }) => race_camera_named(name),
@@ -310,12 +420,12 @@ mod real {
         }
 
         fn run_of(clips: tmf_gbx::MediaClips) -> MediaRun {
-            MediaRun { session: Session::new(clips, crate::media::CELL), replay: false, run_id: 0, sounding: false, fx: None, shake: None, game_camera: None }
+            MediaRun::new(clips, crate::media::CELL, Scope::Race).unwrap()
         }
 
         fn end_replay_tick(dt: f32, car: glam::Vec3) -> Tick {
             let rotation = glam::Quat::IDENTITY.to_array();
-            Tick { dt, car_position: car.to_array(), car_rotation: rotation, finished: false, end_replay: true, race_s: 0.0, skip: false }
+            Tick { dt, car_position: car.to_array(), car_rotation: rotation, zone_position: car.to_array(), end_replay: true, ..Default::default() }
         }
 
         fn sees(pose: &CameraPose, car: glam::Vec3) -> bool {
@@ -378,7 +488,7 @@ mod real {
                 let group = ClipGroup { clips: vec![clip], triggers: vec![ClipTrigger { coords: vec![[1, 0, 0]], ..Default::default() }] };
                 let mut run = run_of(tmf_gbx::MediaClips { in_game: Some(group), ..Default::default() });
                 let mut tick = |x: f32, dt: f32| {
-                    let t = Tick { end_replay: false, ..end_replay_tick(dt, glam::Vec3::new(x, 1.0, 1.0)) };
+                    let t = Tick { end_replay: false, running: true, ..end_replay_tick(dt, glam::Vec3::new(x, 1.0, 1.0)) };
                     assert!(run.update(None, &t).is_none(), "a race camera is no free pose");
                     run.game_camera()
                 };
@@ -387,6 +497,247 @@ mod real {
                 assert_eq!(tick(80.0, 2.0), want, "{name}: the clip runs on after the zone");
                 assert_eq!(tick(80.0, 1.5), None, "{name}: over");
             }
+        }
+
+        /// Zones along x, 32 m each: 1 the internal camera of a loop, kept until another zone (as on B13-Obstacle),
+        /// 3 an empty clip.
+        fn loop_clips() -> tmf_gbx::MediaClips {
+            use tmf_gbx::mediatracker::{Block, Clip, ClipGroup, ClipTrigger, FadeKey, ShakeKey, Track};
+            let camera = Block::CameraGame { start: 0.0, end: 3.0, camera: "Internal".into(), clip_ent_id: -1 };
+            let fade = Block::Fade { keys: vec![FadeKey { time: 0.0, opacity: 1.0 }, FadeKey { time: 3.0, opacity: 1.0 }], color: [0.0; 3], unknown: 0.0 };
+            let shake = Block::Shake { keys: [0.0, 3.0].map(|time| ShakeKey { time, intensity: 1.0, speed: 1.0 }).to_vec() };
+            let track = |b: Block| Track { keep_playing: true, blocks: vec![b], ..Default::default() };
+            let looping = Clip { tracks: [camera, fade, shake].map(track).to_vec(), ..Default::default() };
+            let zone = |x| ClipTrigger { coords: vec![[x, 0, 0]], ..Default::default() };
+            tmf_gbx::MediaClips {
+                intro: Some(Clip { tracks: vec![track(Block::Trails { start: 0.0, end: 2.0 })], ..Default::default() }),
+                in_game: Some(ClipGroup { clips: vec![looping, Clip::default()], triggers: vec![zone(1), zone(3)] }),
+                ..Default::default()
+            }
+        }
+
+        fn driving(x: f32, dt: f32) -> Tick {
+            Tick { end_replay: false, running: true, ..end_replay_tick(dt, glam::Vec3::new(x, 1.0, 1.0)) }
+        }
+
+        #[test]
+        fn the_loop_camera_stays_until_the_zone_after_the_loop() {
+            let inside = Some(crate::camera::CAM3_INTERNAL);
+            let mut run = MediaRun::new(loop_clips(), crate::media::CELL, Scope::Race).unwrap();
+            let mut at = |t: Tick| {
+                run.update(None, &t);
+                run.game_camera()
+            };
+            assert_eq!(at(Tick { running: false, ..driving(40.0, 0.01) }), None, "before the start signal");
+            assert_eq!(at(driving(40.0, 0.01)), inside);
+            assert_eq!(at(driving(80.0, 5.0)), inside, "past the block's 3 s and out of the zone");
+            assert_eq!(at(driving(100.0, 0.01)), None, "the empty clip after the loop");
+            assert_eq!(at(driving(40.0, 0.01)), inside);
+            // The drawn car is still in the zone while the physics has set it back.
+            let back = Tick { respawns: 1, zone_position: [10.0, 1.0, 1.0], ..driving(40.0, 0.01) };
+            assert_eq!(at(back), None, "respawn");
+            assert_eq!(at(Tick { respawns: 1, ..driving(40.0, 0.01) }), inside);
+            assert_eq!(at(Tick { run_id: 1, ..driving(10.0, 0.01) }), None, "restart");
+        }
+
+        #[test]
+        fn a_split_view_takes_only_the_camera_and_a_server_no_intro() {
+            for (scope, intro, effects) in [(Scope::Race, true, true), (Scope::Server, false, true), (Scope::View, false, false)] {
+                let mut run = MediaRun::new(loop_clips(), crate::media::CELL, scope).unwrap();
+                run.start();
+                assert_eq!(run.intro_active(), intro, "{scope:?}");
+                run.update(None, &Tick { skip: true, ..driving(10.0, 0.01) });
+                run.update(None, &driving(40.0, 0.01));
+                assert_eq!(run.game_camera(), Some(crate::camera::CAM3_INTERNAL), "{scope:?}");
+                assert_eq!((run.fx().is_some(), run.shake().is_some()), (effects, effects), "{scope:?}");
+            }
+            let only_intro = tmf_gbx::MediaClips { in_game: None, ..loop_clips() };
+            assert!(MediaRun::new(only_intro, crate::media::CELL, Scope::View).is_none());
+        }
+
+        /// A car whose place is known for each tick; the race never ends.
+        struct Placed(u64, fn(u64) -> (f32, u32));
+
+        impl tmf_scene::Simulation for Placed {
+            fn render_scene(&self) -> tmf_scene::SimResult<tmf_scene::RenderScene> {
+                Ok(Default::default())
+            }
+            fn mode(&self) -> tmf_scene::Mode {
+                tmf_scene::Mode::Live
+            }
+            fn step(&mut self, ticks: u32) -> tmf_scene::SimResult<tmf_scene::SimSnapshot> {
+                self.0 += u64::from(ticks);
+                self.snapshot()
+            }
+            fn snapshot(&self) -> tmf_scene::SimResult<tmf_scene::SimSnapshot> {
+                let (x, respawn_count) = (self.1)(self.0);
+                let car = tmf_scene::CarState { position: [x, 1.0, 1.0], rotation: glam::Quat::IDENTITY.to_array(), ..Default::default() };
+                Ok(tmf_scene::SimSnapshot { tick: self.0, race_time_ms: self.0 * 10, car, respawn_count, ..Default::default() })
+            }
+            fn push_input(&mut self, _: tmf_scene::Input) -> tmf_scene::SimResult<()> {
+                Ok(())
+            }
+            fn restart(&mut self) -> tmf_scene::SimResult<tmf_scene::SimSnapshot> {
+                self.0 = 0;
+                self.snapshot()
+            }
+            fn race_camera(&self, _: RaceCamera) -> Option<CameraPose> {
+                let forward = [0.0, 0.0, 1.0];
+                Some(CameraPose { position: [0.0, 4.0, -5.0], forward, up: [0.0, 1.0, 0.0], fov_deg: 75.0, ..Default::default() })
+            }
+        }
+
+        /// Split screen: player 1 (whose view is the caller's `follow`) stands still, player 2 drives through a loop,
+        /// respawns out of it, and player 3 does the same with the internal camera chosen.
+        #[test]
+        fn each_player_of_a_split_screen_has_zones_of_its_own() {
+            use crate::camera::{CAM1_BEHIND, CAM3_INTERNAL, CamMode};
+            use std::time::{Duration, Instant};
+            let clips = MediaRun::new(loop_clips(), crate::media::CELL, Scope::View);
+            let rider = |place, mode| {
+                let sim = crate::sim_thread::SimThread::spawn(Box::new(Placed(0, place))).unwrap();
+                let mut r = crate::split::Rider::new(crate::split::Device::Scripted, sim, None, CamMode::Race(mode), None);
+                r.clips = clips.clone();
+                r
+            };
+            // Ticks 20 to 60 zone 1, then past it, 100 to 140 zone 3, 160 to 200 zone 1 again, then a respawn to the start.
+            let through = |t| match t {
+                20..60 | 160..200 => (40.0, 0),
+                60..100 => (70.0, 0),
+                100..140 => (100.0, 0),
+                200.. => (10.0, 1),
+                _ => (10.0, 0),
+            };
+            let mut players = [rider(|_| (10.0, 0), CAM1_BEHIND), rider(through, CAM1_BEHIND), rider(through, CAM3_INTERNAL)];
+            let end = Instant::now() + Duration::from_secs(20);
+            let mut seen: Vec<bool> = Vec::new();
+            while players[1].view.curr.snap.tick < 230 {
+                assert!(Instant::now() < end, "the simulations stand");
+                for p in &mut players {
+                    p.update(Instant::now(), 0.005, Duration::ZERO, tmf_rules::GameMode::Race, false);
+                }
+                let [still, loops, chosen] = &players;
+                assert_eq!(still.camera.shown_mode(), CamMode::Race(CAM1_BEHIND), "player 1 is in no zone");
+                assert!(!still.camera.inside());
+                assert!(chosen.camera.inside(), "a chosen internal view stays");
+                assert_eq!(loops.camera.mode, CamMode::Race(CAM1_BEHIND), "the choice of the player stays");
+                if seen.last() != Some(&loops.camera.inside()) {
+                    seen.push(loops.camera.inside());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(seen, [false, true, false, true, false], "in, handed back, in, respawned");
+            players.iter_mut().for_each(|p| p.sim.stop());
+        }
+
+        /// A free camera is the player's own business: no clip moves it, nor hides the car in front of it.
+        #[test]
+        fn a_free_camera_is_left_alone() {
+            use crate::camera::CamMode;
+            let sim = crate::sim_thread::SimThread::spawn(Box::new(Placed(0, |_| (40.0, 0)))).unwrap();
+            let view = crate::sim_thread::SimView::new(&sim.shared);
+            let mut run = MediaRun::new(loop_clips(), crate::media::CELL, Scope::Race).unwrap();
+            let mut cam = crate::camera::Camera::new();
+            let start = crate::sim_thread::StartPhase::Running;
+            let moment = crate::media::Moment { dt: 0.01, start, finished: false, end_replay: false, skip: false };
+            let mut shown = |mode, cam: &mut crate::camera::Camera| {
+                cam.set_mode(mode);
+                crate::media::follow(Some(&mut run), None, &view, &Default::default(), moment, cam);
+                cam.shown_mode()
+            };
+            assert_eq!(shown(CamMode::Race(crate::camera::CAM1_BEHIND), &mut cam), CamMode::Race(crate::camera::CAM3_INTERNAL));
+            assert_eq!(shown(CamMode::Free, &mut cam), CamMode::Free);
+        }
+
+        /// Every campaign track with a camera zone, driven by its author's replay: prints when the internal camera
+        /// shows, and checks that no zone's camera ends before the next zone unless its clip has an end.
+        #[test]
+        #[ignore = "needs the game install"]
+        fn the_loop_cameras_of_the_campaigns() {
+            fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        walk(&p, out);
+                    } else if p.to_string_lossy().ends_with(".Challenge.Gbx") {
+                        out.push(p);
+                    }
+                }
+            }
+            let mut files = Vec::new();
+            walk(Path::new("C:/Program Files (x86)/TmUnitedForever/GameData/Tracks/Campaigns"), &mut files);
+            files.sort();
+            let (mut driven, mut shown) = (0, 0);
+            for f in &files {
+                let Some(mut run) = MediaRun::load(f, Scope::View) else { continue };
+                let track = f.file_name().unwrap().to_string_lossy().replace(".Challenge.Gbx", "");
+                let path = f.with_file_name(format!("{track}.Replay.gbx"));
+                let ghost = match crate::ghost::Ghost::load(&crate::ghost::GhostSource { path, nth: 0, medal: None, own: false }) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        println!("{track}: no author replay ({e})");
+                        continue;
+                    }
+                };
+                driven += 1;
+                let end = ghost.finish_ms().unwrap_or(0);
+                let (mut was, mut from, mut spans, mut clip) = (None, 0, Vec::new(), None);
+                for ms in (0..end).step_by(10) {
+                    let Some((pos, rot)) = ghost.pose_at(f64::from(ms)) else { break };
+                    let at = Tick { race_s: ms as f32 / 1000.0, car_rotation: rot.to_array(), ..driving(0.0, 0.01) };
+                    run.update(None, &Tick { car_position: pos.to_array(), zone_position: pos.to_array(), ..at });
+                    let now = run.session.active();
+                    if let (Some((ClipSource::InGame(i), t)), None) = (clip, now) {
+                        let c = run.session.clip(ClipSource::InGame(i)).unwrap();
+                        assert!(!c.tracks.iter().any(|t| t.keep_playing) && t >= c.duration() - 0.011, "{track} clip {i} ended at {t} s");
+                    }
+                    clip = now;
+                    if run.game_camera() != was {
+                        if was.is_some() {
+                            spans.push(format!("{:.2}-{:.2}", from as f32 / 1000.0, ms as f32 / 1000.0));
+                        }
+                        (was, from) = (run.game_camera(), ms);
+                    }
+                }
+                if was.is_some() {
+                    spans.push(format!("{:.2}-finish", from as f32 / 1000.0));
+                }
+                shown += usize::from(!spans.is_empty());
+                println!("{track} ({:.2} s): {}", end as f32 / 1000.0, if spans.is_empty() { "-".into() } else { spans.join(", ") });
+            }
+            println!("{driven} tracks driven, {shown} with a camera change");
+            assert!(shown > 20);
+        }
+
+        /// B13 with the real physics: a respawn in the second loop gives the chosen camera back in the same tick, though
+        /// the checkpoint lies before the zone after the first loop.
+        #[test]
+        #[ignore = "needs the game install"]
+        fn a_respawn_in_a_loop_of_b13_gives_the_camera_back() {
+            use tmf_physics::ForeverSimulation;
+            use tmf_scene::{Input, InputAction, Mode, Simulation};
+            let game = Path::new("C:/Program Files (x86)/TmUnitedForever");
+            let track = game.join("GameData/Tracks/Campaigns/Nations/Green/B13-Obstacle.Challenge.Gbx");
+            let open = |ext: &str, mode| ForeverSimulation::open(&game.join("Packs"), &track.with_file_name(format!("B13-Obstacle.{ext}")), mode).unwrap();
+            let replay = open("Replay.gbx", Mode::Replay);
+            let mut sim = crate::scripted::ScriptedSim::new(Box::new(open("Challenge.Gbx", Mode::Live)), &[replay]).unwrap();
+            let mut run = MediaRun::load(&track, Scope::View).unwrap();
+            let mut tick = |sim: &mut crate::scripted::ScriptedSim| {
+                let s = sim.step(1).unwrap();
+                let at = Tick { race_s: s.race_time_ms as f32 / 1000.0, respawns: s.respawn_count, zone_position: s.car.position, ..driving(0.0, 0.01) };
+                run.update(None, &at);
+                (run.game_camera().is_some(), s)
+            };
+            let mut before = None;
+            while before.as_ref().is_none_or(|(_, s): &(bool, tmf_scene::SimSnapshot)| s.race_time_ms < 9_500) {
+                before = Some(tick(&mut sim));
+            }
+            let (inside, before) = before.unwrap();
+            assert!(inside && before.checkpoints_collected > 0, "in the second loop: {:?}", before.car.position);
+            sim.push_input(Input::Switch { action: InputAction::Respawn, pressed: true }).unwrap();
+            let back = (0..100).map(|_| tick(&mut sim)).find(|(_, s)| s.respawn_count > before.respawn_count);
+            let (inside, s) = back.expect("respawned");
+            assert!(!inside, "at {:?}, {} ms", s.car.position, s.race_time_ms);
         }
 
         /// The shown camera key targets the car (a key without target is a fixed shot the car may leave).
@@ -405,7 +756,7 @@ mod real {
         /// does; returns the frames a clip camera showed.
         fn end_race_replay_keeps_the_car_in_view(dir: &str, track: &str) -> u32 {
             let dir = Path::new("C:/Program Files (x86)/TmUnitedForever/GameData/Tracks/Campaigns").join(dir);
-            let mut run = MediaRun::load(&dir.join(format!("{track}.Challenge.Gbx")), false).expect("track has clips");
+            let mut run = MediaRun::load(&dir.join(format!("{track}.Challenge.Gbx")), Scope::Race).expect("track has clips");
             let path = dir.join(format!("{track}.Replay.gbx"));
             let ghost = crate::ghost::Ghost::load(&crate::ghost::GhostSource { path, nth: 0, medal: None, own: false }).unwrap();
             let end = ghost.finish_ms().unwrap();
@@ -452,21 +803,24 @@ mod real {
 
 #[cfg(not(feature = "fv"))]
 mod stub {
-    use super::Tick;
+    use super::{Scope, Tick};
     use std::path::Path;
     use tmf_scene::CameraPose;
 
+    #[derive(Clone)]
     pub struct MediaRun;
 
     impl MediaRun {
-        pub fn load(_: &Path, _: bool) -> Option<MediaRun> {
+        pub fn load(_: &Path, _: Scope) -> Option<MediaRun> {
             None
         }
         pub fn start(&mut self) {}
         pub fn intro_active(&self) -> bool {
             false
         }
-        pub fn restarted(&mut self, _: u64) {}
+        pub fn before_or_after_driving(&self) -> bool {
+            false
+        }
         pub fn game_camera(&self) -> Option<tmf_scene::RaceCamera> {
             None
         }

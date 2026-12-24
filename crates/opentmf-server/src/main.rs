@@ -94,6 +94,9 @@ fn verifier(packs: &Path) -> Result<Option<Box<dyn Verifier>>, String> {
 
 fn run(path: &Path, stdio: bool) -> Result<(), String> {
     let cfg = Config::load(path)?;
+    if let Some(u) = cfg.unknown() {
+        log(&format!("settings this version does not know, left as they are: {u}"));
+    }
     let own = &cfg.machine;
     std::fs::create_dir_all(&own.tracks_folder).map_err(|e| format!("{}: {e}", own.tracks_folder.display()))?;
     let (all, notes) = config::scan(&own.tracks_folder)?;

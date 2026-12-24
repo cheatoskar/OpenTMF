@@ -312,7 +312,8 @@ fn show_hud_card(ui: &mut Ui, s: &mut Settings, f: &mut Filter) {
     let mut probe = Filter::new(f.query);
     let v_scale = probe.visible(S::UI_SCALE(), None);
     let v_fps = probe.visible(S::SHOW_FPS(), Some(S::SHOW_FPS_HINT()));
-    if !(v_scale || v_fps) {
+    let v_start = probe.visible(S::START_PAGES(), Some(S::START_PAGES_HINT()));
+    if !(v_scale || v_fps || v_start) {
         return;
     }
     f.matches += probe.matches;
@@ -326,6 +327,11 @@ fn show_hud_card(ui: &mut Ui, s: &mut Settings, f: &mut Filter) {
         if v_fps {
             setting_row(ui, S::SHOW_FPS(), Some(S::SHOW_FPS_HINT()), false, |ui| {
                 f.changed |= crate::widgets::toggle(ui, &mut s.interface.show_fps);
+            });
+        }
+        if v_start {
+            setting_row(ui, S::START_PAGES(), Some(S::START_PAGES_HINT()), false, |ui| {
+                f.changed |= crate::widgets::toggle(ui, &mut s.interface.start_pages);
             });
         }
     });

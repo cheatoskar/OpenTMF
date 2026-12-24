@@ -157,24 +157,37 @@ impl Builder {
     }
 }
 
-/// A simple list.
-pub fn checklist(set: &MenuSet, v: &Checklist) -> Option<Screen> {
+/// A list with a picture (a texture) and a sentence to a row; a row without them is the head of those below it.
+pub fn checklist(set: &MenuSet, v: &Checklist, details: &[Option<(usize, String)>]) -> Option<Screen> {
+    const PICTURE: f32 = 0.6;
+    const SENTENCE: f32 = 0.24;
+    let picture = set.frame("FramePlayChallenge2").and_then(|f| f.find("LabelThumbnail"))?;
     let mut b = Builder::new(set, v.title, v.buttons)?;
     for (n, r) in v.rows.iter().enumerate() {
         let y = b.top - ROW * n as f32;
         let (name, id) = (format!("LabelRow#{n}"), format!("CheckRow#{n}"));
-        b.add(b.label.clone(), &name, y);
-        b.s.runtime.set_literal(&format!("/{name}"), &r.text);
+        if let CheckValue::Lamp(on) = r.value {
+            b.lamp(&id, on, Some(LAMP), y);
+        }
+        let detail = details.get(n).and_then(Option::as_ref);
+        let left = if detail.is_some() { PICTURE - 0.04 } else { NAME };
+        b.text(b.label.clone(), &name, &r.text, [left, SENTENCE + GAP], y, 1);
         b.clickable(&name);
-        match &r.value {
-            CheckValue::Lamp(on) => b.lamp(&id, *on, None, y),
-            CheckValue::Text(t) => {
-                b.add(b.value.clone(), &id, y);
-                b.s.runtime.set_literal(&format!("/{id}"), t);
-                b.clickable(&id);
-            }
+        if let Some((texture, about)) = detail {
+            let (label, shown) = (format!("LabelAbout#{n}"), format!("LabelPicture#{n}"));
+            b.text(b.label.clone(), &label, about, [SENTENCE, END], y, 1);
+            b.s.runtime.styles.insert(format!("/{label}"), "TextInfoSmall".into());
+            let mut it = picture.clone();
+            it.pos = [PICTURE, y, b.label.pos[2]];
+            it.set_field("box", Value::Floats(vec![0.0, 0.0, 0.0, 0.023, 0.023, 0.0]));
+            b.s.runtime.images.insert(format!("/{shown}"), *texture);
+            it.id = Some(shown);
+            b.rows.push(it);
         }
     }
+    let wider = (WIDE - HALF) * 2.0;
+    b.s.runtime.widen.insert(format!("{FRAME}>QuadBg"), wider);
+    b.s.runtime.widen.insert("FrameContent>QuadBgTitle".into(), wider);
     b.finish(v.rows.len() as f32)
 }
 

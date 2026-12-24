@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tmf_collide::net::Outline;
 use tmf_modes::items::BoxSpot;
 use tmf_modes::objects::Course;
-use tmf_mp::admin::{Person, Reply, Request, Role, Settings, Store};
+use tmf_mp::admin::{Person, Refusal, Reply, Request, Role, Settings, Store};
 use tmf_mp::client::{Client, ClientConfig, ClientEvent};
 use tmf_mp::flow::{FlowSettings, Mode, Phase, RaceResult};
 use tmf_mp::game::{Choice, Game, Modes, clash};
@@ -17,6 +17,7 @@ use tmf_mp::msg::{HELLO_BYTES, Packet, Reason, ScoreRow, ToServer, TrackOffer};
 use tmf_mp::secure::Identity;
 use tmf_mp::server::{Server, ServerConfig, ServerEvent};
 use tmf_mp::state::{CarPose, Stamped};
+use tmf_mp::talk::{Ballot, Motion, Switches};
 use tmf_mp::track::Track;
 use tmf_mp::verify::{Job, Verdict, Verifier};
 use tmf_mp::{MAX_PACKET, MAX_PLAYERS, PROTOCOL};
@@ -98,6 +99,8 @@ struct Player {
     unplugged: bool,
     me: Option<u8>,
     role: Option<Role>,
+    /// Told when joining.
+    switches: Switches,
     /// The track is not on this computer.
     lacks: bool,
     /// Says in the lobby that it can start.
@@ -164,6 +167,7 @@ impl Net {
             unplugged: false,
             me: None,
             role: None,
+            switches: Switches::default(),
             lacks: false,
             eager: false,
             rows: Vec::new(),
@@ -253,7 +257,7 @@ impl Player {
             match e {
                 ClientEvent::Connected(j) => {
                     self.connections.push(j.resumed);
-                    (self.me, self.role) = (Some(j.player), Some(j.role));
+                    (self.me, self.role, self.switches) = (Some(j.player), Some(j.role), Switches::of(&j.modes));
                 }
                 ClientEvent::Track(t) => {
                     let round_of = t.round_of;
@@ -821,6 +825,41 @@ fn an_empty_server_waits_for_tracks_and_an_owner() {
 }
 
 #[test]
+fn a_player_manages_nothing() {
+    let mut n = Net::new(config(Mode::TimeAttack), GOOD, None);
+    let ada = n.join("Ada", None, 6000);
+    let bob = n.join_as("Bob", None, 6000, Identity::new());
+    n.until(30, "race", |n| n.players[ada].phase == Some(Phase::Race));
+    let Reply::Status(before) = n.ask(Request::Status) else { panic!() };
+    let other = before.players.iter().find(|p| p.name == "Ada").unwrap();
+    let Reply::Settings { settings } = n.ask(Request::Settings) else { panic!() };
+    let orders = [
+        Request::Next,
+        Request::End,
+        Request::Kick { player: other.player },
+        Request::Ban { id: other.id.clone() },
+        Request::Unban { id: other.id.clone() },
+        Request::Settings,
+        Request::ChangeSettings { settings: Settings { max_players: 1, ..settings.clone() } },
+        Request::Choose { game: settings.game.clone() },
+        Request::Start,
+        Request::SetRole { id: other.id.clone(), role: Role::Admin },
+        Request::CancelBallot,
+        Request::Stop,
+    ];
+    for r in orders {
+        n.players[bob].replies.clear();
+        assert!(n.players[bob].client.request(&r));
+        n.run(1);
+        assert!(matches!(n.players[bob].replies.last(), Some(Reply::Error { why: Refusal::Role, .. })), "{r:?}: {:?}", n.players[bob].replies);
+    }
+    let Reply::Status(after) = n.ask(Request::Status) else { panic!() };
+    assert_eq!((after.phase, after.track, after.players.len()), (before.phase, before.track, 2));
+    assert_eq!(n.ask(Request::Settings), Reply::Settings { settings });
+    assert!(n.players.iter().all(|p| p.closed.is_none()));
+}
+
+#[test]
 fn banned_players_stay_out_and_the_same_key_plays_once() {
     let mut n = Net::new(config(Mode::Rounds), GOOD, None);
     let key = Identity::new();
@@ -841,4 +880,215 @@ fn banned_players_stay_out_and_the_same_key_plays_once() {
     let back = n.join_as("Someone", None, 6000, again());
     n.run(3);
     assert_eq!(n.players[back].closed, Some(Reason::Banned));
+}
+
+/// A race with players who listen, each under the number of the place in `players`.
+fn talking(change: impl Fn(&mut Settings), names: &[&str]) -> Net {
+    let mut cfg = config(Mode::TimeAttack);
+    change(&mut cfg.settings);
+    let mut n = Net::new(cfg, GOOD, None);
+    for name in names {
+        n.join(name, None, 60_000);
+    }
+    n.until(60, "race", |n| n.players.iter().all(|p| p.phase == Some(Phase::Race)));
+    for i in 0..names.len() {
+        n.say(i, Request::Listen);
+    }
+    n
+}
+
+impl Net {
+    /// The answer to a request of a player.
+    fn say(&mut self, i: usize, r: Request) -> Reply {
+        let before = self.players[i].replies.len();
+        assert!(self.players[i].client.request(&r));
+        let own = |r: &&Reply| matches!(r, Reply::Done | Reply::Error { .. } | Reply::Listening { .. });
+        self.until(5, "answer", |n| n.players[i].replies[before..].iter().any(|r| own(&r)));
+        self.players[i].replies[before..].iter().find(own).cloned().unwrap()
+    }
+
+    fn chat(&mut self, i: usize, text: &str) -> Reply {
+        self.say(i, Request::Chat { text: text.into() })
+    }
+
+    fn heard(&self, i: usize) -> Vec<&str> {
+        self.players[i].replies.iter().filter_map(|r| if let Reply::Chat { text, .. } = r { Some(text.as_str()) } else { None }).collect()
+    }
+
+    fn ballot(&self, i: usize) -> Option<Ballot> {
+        self.players[i].replies.iter().rev().find_map(|r| if let Reply::Ballot { ballot, .. } = r { Some(ballot.clone()) } else { None }).flatten()
+    }
+
+    /// Tracks the server has started with.
+    fn tracks(&self) -> usize {
+        self.log.iter().filter(|e| matches!(e, ServerEvent::Track { .. })).count()
+    }
+}
+
+fn why(r: &Reply) -> Option<Refusal> {
+    if let Reply::Error { why, .. } = r { Some(*why) } else { None }
+}
+
+#[test]
+fn a_line_reaches_everybody_who_listens_and_no_log() {
+    let mut n = talking(|_| (), &["Ada", "Bob"]);
+    let old = n.join("Cleo", None, 60_000);
+    n.run(3);
+    assert_eq!(why(&n.chat(old, "me too")), Some(Refusal::Request), "only who has asked to listen");
+    assert_eq!(n.chat(0, "Hal\u{202e}lo\n $f00Bob\u{200b} "), Reply::Done);
+    n.run(1);
+    assert!((0..2).all(|i| n.heard(i) == ["Hallo $f00Bob"]) && n.heard(old).is_empty());
+    let from = n.players[1].replies.iter().find_map(|r| if let Reply::Chat { player, .. } = r { Some(*player) } else { None });
+    assert_eq!(from, n.players[0].me);
+    let Reply::Status(s) = n.ask(Request::Status) else { panic!() };
+    assert!(!format!("{:?}{:?}", n.log, s).contains("Hallo"));
+}
+
+#[test]
+fn lines_are_checked_and_braked() {
+    let mut n = talking(|_| (), &["Ada", "Bob"]);
+    for bad in ["", " \u{200b}\n", &"x".repeat(121), &format!("$f00{}", "x".repeat(117))] {
+        assert_eq!(why(&n.chat(0, bad)), Some(Refusal::Value), "{bad:?}");
+    }
+    assert_eq!(n.chat(0, &format!("$f00{}", "x".repeat(116))), Reply::Done, "120 with the code");
+    let all: Vec<Reply> = (0..4).map(|i| n.chat(0, &format!("line {i}"))).collect();
+    assert!(all[..2].iter().all(|r| *r == Reply::Done) && all[2..].iter().all(|r| why(r) == Some(Refusal::Limit)), "{all:?}");
+    assert_eq!(n.chat(1, "I still may"), Reply::Done);
+    n.run(4);
+    assert_eq!(n.chat(0, "again"), Reply::Done);
+}
+
+#[test]
+fn who_is_removed_or_banned_says_nothing_more() {
+    let mut n = talking(|_| (), &["Ada", "Bob"]);
+    let (bob, now) = (n.players[1].me.unwrap(), n.now);
+    let line = || Request::Chat { text: "and another thing".into() };
+    assert_eq!(why(&n.server.ask(Role::Banned, Some(bob), line(), now)), Some(Refusal::Role));
+    assert_eq!(n.ask(Request::Kick { player: bob }), Reply::Done);
+    assert_eq!(why(&n.server.ask(Role::Player, Some(bob), line(), now)), Some(Refusal::Role));
+    n.run(1);
+    assert!(n.heard(0).is_empty());
+}
+
+#[test]
+fn chat_and_ballots_can_be_switched_off() {
+    let mut n = talking(|_| (), &["Ada", "Bob"]);
+    assert_eq!(n.players[0].switches, Switches { chat: true, ballots: true });
+    let Reply::Settings { settings } = n.ask(Request::Settings) else { panic!() };
+    assert_eq!(n.ask(Request::ChangeSettings { settings: Settings { chat: false, ballots: false, ..settings } }), Reply::Done);
+    n.run(1);
+    assert!(n.players.iter().all(|p| p.replies.contains(&Reply::Listening { chat: false, ballots: false })), "told at once");
+    assert_eq!(why(&n.chat(0, "Hallo")), Some(Refusal::Value));
+    assert_eq!(why(&n.say(0, Request::Call { what: Motion::Next })), Some(Refusal::Value));
+    // As with a server from before there was a chat.
+    let late = n.join("Cleo", None, 60_000);
+    n.run(3);
+    assert!(!n.players[late].switches.any());
+}
+
+/// Version 0.4.1 ends the connection at a reply it does not know, and refuses settings with a new field.
+#[test]
+fn an_older_program_gets_nothing_new() {
+    let mut n = talking(|_| (), &["Ada", "Bob"]);
+    let old = n.join("Cleo", None, 60_000);
+    n.run(3);
+    for r in [Request::Lobby, Request::Tracks, Request::Settings] {
+        assert!(n.players[old].client.request(&r));
+    }
+    n.chat(0, "Hallo");
+    n.say(1, Request::Call { what: Motion::Next });
+    n.run(2);
+    assert!(n.ballot(0).is_some());
+    let known = ["done", "error", "status", "people", "tracks", "settings", "code", "lobby"];
+    assert!(n.players[old].replies.len() >= 3);
+    for r in &n.players[old].replies {
+        let v: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
+        assert!(known.contains(&v["is"].as_str().unwrap()), "{v}");
+    }
+    let Reply::Settings { settings } = n.ask(Request::Settings) else { panic!() };
+    let v = serde_json::to_value(&settings).unwrap();
+    assert!(v.get("chat").is_none() && v.get("ballots").is_none());
+}
+
+#[test]
+fn unknown_settings_are_the_servers_own() {
+    let mut n = Net::new(config(Mode::TimeAttack), GOOD, None);
+    let Reply::Settings { mut settings } = n.ask(Request::Settings) else { panic!() };
+    settings.other.insert("owner".into(), "me".into());
+    assert_eq!(n.ask(Request::ChangeSettings { settings }), Reply::Done);
+    assert!(matches!(n.ask(Request::Settings), Reply::Settings { settings } if settings.other.is_empty()));
+}
+
+#[test]
+fn a_ballot_goes_by_the_votes_cast() {
+    let mut n = talking(|_| (), &["Ada", "Bob", "Cleo"]);
+    let next = || Request::Call { what: Motion::Next };
+    let before = n.tracks();
+    assert_eq!(n.say(0, next()), Reply::Done);
+    assert_eq!(why(&n.say(1, next())), Some(Refusal::Value), "one at a time");
+    n.say(1, Request::Ballot { yes: true });
+    n.say(1, Request::Ballot { yes: false });
+    n.run(1);
+    let b = n.ballot(2).unwrap();
+    assert_eq!((b.what, b.by, b.yes, b.no), (Motion::Next, n.players[0].me, 1, 1), "a vote may be changed");
+    n.say(2, Request::Ballot { yes: false });
+    n.run(1);
+    assert!(n.players.iter().enumerate().all(|(i, _)| n.ballot(i).is_none()) && n.tracks() == before, "voted down");
+    assert!(n.players[1].replies.contains(&Reply::Ballot { ballot: None, passed: Some(false) }));
+    assert_eq!(why(&n.say(0, next())), Some(Refusal::Limit), "not again so soon");
+    assert_eq!(n.say(1, next()), Reply::Done);
+    n.say(2, Request::Ballot { yes: true });
+    n.run(5);
+    assert_eq!(n.tracks(), before, "Ada may still vote");
+    n.run(27);
+    assert_eq!((n.tracks(), n.ballot(0)), (before + 1, None), "the time is over");
+}
+
+#[test]
+fn the_vote_of_somebody_who_leaves_does_not_count() {
+    let mut n = talking(|_| (), &["Ada", "Bob", "Cleo"]);
+    let before = n.tracks();
+    n.say(0, Request::Call { what: Motion::Next });
+    let ada = n.players[0].me.unwrap();
+    assert_eq!(n.ask(Request::Kick { player: ada }), Reply::Done);
+    n.run(1);
+    let b = n.ballot(1).unwrap();
+    assert_eq!((b.by, b.yes, b.no), (None, 0, 0));
+    n.say(1, Request::Ballot { yes: false });
+    n.say(2, Request::Ballot { yes: true });
+    n.run(1);
+    assert_eq!((n.ballot(1), n.tracks()), (None, before), "one to one is no majority");
+}
+
+#[test]
+fn whoever_runs_the_server_calls_a_ballot_off() {
+    let mut n = talking(|_| (), &["Ada", "Bob"]);
+    let before = n.tracks();
+    assert_eq!(why(&n.ask(Request::CancelBallot)), Some(Refusal::Value));
+    n.say(0, Request::Call { what: Motion::Next });
+    assert_eq!(n.ask(Request::CancelBallot), Reply::Done);
+    n.run(1);
+    assert_eq!((n.ballot(1), n.tracks()), (None, before));
+    assert_eq!(why(&n.say(1, Request::Ballot { yes: true })), Some(Refusal::Value));
+}
+
+#[test]
+fn alone_the_wish_is_enough() {
+    let mut n = talking(|_| (), &["Ada"]);
+    let before = n.tracks();
+    assert_eq!(n.say(0, Request::Call { what: Motion::Next }), Reply::Done);
+    n.run(1);
+    assert_eq!(n.tracks(), before + 1);
+}
+
+#[test]
+fn a_ballot_for_a_game_stays_inside_what_is_allowed() {
+    let cup = || Request::Call { what: Motion::Game(game(Mode::Cup, Modes::default())) };
+    let mut n = talking(|_| (), &["Ada"]);
+    assert_eq!(why(&n.say(0, cup())), Some(Refusal::Value), "the server plays its own game");
+    let open = |s: &mut Settings| (s.choice, s.start_after_seconds) = (Choice::Vote, 1);
+    let mut n = talking(|s| { open(s); s.sessions.cup = false; }, &["Ada"]);
+    assert_eq!(why(&n.say(0, cup())), Some(Refusal::Value), "no cups here");
+    let mut n = talking(open, &["Ada"]);
+    assert_eq!(n.say(0, cup()), Reply::Done);
 }

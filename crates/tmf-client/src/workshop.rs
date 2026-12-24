@@ -609,6 +609,7 @@ impl Workshop {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                let code = tmf_editor_app::keys::shortcut(code, &event.logical_key, self.mods.control_key() && event.state == ElementState::Pressed);
                 self.key(code, event.state == ElementState::Pressed, event.repeat, event.text.as_deref());
             }
             _ => {}

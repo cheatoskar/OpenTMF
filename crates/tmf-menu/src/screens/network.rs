@@ -228,7 +228,7 @@ fn own_player_header(s: &mut Screen) {
 }
 
 /// A copy of card `of`, `dy` higher.
-fn copy_card(s: &mut Screen, of: &str, id: &str, dy: f32) {
+pub(super) fn copy_card(s: &mut Screen, of: &str, id: &str, dy: f32) {
     let Some(mut c) = s.root.find(of).cloned() else { return };
     c.translate(0.0, dy);
     c.id = Some(id.into());

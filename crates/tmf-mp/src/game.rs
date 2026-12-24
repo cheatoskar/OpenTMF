@@ -129,7 +129,7 @@ pub struct Game {
     pub session: Mode,
     /// What a track needs is always added.
     pub modes: Modes,
-    /// Words of `tmf_modes::items::ItemSet`, with spaces between them; `None` = all. The track's own list cuts it further.
+    /// Words of `tmf_modes::items::ItemSet`, with spaces between them; `None` = the usual ones, see `ItemOptions::on_track`.
     pub items: Option<String>,
     /// How the modes play. The list of items stands in `items`, see [`Game::race_options`].
     #[serde(skip_serializing_if = "Options::is_default")]
@@ -209,7 +209,7 @@ impl Game {
         match &self.items {
             Some(words) if words.len() > MAX_ITEM_WORDS => Err("too long".into()),
             Some(words) => ItemSet::parse(words),
-            None => Ok(ItemSet::ALL),
+            None => Ok(self.options.items.item_set()),
         }
     }
 

@@ -80,7 +80,7 @@ impl Play {
     }
 
     /// Tracks this game can be played on. `Err`: why there is none, or not all of a list.
-    fn choose(&self, g: &Game, frame: &Frame) -> Result<Vec<usize>, String> {
+    pub(super) fn choose(&self, g: &Game, frame: &Frame) -> Result<Vec<usize>, String> {
         g.check()?;
         let fits = |i: &usize| obstacle(frame, g.session, g.modes, self.tracks[*i].needs()).map_or(Ok(()), |o| Err(format!("{}: {}", self.tracks[*i].title, o.text())));
         if let Some(o) = obstacle(frame, g.session, g.modes, game::Needs::default()) {
@@ -187,7 +187,7 @@ pub fn line(e: &ServerEvent) -> Option<String> {
     Some(text.chars().filter(|c| !c.is_control()).take(crate::admin::LOG_LINE_BYTES / 4).collect())
 }
 
-fn refuse(why: Refusal, text: impl Into<String>) -> Reply {
+pub(super) fn refuse(why: Refusal, text: impl Into<String>) -> Reply {
     Reply::error(why, text)
 }
 
@@ -229,7 +229,7 @@ impl Server {
     }
 
     /// At once in the lobby, otherwise after the game that is on.
-    fn choose(&mut self, g: Game, now_ms: u64) -> Result<(), String> {
+    pub(super) fn choose(&mut self, g: Game, now_ms: u64) -> Result<(), String> {
         let frame = self.cfg.settings.frame();
         if !self.flow.is_held() {
             self.play.choose(&g, &frame)?;
@@ -433,6 +433,7 @@ impl Server {
                 _ => refuse(Refusal::Unknown, "no such proposal"),
             },
             Request::Lobby => Reply::Lobby { lobby: self.lobby_now() },
+            Request::Listen | Request::Chat { .. } | Request::Call { .. } | Request::Ballot { .. } | Request::CancelBallot => self.talk(voter, r, now_us),
             Request::Start => {
                 if !self.flow.is_held() {
                     return refuse(Refusal::Value, "the game is on already");
@@ -502,6 +503,7 @@ impl Server {
             Some(p) => Some(p).filter(|p| !p.is_empty()),
         };
         new.has_password = false;
+        new.other = self.cfg.settings.other.clone();
         // Without any track everything is allowed that could be played on one.
         let fits = |new: &Settings| if self.play.tracks.is_empty() { Ok(()) } else { self.play.choose(&new.game, &new.frame()).map(|_| ()) };
         if let Err(e) = new.check().and_then(|()| fits(&new)) {

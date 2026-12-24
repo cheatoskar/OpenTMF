@@ -44,6 +44,10 @@ max_ping_ms = 0
 # With "vote" and "rotation" and both at 0 it starts after 30 seconds.
 start_when_ready = 0
 start_after_seconds = 0
+# Players write to each other. Nothing of it is stored or logged.
+chat = true
+# Players vote on the next track, and with choice = "vote" on another game, while one is on.
+ballots = true
 # Own presets for the lobby: [[presets]] with a name and [presets.game] like [game] below.
 presets = []
 

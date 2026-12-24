@@ -21,6 +21,8 @@ pub enum Event {
     GearChange,
     /// The horn key was pressed (`AudioControl::horn`); never derived from the snapshots.
     Horn,
+    /// A sound of the kart items: loudness, -1 left to 1 right, and its speed (1 = as made).
+    Kart { sound: crate::kart::KartSound, gain: f32, pan: f32, pitch: f32 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

@@ -33,7 +33,7 @@ pub struct Options {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ItemOptions {
-    /// Words of [`ItemSet`] with spaces between them; `None` = all. The track's own list cuts it further.
+    /// Words of [`ItemSet`] with spaces between them; `None` = [`ItemSet::USUAL`]. See [`ItemOptions::on_track`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed: Option<String>,
     /// Seconds until a box that was taken is there again.
@@ -49,13 +49,26 @@ impl Default for ItemOptions {
 }
 
 impl ItemOptions {
-    /// All items if the list cannot be read.
+    fn listed(&self) -> Option<ItemSet> {
+        self.allowed.as_deref().filter(|w| w.len() <= MAX_WORDS).and_then(|w| ItemSet::parse(w).ok())
+    }
+
+    /// The usual items if the list cannot be read.
     pub fn item_set(&self) -> ItemSet {
-        self.allowed.as_deref().filter(|w| w.len() <= MAX_WORDS).and_then(|w| ItemSet::parse(w).ok()).unwrap_or_default()
+        self.listed().unwrap_or(ItemSet::USUAL)
     }
 
     pub fn allow(&mut self, set: ItemSet) {
-        self.allowed = (set != ItemSet::ALL).then(|| set.to_string());
+        self.allowed = (set != ItemSet::USUAL).then(|| set.to_string());
+    }
+
+    /// What is dealt on a track with this list of its own. Nobody chose: the track decides.
+    pub fn on_track(&self, track: ItemSet) -> ItemSet {
+        match self.listed() {
+            Some(chosen) => chosen.and(track),
+            None if track == ItemSet::ALL => ItemSet::USUAL,
+            None => track,
+        }
     }
 }
 
@@ -114,8 +127,8 @@ impl Options {
     /// Every value within its limits.
     #[must_use]
     pub fn cleaned(mut self) -> Options {
-        let set = self.items.item_set();
-        self.items.allow(set);
+        // A list that names the usual ones stays a list: the checksum of a race goes over the words.
+        self.items.allowed = self.items.listed().map(|s| s.to_string());
         self.items.box_seconds = self.items.box_seconds.clamp(1, 60);
         self.items.checkpoints = self.items.checkpoints.clamp(1, 20);
         self.portal.distance = self.portal.distance.min(MAX_DISTANCE);
@@ -176,13 +189,31 @@ mod tests {
     #[test]
     fn the_list_of_items_goes_there_and_back() {
         let mut i = ItemOptions::default();
-        assert_eq!(i.item_set(), ItemSet::ALL);
+        assert_eq!(i.item_set(), ItemSet::USUAL);
         i.allow(ItemSet::NONE.with(Item::Oil).with(Item::Boost));
         assert_eq!(i.allowed.as_deref(), Some("boost oil"));
         assert!(i.item_set().has(Item::Oil) && !i.item_set().has(Item::Dart));
         i.allow(ItemSet::NONE);
         assert!(i.item_set().is_empty(), "none at all is a choice too");
         i.allow(ItemSet::ALL);
+        assert_eq!(i.item_set(), ItemSet::ALL);
+        i.allow(ItemSet::USUAL);
         assert_eq!(i, ItemOptions::default());
+    }
+
+    #[test]
+    fn a_track_that_asks_for_rare_items_gets_them() {
+        let track = ItemSet::NONE.with(Item::Winch).with(Item::Oil);
+        let mut i = ItemOptions::default();
+        assert_eq!((i.on_track(ItemSet::ALL), i.on_track(track)), (ItemSet::USUAL, track));
+        i.allow(ItemSet::NONE.with(Item::Oil).with(Item::Boost));
+        assert_eq!(i.on_track(track), ItemSet::NONE.with(Item::Oil), "a choice cuts the list of the track");
+    }
+
+    #[test]
+    fn a_list_of_the_usual_items_is_kept_word_for_word() {
+        let words = ItemSet::USUAL.to_string();
+        let o = Options { items: ItemOptions { allowed: Some(words.clone()), ..Default::default() }, ..Default::default() };
+        assert_eq!(o.cleaned().items.allowed, Some(words));
     }
 }

@@ -179,7 +179,15 @@ pub fn now_secs() -> i64 {
 
 /// An icon link the launcher may load: a hub entry's icon on the hub's file path.
 pub fn icon_allowed(offer: &Offer, hub_url: &str) -> bool {
-    let l = &offer.icon_link;
+    picture_allowed(offer, &offer.icon_link, hub_url)
+}
+
+/// The same for its banner.
+pub fn banner_allowed(offer: &Offer, hub_url: &str) -> bool {
+    picture_allowed(offer, &offer.banner_link, hub_url)
+}
+
+fn picture_allowed(offer: &Offer, l: &str, hub_url: &str) -> bool {
     offer.source == hub_url
         && l.len() > ICON_PREFIX.len()
         && l.len() <= 512
@@ -250,6 +258,7 @@ pub(crate) mod tests {
         json!({ "api": 1, "game": "OpenTMF", "products": { "wr-hunter": {
             "name": "WR Hunter", "author": "TM Horizon authors", "type": "modification", "kind": "native",
             "description": "World record times.", "icon_link": "https://hub.tm-horizon.com/files/images/abc.png",
+            "banner_link": "https://hub.tm-horizon.com/files/images/wide.jpg",
             "homepage": "https://github.com/cheatoskar/horizon-client", "source": "tm-horizon/horizon-client",
             "versions": {
                 "0.4.0+windows-x64": { "platform": "windows-x64", "abi": 1, "min_host": "0.4.0", "executable": "plugin.json",
@@ -286,7 +295,12 @@ pub(crate) mod tests {
         assert_eq!((o.id.as_str(), o.version_text.as_str(), o.platform.as_str()), ("wr-hunter", "0.4.0", "windows-x64"));
         assert_eq!(o.min_host.as_ref().unwrap().to_string(), "0.4.0");
         assert_eq!(o.source, HUB_INDEX_URL);
-        assert!(icon_allowed(o, HUB_INDEX_URL));
+        assert!(icon_allowed(o, HUB_INDEX_URL) && banner_allowed(o, HUB_INDEX_URL));
+        assert_eq!(o.published, parse_iso("2026-12-20T10:00:00Z"));
+        let elsewhere = Offer { banner_link: "https://evil.example/files/a.png".into(), ..o.clone() };
+        assert!(!banner_allowed(&elsewhere, HUB_INDEX_URL) && !banner_allowed(o, "https://other.example/index.json"));
+        let none = Offer { banner_link: String::new(), ..o.clone() };
+        assert!(!banner_allowed(&none, HUB_INDEX_URL), "most entries have none");
         let (android, _) = accept(&doc, &src, None, "android-arm64", NOW).unwrap();
         assert_eq!(android[0].platform, "android-arm64");
         assert!(accept(&doc, &src, None, "linux-x64", NOW).unwrap().0.is_empty());

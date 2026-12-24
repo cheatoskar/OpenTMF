@@ -17,6 +17,7 @@ use crate::passage;
 use crate::portals::Gate;
 use crate::race::{Race, Seat};
 use crate::{Effect, Event, Outcome, TICK_S, View, rng};
+use tmf_scene::CarMotion;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -44,10 +45,13 @@ pub enum Item {
     Winch,
     /// Lies 14 m wide across the road behind the car and slows the first one that drives over it.
     Fence,
+    /// Thrown forward; rolls ahead and hits everybody around it, its owner too, when it is touched or its time is up. Programs up
+    /// to 0.4.1 do not know it: [`Items::withhold`].
+    Bomb,
 }
 
 impl Item {
-    pub const ALL: [Item; 12] = [
+    pub const ALL: [Item; 13] = [
         Item::Boost,
         Item::Clamp,
         Item::Shield,
@@ -60,6 +64,7 @@ impl Item {
         Item::Recoil,
         Item::Winch,
         Item::Fence,
+        Item::Bomb,
     ];
 
     /// Word for the item in a track (`items-allowed`) and in the settings of a server.
@@ -77,6 +82,45 @@ impl Item {
             Item::Recoil => "recoil",
             Item::Winch => "winch",
             Item::Fence => "fence",
+            Item::Bomb => "bomb",
+        }
+    }
+
+    /// Msgid of the name on the race display and in the menus.
+    pub fn name(self) -> &'static str {
+        match self {
+            Item::Boost => "|Modes|Turbo",
+            Item::Clamp => "|Modes|Brake Trap",
+            Item::Shield => "|Modes|Shield",
+            Item::Tracer => "|Modes|Red Hubcap",
+            Item::Dart => "|Modes|Green Hubcap",
+            Item::Comet => "|Modes|Blue Hubcap",
+            Item::Oil => "|Modes|Banana Peel",
+            Item::Surge => "|Modes|Star",
+            Item::Volley => "|Modes|Triple Hubcap",
+            Item::Recoil => "|Modes|Recoil",
+            Item::Winch => "|Modes|Winch",
+            Item::Fence => "|Modes|Fence",
+            Item::Bomb => "|Modes|Bomb",
+        }
+    }
+
+    /// Msgid of the one sentence that says what it does.
+    pub fn about(self) -> &'static str {
+        match self {
+            Item::Boost => "|Modes|A strong push.",
+            Item::Clamp => "|Modes|Slows whoever drives over it.",
+            Item::Shield => "|Modes|Stops the next hit.",
+            Item::Tracer => "|Modes|Chases the car ahead of you.",
+            Item::Dart => "|Modes|Rolls straight on, bounces off walls.",
+            Item::Comet => "|Modes|Rolls to the leader.",
+            Item::Oil => "|Modes|Lies behind you. Who hits it spins.",
+            Item::Surge => "|Modes|Fast, and nothing can hit you.",
+            Item::Volley => "|Modes|Three green hubcaps at once.",
+            Item::Recoil => "|Modes|Shoots back and pushes you on.",
+            Item::Winch => "|Modes|Pulls you to the car ahead.",
+            Item::Fence => "|Modes|A wide trap across the road behind you.",
+            Item::Bomb => "|Modes|Blows up ahead of you. Keep away.",
         }
     }
 
@@ -104,6 +148,20 @@ impl Default for ItemSet {
 impl ItemSet {
     pub const ALL: ItemSet = ItemSet((1 << Item::ALL.len()) - 1);
     pub const NONE: ItemSet = ItemSet(0);
+    /// What is dealt when nobody chose: the classic ones. The others are the extra items.
+    pub const USUAL: ItemSet = ItemSet(
+        1 << Item::Boost as u32
+            | 1 << Item::Tracer as u32
+            | 1 << Item::Dart as u32
+            | 1 << Item::Comet as u32
+            | 1 << Item::Oil as u32
+            | 1 << Item::Surge as u32
+            | 1 << Item::Volley as u32
+            | 1 << Item::Bomb as u32,
+    );
+
+    /// Everything else: only if somebody switches it on.
+    pub const EXTRA: ItemSet = ItemSet(ItemSet::ALL.0 & !ItemSet::USUAL.0);
 
     /// Words as [`Item::word`] has them, with spaces between them; no word at all is the empty set.
     pub fn parse(text: &str) -> Result<ItemSet, String> {
@@ -116,6 +174,16 @@ impl ItemSet {
     #[must_use]
     pub fn with(self, item: Item) -> ItemSet {
         ItemSet(self.0 | 1 << item as u32)
+    }
+
+    #[must_use]
+    pub fn or(self, other: ItemSet) -> ItemSet {
+        ItemSet(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub fn without(self, other: ItemSet) -> ItemSet {
+        ItemSet(self.0 & !other.0)
     }
 
     /// What both allow.
@@ -193,8 +261,8 @@ pub fn first_wall(walls: &dyn Walls, f: &Flight) -> Option<u32> {
 }
 
 /// Shares of [`Item::ALL`] for the leader and for the last; in between they are mixed.
-const LEADER: [u32; 12] = [10, 18, 24, 0, 5, 0, 15, 0, 0, 14, 0, 14];
-const LAST: [u32; 12] = [25, 3, 5, 15, 8, 12, 3, 9, 10, 0, 10, 0];
+const LEADER: [u32; 13] = [10, 18, 24, 0, 5, 0, 15, 0, 0, 14, 0, 14, 4];
+const LAST: [u32; 13] = [25, 3, 5, 15, 8, 12, 3, 9, 10, 0, 10, 0, 9];
 
 const BOOST_TICKS: u32 = 60;
 const BOOST_STEP: f32 = 60.0 / 3.6 / BOOST_TICKS as f32;
@@ -260,13 +328,29 @@ const DART_LIFE_TICKS: u32 = 400;
 const DART_BLIND_TICKS: u32 = 150;
 /// Until it bounced or this much time has passed it does not hit its owner.
 const DART_ARM_TICKS: u32 = 50;
-/// Flies this high over the road, looks for it from above to below, and falls where there is none.
-const DART_HEIGHT: f32 = 0.7;
-const DART_ABOVE: f32 = 1.5;
-const DART_BELOW: f32 = 3.0;
-const DART_FALL: f32 = 9.81;
+/// The middle is this high over the road. Where the road drops away by more than `DART_GRIP` in one tick, it takes off.
+pub const DART_HEIGHT: f32 = 0.7;
+const DART_GRIP: f32 = 0.35;
+/// It bounces this far from a wall.
+const DART_RIM: f32 = 0.6;
+/// As a car falls (measured on the campaign), so that it lands where the cars land.
+const DART_FALL: f32 = 25.0;
 /// Faces that look up less than this are walls.
 const ROAD_UP: f32 = 0.6;
+/// On the road: what is turned by less than about 50 degrees from it goes on as road (ramps, loops, bankings).
+const ROAD_TURN: f32 = 0.64;
+
+/// The bomb leaves the car this much faster, and upwards; on the road it keeps this share of its pace per tick. It has to stay
+/// ahead of who threw it and drives on: its time is up some 30 m ahead, also at 400 km/h.
+const BOMB_LAUNCH: f32 = 25.0;
+const BOMB_UP: f32 = 5.0;
+const BOMB_ROLLS: f32 = 0.9992;
+const BOMB_FUSE_TICKS: u32 = 160;
+/// Until then its owner does not set it off.
+const BOMB_ARM_TICKS: u32 = 40;
+const BOMB_TOUCH: f32 = 2.6;
+/// Everybody this near is hit.
+pub const BOMB_REACH: f32 = 12.0;
 
 /// How close to the owner the car ahead must have driven.
 const TRACER_REACH: f32 = 30.0;
@@ -402,9 +486,33 @@ struct Dart {
     age: u32,
     /// Ticks it flies at most without walls.
     most: u32,
+    /// Normal of the road it rolls on, or left last.
+    up: V3,
+    rolls: bool,
+    /// Its speed on the road, uphill and downhill.
+    pace: f32,
 }
 
 impl Dart {
+    fn new(id: u32, item: Item, owner: usize, car: &CarMotion, velocity: V3, rolls: bool) -> Dart {
+        let at = car.position;
+        Dart { id, item, owner, before: at, at, velocity, bounces: 0, age: 0, most: DART_BLIND_TICKS, up: math::up(car.rotation), rolls, pace: math::length(velocity) }
+    }
+
+    /// Whether a face with the normal `n` is road for it.
+    fn is_road(&self, n: V3) -> bool {
+        if self.rolls { math::dot(n, self.up) > ROAD_TURN } else { n[1] > ROAD_UP }
+    }
+
+    /// Stands on the road at `p` and goes on along it.
+    fn land(&mut self, p: V3, n: V3) {
+        let along = math::sub(self.velocity, math::scale(n, math::dot(self.velocity, n)));
+        let l = math::length(along);
+        // What falls straight down stays there.
+        self.velocity = if l > 1e-3 { math::scale(along, self.pace / l) } else { [0.0; 3] };
+        (self.at, self.up, self.rolls) = (math::add(p, math::scale(n, DART_HEIGHT)), n, true);
+    }
+
     /// One tick; `false`: it is gone.
     fn fly(&mut self, walls: Option<&dyn Walls>, portals: &[[Gate; 2]]) -> bool {
         self.age += 1;
@@ -413,50 +521,87 @@ impl Dart {
             self.at = math::add(self.at, math::scale(self.velocity, TICK_S));
             return self.age <= self.most;
         };
-        let mut left = 1.0;
-        // Two walls or portals at most in one tick: a corner.
-        for _ in 0..3 {
-            let to = math::add(self.at, math::scale(self.velocity, TICK_S * left));
-            let face = walls.face(self.at, to);
-            if let Some(o) = passage::pass(portals, self.at, to, self.velocity).filter(|o| face.is_none_or(|(s, _)| o.share <= s)) {
-                (self.before, self.at, self.velocity) = (o.at, o.at, o.velocity);
-                left *= 1.0 - o.share;
-                continue;
+        // The place of a car is that of the road below it, or a little under it.
+        if self.age == 1 && !self.rolls {
+            self.at = math::add(self.at, math::scale(self.up, 0.5 * DART_HEIGHT));
+        }
+        if self.age == 1 && self.rolls {
+            let (high, low) = (math::scale(self.up, DART_HEIGHT), math::scale(self.up, -2.0 * DART_HEIGHT));
+            let (high, low) = (math::add(self.at, high), math::add(self.at, low));
+            if let Some((share, n)) = walls.face(high, low).filter(|(_, n)| self.is_road(*n)) {
+                self.land(math::add(high, math::scale(math::sub(low, high), share)), n);
             }
-            let Some((share, n)) = face else {
+        }
+        let mut left = 1.0;
+        // A wall is met with the rim, everything else with the middle. After a bounce in the same tick a wall too, or it would
+        // stand still in a gap narrower than itself.
+        let mut rim = DART_RIM;
+        // Two walls or portals at most in one tick: a corner.
+        for _ in 0..4 {
+            let step = math::scale(self.velocity, TICK_S * left);
+            let far = math::length(step);
+            if far < 1e-6 {
+                break;
+            }
+            let to = math::add(self.at, step);
+            let reach = math::add(to, math::scale(step, rim / far));
+            let face = walls.face(self.at, reach).map(|(share, n)| (share.clamp(0.0, 1.0) * (far + rim), n));
+            let gate = passage::pass(portals, self.at, reach, self.velocity).filter(|o| face.is_none_or(|(d, _)| o.share * (far + rim) <= d + 0.01));
+            if gate.is_some() {
+                // The wall behind an open portal does not count.
+                if let Some(o) = passage::pass(portals, self.at, to, self.velocity) {
+                    self.up = [0.0, 1.0, 0.0];
+                    (self.before, self.at, self.velocity, self.rolls) = (o.at, o.at, o.velocity, false);
+                    left *= 1.0 - o.share;
+                    continue;
+                }
+                self.at = to;
+                break;
+            }
+            let Some((d, n)) = face.filter(|(d, n)| *d <= far || !self.is_road(*n)) else {
                 self.at = to;
                 break;
             };
-            let share = share.clamp(0.0, 1.0);
-            // Just in front of the face, so that the next look does not start behind it.
-            let hit = math::add(self.at, math::scale(math::sub(to, self.at), share));
-            self.at = math::add(hit, math::scale(n, 0.05));
-            left *= 1.0 - share;
-            if n[1] > ROAD_UP {
-                // Uphill or landing: on over the road.
-                self.velocity[1] = 0.0;
-                self.at[1] += DART_HEIGHT;
-                break;
+            let from = self.at;
+            let hit = |d: f32| math::add(from, math::scale(step, d / far));
+            if self.is_road(n) {
+                // Uphill, or a landing.
+                self.land(hit(d), n);
+                left *= 1.0 - d / far;
+                continue;
             }
             self.bounces += 1;
-            if self.bounces > if self.item == Item::Volley { 0 } else { DART_BOUNCES } {
+            if self.item != Item::Bomb && self.bounces > if self.item == Item::Volley { 0 } else { DART_BOUNCES } {
                 return false;
             }
-            let flat = [n[0], 0.0, n[2]];
+            // Along the road, not into it or off it; from a ceiling straight back.
+            let up = if self.rolls { self.up } else { [0.0, 1.0, 0.0] };
+            let flat = math::sub(n, math::scale(up, math::dot(n, up)));
             let l = math::length(flat);
-            if l < 0.1 {
-                return false;
-            }
-            let flat = math::scale(flat, 1.0 / l);
+            let flat = if l < 0.1 { n } else { math::scale(flat, 1.0 / l) };
+            // Falling onto something steep it may already move away from it sideways: turning that round would lead into it again.
+            let flat = if math::dot(self.velocity, flat) < 0.0 { flat } else { n };
+            let go = (d - rim.max(0.05)).max(0.0);
+            rim = 0.0;
+            self.at = hit(go);
             self.velocity = math::sub(self.velocity, math::scale(flat, 2.0 * math::dot(self.velocity, flat)));
+            left *= 1.0 - go / far;
         }
-        let look = |y: f32| [self.at[0], self.at[1] + y, self.at[2]];
-        match walls.face(look(DART_ABOVE), look(-DART_BELOW)).filter(|(_, n)| n[1] > ROAD_UP) {
-            Some((share, _)) => {
-                let road = self.at[1] + DART_ABOVE - share * (DART_ABOVE + DART_BELOW);
-                (self.at[1], self.velocity[1]) = (road + DART_HEIGHT, 0.0);
+        if self.rolls {
+            let down = math::sub(self.at, math::scale(self.up, DART_HEIGHT + DART_GRIP));
+            match walls.face(self.at, down).filter(|(_, n)| self.is_road(*n)) {
+                Some((share, n)) => self.land(math::add(self.at, math::scale(math::sub(down, self.at), share)), n),
+                None => self.rolls = false,
             }
-            None => self.velocity[1] -= DART_FALL * TICK_S,
+        }
+        if !self.rolls {
+            self.velocity[1] -= DART_FALL * TICK_S;
+            let down = [self.at[0], self.at[1] - DART_HEIGHT, self.at[2]];
+            if self.velocity[1] < 0.0
+                && let Some((share, n)) = walls.face(self.at, down).filter(|(_, n)| n[1] > ROAD_UP)
+            {
+                self.land([self.at[0], self.at[1] - DART_HEIGHT * share, self.at[2]], n);
+            }
         }
         self.age <= DART_LIFE_TICKS
     }
@@ -477,6 +622,8 @@ struct Contact {
 pub struct Items {
     seed: u64,
     allowed: ItemSet,
+    /// Not dealt although allowed, see [`Self::withhold`].
+    withheld: ItemSet,
     cars: Vec<Car>,
     boxes: Vec<ItemBox>,
     traps: Vec<Trap>,
@@ -509,6 +656,7 @@ impl Items {
         let mut new = Items {
             seed,
             allowed: ItemSet::ALL,
+            withheld: ItemSet::NONE,
             cars: vec![Car::default(); players],
             boxes: Vec::new(),
             traps: Vec::new(),
@@ -544,6 +692,11 @@ impl Items {
         }
     }
 
+    /// These are not dealt for now: somebody in the race plays with a program that does not know them.
+    pub fn withhold(&mut self, set: ItemSet) {
+        self.withheld = set;
+    }
+
     pub fn reset(&mut self, seed: u64) {
         self.seed = seed;
         self.cars.fill(Car::default());
@@ -560,10 +713,15 @@ impl Items {
         self.tows.retain(|(a, b, _)| *a != k && *b != k);
     }
 
+    /// Puts an item into a hand, whatever is in it: for tests and pictures.
+    pub fn give(&mut self, k: usize, item: Item) {
+        self.cars[k].hand = Some(item);
+    }
+
     /// What flies without walls.
     pub fn flights(&self) -> impl Iterator<Item = Flight> + '_ {
         let blind = self.walls.is_none();
-        self.darts.iter().filter(move |_| blind).map(|d| Flight { id: d.id, owner: d.owner, at: math::sub(d.at, math::scale(d.velocity, d.age as f32 * TICK_S)), velocity: d.velocity })
+        self.darts.iter().filter(move |d| blind && d.item != Item::Bomb).map(|d| Flight { id: d.id, owner: d.owner, at: math::sub(d.at, math::scale(d.velocity, d.age as f32 * TICK_S)), velocity: d.velocity })
     }
 
     /// The flight ends this many ticks after it began, if it is one of `owner`; never later than before.
@@ -611,7 +769,13 @@ impl Items {
         if !self.darts.is_empty() {
             let walls = self.walls.clone();
             let portals = walls.as_ref().map(|w| w.portals()).unwrap_or_default();
-            self.darts.retain_mut(|d| d.fly(walls.as_deref(), &portals));
+            self.darts.retain_mut(|d| {
+                let on = d.fly(walls.as_deref(), &portals);
+                if d.item == Item::Bomb && (walls.is_none() || d.rolls) {
+                    (d.velocity, d.pace) = (math::scale(d.velocity, BOMB_ROLLS), d.pace * BOMB_ROLLS);
+                }
+                on || d.item == Item::Bomb
+            });
         }
         self.contacts(race, out);
     }
@@ -651,7 +815,7 @@ impl Items {
         }
         let random = rng::mix(rng::mix(self.seed, race.tick), source);
         let mut shares = shares(race.place(k), race.present());
-        for (s, _) in shares.iter_mut().zip(Item::ALL).filter(|(_, i)| !self.allowed.has(*i)) {
+        for (s, _) in shares.iter_mut().zip(Item::ALL).filter(|(_, i)| !self.allowed.has(*i) || self.withheld.has(*i)) {
             *s = 0;
         }
         self.cars[k].hand = rng::choose(random, &shares).map(|i| Item::ALL[i]);
@@ -693,6 +857,17 @@ impl Items {
                     }
                     _ => false,
                 },
+                Item::Bomb => p.steady() && {
+                    let q = p.motion.rotation;
+                    let ahead = math::scale(math::forward(q), math::length(p.motion.velocity) + BOMB_LAUNCH);
+                    // Without the faces of the track nothing would bring it down again.
+                    let velocity = if self.walls.is_some() { math::add(ahead, [0.0, BOMB_UP, 0.0]) } else { [ahead[0], 0.0, ahead[2]] };
+                    self.fired = self.fired.wrapping_add(1);
+                    let mut d = Dart::new(self.fired, item, k, &p.motion, velocity, false);
+                    d.pace = math::length(ahead);
+                    self.darts.push(d);
+                    true
+                },
                 Item::Tracer | Item::Comet => match self.car_ahead(race, k, p.motion.position, item == Item::Comet) {
                     Some((target, next)) => {
                         let (at, speed) = (p.motion.position, math::length(p.motion.velocity));
@@ -706,11 +881,10 @@ impl Items {
                 Item::Dart | Item::Volley | Item::Recoil => p.steady() && {
                     let q = p.motion.rotation;
                     let fast = (math::length(p.motion.velocity) + DART_LAUNCH).max(DART_SLOWEST);
-                    let at = p.motion.position;
                     let mut shoot = |x: f32, speed: f32| {
                         let velocity = math::rotate(q, [x * speed, 0.0, speed]);
                         self.fired = self.fired.wrapping_add(1);
-                        self.darts.push(Dart { id: self.fired, item, owner: k, before: at, at, velocity, bounces: 0, age: 0, most: DART_BLIND_TICKS });
+                        self.darts.push(Dart::new(self.fired, item, k, &p.motion, velocity, true));
                     };
                     match item {
                         Item::Volley => [-VOLLEY_SPREAD, 0.0, VOLLEY_SPREAD].into_iter().for_each(|x| shoot(x, fast)),
@@ -873,6 +1047,9 @@ impl Items {
             first.is_some()
         };
         self.darts.retain(|d| {
+            if d.item == Item::Bomb {
+                return true;
+            }
             let spare = (d.bounces == 0 && d.age <= DART_ARM_TICKS).then_some(d.owner);
             !first_of(d.item, d.owner, spare, d.before, d.at, [0.0; 3], DART_RADIUS)
         });
@@ -892,6 +1069,24 @@ impl Items {
                 }
             }
         }
+        self.darts.retain(|d| {
+            if d.item != Item::Bomb {
+                return true;
+            }
+            let touches = |(k, s): (usize, &Seat)| {
+                let p = s.position().filter(|_| s.racing() && (k != d.owner || d.age > BOMB_ARM_TICKS));
+                p.is_some_and(|p| math::meet(d.before, d.at, s.before, p, BOMB_TOUCH).is_some())
+            };
+            if d.age < BOMB_FUSE_TICKS && !race.seats.iter().enumerate().any(touches) {
+                return true;
+            }
+            for (k, s) in race.seats.iter().enumerate() {
+                if s.position().is_some_and(|p| s.racing() && math::distance(p, d.at) < BOMB_REACH) {
+                    found.push(Contact { moment: 1.0, player: k, by: d.owner, item: Item::Bomb, side: 1.0 });
+                }
+            }
+            false
+        });
         // One result per car and tick, whatever was found first.
         for (k, car) in self.cars.iter_mut().enumerate() {
             let earliest = found.iter().filter(|c| c.player == k).min_by(|a, b| a.moment.total_cmp(&b.moment));
@@ -922,7 +1117,6 @@ mod tests {
     use super::*;
     use crate::drive::Drive;
     use crate::{End, Game, PlayerTick};
-    use tmf_scene::CarMotion;
 
     /// 400 km/h.
     const FAST: f32 = 400.0 / 3.6;
@@ -1500,6 +1694,271 @@ mod tests {
             turns += u32::from(was != Some(d.velocity[2]));
         }
         assert_eq!((turns, r.game.darts.len()), (DART_BOUNCES, 0));
+    }
+
+    #[test]
+    fn a_bomb_rolls_out_and_hits_everybody_around_it() {
+        let boom = |cars: &[(f32, f32, f32)], ticks: u32| {
+            let mut r = Road::new(cars);
+            r.game.walls = Some(Arc::new(Land(|_, _| 9.3)));
+            r.press(0, Item::Bomb);
+            let ev = r.run(ticks);
+            let mut hit: Vec<usize> = ev.iter().filter_map(|e| if let Event::Hit { player, by: 0, item: Item::Bomb } = e { Some(*player) } else { None }).collect();
+            hit.sort_unstable();
+            (hit, r.game.darts.len())
+        };
+        assert_eq!(boom(&[(0.0, 0.0, 0.0), (300.0, 0.0, 0.0)], BOMB_FUSE_TICKS - 1), (vec![], 1), "nobody near");
+        assert_eq!(boom(&[(0.0, 0.0, 0.0), (300.0, 0.0, 0.0)], BOMB_FUSE_TICKS).1, 0, "its time is up");
+        // The second car is touched, the third stands beside it, the thrower is too near.
+        assert_eq!(boom(&[(0.0, 0.0, 0.0), (0.0, 9.0, 0.0), (7.0, 9.0, 0.0), (60.0, 9.0, 0.0)], 100), (vec![0, 1, 2], 0));
+    }
+
+    #[test]
+    fn what_somebody_does_not_know_is_not_dealt() {
+        let mut o = ItemOptions::default();
+        o.allow(ItemSet::NONE.with(Item::Bomb).with(Item::Boost));
+        for (withheld, want) in [(ItemSet::NONE, true), (ItemSet::NONE.with(Item::Bomb), false)] {
+            let mut got = false;
+            for seed in 0..60 {
+                let mut r = Road::new(&[(0.0, 5000.0, 0.0), (0.0, 0.0, 60.0)]);
+                r.game = Items::new(2, seed, vec![[0.0, 10.0, 20.0]], None);
+                r.game.allow(o.item_set());
+                r.game.withhold(withheld);
+                r.run(60);
+                got |= r.game.cars[1].hand == Some(Item::Bomb);
+            }
+            assert_eq!(got, want);
+        }
+    }
+
+    /// Ground whose height is a function of x and z.
+    #[derive(Debug)]
+    struct Land(fn(f32, f32) -> f32);
+
+    impl Walls for Land {
+        fn face(&self, a: V3, b: V3) -> Option<(f32, V3)> {
+            let over = |t: f32| {
+                let p = math::add(a, math::scale(math::sub(b, a), t));
+                p[1] - self.0(p[0], p[2])
+            };
+            let step = (1..=64).find(|i| over(*i as f32 / 64.0) <= 0.0).filter(|_| over(0.0) > 0.0)?;
+            let (from, to) = ((step - 1) as f32 / 64.0, step as f32 / 64.0);
+            let t = from + (to - from) * over(from) / (over(from) - over(to));
+            let p = math::add(a, math::scale(math::sub(b, a), t));
+            let slope = |x: f32, z: f32| (self.0(p[0] + x, p[2] + z) - self.0(p[0] - x, p[2] - z)) / 0.02;
+            let n = [-slope(0.01, 0.0), 1.0, -slope(0.0, 0.01)];
+            Some((t, math::scale(n, 1.0 / math::length(n))))
+        }
+    }
+
+    #[test]
+    fn a_dart_follows_the_slope_the_banking_and_falls_after_a_jump() {
+        fn hill(_: f32, z: f32) -> f32 {
+            // Up, level, up to an edge, and far deeper on.
+            9.3 + if z < 20.0 { 0.0 } else if z < 50.0 { 0.25 * (z - 20.0) } else if z < 80.0 { 7.5 } else if z < 110.0 { 7.5 + 0.4 * (z - 80.0) } else { 7.5 }
+        }
+        fn bank(x: f32, z: f32) -> f32 {
+            9.3 + 0.8 * x + 0.1 * z
+        }
+        for land in [hill as fn(f32, f32) -> f32, bank] {
+            let mut r = Road::new(&[(0.0, 0.0, 0.0)]);
+            r.game.walls = Some(Arc::new(Land(land)));
+            r.press(0, Item::Dart);
+            let (mut air, mut deepest) = (0, 0.0f32);
+            for _ in 0..DART_LIFE_TICKS - 10 {
+                r.tick();
+                let d = r.game.darts.first().expect("nothing stops it");
+                // Square to the road.
+                let over = (d.at[1] - land(d.at[0], d.at[2])) * d.up[1] - DART_HEIGHT;
+                assert!(over > -0.1, "in the ground: {d:?}");
+                assert!((math::length(d.velocity) - 60.0).abs() < 1e-2 || !d.rolls, "slower: {d:?}");
+                if d.at[2] < 105.0 {
+                    assert!(over < 0.1, "off the road by {over}: {d:?}");
+                }
+                if !d.rolls {
+                    air += 1;
+                    deepest = deepest.max(d.before[1] - d.at[1]);
+                }
+            }
+            // It leaves the edge upwards at 22 m/s and comes down 12 m deeper after 2.2 s; no tick drops further than the
+            // fall does.
+            let jumps = land(0.0, 115.0) == land(0.0, 70.0);
+            assert_eq!((air > 0, (190..250).contains(&air)), (jumps, jumps), "{air}");
+            assert!(deepest < 0.4, "{deepest}");
+        }
+    }
+
+    /// The inside of a tube along x, 16 m in radius, whose lowest line is the road at y = 9.3; a wall stands across it at
+    /// x = 6.
+    #[derive(Debug)]
+    struct Tube;
+
+    const TUBE: f32 = 16.0;
+
+    impl Walls for Tube {
+        fn face(&self, a: V3, b: V3) -> Option<(f32, V3)> {
+            let middle = [0.0, 9.3 + TUBE, 0.0];
+            let (from, way) = (math::sub(a, middle), math::sub(b, a));
+            let (p, q) = ([0.0, from[1], from[2]], [0.0, way[1], way[2]]);
+            let (qq, pq, pp) = (math::dot(q, q), math::dot(p, q), math::dot(p, p) - TUBE * TUBE);
+            let round = (qq > 0.0).then(|| (-pq + (pq * pq - qq * pp).max(0.0).sqrt()) / qq).filter(|t| (0.0..=1.0).contains(t));
+            let round = round.map(|t| (t, math::scale(math::add(p, math::scale(q, t)), -1.0 / TUBE)));
+            let across = Some((6.0 - a[0]) / way[0]).filter(|t| way[0] > 0.0 && (0.0..=1.0).contains(t)).map(|t| (t, [-1.0, 0.0, 0.0]));
+            [round, across].into_iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0))
+        }
+    }
+
+    #[test]
+    fn a_dart_drives_through_a_loop_and_bounces_in_it() {
+        for aside in [0.0, 0.25] {
+            let mut car = PlayerTick { ground: [Some(16); 4], ..Default::default() };
+            // Turned a little to +x for the second one.
+            car.motion = CarMotion { position: [0.0, 9.3, 0.0], rotation: [0.0, aside, 0.0, (1.0f32 - aside * aside).sqrt()], ..Default::default() };
+            let ahead = math::forward(car.motion.rotation);
+            let mut d = Dart::new(1, Item::Dart, 0, &car.motion, math::scale(ahead, 60.0), true);
+            let (mut top, mut turned) = (0.0f32, 0);
+            // Twice round.
+            for _ in 0..320 {
+                let was = d;
+                assert!(d.fly(Some(&Tube), &[]), "it ended: {d:?}");
+                let axis = [d.at[0], 9.3 + TUBE, 0.0];
+                assert!((math::distance(d.at, axis) - (TUBE - DART_HEIGHT)).abs() < 0.05 && d.rolls, "off the road: {d:?}");
+                assert!((math::length(d.velocity) - 60.0).abs() < 1e-2);
+                assert!(d.at[0] < 6.0 - 0.1, "in the wall: {d:?}");
+                top = top.max(d.at[1]);
+                if d.bounces > was.bounces {
+                    turned += 1;
+                    assert!((d.velocity[0] + was.velocity[0]).abs() < 0.05, "as it came: {was:?} {d:?}");
+                    // Its way round the loop is not changed by the wall.
+                    assert!(math::dot(d.velocity, was.velocity) > 0.0);
+                }
+            }
+            assert!(top > 9.3 + 2.0 * TUBE - 0.8, "it was at the top: {top}");
+            assert_eq!(turned, u32::from(aside > 0.0));
+        }
+    }
+
+    /// The wheels press a car a little into the road.
+    #[test]
+    fn what_starts_under_the_road_comes_onto_it() {
+        for (item, rolls) in [(Item::Dart, true), (Item::Bomb, false)] {
+            let motion = CarMotion { position: [0.0, 9.2, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
+            let mut d = Dart::new(1, item, 0, &motion, [0.0, if rolls { 0.0 } else { BOMB_UP }, 60.0], rolls);
+            d.pace = 60.0;
+            for _ in 0..100 {
+                assert!(d.fly(Some(&Land(|_, _| 9.3)), &[]) && d.at[1] > 9.3, "{d:?}");
+            }
+            assert!(d.rolls && (d.at[1] - 10.0).abs() < 0.01 && d.at[2] > 59.0 && d.bounces == 0, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_gap_narrower_than_itself_does_not_hold_it() {
+        /// The road, and a wall on each side of a gap of 0.8 m.
+        #[derive(Debug)]
+        struct Gap;
+        impl Walls for Gap {
+            fn face(&self, a: V3, b: V3) -> Option<(f32, V3)> {
+                let at = |axis: usize, at: f32, n: f32| {
+                    let mut normal = [0.0; 3];
+                    normal[axis] = n;
+                    Some((at - a[axis]) / (b[axis] - a[axis])).filter(|t| (a[axis] - at) * n > 0.0 && (0.0..=1.0).contains(t)).map(|t| (t, normal))
+                };
+                [at(1, 9.3, 1.0), at(0, -0.4, 1.0), at(0, 0.4, -1.0)].into_iter().flatten().min_by(|p, q| p.0.total_cmp(&q.0))
+            }
+        }
+        let motion = CarMotion { position: [0.0, 9.3, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
+        let mut d = Dart::new(1, Item::Bomb, 0, &motion, [42.0, 0.0, 42.0], true);
+        for _ in 0..100 {
+            assert!(d.fly(Some(&Gap), &[]) && d.at[0].abs() < 0.4, "{d:?}");
+        }
+        assert!(d.at[2] > 25.0, "{d:?}");
+    }
+
+    #[test]
+    fn what_falls_onto_something_steep_comes_off_it() {
+        /// A wall leaning back, too steep for a road.
+        #[derive(Debug)]
+        struct Steep;
+        impl Walls for Steep {
+            fn face(&self, a: V3, b: V3) -> Option<(f32, V3)> {
+                let n = [0.96, 0.28, 0.0];
+                let (from, to) = (math::dot(a, n), math::dot(b, n));
+                (from >= 0.0 && to < 0.0).then(|| (from / (from - to), n))
+            }
+        }
+        let motion = CarMotion { position: [1.0, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
+        let mut d = Dart::new(1, Item::Bomb, 0, &motion, [2.0, -30.0, 0.0], false);
+        let mut still = 0;
+        for _ in 0..100 {
+            assert!(d.fly(Some(&Steep), &[]));
+            still += u32::from(math::length(math::sub(d.at, d.before)) < 0.01);
+        }
+        assert!(still < 3, "{still} ticks at one place, {d:?}");
+    }
+
+    /// A bomb stays until its time is up, so it must not hang under a ceiling.
+    #[test]
+    fn nothing_hangs_under_a_ceiling() {
+        /// The road at 9.3 m and a ceiling at 11.
+        #[derive(Debug)]
+        struct Low;
+        impl Walls for Low {
+            fn face(&self, a: V3, b: V3) -> Option<(f32, V3)> {
+                let at = |y: f32, n: f32| Some((y - a[1]) / (b[1] - a[1])).filter(|t| (a[1] - y) * n > 0.0 && (0.0..=1.0).contains(t)).map(|t| (t, [0.0, n, 0.0]));
+                at(9.3, 1.0).or(at(11.0, -1.0))
+            }
+        }
+        let motion = CarMotion { position: [0.0, 9.3, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
+        let mut d = Dart::new(1, Item::Bomb, 0, &motion, [0.0, 15.0, 60.0], false);
+        d.pace = 60.0;
+        for i in 1..100 {
+            assert!(d.fly(Some(&Low), &[]) && (9.3..11.0).contains(&d.at[1]), "{d:?}");
+            assert!(d.at[2] > 0.5 * i as f32, "it stopped: {d:?}");
+        }
+        assert!(d.bounces > 0 && d.rolls, "{d:?}");
+    }
+
+    #[test]
+    fn a_dart_bounces_on_a_slope_as_it_came() {
+        /// 27 degrees up to +x, with a wall that stands upright on z = 30.
+        #[derive(Debug)]
+        struct Slope(Land);
+        impl Walls for Slope {
+            fn face(&self, a: V3, b: V3) -> Option<(f32, V3)> {
+                let wall = Some((30.0 - a[2]) / (b[2] - a[2])).filter(|t| a[2] < 30.0 && b[2] > 30.0 && t.is_finite()).map(|t| (t, [0.0, 0.0, -1.0]));
+                self.0.face(a, b).into_iter().chain(wall).min_by(|a, b| a.0.total_cmp(&b.0))
+            }
+        }
+        let slope = Slope(Land(|x, _| 9.3 + 0.5 * x));
+        let q = [0.0, 0.0, (0.2318f32).sin(), (0.2318f32).cos()];
+        let motion = CarMotion { position: [0.0, 9.3, 0.0], rotation: q, ..Default::default() };
+        let mut d = Dart::new(1, Item::Dart, 0, &motion, math::rotate(q, [30.0, 0.0, 52.0]), true);
+        let first = d.velocity;
+        for _ in 0..100 {
+            assert!(d.fly(Some(&slope), &[]));
+            assert!((d.at[1] - 9.3 - 0.5 * d.at[0]) * d.up[1] - DART_HEIGHT < 0.05 && d.rolls, "{d:?}");
+            assert!(d.at[2] < 29.6, "{d:?}");
+        }
+        assert_eq!(d.bounces, 1);
+        let want = [first[0], first[1], -first[2]];
+        assert!(math::distance(d.velocity, want) < 0.1, "{first:?} {:?}", d.velocity);
+    }
+
+    #[test]
+    fn a_bomb_goes_off_ahead_of_who_threw_it() {
+        for speed in [15.0, 50.0, 80.0, FAST] {
+            let mut r = Road::new(&[(0.0, 0.0, speed)]);
+            r.game.walls = Some(Arc::new(Land(|_, _| 9.3)));
+            r.press(0, Item::Bomb);
+            let (mut events, mut ahead) = (Vec::new(), 0.0);
+            while events.is_empty() || !r.game.darts.is_empty() {
+                events.extend(r.tick());
+                ahead = r.game.darts.first().map_or(ahead, |d| d.at[2] - r.cars[0].motion.position[2]);
+            }
+            assert_eq!(events, [Event::Used { player: 0, item: Item::Bomb }], "{speed} m/s: it does not strike the one who drives on");
+            assert!((18.0..42.0).contains(&ahead), "{speed} m/s: {ahead} m ahead");
+        }
     }
 
     #[test]

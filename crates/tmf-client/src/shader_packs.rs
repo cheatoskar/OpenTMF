@@ -2,6 +2,8 @@
 
 use crate::{App, Phase};
 
+const PREPARING: [&str; 2] = ["|Menu|Preparing shaders", "|Menu|The picture changes when they are ready."];
+
 /// `--shader-pack`: after the plugin host started.
 pub fn force(spec: Option<&str>) {
     let Some(spec) = spec else { return };
@@ -41,11 +43,20 @@ impl App {
         // Behind the loading screen nobody waits for the picture to change.
         let long = gfx.scene.look_takes_long() && !matches!(&self.phase, Phase::Loading { .. }) && !matches!(&self.phase, Phase::Race(r) if r.settle.is_some());
         if long && !self.look_told {
-            tmf_plugins::shader::toast_preparing();
+            let tr = |t: &str| self.menu.as_ref().map_or_else(|| t.rsplit('|').next().unwrap_or(t).to_string(), |m| m.translate(t));
+            tmf_plugins::shader::toast_preparing(&tr(PREPARING[0]), &tr(PREPARING[1]));
         }
         self.look_told = long;
         for (id, why) in gfx.scene.take_shader_pack_failures() {
             tmf_plugins::shader::report_failed(&id, &why);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_notice_has_german_words() {
+        assert!(super::PREPARING.iter().all(|t| tmf_menu::screens::has_own_text("de", t)));
     }
 }

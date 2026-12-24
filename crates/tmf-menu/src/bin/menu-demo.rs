@@ -44,6 +44,20 @@ fn main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("unknown screen; frames: {:?}", set.frame_ids().collect::<Vec<_>>()))?,
     };
     let mut screen = screen;
+    // `--front <title> [--front-text <t>] [--front-card <a|b>] [--front-picture <jpg>] [--front-points <a|b#c|d>]`: a page in the middle of the main menu.
+    if let Some(title) = arg("--front") {
+        let picture = arg("--front-picture").and_then(|p| std::fs::read(p).ok()).and_then(|b| screens::front_picture(&b, [640, 360])).map(|i| set.add_texture(i));
+        let card = arg("--front-card").and_then(|c| c.split_once('|').map(|(a, b)| [a.to_string(), b.to_string()]));
+        let text = arg("--front-text").unwrap_or_default().replace("\\n", "\n");
+        let mut page = screens::FrontPage { title, picture, text, card, ..Default::default() };
+        // Points as `heading|text`, separated by `#`.
+        if let Some(p) = arg("--front-points") {
+            let points: Vec<_> = p.split('#').filter_map(|p| p.split_once('|')).map(|(a, b)| (a.to_string(), b.to_string())).collect();
+            page = screens::front_pages(&set, &page, &points, [w, h]).into_iter().next().unwrap_or(page);
+        }
+        println!("fits: {}", screens::front_fits(&set, &page, [w, h]));
+        screen.front(&page, w as f32 / h as f32);
+    }
     if let Some(f) = arg("--grey") {
         screen.grey_unavailable(&f);
     }

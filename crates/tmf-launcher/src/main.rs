@@ -7,11 +7,15 @@ mod bindings;
 mod branding;
 mod cups;
 mod example;
+mod fonts;
 mod gfx;
 mod i18n;
+mod intro;
 mod mods;
+mod news;
 mod pages;
 mod presets;
+mod recent;
 mod router;
 mod servers;
 mod strings;
@@ -164,6 +168,9 @@ impl ApplicationHandler for App {
             WindowEvent::CursorLeft { .. } => {
                 self.pointer = None;
                 g.drv.events.push(egui::Event::PointerGone);
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: winit::event::MouseButton::Back, .. } => {
+                self.state.mouse_back();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let (Some(b), Some(pos)) = (tmf_ui::input::pointer_button(button), self.pointer) {
@@ -335,6 +342,17 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
         ("servers", Page::Servers),
         ("info", Page::Info),
     ];
+    for t in [0.2f32, 0.5, 1.0, 1.35] {
+        state.intro = Some(intro::Intro::at(t));
+        settle(&mut drv, &mut state);
+        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+        drv.render(&mut enc, &view);
+        gpu.queue.submit(Some(enc.finish()));
+        let path = shot_name(base, &format!("intro-{:03}", (t * 100.0) as u32));
+        gfx::save_png(&gpu, &tex, w, h, &path)?;
+        println!("{}", path.display());
+    }
+    state.intro = None;
     for (name, page) in shots {
         state.page = page;
         settle(&mut drv, &mut state);
@@ -344,6 +362,30 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
         let path = shot_name(base, name);
         gfx::save_png(&gpu, &tex, w, h, &path)?;
         println!("{}", path.display());
+        // The Play page with nothing missing: at the first start, with mods, and its lower end.
+        if page == Page::Play {
+            state.client_exists = true;
+            state.shim.found_dir = Some(PathBuf::from("."));
+            let mut driven = state.recent.replace(Default::default());
+            for name in ["play-first", "play-mods", "play-end"] {
+                if name == "play-mods" {
+                    state.recent = driven.take();
+                    pages::mods::sample(&mut state.mods);
+                    state.servers.last_joined = "192.0.2.10:2350".into();
+                    state.servers.favourites = vec![tmf_mp::favourites::Favourite { name: "Sample server".into(), address: "192.0.2.11:2350".into() }];
+                }
+                state.shot_scroll = (name == "play-end").then_some(330.0);
+                settle(&mut drv, &mut state);
+                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+                drv.render(&mut enc, &view);
+                gpu.queue.submit(Some(enc.finish()));
+                let path = shot_name(base, name);
+                gfx::save_png(&gpu, &tex, w, h, &path)?;
+                println!("{}", path.display());
+            }
+            state.shot_scroll = None;
+            state.mods = mods::ModsState::new(true);
+        }
         // The Inputs page once more, scrolled to the camera keys.
         if page == Page::Controls
             && let Some(y) = state.camera_keys_y
@@ -391,76 +433,84 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
             gfx::save_png(&gpu, &tex, w, h, &path)?;
             println!("{}", path.display());
         }
-        // The Mods page once more with the rights confirmation of the first package that is off.
-        if page == Page::Mods
-            && let Some(id) = state.mods.packages.iter().find(|p| state.mods.status(p) == mods::Status::Off).map(|p| p.folder.clone())
-        {
-            state.mods.confirm = Some(mods::Confirm::Enable(id));
-            for _ in 0..4 {
-                drv.frame(|ui| state.ui(ui));
-            }
-            state.mods.confirm = None;
-            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-            drv.render(&mut enc, &view);
-            gpu.queue.submit(Some(enc.finish()));
-            let path = shot_name(base, "mods-confirm");
-            gfx::save_png(&gpu, &tex, w, h, &path)?;
-            println!("{}", path.display());
-        }
-        // The question of an update with new rights, and its banner on the other pages.
-        if page == Page::Mods
-            && let Some((id, name)) = state.mods.packages.first().map(|p| (p.folder.clone(), p.name().to_string()))
-        {
-            let rights = ["game-control", "network", "host:tmnf.exchange"].map(String::from).to_vec();
-            let new = mods::install::NewRights { id, name, version: "9.9.9".into(), rights };
-            state.mods.asks.push(mods::Ask { new, again: mods::Again::Zip(PathBuf::new()) });
-            for (name, p) in [("mods-rights", Page::Mods), ("play-rights", Page::Play)] {
-                state.page = p;
-                for _ in 0..4 {
-                    drv.frame(|ui| state.ui(ui));
-                }
-                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-                drv.render(&mut enc, &view);
-                gpu.queue.submit(Some(enc.finish()));
-                let path = shot_name(base, name);
-                gfx::save_png(&gpu, &tex, w, h, &path)?;
-                println!("{}", path.display());
-            }
-            state.page = Page::Mods;
-            state.mods.asks.clear();
-        }
-        for id in tmf_ui::addons::ALL.iter().map(|a| a.id).filter(|_| page == Page::Mods) {
-            state.addon_open = Some(id);
-            for (part, y) in [("", None), ("-more", Some(100_000.0))] {
-                state.shot_scroll = y;
-                for _ in 0..4 {
-                    drv.frame(|ui| state.ui(ui));
-                }
-                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-                drv.render(&mut enc, &view);
-                gpu.queue.submit(Some(enc.finish()));
-                let path = shot_name(base, &format!("mods-addon-{id}{part}"));
-                gfx::save_png(&gpu, &tex, w, h, &path)?;
-                println!("{}", path.display());
-            }
-            (state.shot_scroll, state.addon_open) = (None, None);
-        }
-        // Further down: the last add-on cards, the installed packages, the sources.
-        for (name, y) in [("mods-middle", 640.0), ("mods-bottom", 100_000.0)].into_iter().filter(|_| page == Page::Mods) {
-            state.shot_scroll = Some(y);
-            for _ in 0..4 {
-                drv.frame(|ui| state.ui(ui));
-            }
-            state.shot_scroll = None;
-            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-            drv.render(&mut enc, &view);
-            gpu.queue.submit(Some(enc.finish()));
-            let path = shot_name(base, name);
-            gfx::save_png(&gpu, &tex, w, h, &path)?;
-            println!("{}", path.display());
+        if page == Page::Mods {
+            mods_shots(&gpu, (&tex, &view), &mut drv, &mut state, base, size)?;
         }
     }
     Ok(())
+}
+
+/// The Mods page in all its states, with invented mods.
+fn mods_shots(
+    gpu: &gfx::Gpu,
+    (tex, view): (&wgpu::Texture, &wgpu::TextureView),
+    drv: &mut gfx::Driver,
+    state: &mut LauncherState,
+    base: &Path,
+    [w, h]: [u32; 2],
+) -> Result<(), String> {
+    use pages::mods::ModKey;
+    pages::mods::sample(&mut state.mods);
+    let mut shot = |state: &mut LauncherState, name: &str| {
+        for _ in 0..4 {
+            drv.frame(|ui| state.ui(ui));
+        }
+        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+        drv.render(&mut enc, view);
+        gpu.queue.submit(Some(enc.finish()));
+        let path = shot_name(base, name);
+        gfx::save_png(gpu, tex, w, h, &path)?;
+        println!("{}", path.display());
+        Ok::<_, String>(())
+    };
+    shot(state, "mods-tiles")?;
+    state.mods.profile.set_safe_mode(true);
+    shot(state, "mods-all-off")?;
+    state.mods_view.open(ModKey::Mod("input-view".into()));
+    shot(state, "mods-all-off-details")?;
+    state.mods_view.back();
+    state.mods.profile.set_safe_mode(false);
+    state.mods_view.open(ModKey::Addon("coop"));
+    for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        state.mods_view.shot_t = Some(t);
+        shot(state, &format!("mods-change-{:03}", (t * 100.0) as u32))?;
+    }
+    state.mods_view.shot_t = None;
+    for a in &tmf_ui::addons::ALL {
+        state.mods_view.jump(ModKey::Addon(a.id));
+        shot(state, &format!("mods-addon-{}", a.id))?;
+    }
+    for id in ["input-view", "splits", "random", "old", "map"] {
+        state.mods_view.jump(ModKey::Mod(id.into()));
+        shot(state, &format!("mods-{id}"))?;
+    }
+    state.mods.confirm = Some(mods::Confirm::Enable("random".into()));
+    shot(state, "mods-confirm")?;
+    state.mods.confirm = Some(mods::Confirm::Remove("random".into()));
+    shot(state, "mods-remove")?;
+    state.mods.confirm = None;
+    // The question of an update with new rights: its details, the tiles, and the banner on the other pages.
+    let rights = ["game-control", "network", "host:tracks.example"].map(String::from).to_vec();
+    let new = mods::install::NewRights { id: "splits".into(), name: "Splits".into(), version: "1.2.0".into(), rights };
+    state.mods.asks.push(mods::Ask { new, again: mods::Again::Zip(PathBuf::new()) });
+    state.mods_view.open(ModKey::Mod("splits".into()));
+    shot(state, "mods-rights")?;
+    state.mods_view.back();
+    shot(state, "mods-rights-tiles")?;
+    state.page = Page::Play;
+    shot(state, "play-rights")?;
+    state.page = Page::Mods;
+    state.mods.asks.clear();
+    state.mods_view.manage = true;
+    shot(state, "mods-manage")?;
+    state.shot_scroll = Some(100_000.0);
+    shot(state, "mods-manage-more")?;
+    state.shot_scroll = None;
+    state.mods_view.manage = false;
+    state.mods.offers.clear();
+    shot(state, "mods-current")?;
+    state.mods.packages.clear();
+    shot(state, "mods-empty")
 }
 
 /// `install.json` for the TM Horizon launcher (docs/PLUGIN-API.md 12): at every start from a real install, written

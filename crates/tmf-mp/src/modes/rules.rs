@@ -12,7 +12,7 @@ use crate::state::{Stamped, get_position, put_position};
 use crate::wire::{Reader, Wire, WireError, Writer};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use tmf_modes::items::{BoxSpot, Flight, Item, Walls};
+use tmf_modes::items::{BoxSpot, Flight, Item, ItemSet, Walls};
 use tmf_modes::remote::Remote;
 use tmf_modes::{CarView, Effect, End, Event, Game, Outcome, PlayerTick, View};
 use tmf_scene::{CarMotion, TICK_MS};
@@ -67,8 +67,18 @@ pub struct Wall {
 }
 
 const WALL: u8 = 1;
+/// No flight has this number: a server up to 0.4.1 leaves the answer alone, a newer one learns how many items the player's program
+/// knows.
+const KNOWN: u32 = u32::MAX;
+/// Items up to 0.4.1.
+const FIRST_ITEMS: usize = 12;
 
 impl Wall {
+    /// To be said once per race, before anything else.
+    pub fn known_items() -> Wall {
+        Wall { id: KNOWN, ticks: Item::ALL.len() as u8 }
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.u8(WALL).u32(self.id).u8(self.ticks);
@@ -241,7 +251,7 @@ fn put_event(w: &mut Writer, e: &Event) -> bool {
         Event::Blocked { player } => { w.u8(4).u8(player as u8); }
         Event::Together { join } => { w.u8(5).u8(join as u8); }
         Event::Freed { player } => { w.u8(6).u8(player as u8); }
-        Event::WrongField { .. } | Event::Opened { .. } | Event::Over(_) => return false,
+        Event::WrongField { .. } | Event::Over(_) | Event::Restarted => return false,
     }
     true
 }
@@ -389,7 +399,7 @@ impl News {
 }
 
 pub fn items(s: &Setup) -> Box<dyn ServerMode> {
-    let game = Game::new(MAX_PLAYERS, s.seed).with_options(&s.options).allow_items(s.course.items_allowed());
+    let game = Game::new(MAX_PLAYERS, s.seed).with_options_on(&s.options, &s.course);
     // Without the track's faces a dart flies straight on, and the shooter says where the first wall is.
     let walls = s.walls.clone().map(|w| w as Arc<dyn Walls>);
     let own: Vec<_> = s.course.objects.item_boxes().collect();
@@ -407,6 +417,8 @@ struct Seat {
     last: Option<Stamped>,
     finish: Option<u32>,
     delay_ms: f32,
+    /// Items the program of the player knows, if it said so.
+    items: usize,
 }
 
 struct Rules {
@@ -444,6 +456,12 @@ impl Rules {
             reported,
             reports: vec![Some(Vec::new()); MAX_PLAYERS],
         })
+    }
+
+    /// Nobody is dealt or hit by something that others cannot see.
+    fn withhold(&mut self) {
+        let least = self.seats.iter().filter(|s| s.here).map(|s| s.items.max(FIRST_ITEMS)).min().unwrap_or(FIRST_ITEMS);
+        self.game.withhold(Item::ALL.into_iter().skip(least).fold(ItemSet::NONE, ItemSet::with));
     }
 
     fn lag_ms(&self) -> u64 {
@@ -500,6 +518,7 @@ impl ServerMode for Rules {
         let k = usize::from(player);
         self.seats[k].here = true;
         self.game.set_left(k, false);
+        self.withhold();
     }
 
     fn leave(&mut self, player: u8, gone: bool, _: &mut Out) {
@@ -513,6 +532,7 @@ impl ServerMode for Rules {
             self.seats[k] = Seat::default();
             self.reports[k] = Some(Vec::new());
         }
+        self.withhold();
     }
 
     fn finished(&mut self, player: u8, time_ms: u32) {
@@ -554,6 +574,11 @@ impl ServerMode for Rules {
             return self.rows(usize::from(player), Rows::read(data)?);
         }
         let w = Wall::read(data)?;
+        if w.id == KNOWN {
+            self.seats[usize::from(player)].items = usize::from(w.ticks);
+            self.withhold();
+            return Ok(());
+        }
         self.game.shorten_flight(usize::from(player), w.id, u32::from(w.ticks));
         Ok(())
     }
@@ -647,7 +672,7 @@ mod tests {
             assert!((0..b.len()).all(|i| News::read(&b[..i]).is_err()), "{n:?}");
             assert_eq!(News::read(&b), Ok(n));
         }
-        assert_eq!(News::Event(Event::Opened { field: 1 }).write(), None);
+        assert_eq!(News::Event(Event::WrongField { player: 1, field: 1 }).write(), None);
         assert!(News::read(&[CAR, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err(), "no such player");
     }
 
@@ -689,6 +714,25 @@ mod tests {
         }
         assert_eq!(out.one.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [0]);
         assert!(matches!(News::read(&out.one[0].1), Ok(News::Effect(Effect::Push { .. }))));
+    }
+
+    #[test]
+    fn a_bomb_is_only_dealt_when_every_program_knows_it() {
+        let course = Course::parse("opentmf-mode 1\nitembox 0 0 20").unwrap();
+        for (who, want) in [(&[0u8, 1][..], true), (&[0], false), (&[], false)] {
+            let mut m = items(&Setup { session: Mode::Cup, course: &course, options: only("bomb"), start_ms: 1000, seed: 3, walls: None });
+            let mut out = Out::default();
+            (0..2).for_each(|p| m.enter(p, &mut out));
+            who.iter().for_each(|p| m.message(*p, &Wall::known_items().write(), 0, &mut out).unwrap());
+            for now in (1000..3000).step_by(10) {
+                if now % 30 == 0 {
+                    m.state(0, &state(now - 50, (now - 1000) as f32 * 0.03, 30.0), now);
+                    m.state(1, &state(now - 50, -90.0, 0.0), now);
+                }
+                m.tick(now, &mut out);
+            }
+            assert_eq!(read(&out).iter().any(|n| matches!(n, News::Event(Event::Got { item: Item::Bomb, .. }))), want, "{who:?}");
+        }
     }
 
     fn spots(n: usize, x: f32) -> Vec<BoxSpot> {

@@ -5,19 +5,20 @@
 //! common rules and applies what they answer. [`Modes`] is the render thread's side: buttons in, shapes and one HUD
 //! card out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use glam::{Mat4, Quat, Vec3};
+use tmf_audio::kart::KartSound;
 use tmf_collide::{Block, Blocks};
-use tmf_menu::screens::{PositionCard, RaceHudValues};
+use tmf_menu::screens::{ItemDanger, ItemHud, PositionCard, RaceHudValues};
 use tmf_modes::fields::{CELL, Fields, Tile, TrackBlock};
 use tmf_modes::firewater::Element;
 use tmf_modes::drive::Drive;
-use tmf_modes::items::{self, BoxSpot, Flight, Item, Walls};
+use tmf_modes::items::{self, BoxSpot, Flight, Item, ItemSet, Walls};
 use tmf_modes::lockstep::Lockstep;
 use tmf_modes::objects::{Course, Object, Spot};
 use tmf_modes::options::Options;
@@ -35,7 +36,8 @@ use crate::split::{Device, MAX_PLAYERS, Setup};
 use crate::portal::{Rigid, Triangles, World};
 use crate::portal_sim::{Shared, moved_pose};
 use crate::sim_thread::RACE_CAMERAS;
-use crate::{course, experiment, item_box, mesh_gen, split_mode};
+use crate::item_fx::Puffs;
+use crate::{course, experiment, item_box, item_hud, mesh_gen, split_mode};
 
 /// The modes of the current race that have rules of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,10 +272,11 @@ pub fn watch(players: usize, track: Option<&Path>, scene: &RenderScene) -> Optio
     let (environment, blocks) = track.map(track_blocks).and_then(|r| r.inspect_err(|e| eprintln!("Game mode: blocks of the track unreadable: {e}")).ok()).unwrap_or_default();
     let marks = if kind.fire_water { paint(&mut Fields::from_blocks(&environment, &blocks), scene) } else { Vec::new() };
     let options = crate::experiment::options();
-    let without = kind.items && !course.items_allowed().and(options.items.item_set()).is_empty() && course.objects.item_boxes().next().is_none();
+    let without = kind.items && !options.items.on_track(course.items_allowed()).is_empty() && course.objects.item_boxes().next().is_none();
     let boxes = if without { shown_boxes(&options, &environment, &blocks) } else { Vec::new() };
     let shown = Arc::new(Shown::default());
-    Some((Modes { marks, boxes, ..Modes::new(kind, shown.clone(), 0, players, course, false) }, shown))
+    let faces = kind.items.then(|| Faces::of(scene));
+    Some((Modes { faces, marks, boxes, ..Modes::new(kind, shown.clone(), 0, players, course, false) }, shown))
 }
 
 /// A player's simulation under the rules of a mode.
@@ -534,21 +537,113 @@ struct Marks {
 struct Shapes {
     cube: DynamicMeshId,
     round: DynamicMeshId,
-    /// Glass and mark of the item boxes.
+    ring: DynamicMeshId,
+    /// What rolls and lies there, in the order of [`Item::ALL`].
+    things: [Option<DynamicMeshId>; Item::ALL.len()],
+    /// Glass and core of the item boxes.
     item_box: [DynamicMeshId; 2],
     marks: Vec<(usize, DynamicMeshId, [f32; 4])>,
+    /// The parts of the cars for the gold of a star: what covers the paint, and what glows over it.
+    gold: [HashMap<DynamicMeshId, DynamicMeshId>; 2],
 }
 
 const FIRE: [f32; 4] = [1.0, 0.35, 0.05, 1.0];
 const WATER: [f32; 4] = [0.1, 0.45, 1.0, 1.0];
-const CLAMP: [f32; 4] = [1.0, 0.1, 0.6, 1.0];
-const OIL: [f32; 4] = [0.08, 0.05, 0.12, 1.0];
-const TRACER: [f32; 4] = [0.6, 1.0, 0.2, 1.0];
-const DART: [f32; 4] = [1.0, 0.75, 0.1, 1.0];
-const COMET: [f32; 4] = [0.75, 0.35, 1.0, 1.0];
+const ROPE: [f32; 4] = [1.0, 0.6, 0.15, 1.0];
 /// The alpha makes the renderer blend it like a ghost car.
-const SURGE: [f32; 4] = [0.9, 1.0, 0.35, 1.0];
-const SHIELD: [f32; 4] = [0.5, 0.85, 1.0, 0.25];
+const SHIELD: [f32; 3] = [0.4, 0.8, 1.0];
+/// Height of a rolling hubcap above the road.
+const SKIM: f32 = 0.06;
+/// Farthest road from what rolls or lies on it.
+const ROAD_NEAR: f32 = 1.1;
+
+fn shot_color(i: Item) -> [f32; 3] {
+    match i {
+        Item::Tracer => tmf_kart::models::RED,
+        Item::Comet => tmf_kart::models::BLUE,
+        Item::Recoil => tmf_kart::models::AMBER,
+        _ => tmf_kart::models::GREEN,
+    }
+}
+
+/// How long the pictures run through the field after a box, one of them, and how long a sentence stays.
+const ROLL: Duration = Duration::from_millis(700);
+const ROLL_STEP: Duration = Duration::from_millis(70);
+const HINT: Duration = Duration::from_secs(5);
+/// From here on something that comes at a car is shown (m).
+const DANGER_REACH: f32 = 120.0;
+
+/// Items this program has explained, per seat of this computer.
+static EXPLAINED: Mutex<[ItemSet; MAX_PLAYERS]> = Mutex::new([ItemSet::NONE; MAX_PLAYERS]);
+
+/// A sound to play, for [`crate::sound::Sound::kart`].
+#[derive(Clone, Copy, Debug)]
+pub struct Noise {
+    /// Whom it warns; `None`: it is for all.
+    pub seat: Option<usize>,
+    pub sound: KartSound,
+    pub gain: f32,
+    pub pan: f32,
+    pub pitch: f32,
+}
+
+/// Time between two beeps: shorter the nearer it is.
+fn beat(near: f32) -> f32 {
+    0.45 - 0.33 * near
+}
+
+/// The item in a hand, since when, and whether its sentence is due.
+#[derive(Clone, Copy)]
+struct Hand {
+    item: Item,
+    since: Instant,
+    new: bool,
+}
+
+/// A hubcap that seeks a car: where it was last, and how near it has been. Round a bend or in a loop it does not point at the
+/// car for a while and still comes.
+#[derive(Clone, Copy, Debug)]
+struct Stalk {
+    item: Item,
+    at: Vec3,
+    nearest: f32,
+}
+
+/// What comes at the car at `at` with the turn `q`: the nearest, its side and how near it is.
+fn danger(shots: &[(Item, [f32; 3], [f32; 3])], at: Vec3, q: Quat, stalk: &mut Option<Stalk>) -> Option<(Item, f32, f32)> {
+    let shots = shots.iter().map(|(i, before, now)| (*i, Vec3::from_array(*before), Vec3::from_array(*now)));
+    let coming = shots.clone().filter_map(|(i, before, now)| {
+        let (to, way) = (at - now, (now - before).try_normalize()?);
+        let far = to.length();
+        // One's own shot moves away.
+        (far < DANGER_REACH && far > 0.1 && way.dot(to / far) > 0.75).then_some((i, now, far))
+    });
+    let mut found = coming.min_by(|a, b| a.2.total_cmp(&b.2));
+    if let (None, Some(s)) = (found, *stalk) {
+        // The way of 100 ms, between two pictures of a server. One that has turned away for good went for somebody else.
+        let same = shots.filter(|(i, _, now)| *i == s.item && now.distance(s.at) < 14.0).min_by(|a, b| a.2.distance(s.at).total_cmp(&b.2.distance(s.at)));
+        found = same.map(|(i, _, now)| (i, now, now.distance(at))).filter(|(.., far)| *far > 0.1 && *far < DANGER_REACH && *far < s.nearest + 30.0);
+    }
+    *stalk = found.filter(|f| matches!(f.0, Item::Tracer | Item::Comet)).map(|(item, now, far)| Stalk { item, at: now, nearest: stalk.map_or(far, |s| s.nearest.min(far)) });
+    let (i, now, far) = found?;
+    // The car looks along +Z, its right is -X.
+    let from = (q.inverse() * (now - at)).normalize_or_zero();
+    Some((i, (-from.x * 1.6).clamp(-1.0, 1.0), 1.0 - far / DANGER_REACH))
+}
+
+/// How long a blast is seen.
+const BLAST: Duration = Duration::from_millis(1500);
+/// And the blow that strikes a car.
+const KNOCK: Duration = Duration::from_millis(900);
+
+/// Places on the body of a car that shine with a star: nose, sides, cockpit, wheels, tail. Car axes, metres.
+const POLISHED: [Vec3; 9] = [
+    Vec3::new(0.0, 0.5, 2.1), Vec3::new(0.95, 0.75, 1.75), Vec3::new(-0.95, 0.75, 1.75), Vec3::new(0.6, 0.65, 0.3), Vec3::new(-0.6, 0.65, 0.3),
+    Vec3::new(0.0, 1.0, -0.1), Vec3::new(1.0, 0.75, -1.2), Vec3::new(-1.0, 0.75, -1.2), Vec3::new(0.0, 0.9, -1.8),
+];
+/// Middles of the wheels on the road.
+const WHEELS: [Vec3; 4] = [Vec3::new(0.86, 0.0, 1.78), Vec3::new(-0.86, 0.0, 1.78), Vec3::new(-0.88, 0.0, -1.2), Vec3::new(0.88, 0.0, -1.2)];
+
 const POST: [f32; 4] = [0.25, 0.25, 0.28, 1.0];
 /// A plate, its gate and its join share the colour of their channel.
 const CHANNELS: [[f32; 3]; 6] = [[1.0, 0.8, 0.1], [0.2, 0.8, 1.0], [1.0, 0.4, 0.7], [0.5, 1.0, 0.3], [0.7, 0.5, 1.0], [1.0, 0.55, 0.2]];
@@ -574,6 +669,20 @@ pub struct Modes {
     shapes: Option<Shapes>,
     view: View,
     notes: Vec<Option<(&'static str, Instant)>>,
+    hands: Vec<Option<Hand>>,
+    dangers: Vec<Option<(Item, f32, f32)>>,
+    stalks: Vec<Option<Stalk>>,
+    noises: Vec<Noise>,
+    /// Where bombs went off, and when.
+    blasts: Vec<(Vec3, Instant)>,
+    /// Who was struck, and when.
+    knocks: Vec<(usize, Instant)>,
+    puffs: Puffs,
+    /// Players of this computer, from `first` on.
+    seats: usize,
+    /// The last beep for each seat, and where its view lies: -1 left to 1 right.
+    beeped: [Option<Instant>; MAX_PLAYERS],
+    columns: [f32; MAX_PLAYERS],
     /// Modes the track switched on, named at the start.
     switched_on: Vec<&'static str>,
     /// Since when a player's gamepad is missing.
@@ -601,7 +710,7 @@ pub fn attach(first: Box<dyn Simulation>, others: Vec<Box<dyn Simulation>>, gate
     let (mut marks, mut boxes, mut across, mut faces) = (Vec::new(), Vec::new(), Vec::new(), None);
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     let options = crate::experiment::options();
-    let mut game = Game::new(players, if automated { 1 } else { clock }).with_options(&options);
+    let mut game = Game::new(players, if automated { 1 } else { clock }).with_options_on(&options, &course);
     if kind.fire_water {
         let mut fields = Fields::from_blocks(&environment, &blocks);
         marks = paint(&mut fields, scene);
@@ -613,16 +722,17 @@ pub fn attach(first: Box<dyn Simulation>, others: Vec<Box<dyn Simulation>>, gate
         game = game.with_coop(&course.objects);
     }
     if kind.items {
+        item_hud::prepare();
         let placed: Vec<_> = course.objects.item_boxes().map(BoxSpot::from).collect();
         let f = Faces::of(scene);
         faces = Some(f.clone());
-        if placed.is_empty() && !course.items_allowed().and(options.items.item_set()).is_empty() {
+        if placed.is_empty() && !options.items.on_track(course.items_allowed()).is_empty() {
             across = rows_of(triggers, &options, &f);
             boxes = shown_boxes(&options, &environment, &blocks);
         }
         println!("Items: {} boxes on the track, {} across its checkpoints", placed.len(), across.len());
         let all = if placed.is_empty() { across.clone() } else { placed };
-        game = game.with_boxes(all, Some(f)).allow_items(course.items_allowed());
+        game = game.with_boxes(all, Some(f));
     }
     let hub = Hub::new(game);
     let mut sims: Vec<Box<dyn Simulation>> = Vec::new();
@@ -644,6 +754,9 @@ pub fn attach_online(sim: Box<dyn Simulation>, rules: Arc<dyn Rules>, me: usize,
     let boxes = blocks.map(|(environment, blocks)| shown_boxes(&crate::experiment::options(), &environment, &blocks)).unwrap_or_default();
     // A server that does not know the track asks where a projectile meets a wall.
     let faces = if kind.items { sim.render_scene().inspect_err(|e| eprintln!("Game mode: the walls of the track are not known: {e}")).ok().map(|s| Faces::of(&s)) } else { None };
+    if kind.items {
+        item_hud::prepare();
+    }
     let rows = faces.as_ref().filter(|_| without).map(|f| rows_of(triggers, &crate::experiment::options(), f)).unwrap_or_default();
     let sim = Box::new(ModeSim::new(sim, rules.clone(), gates.clone(), me, 0));
     (sim, Some(Modes { rows, boxes, faces, ..Modes::new(kind, rules, me, tmf_mp::MAX_PLAYERS, course, automated) }))
@@ -786,16 +899,50 @@ fn push_face(m: &mut Mesh, corners: &[Vec3]) {
     }
 }
 
-/// Item key of a keyboard player: next to the driving keys and without another job. Shift would be nearer to the
+/// Item keys of a keyboard player: next to the driving keys and without another job. Shift would be nearer to the
 /// arrows, but five presses open the sticky keys of Windows.
-fn item_key(d: Device, map: &KeyMap) -> Option<KeyCode> {
+fn item_keys(d: Device, map: &KeyMap) -> Vec<KeyCode> {
     match d {
-        Device::Wasd => Some(KeyCode::KeyQ),
-        // Left of the right shift key.
-        Device::Arrows => Some(KeyCode::Slash),
-        Device::Keyboard => [KeyCode::KeyQ, KeyCode::KeyX, KeyCode::Slash].into_iter().find(|k| map.actions(*k).next().is_none()),
-        Device::Pad(_) | Device::Scripted => None,
+        Device::Wasd => vec![KeyCode::KeyQ],
+        // Beside the arrows, and left of the right shift key for keyboards without a number pad.
+        Device::Arrows => vec![KeyCode::Numpad1, KeyCode::Slash],
+        Device::Keyboard => [KeyCode::KeyQ, KeyCode::KeyX, KeyCode::Slash].into_iter().find(|k| map.actions(*k).next().is_none()).into_iter().collect(),
+        Device::Pad(_) | Device::Scripted => Vec::new(),
     }
+}
+
+/// One of the players uses items with this key, whatever else it does in a race for one.
+pub fn is_item_key(code: KeyCode, devices: &[Device], map: &KeyMap) -> bool {
+    devices.iter().any(|d| item_keys(*d, map).contains(&code))
+}
+
+/// What is printed on the item keys or the button of `d`; `None`: the only player, who has every device.
+pub fn item_label(d: Option<Device>, map: &KeyMap, pad: &Pad) -> String {
+    let button = match d {
+        Some(Device::Pad(id)) => pad.item_label(Some(id)),
+        None => pad.item_label(None),
+        _ => None,
+    };
+    let keys = item_keys(d.unwrap_or(Device::Keyboard), map).into_iter().map(printed);
+    keys.chain(button.map(String::from)).collect::<Vec<_>>().join(" / ")
+}
+
+/// A key as the keyboard layout in use has it.
+fn printed(code: KeyCode) -> String {
+    let name = tmf_ui::settings::key_name(code);
+    #[cfg(windows)]
+    if !name.starts_with("Numpad") {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK, MapVirtualKeyW};
+        use winit::platform::scancode::PhysicalKeyExtScancode;
+        if let Some(scan) = winit::keyboard::PhysicalKey::Code(code).to_scancode() {
+            // SAFETY: plain values in and out. The top bit marks a dead key.
+            let c = unsafe { MapVirtualKeyW(MapVirtualKeyW(scan, MAPVK_VSC_TO_VK), MAPVK_VK_TO_CHAR) } & 0xffff;
+            if let Some(c) = char::from_u32(c).filter(|c| !c.is_control() && !c.is_whitespace()) {
+                return c.to_uppercase().to_string();
+            }
+        }
+    }
+    tmf_ui::settings::key_label(&name)
 }
 
 impl Modes {
@@ -813,6 +960,16 @@ impl Modes {
             shapes: None,
             view: View::default(),
             notes: vec![None; players],
+            hands: vec![None; players],
+            dangers: vec![None; players],
+            stalks: vec![None; players],
+            noises: Vec::new(),
+            blasts: Vec::new(),
+            knocks: Vec::new(),
+            puffs: Puffs::default(),
+            seats: 1,
+            beeped: [None; MAX_PLAYERS],
+            columns: [0.0; MAX_PLAYERS],
             away: Vec::new(),
             ended: None,
             began: Instant::now(),
@@ -829,6 +986,11 @@ impl Modes {
         self.first = k;
     }
 
+    /// Item button of everybody at this computer.
+    pub fn press_all(&self) {
+        (0..self.seats).for_each(|k| self.hub.press(self.first + k));
+    }
+
     /// Item button of the only player at this computer, who has every device.
     pub fn solo_key(&self, code: KeyCode, map: &KeyMap) {
         self.key(code, &[Device::Keyboard], map);
@@ -842,7 +1004,7 @@ impl Modes {
 
     pub fn key(&self, code: KeyCode, devices: &[Device], map: &KeyMap) {
         for (k, d) in devices.iter().enumerate() {
-            if item_key(*d, map) == Some(code) {
+            if item_keys(*d, map).contains(&code) {
                 self.hub.press(self.first + k);
             }
         }
@@ -911,9 +1073,10 @@ impl Modes {
     }
 
     /// Creates the shapes in the renderer, after every load of the track.
+    /// The cars are there already.
     pub fn load_shapes(&mut self, scene: &mut SceneRenderer) {
         let of_class = |scene: &mut SceneRenderer, m: &Mesh, class| scene.add_dynamic_mesh(m, DynamicMaterial { class, color: [1.0; 4], texture: None });
-        let item_box = [of_class(scene, &item_box::shell(), MaterialClass::AlphaBlend), of_class(scene, &item_box::mark(), MaterialClass::Opaque)];
+        let item_box = [of_class(scene, &item_box::shell(), MaterialClass::AlphaBlend), of_class(scene, &item_box::core(), MaterialClass::Opaque)];
         scene.set_vertex_glass(item_box[0]);
         let mut add = |m: &Mesh| of_class(scene, m, MaterialClass::Opaque);
         let mut marks = Vec::new();
@@ -924,24 +1087,144 @@ impl Modes {
                 }
             }
         }
-        self.shapes = Some(Shapes { cube: add(&mesh_gen::cube()), round: add(&tmf_render::synth::sphere_mesh(8, 16)), item_box, marks });
+        let things = if self.kind.items { Item::ALL.map(|i| tmf_kart::models::thing(i).map(|s| add(&s.mesh()))) } else { Default::default() };
+        let gold = [MaterialClass::Opaque, MaterialClass::Additive].map(|c| if self.kind.items { scene.add_unpolished_cars(c) } else { HashMap::new() });
+        let mut add = |m: &Mesh| of_class(scene, m, MaterialClass::Opaque);
+        self.shapes = Some(Shapes { gold, things, cube: add(&mesh_gen::cube()), round: add(&tmf_render::synth::sphere_mesh(24, 48)), ring: add(&tmf_kart::models::ring().mesh()), item_box, marks });
     }
 
     /// Takes the state of the rules and adds the shapes to every view, see [`Modes::draw`].
     pub fn frame(&mut self, now: Instant, alpha: f32, cars: &[&CarState], views: &mut [Vec<DynamicObject>]) {
+        self.seats = views.len();
         self.update(now);
-        self.draw(now, self.hub.shot_alpha(alpha), cars, views);
+        if self.kind.items {
+            self.take_hands(now);
+            for (k, (d, stalk)) in self.dangers.iter_mut().zip(&mut self.stalks).enumerate() {
+                *d = cars.get(k).and_then(|c| danger(&self.view.shots, Vec3::from_array(c.position), Quat::from_array(c.rotation).normalize(), stalk));
+            }
+            self.warn(now);
+        }
+        let mut puffs = std::mem::take(&mut self.puffs);
+        puffs.clear();
+        self.draw(now, self.hub.shot_alpha(alpha), cars, views, &mut puffs);
+        self.puffs = puffs;
+    }
+
+    /// Fire, smoke and sparks of the last [`Modes::frame`]; `None` without items.
+    pub fn puffs(&self) -> Option<&Puffs> {
+        self.kind.items.then_some(&self.puffs)
+    }
+
+    /// Where the views of the players lie across the screen, for the side their warnings come from.
+    pub fn set_columns(&mut self, rects: impl Iterator<Item = [u32; 4]>, width: u32) {
+        for (c, r) in self.columns.iter_mut().zip(rects) {
+            *c = (2 * r[0] + r[2]) as f32 / width.max(1) as f32 - 1.0;
+        }
+    }
+
+    /// Every seat of this computer has beeps of its own, in its own pitch. Alone the side is that of what comes, in split
+    /// screen that of the player's view.
+    fn warn(&mut self, now: Instant) {
+        const TONES: [f32; MAX_PLAYERS] = [1.0, 1.26, 0.84, 1.5];
+        for seat in 0..self.seats.min(MAX_PLAYERS) {
+            let Some((item, side, near)) = self.dangers.get(self.first + seat).copied().flatten() else {
+                self.beeped[seat] = None;
+                continue;
+            };
+            if self.beeped[seat].is_some_and(|t| now.saturating_duration_since(t).as_secs_f32() < beat(near)) {
+                continue;
+            }
+            self.beeped[seat] = Some(now);
+            let sound = if item == Item::Comet { KartSound::WarnFirst } else { KartSound::Warn };
+            let pan = if self.seats > 1 { (1.5 * self.columns[seat] + 0.2 * side).clamp(-1.0, 1.0) } else { side * 0.8 };
+            self.noise(Noise { seat: Some(seat), sound, gain: 0.35 + 0.35 * near, pan, pitch: TONES[seat] * (1.0 + 0.3 * near) });
+        }
+    }
+
+    /// A bomb that is no longer there has gone off where it was; over the network nothing else says so.
+    fn find_blasts(&mut self, was: &View, now: Instant) {
+        self.blasts.retain(|(_, t)| now.saturating_duration_since(*t) < BLAST);
+        let bombs = |v: &View| v.shots.iter().filter(|s| s.0 == Item::Bomb).map(|s| Vec3::from_array(s.2)).collect::<Vec<_>>();
+        let mut there = bombs(&self.view);
+        for old in bombs(was) {
+            // The way of 100 ms, between two pictures of a server, at 500 km/h.
+            match there.iter().position(|p| p.distance(old) < 14.0) {
+                Some(i) => drop(there.swap_remove(i)),
+                None => {
+                    self.blasts.push((old, now));
+                    self.noise(Noise { seat: None, sound: KartSound::Boom, gain: 0.9, pan: 0.0, pitch: 1.0 });
+                }
+            }
+        }
+    }
+
+    /// Whoever begins to turn was struck; a recorded race says it only so.
+    fn find_knocks(&mut self, was: &View, now: Instant) {
+        self.knocks.retain(|(_, t)| now.saturating_duration_since(*t) < KNOCK);
+        for k in 0..self.view.cars.len() {
+            let (Some(old), new) = (was.cars.get(k).copied(), self.view.cars[k]) else { continue };
+            if new.spinning && !old.spinning {
+                self.knock(k, now);
+            }
+            if new.surge && !old.surge {
+                self.noise(Noise { seat: None, sound: KartSound::Star, gain: self.loud(k), pan: 0.0, pitch: 1.0 });
+            }
+        }
+    }
+
+    fn knock(&mut self, k: usize, now: Instant) {
+        // The event and the picture of the same blow.
+        if !self.knocks.iter().any(|(j, _)| *j == k) {
+            self.knocks.push((k, now));
+            self.noise(Noise { seat: None, sound: KartSound::Hit, gain: self.loud(k), pan: 0.0, pitch: 1.0 });
+        }
+    }
+
+    /// Players of other computers are heard only faintly.
+    fn loud(&self, player: usize) -> f32 {
+        if (self.first..self.first + self.seats).contains(&player) { 0.8 } else { 0.2 }
+    }
+
+    /// A recorded race jumps to another place: nothing that is gone now went off.
+    pub fn forget(&mut self) {
+        self.view = View::default();
+        self.blasts.clear();
+        self.knocks.clear();
+    }
+
+    fn noise(&mut self, n: Noise) {
+        // Nobody takes them without a sound device.
+        if self.noises.len() < 8 {
+            self.noises.push(n);
+        }
+    }
+
+    /// What is to be heard since the last call.
+    pub fn noises(&mut self) -> impl Iterator<Item = Noise> {
+        std::mem::take(&mut self.noises).into_iter()
     }
 
     fn update(&mut self, now: Instant) {
         let (view, events) = self.hub.look();
-        self.view = view;
+        let was = std::mem::replace(&mut self.view, view);
+        if events.contains(&Event::Restarted) {
+            self.blasts.clear();
+            self.knocks.clear();
+        } else if self.kind.items {
+            self.find_blasts(&was, now);
+            self.find_knocks(&was, now);
+        }
         for e in events {
             if self.log {
                 println!("Game mode: {e:?}");
             }
             let (player, text) = match e {
-                Event::WrongField { player, .. } => (player, "|Modes|Wrong field!"),
+                // The rope of the winch says enough.
+                Event::Hit { player, item, .. } if item != Item::Winch => {
+                    self.knock(player, now);
+                    continue;
+                }
+                Event::WrongField { player, .. } => (player, "|Modes|Wrong colour: you slow down"),
                 Event::Freed { player } => (player, "|Modes|Gates open for you"),
                 _ => continue,
             };
@@ -952,8 +1235,49 @@ impl Modes {
         self.ended = self.view.over.map(|_| self.ended.unwrap_or(now));
     }
 
+    /// Remembers since when each hand holds its item.
+    fn take_hands(&mut self, now: Instant) {
+        for (k, (hand, car)) in self.hands.iter_mut().zip(&self.view.cars).enumerate() {
+            match car.hand {
+                Some(item) if hand.is_none_or(|h| h.item != item) => {
+                    // Players of other computers have no seat here.
+                    let mut known = EXPLAINED.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut new = false;
+                    if let Some(s) = known.get_mut(k.wrapping_sub(self.first)) {
+                        new = !s.has(item);
+                        *s = s.with(item);
+                    }
+                    *hand = Some(Hand { item, since: now, new });
+                }
+                Some(_) => {}
+                None => *hand = None,
+            }
+        }
+    }
+
+    /// The point of the track next to `p` and the way its face looks: below, else to the sides or above (loop, wall). `p` may
+    /// lie a little under the face, as the middle of a car does.
+    fn ground(&self, p: Vec3) -> Option<(Vec3, Vec3)> {
+        const UNDER: f32 = 0.3;
+        let faces = self.faces.as_ref()?;
+        let near = |d: Vec3| {
+            let (from, way) = (p - d * UNDER, d * (UNDER + ROAD_NEAR));
+            let (share, n) = faces.face(from.to_array(), (from + way).to_array())?;
+            let (at, n) = (from + way * share, Vec3::from_array(n));
+            Some((at.distance(p), at, if n.dot(d) > 0.0 { -n } else { n }))
+        };
+        let found = near(Vec3::NEG_Y).filter(|(_, _, n)| n.y > 0.35).or_else(|| {
+            let around = (0..27).filter(|k| *k != 13).map(|k| (Vec3::new((k % 3) as f32, (k / 3 % 3) as f32, (k / 9) as f32) - Vec3::ONE).normalize());
+            around.filter_map(near).min_by(|a, b| a.0.total_cmp(&b.0))
+        });
+        let (_, at, n) = found?;
+        // The foot of the perpendicular.
+        let (_, foot, m) = near(-n).filter(|(.., m)| m.dot(n) > 0.8).unwrap_or((0.0, at, n));
+        Some((foot, m))
+    }
+
     /// `cars`: each player's car as shown; `alpha`: how far the frame is between the last two ticks.
-    fn draw(&self, now: Instant, alpha: f32, cars: &[&CarState], views: &mut [Vec<DynamicObject>]) {
+    fn draw(&self, now: Instant, alpha: f32, cars: &[&CarState], views: &mut [Vec<DynamicObject>], puffs: &mut Puffs) {
         let Some(s) = &self.shapes else { return };
         let mut out = Vec::new();
         for (_, mesh, tint) in s.marks.iter().filter(|(f, ..)| !self.view.opened.contains(f)) {
@@ -980,43 +1304,84 @@ impl Modes {
         }
         for (item, p) in &self.view.traps {
             // The car's middle is above the road.
-            let at = Vec3::from_array(*p) - Vec3::Y * 0.7;
-            out.push(if *item == Item::Oil {
-                DynamicObject { mesh: s.round, transform: Mat4::from_scale_rotation_translation(Vec3::new(2.0, 0.08, 1.6), Quat::IDENTITY, at + Vec3::Y * 0.05), tint: OIL }
-            } else {
-                DynamicObject { mesh: s.cube, transform: Mat4::from_scale_rotation_translation(Vec3::new(2.4, 0.6, 2.4), Quat::IDENTITY, at), tint: CLAMP }
-            });
+            let at = Vec3::from_array(*p);
+            let (at, up) = self.ground(at).unwrap_or((at - Vec3::Y * 0.7, Vec3::Y));
+            if let Some(mesh) = s.things[*item as usize] {
+                let turn = Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(at.x + at.z);
+                puffs.shadow(at, up, 0.95, 0.5);
+                let size = if *item == Item::Oil { 1.1 } else { 1.3 };
+                out.push(DynamicObject { mesh, transform: Mat4::from_scale_rotation_translation(Vec3::splat(size), turn, at), tint: [1.0; 4] });
+            }
         }
         for (item, before, at) in &self.view.shots {
             let (before, at) = (Vec3::from_array(*before), Vec3::from_array(*at));
-            let p = before.lerp(at, alpha.clamp(0.0, 1.0)) + Vec3::Y * 0.6;
+            let p = before.lerp(at, alpha.clamp(0.0, 1.0));
             let ahead = (at - before).normalize_or(Vec3::Z);
-            let mut ball = |p: Vec3, size: Vec3, tint| {
-                let q = Quat::from_rotation_arc(Vec3::Z, ahead);
-                out.push(DynamicObject { mesh: s.round, transform: Mat4::from_scale_rotation_translation(size, q, p), tint });
-            };
-            match item {
-                Item::Dart | Item::Recoil => ball(p - Vec3::Y * 0.6, Vec3::new(0.18, 0.18, 1.3), DART),
-                Item::Volley => ball(p - Vec3::Y * 0.6, Vec3::new(0.14, 0.14, 0.8), DART),
-                // A head with a tail of ever smaller balls.
-                Item::Comet => (0..4).for_each(|i| ball(p - ahead * i as f32 * 0.9, Vec3::splat(0.7 - 0.15 * i as f32), COMET)),
-                _ => ball(p, Vec3::splat(0.5), TRACER),
+            let Some(mesh) = s.things[*item as usize] else { continue };
+            // On the road like a disc; in the air it keeps lying the way it goes.
+            let side = ahead.cross(Vec3::Y).normalize_or(Vec3::X);
+            let (p, up) = self.ground(p).unwrap_or((p - Vec3::Y * 0.5, side.cross(ahead)));
+            let turn = Quat::from_rotation_arc(Vec3::Y, up.normalize_or(Vec3::Y));
+            if *item == Item::Bomb {
+                // Rolls along, and swells while its time runs out.
+                let q = Quat::from_axis_angle(side, -p.dot(ahead) / 0.7);
+                let size = 0.7 + 0.05 * (30.0 * t).sin();
+                let middle = p + up * size;
+                let transform = Mat4::from_translation(middle) * Mat4::from_scale_rotation_translation(Vec3::splat(size), q, q * Vec3::Y * -size);
+                out.push(DynamicObject { mesh, transform, tint: [1.0; 4] });
+                puffs.shadow(p, up, 0.8 * size, 0.75);
+                puffs.ball(middle, size);
+                puffs.fuse(transform.transform_point3(tmf_kart::models::FUSE_END), t);
+                continue;
             }
+            let size = if *item == Item::Volley { 0.48 } else { 0.6 };
+            out.push(DynamicObject { mesh, transform: Mat4::from_scale_rotation_translation(Vec3::splat(size), turn * Quat::from_rotation_y(-16.0 * t), p + up * SKIM), tint: [1.0; 4] });
+            puffs.shadow(p, up, size, 0.8);
+            puffs.rim(p + up * SKIM, up, size);
+            let [r, g, b] = shot_color(*item);
+            puffs.rolling(p, ahead, up, size, [r, g, b], t);
         }
         if self.kind.coop {
             self.draw_plates(s, &mut out);
         }
         for (car, _) in cars.iter().zip(&self.view.cars).filter(|(_, c)| c.shield) {
             let (p, q) = (Vec3::from_array(car.position), Quat::from_array(car.rotation).normalize());
-            out.push(DynamicObject { mesh: s.round, transform: Mat4::from_scale_rotation_translation(Vec3::new(1.8, 1.3, 2.9), q, p + Vec3::Y * 0.4), tint: SHIELD });
+            // Three thin rings around the car and only a breath of a dome, so that the car stays in sight.
+            let [r, g, b] = SHIELD;
+            let mut part = |mesh, scale: Vec3, up: f32, a: f32| {
+                out.push(DynamicObject { mesh, transform: Mat4::from_scale_rotation_translation(scale, q, p + q * Vec3::Y * up), tint: [r, g, b, a] });
+            };
+            part(s.round, Vec3::new(1.8, 1.3, 2.9), 0.2, 0.07);
+            for (share, up) in [(1.0, 0.2), (0.92, 0.2 + 0.39 * 1.3), (0.7, 0.2 + 0.71 * 1.3)] {
+                part(s.ring, Vec3::new(1.8 * share, 1.0, 2.9 * share), up, 0.75);
+            }
         }
-        // A row of slanted stakes, and a rope of links.
+        for (k, since) in &self.knocks {
+            let Some(car) = cars.get(*k) else { continue };
+            let (p, up) = (Vec3::from_array(car.position), Quat::from_array(car.rotation).normalize() * Vec3::Y);
+            puffs.knock(p, up, now.saturating_duration_since(*since).as_secs_f32().min(KNOCK.as_secs_f32()), KNOCK.as_secs_f32());
+        }
+        for (k, (car, _)) in cars.iter().zip(&self.view.cars).enumerate().filter(|(_, (_, c))| c.spinning) {
+            let (p, q) = (Vec3::from_array(car.position), Quat::from_array(car.rotation).normalize());
+            for (i, w) in WHEELS.into_iter().enumerate() {
+                puffs.skid(p + q * w, q * Vec3::Y, (4 * k + i) as u32, t);
+            }
+        }
+        for (at, since) in &self.blasts {
+            let age = now.saturating_duration_since(*since).as_secs_f32().min(BLAST.as_secs_f32());
+            let (at, up) = self.ground(*at).unwrap_or((*at, Vec3::Y));
+            puffs.blast(at, up, age, BLAST.as_secs_f32(), items::BOMB_REACH);
+        }
+        // Barriers side by side, and a rope of links.
         for [a, b] in &self.view.fences {
             let (a, b) = (Vec3::from_array(*a) - Vec3::Y * 0.7, Vec3::from_array(*b) - Vec3::Y * 0.7);
-            let along = Quat::from_rotation_arc(Vec3::X, (b - a).normalize_or(Vec3::X));
-            for i in 0..=8 {
-                let lean = Quat::from_rotation_z(if i % 2 == 0 { 0.6 } else { -0.6 });
-                out.push(DynamicObject { mesh: s.cube, transform: Mat4::from_scale_rotation_translation(Vec3::new(0.25, 1.1, 0.25), along * lean, a.lerp(b, i as f32 / 8.0)), tint: CLAMP });
+            let Some(mesh) = s.things[Item::Fence as usize] else { continue };
+            let turn = Quat::from_rotation_arc(Vec3::X, (b - a).normalize_or(Vec3::X));
+            // One is two units wide.
+            let n = (a.distance(b) / 2.4).round().clamp(1.0, 20.0);
+            let size = a.distance(b) / n / 2.0;
+            for i in 0..n as u32 {
+                out.push(DynamicObject { mesh, transform: Mat4::from_scale_rotation_translation(Vec3::splat(size), turn, a.lerp(b, (i as f32 + 0.5) / n)), tint: [1.0; 4] });
             }
         }
         for (a, b) in &self.view.tows {
@@ -1024,19 +1389,41 @@ impl Modes {
             let (a, b) = (Vec3::from_array(a.position) + Vec3::Y * 0.6, Vec3::from_array(b.position) + Vec3::Y * 0.6);
             let links = (a.distance(b) / 2.0).clamp(2.0, 60.0) as u32;
             for i in 1..links {
-                out.push(DynamicObject { mesh: s.cube, transform: Mat4::from_scale_rotation_translation(Vec3::splat(0.22), turn * tilt, a.lerp(b, i as f32 / links as f32)), tint: TRACER });
+                out.push(DynamicObject { mesh: s.cube, transform: Mat4::from_scale_rotation_translation(Vec3::splat(0.22), turn * tilt, a.lerp(b, i as f32 / links as f32)), tint: ROPE });
             }
         }
-        // Six sparks around the car, up and down in turn.
+        // Six stars around the car, up and down in turn.
         for (car, _) in cars.iter().zip(&self.view.cars).filter(|(_, c)| c.surge) {
             let (p, q) = (Vec3::from_array(car.position), Quat::from_array(car.rotation).normalize());
+            // The sky in the bonnet and in the wing.
+            for (at, wide) in [(Vec3::new(0.0, 0.62, 1.35), 0.75), (Vec3::new(0.0, 0.95, -1.85), 1.5), (Vec3::new(0.0, 0.95, -0.7), 0.7)] {
+                puffs.sheen(p + q * at, q * Vec3::X, wide, 0.75 + 0.25 * (4.0 * t + at.z).sin());
+            }
+            puffs.glitter(p, q * Vec3::Y, q * Vec3::NEG_Z, POLISHED.into_iter().map(|at| p + q * at), t);
+            let Some(star) = s.things[Item::Surge as usize] else { continue };
             for i in 0..6 {
                 let a = 7.0 * t + i as f32 * std::f32::consts::FRAC_PI_3;
                 let at = p + q * Vec3::new(1.9 * a.cos(), 0.7 + 0.5 * (3.0 * a).sin(), 3.0 * a.sin());
-                out.push(DynamicObject { mesh: s.cube, transform: Mat4::from_scale_rotation_translation(Vec3::splat(0.35), Quat::from_rotation_y(2.0 * a) * tilt, at), tint: SURGE });
+                out.push(DynamicObject { mesh: star, transform: Mat4::from_scale_rotation_translation(Vec3::splat(0.4), Quat::from_rotation_y(2.0 * a), at), tint: [1.0; 4] });
             }
         }
         for (k, v) in views.iter_mut().enumerate() {
+            // The car itself shines: its parts once more, a hair larger, in gold, and light that runs from the nose to the tail.
+            for (car, _) in cars.iter().zip(&self.view.cars).filter(|(_, c)| c.surge) {
+                let (p, q) = (Vec3::from_array(car.position), Quat::from_array(car.rotation).normalize());
+                for i in 0..v.len() {
+                    let part = v[i];
+                    let from = part.transform.w_axis.truncate() - p;
+                    let [Some(cover), Some(glow)] = [&s.gold[0], &s.gold[1]].map(|g| g.get(&part.mesh).copied()) else { continue };
+                    if part.tint != [1.0; 4] || from.length() > 2.5 {
+                        continue;
+                    }
+                    let shine = (0.5 + 0.5 * (9.0 * t + from.dot(q * Vec3::Z)).sin()).powi(3);
+                    let larger = |by: f32| Mat4::from_translation(p) * Mat4::from_scale(Vec3::splat(by)) * Mat4::from_translation(-p) * part.transform;
+                    v.push(DynamicObject { mesh: cover, transform: larger(1.01), tint: [1.0, 0.74, 0.1, 0.98] });
+                    v.push(DynamicObject { mesh: glow, transform: larger(1.014), tint: [0.74 + 0.26 * shine, 0.52 + 0.28 * shine, 0.06 + 0.2 * shine, 1.0] });
+                }
+            }
             v.extend_from_slice(&out);
             if self.kind.coop {
                 self.draw_gates(s, self.view.cars.get(self.first + k).map_or(0, |c| c.closed), v);
@@ -1096,9 +1483,35 @@ impl Modes {
         }
     }
 
+    fn item_hud(&self, k: usize, now: Instant, tr: &impl Fn(&str) -> String, key: impl Fn() -> String) -> Option<ItemHud> {
+        let danger = self.dangers.get(k).copied().flatten().map(|(i, side, near)| {
+            // Faster the nearer it is.
+            let beat = beat(near);
+            let lit = now.duration_since(self.began).as_secs_f32() % beat < beat * 0.6;
+            ItemDanger { picture: i as usize, side, near, lit }
+        });
+        let mut out = ItemHud { danger, ..Default::default() };
+        if let Some(h) = self.hands.get(k).copied().flatten() {
+            let age = now.saturating_duration_since(h.since);
+            if age < ROLL {
+                let all: Vec<Item> = ItemSet::USUAL.iter().collect();
+                let from = h.since.saturating_duration_since(self.began).as_millis() + 3 * (age.as_millis() / ROLL_STEP.as_millis());
+                (out.picture, out.size) = (Some(all[from as usize % all.len()] as usize), 0.8);
+            } else {
+                // Lands a little larger.
+                let pop = 1.0 - ((age - ROLL).as_secs_f32() / 0.2).min(1.0);
+                (out.picture, out.size) = (Some(h.item as usize), 1.0 + 0.25 * pop);
+                out.key = key();
+                out.name = item_hud::own_name(h.item).map_or_else(|| tr(h.item.name()), String::from);
+                out.hint = (h.new && age < ROLL + HINT).then(|| tr(h.item.about()));
+            }
+        }
+        (out.picture.is_some() || out.danger.is_some()).then_some(out)
+    }
+
     /// Cards under the player's: what the modes have to say, and the item in hand. The context `|Modes|` keeps these words
-    /// from translating a menu text of the game.
-    pub fn hud(&self, k: usize, v: &mut RaceHudValues, now: Instant, tr: impl Fn(&str) -> String) {
+    /// from translating a menu text of the game. `key`: [`item_label`] of the player.
+    pub fn hud(&self, k: usize, v: &mut RaceHudValues, now: Instant, tr: impl Fn(&str) -> String, key: impl Fn() -> String) {
         let car = self.view.cars.get(k).copied().unwrap_or_default();
         let mut card = |name: String, score: String| v.positions.push(PositionCard { name, score, active: false, medal: None, icon: None });
         if now < self.began + MODES_NOTE
@@ -1124,11 +1537,14 @@ impl Modes {
         if let Some(t) = state {
             card(tr(t), String::new());
         }
-        if let Some(i) = car.hand {
-            card(tr(tmf_editor_app::panel::item_name(i)), String::new());
-        }
+        v.item = self.item_hud(k, now, &tr, key);
     }
 }
+
+#[cfg(all(test, feature = "fv"))]
+mod rides;
+#[cfg(all(test, feature = "fv"))]
+mod shots;
 
 #[cfg(test)]
 mod tests {
@@ -1322,6 +1738,142 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_at_a_car_is_seen_on_its_side() {
+        let see = |s: &[_]| danger(s, Vec3::ZERO, Quat::IDENTITY, &mut None);
+        let (_, side, near) = see(&[(Item::Tracer, [-30.0, 0.0, -41.0], [-29.7, 0.0, -40.5])]).unwrap();
+        assert!(side > 0.5 && (0.5..0.7).contains(&near), "from the right rear: {side} {near}");
+        assert!(see(&[(Item::Tracer, [0.0, 0.0, 3.0], [0.0, 0.0, 4.0])]).is_none(), "moves away");
+        assert!(see(&[(Item::Tracer, [0.0, 0.0, -300.0], [0.0, 0.0, -299.0])]).is_none(), "far away");
+        let two = [(Item::Tracer, [0.0, 0.0, -90.0], [0.0, 0.0, -89.0]), (Item::Comet, [0.0, 0.0, -20.0], [0.0, 0.0, -19.0])];
+        assert_eq!(see(&two).unwrap().0, Item::Comet, "the nearest one");
+    }
+
+    #[test]
+    fn a_warning_lasts_through_a_loop() {
+        // Straight at the car, once round a loop 12 m in radius, and on to the car.
+        let way = |s: f32| match s {
+            s if s < 60.0 => Vec3::new(0.0, 0.0, s - 110.0),
+            s if s < 60.0 + 24.0 * std::f32::consts::PI => {
+                let a = (s - 60.0) / 12.0;
+                Vec3::new(0.0, 12.0 - 12.0 * a.cos(), -50.0 + 12.0 * a.sin())
+            }
+            s => Vec3::new(0.0, 0.0, -50.0 + s - 60.0 - 24.0 * std::f32::consts::PI),
+        };
+        for (item, held) in [(Item::Tracer, true), (Item::Dart, false)] {
+            let mut stalk = None;
+            let seen = (1..180).map(|i| danger(&[(item, way(i as f32 - 1.0).to_array(), way(i as f32).to_array())], Vec3::ZERO, Quat::IDENTITY, &mut stalk).is_some());
+            assert_eq!(seen.filter(|s| !s).count() == 0, held, "{item:?}");
+        }
+        // One that goes for somebody else is let go once it is far enough past.
+        let mut stalk = None;
+        let past = (-60..100).map(|z| danger(&[(Item::Comet, [2.0, 0.0, z as f32 - 1.0], [2.0, 0.0, z as f32])], Vec3::ZERO, Quat::IDENTITY, &mut stalk).is_some());
+        assert_eq!(past.filter(|s| *s).count(), 60 + 32);
+    }
+
+    #[cfg(feature = "fv")]
+    pub(super) fn fake() -> Box<dyn Simulation> {
+        Fake::new(0.0, 50.0, 1e9).0
+    }
+
+    /// Shows what it was given.
+    pub(super) struct Still(pub(super) Mutex<View>);
+
+    impl Rules for Still {
+        fn press(&self, _: usize) {}
+        fn presses(&self, _: usize) -> u32 {
+            0
+        }
+        fn exchange(&self, _: usize, _: PlayerTick, _: &mut Vec<Effect>) {}
+        fn restart(&self, _: usize) {}
+        fn close(&self, _: usize) {}
+        fn set_left(&self, _: usize, _: bool) {}
+        fn look(&self) -> (View, Vec<Event>) {
+            (self.0.lock().unwrap().clone(), Vec::new())
+        }
+    }
+
+    const ITEMS: Kind = Kind { fire_water: false, coop: false, items: true };
+
+    fn players(n: usize) -> (Modes, Arc<Still>) {
+        let hub = Arc::new(Still(Mutex::new(View { cars: vec![Default::default(); n], ..Default::default() })));
+        (Modes::new(ITEMS, hub.clone(), 0, n, Arc::default(), false), hub)
+    }
+
+    #[test]
+    fn the_beeps_get_faster_and_each_player_has_their_own() {
+        let (mut m, hub) = players(4);
+        m.set_columns(crate::split::cells(4, crate::split::Layout::SideBySide, (1600, 900)).into_iter(), 1600);
+        let cars: Vec<CarState> = (0..4).map(|k| CarState { position: [1000.0 * k as f32, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() }).collect();
+        let start = Instant::now();
+        let mut heard: Vec<(usize, f32, Noise)> = Vec::new();
+        // Something comes at the second player from 110 m, later also at the fourth, both at 40 m/s.
+        for i in 0..400 {
+            let t = i as f32 * 0.01;
+            let mut v = hub.0.lock().unwrap();
+            v.shots = [(1000.0, 110.0 - 40.0 * t, Item::Tracer), (3000.0, 150.0 - 40.0 * t, Item::Comet)].into_iter().filter(|s| s.1 > 2.0).map(|(x, z, i)| (i, [x, 0.0, -z - 0.4], [x, 0.0, -z])).collect();
+            drop(v);
+            m.frame(start + Duration::from_millis(10 * i), 1.0, &cars.iter().collect::<Vec<_>>(), &mut vec![Vec::new(); 4]);
+            heard.extend(m.noises().map(|n| (n.seat.unwrap(), t, n)));
+        }
+        for (seat, end, sound) in [(1, 2.7, KartSound::Warn), (3, 3.7, KartSound::WarnFirst)] {
+            let own: Vec<_> = heard.iter().filter(|h| h.0 == seat).collect();
+            let gaps: Vec<f32> = own.windows(2).map(|w| w[1].1 - w[0].1).collect();
+            assert!(gaps.len() > 8 && gaps.windows(2).all(|g| g[1] <= g[0] + 0.011), "ever faster: {gaps:?}");
+            assert!(gaps[0] > 0.35 && *gaps.last().unwrap() < 0.16, "{gaps:?}");
+            assert!((own.last().unwrap().1 - end).abs() < 0.2, "silent when it is over");
+            // Both sit on the right side of the screen.
+            assert!(own.iter().all(|h| h.2.sound == sound && h.2.pan > 0.5));
+        }
+        assert!(heard.iter().all(|h| h.0 == 1 || h.0 == 3), "the others hear nothing of their own");
+        let pitch = |seat: usize| heard.iter().find(|h| h.0 == seat).unwrap().2.pitch;
+        assert!((pitch(1) - pitch(3)).abs() > 0.1, "to be told apart: {} {}", pitch(1), pitch(3));
+    }
+
+    /// A recorded race has no events, only the picture.
+    #[test]
+    fn a_blow_and_a_blast_show_without_an_event() {
+        let (mut m, hub) = players(2);
+        let cars = [CarState { rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() }; 2];
+        let start = Instant::now();
+        let mut step = |i: u64, change: &dyn Fn(&mut View)| {
+            change(&mut hub.0.lock().unwrap());
+            m.frame(start + Duration::from_millis(i), 1.0, &[&cars[0], &cars[1]], &mut [Vec::new()]);
+            (m.knocks.clone(), m.blasts.len(), m.noises().map(|n| n.sound).collect::<Vec<_>>())
+        };
+        assert_eq!(step(0, &|v| v.shots = vec![(Item::Bomb, [0.0; 3], [0.0, 0.0, 50.0])]), (vec![], 0, vec![]));
+        let (knocks, blasts, sounds) = step(10, &|v| {
+            v.shots.clear();
+            v.cars[1].spinning = true;
+        });
+        assert_eq!((knocks[0].0, knocks.len(), blasts), (1, 1, 1));
+        assert_eq!(sounds, [KartSound::Boom, KartSound::Hit]);
+        assert_eq!(step(500, &|_| ()).2, [], "said once");
+        assert_eq!(step(3000, &|v| v.cars[1].spinning = false), (vec![], 0, vec![]), "and over");
+        step(3010, &|v| v.shots = vec![(Item::Bomb, [0.0; 3], [0.0, 0.0, 50.0])]);
+        m.forget();
+        hub.0.lock().unwrap().shots.clear();
+        m.frame(start + Duration::from_millis(3020), 1.0, &[&cars[0], &cars[1]], &mut [Vec::new()]);
+        assert!(m.blasts.is_empty(), "a jump in a replay is no explosion");
+    }
+
+    #[test]
+    fn a_new_start_with_a_bomb_on_its_way_is_no_explosion() {
+        let hub = Hub::new(Game::new(1, 1).with_items(Vec::new(), None));
+        let mut m = Modes::new(ITEMS, hub.clone(), 0, 1, Arc::default(), false);
+        let car = CarState { rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
+        let start = Instant::now();
+        // As if the last picture still had it.
+        m.view.shots = vec![(Item::Bomb, [0.0; 3], [0.0, 0.0, 50.0])];
+        hub.lock().restart(0);
+        m.frame(start, 1.0, &[&car], &mut [Vec::new()]);
+        assert_eq!((m.blasts.len(), m.noises().count()), (0, 0));
+        // Without a new start it goes off.
+        m.view.shots = vec![(Item::Bomb, [0.0; 3], [0.0, 0.0, 50.0])];
+        m.frame(start, 1.0, &[&car], &mut [Vec::new()]);
+        assert_eq!((m.blasts.len(), m.noises().count()), (1, 1));
+    }
+
+    #[test]
     fn faces_give_the_share_of_the_way() {
         let f = Faces::of(&RenderScene {
             meshes: vec![mesh_gen::plane()],
@@ -1373,10 +1925,15 @@ mod tests {
     #[test]
     fn every_keyboard_player_has_a_free_item_key() {
         let map = KeyMap::new(crate::input::Layout::WithExtras);
-        assert_eq!(item_key(Device::Keyboard, &map), Some(KeyCode::KeyQ));
+        assert_eq!(item_keys(Device::Keyboard, &map), [KeyCode::KeyQ]);
         for d in [Device::Wasd, Device::Arrows] {
-            let key = item_key(d, &map).unwrap();
-            assert!(!crate::split::half_key(&[Device::Wasd, Device::Arrows], key), "{key:?} already drives");
+            let keys = item_keys(d, &map);
+            assert!(!keys.is_empty());
+            for key in keys {
+                assert!(!crate::split::half_key(&[Device::Wasd, Device::Arrows], key), "{key:?} already drives");
+                assert!(!printed(key).is_empty() && printed(key) != "Slash", "{key:?}");
+            }
         }
+        assert_eq!(printed(KeyCode::Numpad1), "Num 1");
     }
 }

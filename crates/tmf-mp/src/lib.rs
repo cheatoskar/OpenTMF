@@ -43,6 +43,7 @@ pub mod secure;
 pub mod server;
 pub mod state;
 pub mod stream;
+pub mod talk;
 pub mod track;
 pub mod udp;
 pub mod verify;

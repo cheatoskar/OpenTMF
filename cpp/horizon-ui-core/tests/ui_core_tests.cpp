@@ -883,6 +883,52 @@ void testWelcome() {
     setTheme(kThemeStadium, HORIZON_GAME_TMNF);
 }
 
+// A host with its own look and mark: Exchange's shapes, and its windowed menu lies above the widgets.
+void testHostLook() {
+    hostTheme().name = "Mine";
+    hostTheme().tokens.accent = hexRgba(0x123456);
+    hostTheme().font = "Barlow-Regular.ttf";
+    hostTheme().fontBold = "Barlow-SemiBold.ttf";
+    check(themeFromSetting(kThemeHost) == kThemeHost && std::string(themeName(kThemeHost)) == "Mine", "host look: known by its name");
+    for (bool brand : {false, true}) {
+        ImGuiContext* ctx = ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        setTheme(kThemeHost, HORIZON_GAME_TMNF);
+        setBrand(brand ? [](ImDrawList*, ImVec2, float) {} : static_cast<MarkFn>(nullptr), brand ? "Powered by a test" : nullptr);
+        loadFonts(1.0f);
+        applyStyle(1.0f);
+        check(near(tokens().accent.r, 0x12 / 255.0f) && exchangeShapes(tokens().theme), "host look: its colours, Exchange's shapes");
+        unsigned char* px = nullptr;
+        int tw = 0, th = 0;
+        io.Fonts->GetTexDataAsAlpha8(&px, &tw, &th);
+        io.DisplaySize = ImVec2(1280.0f, 720.0f);
+        io.DeltaTime = 1.0f / 30.0f;
+        Model m;
+        m.theme = kThemeHost;
+        m.menuFullscreen = false;
+        for (int i = 0; i < 10; ++i) {
+            bool open = true;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(600.0f, 80.0f));
+            ImGui::Begin("hud", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoFocusOnAppearing);
+            ImGui::TextUnformatted("1:23.45");
+            ImGui::End();
+            drawMenu(m, Actions(), &open);
+            ImGui::Render();
+        }
+        const bool under = ImGui::FindWindowDisplayIndex(ImGui::FindWindowByName("hud")) < ImGui::FindWindowDisplayIndex(ImGui::FindWindowByName("##horizon_panel"));
+        check(under == brand, brand ? "host mark: the widgets lie under the windowed menu" : "no host mark: above it, as before");
+        ImGui::DestroyContext(ctx);
+    }
+    check(std::string(tr("Log")) == "Log", "tr: the word itself");
+    setText("Log", "Protokoll");
+    check(std::string(tr("Log")) == "Protokoll", "tr: the host's word");
+    setText("Log", "Log");
+    setBrand(nullptr, nullptr);
+    setTheme(kThemeStadium, HORIZON_GAME_TMNF);
+}
+
 // ck::stripCodes: the game's rules for $ codes, UTF-8 kept whole, "fancy" letters outside the BMP turned into letters.
 void testStripCodes() {
     check(ck::stripCodes("$f00Red$oBold $$5 $l[http://x.y]Link$l $123$h[abc]Help") == "RedBold $5 Link Help", "codes, links");
@@ -924,6 +970,7 @@ int main() {
     testHudRects();
     testAtlasSizes();
     testWelcome();
+    testHostLook();
     testOtmfIcons();
     std::printf("horizon-ui-core: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

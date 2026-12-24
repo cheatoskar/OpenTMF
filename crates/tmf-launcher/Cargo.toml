@@ -1,6 +1,6 @@
 [package]
 name = "tmf-launcher"
-version = "0.4.1"
+version = "0.4.2"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -15,6 +15,8 @@ default = []
 
 [dependencies]
 egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
+# Which characters a font has (src/fonts.rs); the version egui uses.
+skrifa = "0.49"
 wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
 winit = "0.30"
 pollster = "1"

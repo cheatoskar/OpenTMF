@@ -83,7 +83,8 @@ bool pointerOverAnyWindow() {
 // The fullscreen menu covers the race's HUD: the host's widgets and the windows a plugin draws for the race itself (TMVS'
 // split times). At their default places they lay over the mod list and the close button and took the clicks there. They
 // are moved in layout mode. Order, back to front: HUD, glass, menu, then what is opened on purpose (popped-out panels,
-// free plugin windows). The menu as a window leaves the race visible beside it: there the HUD stays above, as before.
+// free plugin windows). The menu as a window leaves the race visible beside it: there the HUD stays above, except
+// in a host with its own mark (then `glass` is the menu itself).
 struct MenuCover {
     int frame = -10;             // the ImGui frame the fullscreen menu was drawn in
     ImGuiWindow* glass = nullptr; // valid in that frame
@@ -108,7 +109,7 @@ bool pluginHud(const ImGuiWindow* w) {
 
 // After the Begin of the fullscreen menu (or the first-start screen): the glass right under it, the HUD under the glass.
 void coverHud(ImGuiWindow* glass) {
-    ImGui::BringWindowToDisplayBehind(glass, ImGui::GetCurrentWindow());
+    if (glass != ImGui::GetCurrentWindow()) ImGui::BringWindowToDisplayBehind(glass, ImGui::GetCurrentWindow());
     g_cover.frame = ImGui::GetFrameCount();
     g_cover.glass = glass;
     std::vector<ImGuiWindow*> hud;
@@ -223,6 +224,15 @@ float drawSlab(ImDrawList* dl, ImVec2 p, float size, float* wOut = nullptr) {
     return h;
 }
 
+// The host's mark and the product's name (setBrand), h high. Returns the width.
+float drawBrand(ImDrawList* dl, ImVec2 p, float h) {
+    brandMark()(dl, p, h);
+    ImFont* f = F(fonts().display);
+    const float size = std::floor(h * 0.62f), x = p.x + h + std::floor(h * 0.28f);
+    dl->AddText(f, size, ImVec2(x, std::floor(p.y + (h - size) * 0.5f)), U(tokens().text), productName());
+    return x - p.x + f->CalcTextSizeA(size, FLT_MAX, 0.0f, productName()).x;
+}
+
 // A round button: a white ring (filled when active), lighter under the pointer. Returns true when clicked.
 bool ringButton(const char* id, ImVec2 c, float r, bool active, bool* hovOut = nullptr) {
     const float s = scale();
@@ -281,6 +291,9 @@ float slantChip(ImDrawList* dl, ImVec2 p, float h, float size, const std::string
 // Stadium's list row: a translucent bar 52 px high, an accent bar on the selected one, the mod's icon as a square tile
 // (iconFor(iconKey); without one its initials on a dark tile), the name (with its status under it when that is more than
 // on/off), a square switch at the right. Returns true when the row (not the switch) was clicked.
+// The host's own page has the switches of the mods: the list only leads to their pages, which have one too.
+bool listSwitches() { return !brandMark(); }
+
 bool stadiumRow(const char* id, const std::string& name, const std::string& sub, const Rgba& subColour, bool selected, bool dimName,
                 bool hasSwitch, bool on, bool usable, bool* switchClicked, bool* switchHovered, const std::string& iconKey) {
     const float s = scale();
@@ -435,7 +448,9 @@ void drawHeader(const Model& model, bool* open) {
 
     float aspect = 1.0f;
     float logoEnd = p.x;
-    if (const unsigned long long logo = logoWordmark(&aspect)) {
+    if (brandMark()) {
+        logoEnd = p.x + drawBrand(dl, p, height);
+    } else if (const unsigned long long logo = logoWordmark(&aspect)) {
         // the TM Horizon wordmark (planet + chrome TM + HORIZON), as tall as the title line
         const float lh = titleH * 1.15f;
         dl->AddImage(static_cast<ImTextureID>(logo), ImVec2(p.x, p.y - titleH * 0.08f), ImVec2(p.x + lh * aspect, p.y - titleH * 0.08f + lh));
@@ -459,17 +474,17 @@ void drawHeader(const Model& model, bool* open) {
         std::string tip;
     };
     std::vector<Chip> chips;
-    if (model.safeMode) chips.push_back({"Safe mode", t.warn, false, "No mods this start."});
+    if (model.safeMode) chips.push_back({tr("Safe mode"), t.warn, false, tr("No mods this start.")});
     if (model.runGate) chips.push_back({"Run check", t.warn, false, "Solo-only modules paused."});
-    {
+    if (!brandMark()) {
         // the launcher (TM Horizon) over the bridge: 3 = connected, 2 = waiting for Allow, 0 = switched off
         const int b = model.bridgeState;
         const char* text = b == 3 ? "Launcher connected" : b == 2 ? "Launcher: allow?" : b == 0 ? "Launcher off" : "Launcher not connected";
         const Rgba& c = b == 3 ? t.ok : b == 2 ? t.warn : t.muted;
         chips.push_back({text, c, true, model.bridgeText.empty() ? std::string("TM Horizon") : "TM Horizon: " + model.bridgeText});
     }
-    chips.push_back({model.online ? "Game: online" : "Game: offline", model.online ? t.ok : t.muted, true,
-                     "Solo-only modules pause online."});
+    chips.push_back({tr(model.online ? "Game: online" : "Game: offline"), model.online ? t.ok : t.muted, true,
+                     tr("Solo-only modules pause online.")});
     // Chips between the logo and the close button. When the full chips do not fit (small window), each
     // shrinks to a coloured dot and its text moves into the tooltip.
     const float chipH = 26.0f * s;
@@ -502,7 +517,7 @@ void drawHeader(const Model& model, bool* open) {
         x -= gapX;
     }
     // the game name under the logo, cut before the chips
-    std::string sub = model.gameName;
+    std::string sub = brandMark() ? std::string() : model.gameName;
     if (!model.exeVersion.empty()) sub += (sub.empty() ? "" : "  \xC2\xB7  ") + model.exeVersion;
     const float subX = p.x + 1.0f * s;
     const float subW = x - 8.0f * s - subX;
@@ -581,7 +596,7 @@ void pluginRow(const PluginView& p, const Actions& actions) {
         const bool plain = p.status == PluginStatus::On || p.status == PluginStatus::Off;
         bool sw = false, swHov = false;
         if (stadiumRow(key.c_str(), p.name, plain ? std::string() : std::string(statusLabel(p.status, true)), statusColour(p.status), g.sel == key,
-                       !p.enabled, true, p.enabled, canToggle(p.status), &sw, &swHov, p.id))
+                       !p.enabled, listSwitches(), p.enabled, canToggle(p.status), &sw, &swHov, p.id))
             g.sel = key;
         if (sw && actions.setPluginEnabled) actions.setPluginEnabled(p.id, !p.enabled);
         if (swHov && canToggle(p.status) && p.restartToSwitch)
@@ -608,13 +623,13 @@ void pluginRow(const PluginView& p, const Actions& actions) {
     const float textW = swPos.x - 10.0f * s - textX;
     const float bodyH = F(f.body)->FontSize, smallH = F(f.small)->FontSize;
     const float top = pos.y + (size.y - bodyH - smallH - 1.0f * s) * 0.5f;
-    drawText(dl, selected ? f.bodyBold : f.body, ImVec2(textX, top), U(t.text), ellipsize(f.body, p.name, textW));
+    drawText(dl, selected ? f.bodyBold : f.body, ImVec2(textX, top), U(t.text), ellipsize(f.body, p.name, listSwitches() ? textW : textW + swSize.x));
     const Rgba sc = statusColour(p.status);
     dl->AddCircleFilled(ImVec2(textX + 3.0f * s, top + bodyH + 1.0f * s + smallH * 0.5f + 1.0f * s), 3.0f * s, U(sc), 12);
     drawText(dl, f.small, ImVec2(textX + 11.0f * s, top + bodyH + 1.0f * s), U(sc), statusLabel(p.status, true));
 
     bool swHov = false;
-    if (inlineSwitch("##sw", swPos, swSize, p.enabled, canToggle(p.status), &swHov) && actions.setPluginEnabled) {
+    if (listSwitches() && inlineSwitch("##sw", swPos, swSize, p.enabled, canToggle(p.status), &swHov) && actions.setPluginEnabled) {
         actions.setPluginEnabled(p.id, !p.enabled);
     }
     if (swHov && canToggle(p.status) && p.restartToSwitch) {
@@ -726,7 +741,7 @@ void drawSidebar(const Model& model, const Actions& actions, float width, float 
     ImGui::PopStyleVar(3);
     if (shown && !model.hostPage.empty()) horizonRow(model.hostPage.c_str(), "host", HZ_ICON_SLIDERS_HORIZONTAL_U8);
     if (shown && !hostPageOnly(model)) {
-        sectionLabel(model.hostPage.empty() ? "MODS" : "PLUGINS");
+        sectionLabel("MODS");
         if (model.plugins.empty()) {
             const ImVec2 p = ImGui::GetCursorScreenPos();
             const float w = ImGui::GetContentRegionAvail().x - 20.0f * s;
@@ -744,10 +759,10 @@ void drawSidebar(const Model& model, const Actions& actions, float width, float 
             if (!groupOfPlugin(model, p.id)) pluginRow(p, actions);
 
         sectionLabel(productName());
-        horizonRow("General", "general", HZ_ICON_SETTINGS_U8);
-        horizonRow("Hotkeys", "hotkeys", HZ_ICON_KEYBOARD_U8);
-        horizonRow("Log", "log", HZ_ICON_SCROLL_TEXT_U8);
-        horizonRow("About", "about", HZ_ICON_INFO_U8);
+        horizonRow(tr("General"), "general", HZ_ICON_SETTINGS_U8);
+        horizonRow(tr("Hotkeys"), "hotkeys", HZ_ICON_KEYBOARD_U8);
+        horizonRow(tr("Log"), "log", HZ_ICON_SCROLL_TEXT_U8);
+        horizonRow(tr("About"), "about", HZ_ICON_INFO_U8);
 
         if (!model.otherMods.empty()) {
             sectionLabel("OTHER MODS");
@@ -958,11 +973,31 @@ void drawPluginPage(const PluginView& plugin, const Actions& actions) {
     const ImVec2 headerPos = ImGui::GetCursorScreenPos();
     const float headerW = ImGui::GetContentRegionAvail().x;
     while (!widgets.empty() && headerWidgetsWidth(widgets) > headerW - 220.0f * s) widgets.pop_back();
-    pageHeader(plugin.id, plugin.name, false, statusLabel(plugin.status, false), &sc, meta, widgets.empty() ? 0.0f : headerWidgetsWidth(widgets));
+    // The switch on this page says on or off itself; an off mod has nothing below it.
+    const bool ownSwitch = !listSwitches(), off = ownSwitch && plugin.status == PluginStatus::Off;
+    const char* chip = ownSwitch && (off || plugin.status == PluginStatus::On) ? nullptr : statusLabel(plugin.status, false);
+    pageHeader(plugin.id, plugin.name, false, chip, &sc, meta, widgets.empty() ? 0.0f : headerWidgetsWidth(widgets));
     drawHeaderWidgets(plugin, widgets, headerPos, headerW, actions);
+    float switchRoom = 0.0f;
+    const ImVec2 sw = stadium() ? ImVec2(44.0f * s, 22.0f * s) : ImVec2(42.0f * s, 24.0f * s);
+    auto pageSwitch = [&](ImVec2 p) {
+        if (inlineSwitch("##pagesw", p, sw, plugin.enabled, canToggle(plugin.status), nullptr) && actions.setPluginEnabled)
+            actions.setPluginEnabled(plugin.id, !plugin.enabled);
+    };
+    if (ownSwitch && !off) {
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        const char* state = tr(plugin.enabled ? "On" : "Off");
+        const float tw = textSize(f.body, state).x;
+        switchRoom = sw.x + tw + 30.0f * s;
+        const float x = at.x + headerW - sw.x;
+        drawText(ImGui::GetWindowDrawList(), f.body, ImVec2(x - tw - 10.0f * s, at.y + (sw.y - F(f.body)->FontSize) * 0.5f), U(t.text2), state);
+        pageSwitch(ImVec2(x, at.y));
+        ImGui::SetCursorScreenPos(at);
+        if (plugin.description.empty()) ImGui::Dummy(ImVec2(1.0f, sw.y));
+    }
     if (!plugin.description.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, toVec(t.text2));
-        ImGui::PushTextWrapPos(0.0f);
+        ImGui::PushTextWrapPos(switchRoom > 0.0f ? ImGui::GetCursorPosX() + headerW - switchRoom : 0.0f);
         ImGui::TextUnformatted(plugin.description.c_str());
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
@@ -970,7 +1005,13 @@ void drawPluginPage(const PluginView& plugin, const Actions& actions) {
     }
     if (!g_hdr.metaShown && !meta.empty()) dim(meta, true); // Stadium: the widget switches took its place in the header
     if (stadium()) ImGui::Dummy(ImVec2(0.0f, 8.0f * s));
-    (void)f;
+    if (off) {
+        ImGui::Dummy(ImVec2(0.0f, 8.0f * s));
+        dim(tr(plugin.enabled ? "No mods this start." : "This mod is off."), false); // switched on, yet off: safe mode
+        ImGui::Dummy(ImVec2(0.0f, 2.0f * s));
+        pageSwitch(ImGui::GetCursorScreenPos());
+        return;
+    }
     if (beginCard("##plugin_page", 20.0f, 16.0f, false, 240.0f * s)) drawPluginBody(plugin, actions);
     endCard();
 }
@@ -1174,12 +1215,15 @@ void drawGeneral(const Model& model, const Actions& actions) {
         // ---- display
         hSection("Display", true);
         {
-            const char* themes[3] = {"Stadium", "Exchange", "Classic"}; // in kTheme* order
-            const int cur = themeFromSetting(model.theme);
+            std::vector<int> ids = {kThemeStadium, kThemeExchange, kThemeClassic};
+            if (hostTheme().name) ids.insert(ids.begin(), kThemeHost);
+            std::vector<const char*> themes;
+            for (int id : ids) themes.push_back(themeName(id));
+            const int cur = static_cast<int>(std::find(ids.begin(), ids.end(), themeFromSetting(model.theme)) - ids.begin());
             hRowBegin("Theme", "Menus and widgets");
-            const int picked = hCycler("##theme", themes, 3, cur);
+            const int picked = hCycler("##theme", themes.data(), static_cast<int>(themes.size()), cur);
             hRowEnd();
-            if (picked != cur && actions.setTheme) actions.setTheme(picked);
+            if (picked != cur && actions.setTheme) actions.setTheme(ids[static_cast<size_t>(picked)]);
         }
         {
             const char* modes[2] = {"Fullscreen", "Window"};
@@ -1622,6 +1666,11 @@ void drawAbout(const Model& model) {
     endCard();
 }
 
+std::string footerText(const Model& model) {
+    const std::string version = std::string(productLabel()) + " " + model.hostVersion;
+    return *brandFooter() ? std::string(brandFooter()) + "  \xC2\xB7  " + version : version;
+}
+
 void drawFooter(const Model& model, float height) {
     const float s = scale();
     const Fonts& f = fonts();
@@ -1631,12 +1680,13 @@ void drawFooter(const Model& model, float height) {
     const float width = ImGui::GetContentRegionAvail().x;
     dl->AddLine(ImVec2(p.x, p.y), ImVec2(p.x + width, p.y), W(0.07f), 1.0f);
     const float ty = p.y + (height - F(f.small)->FontSize) * 0.5f + 2.0f * s;
-    const std::string key = model.menuKey.empty() ? std::string("Esc") : model.menuKey + " or Esc";
-    const std::string right = std::string(productLabel()) + " " + model.hostVersion;
+    const std::string key = model.menuKey.empty() ? std::string("Esc") : tr(model.menuKey.c_str()) + std::string(tr(" or Esc"));
+    const std::string right = footerText(model);
     const float rightW = textSize(f.small, right).x;
     const float leftW = width - rightW - 16.0f * s;
-    std::string left = key + " closes  \xC2\xB7  Ctrl + wheel: text size " + std::to_string(model.contentPct) + "%";
-    if (textSize(f.small, left).x > leftW) left = key + " closes";
+    const std::string closes = key + tr(" closes");
+    std::string left = closes + "  \xC2\xB7  " + tr("Ctrl + wheel: text size ") + std::to_string(model.contentPct) + "%";
+    if (textSize(f.small, left).x > leftW) left = closes;
     if (textSize(f.small, left).x <= leftW) drawText(dl, f.small, ImVec2(p.x, ty), U(t.muted), left);
     drawText(dl, f.small, ImVec2(p.x + width - rightW, ty), U(t.muted), right);
     ImGui::Dummy(ImVec2(width, height));
@@ -1646,6 +1696,7 @@ void drawFooter(const Model& model, float height) {
 void resolveSelection(const Model& model) {
     if (hostPageOnly(model)) g.sel = "host";
     if (g.sel == "host" && model.hostPage.empty()) g.sel = "general";
+    if (g.sel.empty() && !model.hostPage.empty()) g.sel = "host";
     if (g.sel.empty() || g.sel == "mods") {
         if (!model.groups.empty()) g.sel = "group:" + model.groups[0].id;
         else g.sel = model.plugins.empty() ? "general" : "plugin:" + model.plugins[0].id;
@@ -1781,8 +1832,9 @@ float drawStadiumHeader(const Model& model, bool* open, float width) {
 
     // left: slab and game
     float slabW = 0.0f;
-    const float slabH = drawSlab(dl, p, std::floor(40.0f * s), &slabW);
-    std::string game = model.gameName;
+    const float slabH = brandMark() ? std::floor(44.0f * s) : drawSlab(dl, p, std::floor(40.0f * s), &slabW);
+    if (brandMark()) slabW = drawBrand(dl, p, slabH);
+    std::string game = brandMark() ? std::string() : model.gameName;
     if (!model.exeVersion.empty()) game += (game.empty() ? "" : "  \xC2\xB7  ") + model.exeVersion;
     const float gameSize = std::floor(13.0f * s);
     const float leftW = std::min(std::max(slabW, labelWidth(gameSize, game)), width * 0.28f);
@@ -1802,14 +1854,14 @@ float drawStadiumHeader(const Model& model, bool* open, float width) {
         std::string tip;
     };
     std::vector<Chip> chips;
-    if (model.safeMode) chips.push_back({"Safe mode", t.warn, "No mods this start."});
+    if (model.safeMode) chips.push_back({tr("Safe mode"), t.warn, tr("No mods this start.")});
     if (model.runGate) chips.push_back({"Run check", t.warn, "Solo-only modules paused."});
-    {
+    if (!brandMark()) {
         const int b = model.bridgeState;
         const char* text = b == 3 ? "Launcher connected" : b == 2 ? "Launcher: allow?" : b == 0 ? "Launcher off" : "Launcher not connected";
         chips.push_back({text, b == 3 ? t.accent : b == 2 ? t.warn : t.muted, model.bridgeText.empty() ? std::string("TM Horizon") : "TM Horizon: " + model.bridgeText});
     }
-    chips.push_back({model.online ? "Online" : "Offline", model.online ? t.ok : t.muted, "Solo-only modules pause online."});
+    chips.push_back({tr(model.online ? "Online" : "Offline"), model.online ? t.ok : t.muted, tr("Solo-only modules pause online.")});
     const float chipH = 20.0f * s, chipSize = std::floor(12.0f * s);
     float x = p.x + width;
     float rightW = closeR * 2.0f;
@@ -1830,11 +1882,11 @@ float drawStadiumHeader(const Model& model, bool* open, float width) {
         const char* label;
         const char* icon;
     };
-    std::vector<Tab> tabs = {{kTabMods, model.hostPage.empty() ? "Mods" : "Plugins", HZ_ICON_PUZZLE_U8},
-                             {kTabGeneral, "General", HZ_ICON_SETTINGS_U8},
-                             {kTabHotkeys, "Hotkeys", HZ_ICON_KEYBOARD_U8},
-                             {kTabLog, "Log", HZ_ICON_SCROLL_TEXT_U8},
-                             {kTabAbout, "About", HZ_ICON_INFO_U8}};
+    std::vector<Tab> tabs = {{kTabMods, "Mods", HZ_ICON_PUZZLE_U8},
+                             {kTabGeneral, tr("General"), HZ_ICON_SETTINGS_U8},
+                             {kTabHotkeys, tr("Hotkeys"), HZ_ICON_KEYBOARD_U8},
+                             {kTabLog, tr("Log"), HZ_ICON_SCROLL_TEXT_U8},
+                             {kTabAbout, tr("About"), HZ_ICON_INFO_U8}};
     if (!model.otherMods.empty()) tabs.push_back({kTabOther, "Other mods", HZ_ICON_LAYERS_U8});
     if (hostPageOnly(model)) tabs.clear();
     if (!model.hostPage.empty()) tabs.insert(tabs.begin(), Tab{kTabHost, model.hostPage.c_str(), HZ_ICON_SLIDERS_HORIZONTAL_U8});
@@ -1889,11 +1941,11 @@ void drawStadiumList(const Model& model, const Actions& actions, int tab, float 
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const float size = F(f.label)->FontSize;
         const ck::Look L = look();
-        const float hh = ck::drawSectionHeader(L, dl, p, cw, tab == kTabOther ? "Other mods" : model.hostPage.empty() ? "Mods" : "Plugins", size);
+        const float hh = ck::drawSectionHeader(L, dl, p, cw, tab == kTabOther ? "Other mods" : "Mods", size);
         if (tab == kTabMods) {
             int on = 0;
             for (const PluginView& pv : model.plugins) on += pv.enabled ? 1 : 0;
-            const std::string count = std::to_string(on) + " on";
+            const std::string count = std::to_string(on) + tr(" on");
             drawText(dl, f.small, ImVec2(p.x + cw - textSize(f.small, count).x, p.y + size - F(f.small)->FontSize), U(t.muted), count);
         }
         ImGui::Dummy(ImVec2(cw, hh + 12.0f * s));
@@ -1922,15 +1974,15 @@ void drawStadiumFooter(const Model& model, float height) {
     const float width = ImGui::GetContentRegionAvail().x;
     const float boxH = 20.0f * s, keySize = std::floor(11.0f * s), textSz = std::floor(12.0f * s);
     const float cy = p.y + height * 0.5f;
-    const std::string right = std::string(productLabel()) + " " + model.hostVersion;
+    const std::string right = footerText(model);
     const float rightW = labelWidth(textSz, right);
     labelText(dl, ImVec2(p.x + width - rightW, cy - textSz * 0.5f), textSz, U(t.muted), right);
     struct Hint {
         std::string key, text;
     };
-    const std::vector<Hint> hints = {{shortKey(model.menuKey.empty() ? std::string("Ins") : model.menuKey), "Close"},
-                                     {"Esc", g.narrow && g.narrowPage ? "Back" : "Close"},
-                                     {"Ctrl", "+ Wheel  \xC2\xB7  text size " + std::to_string(model.contentPct) + "%"}};
+    const std::vector<Hint> hints = {{tr(shortKey(model.menuKey.empty() ? std::string("Ins") : model.menuKey).c_str()), tr("Close")},
+                                     {"Esc", tr(g.narrow && g.narrowPage ? "Back" : "Close")},
+                                     {tr("Ctrl"), tr("+ Wheel  \xC2\xB7  text size ") + std::to_string(model.contentPct) + "%"}};
     float x = p.x;
     for (const Hint& hnt : hints) {
         const float kw = std::max(26.0f * s, labelWidth(keySize, hnt.key) + 10.0f * s);
@@ -1985,7 +2037,7 @@ void drawStadiumMenu(const Model& model, const Actions& actions, bool* open, flo
                 if (g.rowClicked) g.narrowPage = true;
             } else {
                 const float backH = 30.0f * s;
-                if (button(HZ_ICON_CHEVRON_LEFT_U8 " Back", ImVec2(0.0f, backH))) g.narrowPage = false;
+                if (button((std::string(HZ_ICON_CHEVRON_LEFT_U8 " ") + tr("Back")).c_str(), ImVec2(0.0f, backH))) g.narrowPage = false;
                 ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
                 drawPage(model, actions, std::max(1.0f, h - backH - ImGui::GetStyle().ItemSpacing.y - 4.0f * s));
             }
@@ -2339,6 +2391,7 @@ void drawMenu(const Model& model, const Actions& actions, bool* open) {
                                             ImGuiWindowFlags_NoBringToFrontOnFocus; // popped-out panel windows stay above it
         ImGui::Begin("##horizon_panel", nullptr, panelFlags);
         if (glass) coverHud(glass);
+        else if (brandMark()) coverHud(ImGui::GetCurrentWindow()); // the host's switches and texts stay free
         else uncoverHud();
         ImGui::PopStyleVar(3);
         ImGui::PopStyleColor(2);
@@ -2372,7 +2425,7 @@ void drawMenu(const Model& model, const Actions& actions, bool* open) {
             } else {
                 const float backH = 30.0f * s;
                 ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * s, 4.0f * s));
-                if (button(HZ_ICON_CHEVRON_LEFT_U8 " Back", ImVec2(0.0f, backH))) g.narrowPage = false;
+                if (button((std::string(HZ_ICON_CHEVRON_LEFT_U8 " ") + tr("Back")).c_str(), ImVec2(0.0f, backH))) g.narrowPage = false;
                 ImGui::PopStyleVar();
                 ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
                 drawPage(model, actions, std::max(1.0f, contentH - backH - ImGui::GetStyle().ItemSpacing.y - 4.0f * s));

@@ -1,6 +1,6 @@
 [package]
 name = "tmf-client"
-version = "0.4.1"
+version = "0.4.2"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -47,6 +47,7 @@ tmf-place = { path = "../tmf-place" }
 tmf-fx = { path = "../tmf-fx" }
 tmf-editor = { path = "../tmf-editor", default-features = false }
 tmf-modes = { path = "../tmf-modes" }
+tmf-kart = { path = "../tmf-kart" }
 tmf-editor-app = { path = "../tmf-editor-app", default-features = false }
 tmf-menu = { path = "../tmf-menu", default-features = false }
 tmf-gbx = { path = "../tmf-gbx", optional = true }
@@ -66,7 +67,11 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # The names in compare photos (photo_labels.rs).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[dev-dependencies]
+# Pictures of the pages without a window.
+tmf-menu = { path = "../tmf-menu" }
 
 [build-dependencies]
 embed-resource = "3"

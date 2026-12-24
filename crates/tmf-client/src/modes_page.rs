@@ -1,5 +1,5 @@
-//! Our page of the plugin menu (Insert), "OpenTMF": the add-ons of the running race with their settings, improved
-//! visuals and the shader packages. The rows of the modes are those of the checklist before a race (`menu_modes`).
+//! Our page of the menu on Insert, "Mods & Graphics": the add-ons of the running race with their settings, the installed
+//! packages and improved visuals. The rows of the modes are those of the checklist before a race (`menu_modes`).
 //!
 //! What only changes the picture works at once. A mode belongs to a race from its first tick (`experiment`), so those
 //! changes are collected and then the race is loaded again, once: without modes it is the ordinary race, with records.
@@ -10,18 +10,22 @@ use crate::menu::menu_modes::{self, Line, Picker, Purpose};
 use crate::sim_factory::TrackRequest;
 use crate::split::Setup;
 use crate::{App, Phase, sicht, split_mode, track3d};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
 use tmf_menu::screens::CheckValue;
 use tmf_modes::options::RaceModes;
 use tmf_mp::game::{Play, clash};
+use tmf_plugins::packages::{self, All, Package};
 use tmf_plugins::page::{self, Kind, Row};
-use tmf_plugins::shader::Look;
 use tmf_scene::Mode;
 use tmf_ui::addons::Addons;
 use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
-pub const NAME: &str = "OpenTMF";
+const NAME: &str = "|Modes|Mods & Graphics";
+/// Largest size of a tile's picture.
+const PICTURE: [u32; 2] = [560, 315];
 const SEAT: &str = "firstperson";
 
 #[derive(Default)]
@@ -34,6 +38,11 @@ pub struct ModesPage {
     acts: Vec<Act>,
     /// The row the controller is on.
     focus: Option<usize>,
+    /// The tiles' pictures by add-on.
+    pictures: HashMap<&'static str, u64>,
+    loading: Option<Receiver<(&'static str, tmf_menu::draw::Rgba)>>,
+    /// The page's name the menu's words were last given with: another one, another language.
+    named: String,
 }
 
 impl ModesPage {
@@ -44,6 +53,26 @@ impl ModesPage {
     /// The race is over, and with it what was not applied.
     pub fn forget(&mut self) {
         self.picker = None;
+    }
+
+    /// Decodes beside the race, from the first time the menu is open.
+    fn load_pictures(&mut self) {
+        let rx = self.loading.get_or_insert_with(|| {
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                for (id, file) in crate::menu::start_pages::PICTURES {
+                    if let Some(img) = tmf_menu::screens::front_picture(file, PICTURE)
+                        && tx.send((id, img)).is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            rx
+        });
+        while let Ok((id, img)) = rx.try_recv() {
+            self.pictures.insert(id, page::picture(img.width, img.height, img.pixels));
+        }
     }
 }
 
@@ -57,8 +86,11 @@ enum Act {
     Discard,
     Seat,
     Improved,
-    /// A shader package and what its switch makes of it.
-    Look(String, bool),
+    /// All packages together.
+    All,
+    Package(String),
+    /// The own page of a package.
+    Open(String),
 }
 
 /// Who decides about the modes of the race on screen.
@@ -84,7 +116,9 @@ struct View<'a> {
     track: &'a [&'static str],
     seat: bool,
     improved: bool,
-    looks: &'a [Look],
+    packages: &'a [Package],
+    all: All,
+    pictures: &'a HashMap<&'static str, u64>,
 }
 
 /// The player's part of what runs. The settings of what is off are those of the last time.
@@ -156,14 +190,27 @@ fn rows(v: &View, changed: Option<&Picker>, tr: &dyn Fn(&str) -> String) -> Vec<
         return out;
     }
 
-    out.push(heading("|Modes|Add-ons (preview)"));
+    out.push(heading("|Modes|OpenTMF (preview)"));
+    let tile = |mode: &str, on: bool| {
+        let picture = tmf_ui::addons::of_mode(mode).and_then(|a| v.pictures.get(a.id)).copied().unwrap_or(0);
+        Kind::Tile { on, picture }
+    };
+    let (mut tiles, mut settings) = (Vec::new(), Vec::new());
     if v.added.unlocks(SEAT) {
-        out.push(make(tr("|Modes|First Person"), Kind::Switch(v.seat), Act::Seat));
+        tiles.push(make(tr("|Modes|First Person"), tile(SEAT, v.seat), Act::Seat));
+    }
+    if let Place::Fixed(_) = v.place {
+        for m in experiment::choices(v.added) {
+            let mut t = make(tr(tmf_ui::addons::of_mode(m).map_or(m, |a| a.name)), tile(m, false), Act::None);
+            t.0.enabled = false;
+            tiles.push(t);
+        }
     }
     if let Some(p) = picker {
         for l in lines(p, v.added) {
             let r = menu_modes::row(p, l, v.added, tr);
             let kind = match r.value {
+                CheckValue::Lamp(on) if let Line::Mode(m) = l => tile(m, on),
                 CheckValue::Lamp(on) => Kind::Switch(on),
                 CheckValue::Text(t) if l == Line::Items => Kind::Button(t),
                 CheckValue::Text(t) => Kind::Choice(t),
@@ -172,7 +219,7 @@ fn rows(v: &View, changed: Option<&Picker>, tr: &dyn Fn(&str) -> String) -> Vec<
             row.sub = !matches!(l, Line::Preset | Line::Mode(_));
             match l {
                 Line::Mode(m) if v.track.contains(&m) => {
-                    (row.kind, row.enabled) = (Kind::Switch(true), false);
+                    (row.kind, row.enabled) = (tile(m, true), false);
                     row.status = tr("|Modes|The track has it");
                 }
                 // Only what runs: nobody here can add to it.
@@ -185,15 +232,22 @@ fn rows(v: &View, changed: Option<&Picker>, tr: &dyn Fn(&str) -> String) -> Vec<
                 _ => {}
             }
             row.enabled &= v.place != Place::Server;
-            out.push((row, act));
-            if let Line::Mode(m) = l
-                && p.on(m)
-            {
-                let (mut about, act) = make(menu_modes::about(m, p, tr), Kind::Note, Act::None);
-                about.sub = true;
-                out.push((about, act));
+            match l {
+                Line::Preset => out.push((row, act)),
+                Line::Mode(m) => {
+                    if p.on(m) {
+                        settings.push(make(row.label.clone(), Kind::Heading, Act::None));
+                        settings.push(make(menu_modes::about(m, p, tr), Kind::Note, Act::None));
+                    }
+                    tiles.push((row, act));
+                }
+                _ => settings.push((row, act)),
             }
         }
+    }
+    out.append(&mut tiles);
+    out.append(&mut settings);
+    if let Some(p) = picker {
         if changed.is_some_and(|p| differ(v.added, p.play, &p.draft, v.base)) {
             out.push(make(tr("|Modes|Changed"), Kind::Button(tr("|Modes|Restart the run")), Act::Apply));
             out.push(make(String::new(), Kind::Button(tr("|Modes|Discard")), Act::Discard));
@@ -207,16 +261,40 @@ fn rows(v: &View, changed: Option<&Picker>, tr: &dyn Fn(&str) -> String) -> Vec<
         _ => {}
     }
 
+    if !v.packages.is_empty() {
+        let mut all = make(tr("|Modes|Horizon and external mods"), Kind::Switch(v.all.on), Act::All);
+        all.0.status = tr("|Modes|TM Vibrant Shaders is one of them. Your choices are kept.");
+        let why = if v.all.forced_off { Some("|Modes|This start is without mods (--safe-mode).") } else { v.all.still_running.then_some("|Modes|Off from the next start.") };
+        if let Some(why) = why {
+            all.0.status = format!("{} {}", tr(why), all.0.status);
+        }
+        out.push(all);
+    }
+    for (title, hub) in [("Horizon".to_string(), true), (tr("|Modes|External mods"), false)] {
+        let mut some = v.packages.iter().filter(|p| p.hub == hub).peekable();
+        if some.peek().is_some() {
+            out.push(make(title, Kind::Heading, Act::None));
+        }
+        for p in some {
+            let mut t = make(p.name.clone(), Kind::Package { on: p.on, id: p.id.clone() }, Act::Package(p.id.clone()));
+            t.0.status = match p.note.as_str() {
+                _ if p.restart => tr("|Modes|From the next start"),
+                "" => p.version.clone(),
+                why => why.to_string(),
+            };
+            out.push(t);
+        }
+    }
+
     out.push(heading("|Modes|Graphics"));
+    let shaders = || v.packages.iter().filter(|p| p.shader && p.on && !p.restart && p.note.is_empty());
     let mut improved = make(tr("|Modes|Improved visuals"), Kind::Switch(v.improved), Act::Improved);
-    if v.improved && v.looks.iter().any(|l| l.on && l.note.is_empty()) {
+    if v.improved && shaders().next().is_some() && (v.all.on || v.all.still_running) && !v.all.forced_off {
         improved.0.status = tr("|Modes|Paused while a shader pack is on");
     }
     out.push(improved);
-    for l in v.looks {
-        let mut r = make(l.name.clone(), Kind::Switch(l.on), Act::Look(l.id.clone(), !l.on));
-        r.0.status.clone_from(&l.note);
-        out.push(r);
+    for p in shaders().filter(|p| p.page) {
+        out.push(make(p.name.clone(), Kind::Button(tr("|Modes|Open")), Act::Open(p.id.clone())));
     }
     out
 }
@@ -231,6 +309,24 @@ fn step_focus(rows: &[Row], acts: &[Act], at: Option<usize>, down: bool) -> Opti
         None => 0,
     };
     usable.get(next).copied()
+}
+
+/// The words around the pages. Ids of ours, so that the game's own translations of the same English word stay out.
+fn words(tr: &dyn Fn(&str) -> String) -> Vec<(&'static str, String)> {
+    page::WORDS.iter().map(|w| (*w, tr(&format!("|Menu|{w}")))).collect()
+}
+
+fn is_tile(r: &Row) -> bool {
+    matches!(r.kind, Kind::Tile { .. } | Kind::Package { .. })
+}
+
+/// Up and down leave a group of tiles; left and right walk through it.
+fn step_line(rows: &[Row], acts: &[Act], at: Option<usize>, down: bool) -> Option<usize> {
+    let edge = at.filter(|at| rows.get(*at).is_some_and(is_tile)).map(|at| {
+        let usable = |i: &usize| rows[*i].enabled && acts[*i] != Act::None;
+        if down { (at..rows.len()).take_while(|i| is_tile(&rows[*i])).filter(usable).last() } else { (0..=at).rev().take_while(|i| is_tile(&rows[*i])).filter(usable).last() }
+    });
+    step_focus(rows, acts, edge.unwrap_or(at), down)
 }
 
 impl App {
@@ -267,6 +363,7 @@ impl App {
         while let Some((row, step)) = page::take_click() {
             self.modes_page_act(row, step);
         }
+        self.modes_page.load_pictures();
         self.modes_page_show();
     }
 
@@ -280,7 +377,9 @@ impl App {
             track: &track,
             seat: sicht::seat_on(),
             improved: self.ui.settings.graphics.improved_look,
-            looks: &tmf_plugins::shader::looks(),
+            packages: &packages::installed(),
+            all: packages::all(),
+            pictures: &self.modes_page.pictures,
         };
         let menu = self.menu.as_ref();
         let tr = |m: &str| menu.map_or_else(|| m.rsplit('|').next().unwrap_or(m).to_string(), |f| f.translate(m));
@@ -296,7 +395,12 @@ impl App {
         }
         p.acts = acts;
         if p.rows != rows {
-            page::set(NAME, &rows);
+            let name = tr(NAME);
+            if p.named != name {
+                page::set_words(words(&tr));
+                p.named.clone_from(&name);
+            }
+            page::set(&name, &rows);
             p.rows = rows;
         }
     }
@@ -327,7 +431,13 @@ impl App {
                 g.improved_look = !g.improved_look;
                 self.save_settings();
             }
-            Act::Look(id, on) => tmf_plugins::set_plugin_enabled(&id, on),
+            Act::All => packages::set_all(!packages::all().on),
+            Act::Package(id) => match packages::installed().into_iter().find(|p| p.id == id) {
+                Some(p) if step != page::OPEN => tmf_plugins::set_plugin_enabled(&id, !p.on),
+                Some(p) if p.page => page::open_plugin(&id),
+                _ => {}
+            },
+            Act::Open(id) => page::open_plugin(&id),
         }
     }
 
@@ -406,10 +516,17 @@ impl App {
                 _ if !page::shown() => page::show(),
                 (PadNav::Up | PadNav::Down, _) => {
                     let p = &mut self.modes_page;
-                    p.focus = step_focus(&p.rows, &p.acts, p.focus, *nav == PadNav::Down);
+                    p.focus = step_line(&p.rows, &p.acts, p.focus, *nav == PadNav::Down);
                 }
                 (PadNav::Left | PadNav::Right | PadNav::Accept, _) => {
-                    let Some(f) = self.modes_page.focus else { continue };
+                    let p = &mut self.modes_page;
+                    let Some(f) = p.focus else { continue };
+                    if *nav != PadNav::Accept && p.rows.get(f).is_some_and(is_tile) {
+                        let next = step_focus(&p.rows, &p.acts, Some(f), *nav == PadNav::Right);
+                        p.focus = next.filter(|n| is_tile(&p.rows[*n])).or(Some(f));
+                        self.modes_page_show();
+                        continue;
+                    }
                     // Left and right are for values; a button wants the button.
                     let button = matches!(self.modes_page.rows.get(f), Some(Row { kind: Kind::Button(_), .. }));
                     if *nav == PadNav::Accept || !button {
@@ -446,7 +563,9 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_gfx::ImGuiPainter;
     use std::cell::RefCell;
+    use std::path::Path;
 
     fn added(ids: &[&str]) -> Addons {
         Addons { added: ids.iter().map(|s| s.to_string()).collect() }
@@ -457,7 +576,17 @@ mod tests {
     }
 
     fn view<'a>(added: &'a Addons, place: Place, base: &'a RaceModes) -> View<'a> {
-        View { added, place, base, track: &[], seat: true, improved: false, looks: &[] }
+        static NONE: std::sync::LazyLock<HashMap<&str, u64>> = std::sync::LazyLock::new(HashMap::new);
+        let all = All { on: true, ..Default::default() };
+        View { added, place, base, track: &[], seat: true, improved: false, packages: &[], all, pictures: &NONE }
+    }
+
+    fn package(id: &str, hub: bool, shader: bool) -> Package {
+        Package { id: id.into(), name: id.to_uppercase(), version: "1.2".into(), on: true, note: String::new(), restart: id == "y", hub, shader, page: true }
+    }
+
+    fn on(r: &Row) -> bool {
+        matches!(r.kind, Kind::Switch(true) | Kind::Tile { on: true, .. } | Kind::Package { on: true, .. })
     }
 
     fn shown(v: &View, p: Option<&Picker>) -> Vec<(Row, Act)> {
@@ -525,7 +654,7 @@ mod tests {
                 let Act::Line(Line::Mode(m)) = act else { continue };
                 let why = clash(play, m).map(|c| menu_modes::reason(c).trim_start_matches("|Modes|"));
                 assert_eq!((r.enabled, r.status.as_str()), (why.is_none(), why.unwrap_or("Restarts the run")), "{play:?} {m}");
-                assert_eq!(r.kind, Kind::Switch(m == "coop" && why.is_none()));
+                assert_eq!(on(&r), m == "coop" && why.is_none());
             }
         }
         let common = |play| shown(&view(&a, Place::Split(play), &base), None).iter().any(|(r, _)| r.label.contains("starts together"));
@@ -540,7 +669,7 @@ mod tests {
         let v = view(&a, Place::Server, &base);
         assert_eq!(acts(&v, None), [Act::Seat, Act::Improved]);
         let modes: Vec<_> = shown(&v, None).into_iter().filter(|(_, x)| matches!(x, Act::Line(Line::Mode(_)))).collect();
-        assert_eq!((modes.len(), &modes[0].0.kind), (1, &Kind::Switch(true)));
+        assert!(modes.len() == 1 && on(&modes[0].0));
         for why in [NO_RACE, CUP, HOT_SEAT] {
             assert_eq!(acts(&view(&a, Place::Fixed(why), &base), None), [Act::Seat, Act::Improved]);
         }
@@ -558,7 +687,7 @@ mod tests {
         assert_eq!((base.modes.as_slice(), base.options.collision.bounce), (&["collision".to_string()][..], 60));
         let v = View { track: &["portal"], ..view(&a, Place::Split(Play::Race), &base) };
         let (row, _) = shown(&v, None).into_iter().find(|(_, x)| *x == Act::Line(Line::Mode("portal"))).unwrap();
-        assert!(!row.enabled && row.kind == Kind::Switch(true));
+        assert!(!row.enabled && on(&row));
     }
 
     #[test]
@@ -578,6 +707,161 @@ mod tests {
     }
 
     #[test]
+    fn packages_stand_under_where_they_come_from() {
+        let (a, base) = (added(&[]), RaceModes::default());
+        let packages = [package("look", true, true), package("own", false, false), package("hub", true, false)];
+        let v = View { packages: &packages, improved: true, ..view(&a, Place::Solo, &base) };
+        let shown = shown(&v, None);
+        let labels: Vec<&str> = shown.iter().skip_while(|(_, x)| *x != Act::All).map(|(r, _)| r.label.as_str()).collect();
+        assert_eq!(labels, ["Horizon and external mods", "Horizon", "LOOK", "HUB", "External mods", "OWN", "Graphics", "Improved visuals", "LOOK"]);
+        assert_eq!(shown.last().unwrap().1, Act::Open("look".into()));
+        let paused = |v: &View| rows(v, None, &|m| m.into()).iter().any(|(r, x)| *x == Act::Improved && !r.status.is_empty());
+        let off = All { on: false, ..Default::default() };
+        assert!(paused(&v) && !paused(&View { all: off, ..v }), "without packages no shader pack is on");
+        assert!(!acts(&view(&a, Place::Solo, &base), None).contains(&Act::All), "nothing installed: nothing to switch");
+    }
+
+    #[test]
+    fn up_and_down_leave_the_tiles() {
+        let (a, base) = (added(&["portal", "kart", "firstperson"]), RaceModes::default());
+        let (rows, acts): (Vec<_>, Vec<_>) = shown(&view(&a, Place::Solo, &base), None).into_iter().unzip();
+        let first = step_line(&rows, &acts, None, true);
+        assert_eq!(acts[first.unwrap()], Act::Seat);
+        let below = step_line(&rows, &acts, first, true);
+        assert_eq!(acts[below.unwrap()], Act::Improved);
+        let last = step_line(&rows, &acts, below, false);
+        assert!(matches!(acts[last.unwrap()], Act::Line(Line::Mode(_))));
+        assert_eq!(step_line(&rows, &acts, last, false), below, "round the end");
+    }
+
+    /// Pictures of the menu without a window: `TMF_MENU_SHOTS` is a file of steps, one per line, `TMF_PLUGIN_DATA` a data
+    /// folder with packages. Steps: `size W H`, `lang de`, `rows race|menu`, `menu on|off`, `page NAME`, `plugin ID`,
+    /// `move X Y`, `click X Y`, `wheel N`, `frames N`, `shot FILE`.
+    #[test]
+    #[ignore = "a tool: needs a GPU, TMF_MENU_SHOTS and TMF_PLUGIN_DATA"]
+    fn menu_shots() {
+        let steps = std::fs::read_to_string(std::env::var("TMF_MENU_SHOTS").unwrap()).unwrap();
+        let data = PathBuf::from(std::env::var_os("TMF_PLUGIN_DATA").unwrap());
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut painter = ImGuiPainter::new(&device, &queue, format);
+        let config = tmf_plugins::Config {
+            data_dir: data,
+            host_version: env!("CARGO_PKG_VERSION").into(),
+            language: "en".into(),
+            game_folder: String::new(),
+            user_folder: String::new(),
+            install_folder: String::new(),
+            variant: tmf_plugins::abi::OTMF_VARIANT_UNITED,
+            environments: 0x7f,
+            safe_mode: false,
+            started_file: "shots".into(),
+            clipboard_get: || None,
+            clipboard_set: |_| {},
+        };
+        assert!(tmf_plugins::start_without_packages(config));
+        for (id, file) in tmf_plugins::icon_files() {
+            let img = image::open(file).unwrap().to_rgba8();
+            tmf_plugins::set_icon(&id, img.width(), img.height(), img.into_raw());
+        }
+        let map = tmf_plugins::MapData { name: "A01-Race".into(), environment: "Stadium".into(), author_time: 24000, laps: 1, checkpoint_count: 3, ..Default::default() };
+        tmf_plugins::set_map(Some(&map));
+        let mut game = tmf_plugins::GameView { state: tmf_plugins::abi::STATE_SOLO_RACE, local_players: 1, ..Default::default() };
+        game.cars.push(Default::default());
+        tmf_plugins::set_game(game);
+
+        let (a, mut base) = (all(), RaceModes::default());
+        let (mut place, mut german, mut size) = (Place::Solo, false, (1920u32, 1080u32));
+        let mut pictures = HashMap::new();
+        for (id, file) in crate::menu::start_pages::PICTURES {
+            let img = tmf_menu::screens::front_picture(file, PICTURE).unwrap();
+            pictures.insert(id, page::picture(img.width, img.height, img.pixels));
+        }
+        let texture = |size: (u32, u32), usage| {
+            let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
+            let desc = wgpu::TextureDescriptor { label: None, size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[], texture_binding_view_dimension: None };
+            device.create_texture(&desc)
+        };
+        let mut ground: Option<image::RgbaImage> = None;
+        let write = |t: &wgpu::Texture, rgba: &[u8]| {
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * t.width()), rows_per_image: None };
+            queue.write_texture(t.as_image_copy(), rgba, layout, t.size());
+        };
+        use image::imageops::{FilterType, blur, resize};
+        use wgpu::TextureUsages as U;
+        let game = image::load_from_memory(crate::menu::start_pages::PICTURES[0].1).unwrap().to_rgba8();
+        let glass = blur(&resize(&game, 480, 270, FilterType::Triangle), 6.0);
+        let blurred = texture(glass.dimensions(), U::TEXTURE_BINDING | U::COPY_DST);
+        write(&blurred, &glass);
+        painter.set_view(tmf_plugins::gfx::MENU_BLUR_TEXTURE, &blurred.create_view(&Default::default()));
+
+        let frames = |n: usize, painter: &mut ImGuiPainter, v: &View, german: bool, size: (u32, u32)| {
+            let tr = |m: &str| {
+                let own = tmf_menu::screens::own_texts("de").iter().find(|(id, _)| german && *id == m).map(|(_, t)| *t);
+                own.unwrap_or_else(|| m.rsplit('|').next().unwrap()).to_string()
+            };
+            for _ in 0..n {
+                let packages = packages::installed();
+                let rows: Vec<Row> = rows(&View { packages: &packages, all: packages::all(), ..*v }, None, &tr).into_iter().map(|(r, _)| r).collect();
+                page::set_words(words(&tr));
+                page::set(&tr(NAME), &rows);
+                tmf_plugins::gfx::set_menu_blur(480, 270);
+                let i = tmf_plugins::FrameInput { width: size.0 as f32, height: size.1 as f32, monitor_height: size.1 as f32, dpi_scale: 1.0, dt: 1.0 / 60.0, focused: true, ..Default::default() };
+                let drawn = tmf_plugins::frame(&i).drawn;
+                painter.prepare(drawn, size);
+            }
+        };
+        for line in steps.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let num = |i: usize| words[i].parse::<f32>().unwrap();
+            let v = View { pictures: &pictures, ..view(&a, place, &base) };
+            match words[0] {
+                "size" => size = (num(1) as u32, num(2) as u32),
+                "lang" => german = words[1] == "de",
+                "rows" => {
+                    place = if words[1] == "race" { Place::Solo } else { Place::Fixed(NO_RACE) };
+                    base = RaceModes::default();
+                    base.set("items", words[1] == "race");
+                }
+                "menu" => tmf_plugins::input::set_menu(words[1] == "on"),
+                "page" => page::open(words[1]),
+                "plugin" => page::open_plugin(words[1]),
+                "move" => {
+                    tmf_plugins::input::mouse_pos(num(1), num(2));
+                }
+                "click" => {
+                    tmf_plugins::input::mouse_pos(num(1), num(2));
+                    frames(2, &mut painter, &v, german, size);
+                    for down in [true, false] {
+                        tmf_plugins::input::mouse_button(0, down);
+                        frames(2, &mut painter, &v, german, size);
+                    }
+                }
+                "wheel" => {
+                    tmf_plugins::input::wheel(0.0, num(1));
+                }
+                "frames" => frames(num(1) as usize, &mut painter, &v, german, size),
+                "shot" => {
+                    frames(1, &mut painter, &v, german, size);
+                    let target = texture(size, U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST);
+                    if ground.as_ref().is_none_or(|g| g.dimensions() != size) {
+                        ground = Some(resize(&game, size.0, size.1, FilterType::Triangle));
+                    }
+                    write(&target, ground.as_ref().unwrap());
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    painter.render(&mut enc, &target.create_view(&Default::default()));
+                    let rgba = tmf_render::read_back(&device, &queue, enc, &target, format).unwrap();
+                    image::save_buffer(Path::new(words[1]), &rgba, size.0, size.1, image::ColorType::Rgba8).unwrap();
+                }
+                w => panic!("unknown step {w}"),
+            }
+        }
+        tmf_plugins::shutdown();
+    }
+
+    #[test]
     fn every_text_is_there_in_german() {
         let asked = RefCell::new(Vec::new());
         let tr = |m: &str| {
@@ -585,11 +869,16 @@ mod tests {
             m.to_string()
         };
         let base = RaceModes::default();
-        let looks = [Look { id: "x".into(), name: "X".into(), on: true, note: String::new() }];
+        let packages = [package("x", true, true), package("y", false, false)];
+        let alls = [All { on: true, ..Default::default() }, All { still_running: true, ..Default::default() }, All { forced_off: true, ..Default::default() }];
+        tr(NAME);
+        words(&tr);
         for a in [all(), added(&[])] {
             for place in [Place::Solo, Place::Split(Play::Race), Place::Split(Play::Rounds), Place::Server, Place::Fixed(NO_RACE), Place::Fixed(CUP), Place::Fixed(HOT_SEAT)] {
-                let v = View { track: &["collision"], improved: true, looks: &looks, ..view(&a, place, &base) };
-                rows(&v, None, &tr);
+                for all in alls {
+                    rows(&View { improved: true, packages: &packages, all, ..view(&a, place, &base) }, None, &tr);
+                }
+                let v = View { track: &["collision"], ..view(&a, place, &base) };
                 if let Some(mut p) = picker_of(place, &base, &a) {
                     menu_modes::turn(&mut p, Line::Mode("portal"), &a);
                     rows(&v, Some(&p), &tr);

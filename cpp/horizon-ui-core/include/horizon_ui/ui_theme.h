@@ -18,7 +18,7 @@ struct Rgba {
     float r, g, b, a;
 };
 
-enum Theme : int { kThemeStadium = 0, kThemeExchange = 1, kThemeClassic = 2 };
+enum Theme : int { kThemeStadium = 0, kThemeExchange = 1, kThemeClassic = 2, kThemeHost = 3 };
 
 struct Tokens {
     int theme = kThemeStadium;
@@ -59,6 +59,19 @@ struct Tokens {
     bool upperLabels = false; // section labels, tabs and buttons in capitals
 };
 
+// The host's own look (kThemeHost) as data, set before the first frame: Exchange's shapes with these colours and
+// fonts. Plugins see it as Exchange, so an older one needs not know it. Without a name there is no such theme.
+struct HostTheme {
+    const char* name = nullptr; // static texts
+    Tokens tokens;
+    const char* font = nullptr; // bundled font files (setBundledFontReader)
+    const char* fontBold = nullptr;
+};
+inline HostTheme& hostTheme() {
+    static HostTheme t;
+    return t;
+}
+
 inline Rgba hexRgba(std::uint32_t v, float a = 1.0f) {
     return Rgba{static_cast<float>((v >> 16) & 255u) / 255.0f, static_cast<float>((v >> 8) & 255u) / 255.0f,
                 static_cast<float>(v & 255u) / 255.0f, a};
@@ -92,6 +105,11 @@ constexpr float kStadiumSkew = 0.2493f; // tan(14 deg)
 // The tokens of a theme for a game (HORIZON_GAME_* bit; only Exchange depends on it). Unknown theme: Stadium.
 inline Tokens themeTokens(int theme, std::uint32_t game) {
     Tokens t;
+    if (theme == kThemeHost && hostTheme().name) {
+        t = hostTheme().tokens;
+        t.theme = kThemeHost;
+        return t;
+    }
     const Rgba white{1.0f, 1.0f, 1.0f, 1.0f};
     t.ok = hexRgba(0x3ddc84);
     t.warn = hexRgba(0xf2c14e);
@@ -237,11 +255,14 @@ inline Tokens themeTokens(int theme, std::uint32_t game) {
     return t;
 }
 
-// host.json "ui.theme": 1 Exchange, 2 Classic, anything else Stadium (the default).
-inline int themeFromSetting(int v) { return v == kThemeExchange || v == kThemeClassic ? v : kThemeStadium; }
+// host.json "ui.theme": 1 Exchange, 2 Classic, 3 the host's own where it has one, anything else Stadium (the default).
+inline int themeFromSetting(int v) {
+    return v == kThemeExchange || v == kThemeClassic || (v == kThemeHost && hostTheme().name) ? v : kThemeStadium;
+}
+inline bool exchangeShapes(int theme) { return theme == kThemeExchange || theme == kThemeHost; }
 inline const char* themeName(int theme) {
     const int t = themeFromSetting(theme);
-    return t == kThemeExchange ? "Exchange" : t == kThemeClassic ? "Classic" : "Stadium";
+    return t == kThemeHost ? hostTheme().name : t == kThemeExchange ? "Exchange" : t == kThemeClassic ? "Classic" : "Stadium";
 }
 // Exchange and Classic: the menu is a card with the sidebar, rounded (Stadium: round tabs, bars, square).
 inline bool cardLayout(int theme) { return themeFromSetting(theme) != kThemeStadium; }

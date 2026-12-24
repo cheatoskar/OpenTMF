@@ -27,6 +27,58 @@ impl ShimStatus {
     }
 }
 
+/// A font file of the system or the user, by its name.
+pub fn font_file(name: &str) -> Option<PathBuf> {
+    font_dirs().iter().find_map(|d| find_file(d, name, 4))
+}
+
+#[cfg(windows)]
+fn font_dirs() -> Vec<PathBuf> {
+    let user = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Microsoft/Windows/Fonts"));
+    std::env::var_os("WINDIR").map(|d| PathBuf::from(d).join("Fonts")).into_iter().chain(user).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn font_dirs() -> Vec<PathBuf> {
+    ["/System/Library/Fonts", "/Library/Fonts"].map(PathBuf::from).to_vec()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn font_dirs() -> Vec<PathBuf> {
+    let user = std::env::var_os("HOME").map(|d| PathBuf::from(d).join(".local/share/fonts"));
+    ["/usr/share/fonts", "/usr/local/share/fonts"].into_iter().map(PathBuf::from).chain(user).collect()
+}
+
+fn find_file(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    let here = dir.join(name);
+    if here.is_file() {
+        return Some(here);
+    }
+    // Windows keeps its fonts in one folder.
+    if cfg!(windows) || depth == 0 {
+        return None;
+    }
+    std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().is_dir()).find_map(|e| find_file(&e.path(), name, depth - 1))
+}
+
+/// Whether Windows animates its own windows (Settings, Accessibility, Visual effects). Always yes elsewhere.
+pub fn animations_on() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, value: *mut std::ffi::c_void, flags: u32) -> i32;
+        }
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut on = 1i32;
+        // SAFETY: this action writes one BOOL to `value`.
+        let known = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+        known == 0 || on != 0
+    }
+    #[cfg(not(windows))]
+    true
+}
+
 pub fn expected_shim_files() -> &'static [&'static str] {
     #[cfg(windows)]
     {

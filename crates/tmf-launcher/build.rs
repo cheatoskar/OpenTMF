@@ -3,22 +3,26 @@
 use std::path::Path;
 use std::process::Command;
 
-/// `addon_pictures.rs`: the pictures of the built-in add-ons that exist; the Mods page draws a tile for the others.
+/// `addon_pictures.rs`: the pictures and symbols of the built-in add-ons that exist; the Mods page draws a tile for the others.
 fn addon_pictures() {
-    let dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo")).join("assets/addons");
+    let code = embed("PICTURES", "assets/addons", "jpg") + &embed("ICONS", "assets/addons/icons", "png");
+    let out = std::env::var("OUT_DIR").expect("set by cargo");
+    std::fs::write(Path::new(&out).join("addon_pictures.rs"), code).expect("write addon_pictures.rs");
+}
+
+fn embed(name: &str, dir: &str, ending: &str) -> String {
+    let dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo")).join(dir);
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    files.retain(|p| p.extension().is_some_and(|e| e == "jpg"));
+    files.retain(|p| p.extension().is_some_and(|e| e == ending));
     files.sort();
-    let mut code = String::from("pub static PICTURES: &[(&str, &[u8])] = &[\n");
+    let mut code = format!("pub static {name}: &[(&str, &[u8])] = &[\n");
     for f in &files {
         println!("cargo:rerun-if-changed={}", f.display());
         let id = f.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         code += &format!("    ({id:?}, include_bytes!({:?})),\n", f.display().to_string());
     }
-    code += "];\n";
-    let out = std::env::var("OUT_DIR").expect("set by cargo");
-    std::fs::write(Path::new(&out).join("addon_pictures.rs"), code).expect("write addon_pictures.rs");
+    code + "];\n"
 }
 
 fn main() {

@@ -8,8 +8,8 @@
         "de": "Kart-Items"
       },
       "text": {
-        "en": "Item boxes on the track: boost, shield, traps and things that fly at the others. On every track with checkpoints, alone, in split screen and online.",
-        "de": "Item-Boxen auf der Strecke: Schub, Schild, Fallen und Geschosse gegen die anderen. Auf jeder Strecke mit Checkpoints, allein, im Splitscreen und online."
+        "en": "Item boxes on the track: drive through one and use what you get. On every track with checkpoints, alone, in split screen and online.",
+        "de": "Item-Boxen auf der Strecke: Fahr durch eine und setz ein, was du bekommst. Auf jeder Strecke mit Checkpoints, allein, im Splitscreen und online."
       },
       "modes": [
         "items"

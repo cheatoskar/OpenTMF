@@ -10,7 +10,7 @@ use super::{Catalog, MenuFront, Request};
 impl MenuFront {
     /// `GameData\Tracks`, listed by the hot seat mode's browser only: the original merges it with the player's folder.
     pub(super) fn game_tracks(&self) -> Option<PathBuf> {
-        let game = &self.data.as_ref().filter(|_| self.hotseat_pick || self.nav.current() == super::menu_cup::CUP_FRAME)?.game;
+        let game = &self.data.as_ref().filter(|_| self.hotseat_pick || self.nav.current() == super::menu_cup::CUP_FRAME || self.cup_pick().is_some())?.game;
         tmf_paths::resolve_ci(game, "GameData/Tracks")
     }
 
@@ -143,7 +143,7 @@ impl MenuFront {
     }
 }
 
-fn read_map(track: &Path) -> Option<tmf_library::MapEntry> {
+pub(super) fn read_map(track: &Path) -> Option<tmf_library::MapEntry> {
     let size = std::fs::metadata(track).ok()?.len();
     match tmf_library::read_record(tmf_library::FileMeta { path: track.to_string_lossy().into_owned(), size, mtime_ns: 0 }) {
         tmf_library::Record::Map(m) => Some(m),

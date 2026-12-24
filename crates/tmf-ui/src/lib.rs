@@ -396,8 +396,10 @@ impl UiLayer {
         };
         let mut actions = Vec::new();
         let menus = &mut self.menus;
-        let full = self.ctx.run_ui(raw, |ui| menus.run(ui, state, &mut io, &mut actions));
+        let mut full = self.ctx.run_ui(raw, |ui| menus.run(ui, state, &mut io, &mut actions));
         self.painter.apply_textures(&full.textures_delta);
+        // A debug build of egui insists on it.
+        full.textures_delta.clear();
         self.jobs = self.ctx.tessellate(full.shapes, full.pixels_per_point);
         self.last_frame = t0.elapsed();
         actions

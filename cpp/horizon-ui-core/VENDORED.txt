@@ -2,5 +2,15 @@ horizon-ui-core, copied by ui-core/tools/vendor.py
 from horizon-client commit 11c83a8fc9bb7cdf19d9238b7199f0a38d97e63c
 version 1.0.6
 Do not edit here: change it in horizon-client and copy again.
-Local addition, to be carried over to horizon-client: a page of the host's own (Model::hostPage, Actions::drawHostPage;
-ui.h, ui_menu.cpp). Without it nothing changes.
+Local additions, to be carried over to horizon-client. A host that uses none of them gets the same picture as before:
+- a page of the host's own, first in the list and on the first open (Model::hostPage, Actions::drawHostPage; ui.h,
+  ui_menu.cpp);
+- a look of the host's own as data (kThemeHost, HostTheme, hostTheme(), exchangeShapes(); ui_theme.h, ui_style.cpp,
+  ui_bar.cpp, ui_toasts.cpp, the Theme row in ui_menu.cpp). It has Exchange's shapes, and plugins are told
+  HORIZON_THEME_EXCHANGE with its colours, so the ABI stays as it is;
+- the host's mark and name in place of the Horizon logo, and a line in the footer (setBrand; ui.h, ui_style.cpp,
+  ui_menu.cpp, ui_bar.cpp). With a mark the menu also has no chip and no button for TM Horizon's launcher, no switches
+  in the list of mods (the host's page and a switch on each mod's page have them), and as a window it lies above the
+  widgets;
+- the host's words for the menu's own labels, state and footer (setText, tr; ui.h, ui_style.cpp, ui_common.h,
+  ui_menu.cpp, ui_bar.cpp).

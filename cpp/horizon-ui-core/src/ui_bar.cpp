@@ -49,8 +49,8 @@ bool pillButton(ImDrawList* dl, const char* id, ImVec2 p, float h, ImFont* font,
     return clicked;
 }
 
-float buttonWidth(ImFont* font, const char* label) {
-    return textSize(font, ck::caps(look(), label)).x + 28.0f * scale() + 32.0f * scale() * tokens().skew;
+float buttonWidth(ImFont* font, const std::string& label) {
+    return textSize(font, ck::caps(look(), label.c_str())).x + 28.0f * scale() + 32.0f * scale() * tokens().skew;
 }
 
 } // namespace
@@ -91,9 +91,10 @@ bool drawBar(const Model& model, const Actions& actions, bool mouseAtTop, bool m
     const float btnH = 32.0f * s;
     ImFont* bf = F(t.upperLabels ? f.label : f.bodyBold);
     const bool hasOnline = model.online;
-    const char* menuLabel = HZ_ICON_MENU_U8 "  Menu";
-    const char* logLabel = HZ_ICON_SCROLL_TEXT_U8 "  Log";
-    const char* layoutLabel = HZ_ICON_LAYOUT_GRID_U8 "  Layout";
+    std::string menuLabel = std::string(HZ_ICON_MENU_U8 "  ") + tr("Menu");
+    std::string logLabel = std::string(HZ_ICON_SCROLL_TEXT_U8 "  ") + tr("Log");
+    std::string layoutLabel = std::string(HZ_ICON_LAYOUT_GRID_U8 "  ") + tr("Layout");
+    const bool launcher = !brandMark(); // a host with its own mark has its own launcher
     const char* launcherLabel = "TM Horizon  " HZ_ICON_EXTERNAL_LINK_U8;
     const float chipH = 26.0f * s;
     float fixedW = pad + 28.0f * s + 12.0f * s;                       // logo
@@ -112,7 +113,7 @@ bool drawBar(const Model& model, const Actions& actions, bool mouseAtTop, bool m
             launcherLabel = HZ_ICON_EXTERNAL_LINK_U8;
         }
         tail = 12.0f * s + 1.0f * s + 12.0f * s; // separator
-        tail += buttonWidth(bf, menuLabel) + gap + buttonWidth(bf, layoutLabel) + gap + buttonWidth(bf, logLabel) + gap + buttonWidth(bf, launcherLabel);
+        tail += buttonWidth(bf, menuLabel) + gap + buttonWidth(bf, layoutLabel) + gap + buttonWidth(bf, logLabel) + (launcher ? gap + buttonWidth(bf, launcherLabel) : 0.0f);
         if (hasOnline) tail += gap + (compact ? chipH : chipWidth(f.small, "Game: online", true));
         tail += pad;
         maxIcons = model.plugins.size();
@@ -142,7 +143,7 @@ bool drawBar(const Model& model, const Actions& actions, bool mouseAtTop, bool m
     const ImVec2 br(pos.x + w, pos.y + h);
     dl->AddRectFilled(pos, br, U(t.bar), r, ImDrawFlags_RoundCornersBottom);
     dl->AddRect(pos, br, W(0.07f), r, ImDrawFlags_RoundCornersBottom, 1.0f);
-    const float line = std::floor((t.theme == kThemeExchange ? 3.0f : 2.0f) * s + 0.5f);
+    const float line = std::floor((exchangeShapes(t.theme) ? 3.0f : 2.0f) * s + 0.5f);
     dl->AddRectFilled(ImVec2(pos.x + r, br.y - line), ImVec2(br.x - r, br.y), U(t.accent));
 
     const float midY = pos.y + h * 0.5f;
@@ -150,7 +151,9 @@ bool drawBar(const Model& model, const Actions& actions, bool mouseAtTop, bool m
     // logo mark
     {
         const float d = 28.0f * s;
-        if (const unsigned long long mark = logoMark()) {
+        if (brandMark()) {
+            brandMark()(dl, ImVec2(x, midY - d * 0.5f), d);
+        } else if (const unsigned long long mark = logoMark()) {
             dl->AddImageRounded(static_cast<ImTextureID>(mark), ImVec2(x, midY - d * 0.5f), ImVec2(x + d, midY + d * 0.5f), ImVec2(0, 0),
                                 ImVec2(1, 1), IM_COL32_WHITE, 7.0f * s);
         } else {
@@ -226,11 +229,13 @@ bool drawBar(const Model& model, const Actions& actions, bool mouseAtTop, bool m
     }
     if (compact && ImGui::IsItemHovered()) ImGui::SetTooltip("Log");
     x += buttonWidth(bf, logLabel) + gap;
-    if (pillButton(dl, "##launcher", ImVec2(x, by), btnH, bf, launcherLabel, false) && actions.openLauncher) {
-        actions.openLauncher();
+    if (launcher) {
+        if (pillButton(dl, "##launcher", ImVec2(x, by), btnH, bf, launcherLabel, false) && actions.openLauncher) {
+            actions.openLauncher();
+        }
+        if (compact && ImGui::IsItemHovered()) ImGui::SetTooltip("TM Horizon");
+        x += buttonWidth(bf, launcherLabel) + gap;
     }
-    if (compact && ImGui::IsItemHovered()) ImGui::SetTooltip("TM Horizon");
-    x += buttonWidth(bf, launcherLabel) + gap;
     if (hasOnline) {
         if (compact) { // a green dot, the text in the tooltip
             const ImVec2 c(x + chipH * 0.5f, midY);

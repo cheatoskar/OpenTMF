@@ -161,6 +161,10 @@ impl Sound {
         self.engine.horn();
     }
 
+    pub fn kart(&mut self, k: &crate::modes::Noise) {
+        self.engine.kart(k.sound, k.gain, k.pan, k.pitch);
+    }
+
     /// Feeds the MediaTracker frame of the running clip (`tmf_media::evaluate`) every frame; `media_stop` when it ends.
     #[allow(dead_code)]
     pub fn media_frame(&mut self, frame: &tmf_audio::MediaFrame<'_>) {

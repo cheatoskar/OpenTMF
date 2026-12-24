@@ -3694,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-android"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bytemuck",
  "gilrs",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-client"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bytemuck",
  "egui",
@@ -3788,6 +3788,7 @@ dependencies = [
  "tmf-editor-app",
  "tmf-fx",
  "tmf-gbx",
+ "tmf-kart",
  "tmf-library",
  "tmf-lightmap",
  "tmf-media",
@@ -3898,8 +3899,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tmf-kart"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "png",
+ "tmf-modes",
+ "tmf-scene",
+]
+
+[[package]]
 name = "tmf-launcher"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -3912,6 +3923,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "skrifa",
  "tmf-admin",
  "tmf-audio",
  "tmf-devwin",
@@ -4081,6 +4093,7 @@ name = "tmf-plugins"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "epaint_default_fonts",
  "libloading",
  "serde",
  "serde_json",

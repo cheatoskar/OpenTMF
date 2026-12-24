@@ -57,9 +57,9 @@ pub mod servers {
         TAB_JOIN = "Join";
         TAB_REMOTE = "Manage another server";
 
-        STEP_GAME = "1. What to play";
-        STEP_TRACKS = "2. Tracks";
-        STEP_PEOPLE = "3. Who can join";
+        STEP_GAME = "What to play";
+        STEP_TRACKS = "Tracks";
+        STEP_PEOPLE = "Who can join";
         BACK = "Back";
         NEXT_STEP = "Next";
         START_ANY = "You can start right away: everything has a sensible default, and tracks are chosen for you.";
@@ -335,9 +335,9 @@ pub mod play {
         CLIENT_SPAWN_ERR = "The client could not be started";
         CLIENT_EXITED = "Game ended";
 
-        STATUS_PACKS = "Game data (Packs)";
-        STATUS_PHYSICS = "Physics DLL";
-        STATUS_BUILD = "Build & client";
+        STATUS_PACKS = "Game data";
+        STATUS_PHYSICS = "Physics";
+        STATUS_BUILD = "Game program";
         FOUND = "Found";
         MISSING = "Missing";
         READY = "Ready";
@@ -345,7 +345,6 @@ pub mod play {
 
         PACKS_MISSING_HINT = "The \"Packs\" folder with packlist.dat is missing. Set it under Paths.";
         PHYSICS_MISSING_HINT = "The folder with the physics DLL is missing. Set it under Paths.";
-        CLIENT_READY_HINT = "tmf-client sits next to the launcher";
         CLIENT_ABSENT_DIR_PREFIX = "Expected in:";
 
         SUMMARY_FULLSCREEN = "Fullscreen";
@@ -353,13 +352,30 @@ pub mod play {
         SUMMARY_VSYNC = "VSync";
         SUMMARY_UNLIMITED = "No FPS limit";
 
-        TAB_REPLAYS = "Latest replays";
+        TAB_DRIVEN = "Recently driven";
+        NOTHING_DRIVEN = "Nothing driven yet. After your first saved race the track is here, one click away.";
+        ALL_MODS = "All mods";
+        NO_MODS = "None yet";
+        BOX_SERVERS = "Servers";
+        BOX_REPLAYS = "Replays";
+        OPEN = "Open";
+        NO_SERVERS = "Race with friends on your own server, or join theirs.";
+        SERVER_RUNS = "Your server is running.";
+        YOUR_SERVER = "Your server";
+        TRACKS = "tracks";
+        LAST_JOINED = "Last joined";
+        CLICK_ON = "Off, click to switch on";
+        CLICK_OFF = "On, click to switch off";
+        CLICK_DETAILS = "Click for details";
+        BTN_HOST = "Start a server";
+        BTN_JOIN = "Join with invitation";
+        BTN_JOIN_ONE = "Join";
+        NO_REPLAYS = "No replays yet. Save one at the end of a race and watch it again here.";
         TAB_MAPS = "Latest tracks";
         LIB_LOADING = "Loading library index…";
         LIB_EMPTY = "No library index yet. It is created the first time the game starts.";
         MAP_UNINDEXED = "(track not in the index)";
         ACTION_WATCH = "Watch";
-        ACTION_DRIVE = "Drive";
         AUTHOR_TIME = "Author";
     }
 }
@@ -435,6 +451,8 @@ pub mod graphics {
         UI_SCALE = "Interface size in game";
         SHOW_FPS = "FPS display while racing";
         SHOW_FPS_HINT = "Can be toggled at any time with F3 while racing";
+        START_PAGES = "Add-ons and news in the main menu";
+        START_PAGES_HINT = "Fills the middle of the main menu; off = original look";
 
         OFF = "Off";
         TRILINEAR = "Off (trilinear)";
@@ -748,34 +766,69 @@ pub mod info {
     }
 }
 
+pub mod news {
+    text! {
+        IN_VERSION = "New in this version";
+        NEW_MOD = "New or updated mod";
+        BTN_NOTES = "What's new";
+        BTN_MOD = "View mod";
+    }
+}
+
 pub mod mods {
     text! {
-        SEC_ADDONS = "ADD-ONS (PREVIEW)";
-        ADDONS_HINT = "Game modes that come with OpenTMF, still being built out: rules and track formats may change. Adding one puts its tools and choices into the game; normal races and records stay as they are. A track built for a mode runs without adding it. Click a picture for keys, settings and where it works.";
-        ADD = "Add";
-        ADDED = "Added";
+        SEC_OWN = "OpenTMF";
+        SEC_HORIZON = "Horizon";
+        SEC_EXTERNAL = "External mods";
+        UNCHECKED = "Not checked";
+        FROM_HUB = "From the TM Horizon hub.";
+        FROM_ZIP = "From a ZIP file. Nobody checked it for you: keep it only if you trust its author.";
+        FROM_INDEX = "Not from the TM Horizon hub. Nobody checked it for you: keep it only if you trust its author. Source:";
+        FROM_UNKNOWN_HUB = "The TM Horizon hub has a mod of this id. Where this copy came from was not recorded.";
+        FROM_UNKNOWN = "Where this copy came from was not recorded.";
+        EMPTY_HUB_OFF = "The TM Horizon hub is switched off. Switch it on under \"Manage\".";
+        EMPTY_HUB = "The hub has no mods for this system yet.";
+        EMPTY_EXTERNAL = "None. ZIP files and other sources are added under \"Manage\".";
+        PREVIEW = "Preview";
+        ADDON_SUB = "Comes with OpenTMF  ·  Preview";
+        SEARCH_HINT = "Find a mod";
+        SHOW_ALL = "All";
+        SHOW_UPDATES = "Updates";
+        NO_MATCH = "No mod fits.";
+        BTN_SHOW_ALL = "Show all";
+        BACK_HINT = "Back (Esc)";
+        BTN_MANAGE = "Manage";
+        BTN_UPDATE_ALL = "Update all";
+        ONE_UPDATE = "1 update is ready";
+        MANY_UPDATES = "updates are ready";
+        ALL_CURRENT = "Everything is up to date";
+        NOT_CHECKED = "Not checked for updates";
+        INDEX_FAILED = "The index could not be read";
+        ASK_WAITS = "An update waits for your answer";
+        NOTE_UPDATE = "Update ready";
+        NOTE_ASKS = "Asks for new rights";
+        CHANGES = "What is new";
+        ADDONS_HINT = "Game modes that come with OpenTMF, still being built out: rules and track formats may change. Adding one puts its tools and choices into the game; normal races and records stay as they are. A track built for a mode runs without adding it.";
         EXAMPLE_TRACK = "Example track";
         EXAMPLE_GET = "Get";
         EXAMPLE_LOADING = "Loading…";
         EXAMPLE_HERE = "In your 3D tracks";
         EXAMPLE_FAILED = "The example track could not be loaded";
 
-        SEC_INSTALLED = "INSTALLED MODS";
-        SEC_AVAILABLE = "AVAILABLE IN THE INDEX";
         SEC_SOURCES = "INDEX SOURCES";
         SEC_ZIP = "INSTALL FROM A ZIP FILE";
 
         NO_DATA_DIR = "The data folder could not be found, so there are no mods to show.";
-        EMPTY = "No mods installed. Mods are folders with a plugin.json below the plugins folder of the data folder.";
         GAME_RUNNING = "The game is running. Switches take effect at the next start; install, update and remove are only possible with the game closed.";
-        SAFE_MODE_ON = "Safe mode is on: the game starts without any mod, whatever the switches below say.";
         PROFILE_ERR = "profile.json could not be read and was left untouched";
         BTN_CLOSE = "Close";
 
-        SAFE_MODE = "Start without mods (safe mode)";
-        SAFE_MODE_HINT = "Writes safe_mode to profile.json; the game then loads no mod until you switch it off again";
-        AUTO_UPDATE = "Auto-update mods";
-        AUTO_UPDATE_HINT = "Plugins and shader packs that are on, at start, from the index sources below.";
+        ALL_SWITCH = "Horizon and external mods";
+        ALL_HINT = "TM Vibrant Shaders is one of them. Your choices are kept. Takes effect at the next start of the game.";
+        ALL_OFF = "Off";
+        ALL_OFF_HINT = "Horizon and external mods are switched off above the tiles, so the game does not load this one.";
+        AUTO_UPDATE = "Update automatically";
+        AUTO_UPDATE_HINT = "All installed mods, once at each start of the launcher and never while the game runs. New rights are asked for first.";
         AUTO_UPDATE_HORIZON = "TM Horizon updates the mods of this install.";
 
         BADGE_ON = "On";
@@ -788,7 +841,7 @@ pub mod mods {
         KIND_SCRIPT = "Script";
         KIND_SHADER = "Shader pack";
         BY = "by";
-        RIGHTS = "Rights it asks for:";
+        RIGHTS = "Rights";
         NET_HOSTS = "Connects to:";
         NET_WHY = "Why:";
         NO_RIGHTS = "No special rights.";
@@ -797,7 +850,7 @@ pub mod mods {
         PERM_SETTINGS = "Keeps its own settings";
         PERM_READ_GAME = "Reads what happens in the game (race, times, cars)";
         PERM_GAME_CONTROL = "Steers the game (starts tracks, replays and similar)";
-        PERM_NETWORK = "Connects to the internet, only to the hosts listed below";
+        PERM_NETWORK = "Connects to the internet, only to the hosts named here";
         PERM_SHADER = "Changes the picture with shader passes";
         PERM_MENU = "Adds menu entries (reserved, no effect yet)";
 
@@ -806,6 +859,8 @@ pub mod mods {
         NETWORK = "Network access";
         BTN_UPDATE = "Update to";
         BTN_REMOVE = "Remove";
+        BTN_AGAIN = "Check again";
+        FAILED_HINT = "Update OpenTMF or this mod. If that does not help, remove the mod.";
         BTN_INSTALL = "Install";
         BTN_REFRESH = "Refresh list";
         BTN_ADD = "Add";
@@ -828,9 +883,7 @@ pub mod mods {
         CONFIRM_REMOVE = "Remove this mod? Its folder is deleted. The previous version, if any, stays in a hidden folder.";
         ALSO_DELETE_DATA = "Also delete its settings and data";
 
-        NOTHING_AVAILABLE = "Nothing new in the index.";
-        NO_SOURCE_YET = "The TM Horizon hub is switched off and no other index is set up. Switch it on below to see mods you can install.";
-        INDEX_NOT_LOADED = "Press \"Refresh list\" to read the index sources. Otherwise only \"Auto-update mods\" reads them, once at start.";
+        INDEX_NOT_LOADED = "Press \"Refresh list\" under \"Manage\" to see mods you can install.";
         INDEX_LOADING = "Reading the index…";
         INSTALL_NOTE = "A mod you install starts switched off; you see its rights before you turn it on.";
         WORKING = "Working on";
@@ -874,12 +927,10 @@ pub mod mods {
 /// The page of each add-on (`tmf_ui::addons`): what the client does, as its code says it.
 pub mod addon {
     text! {
-        BACK = "Back";
-        DOES = "WHAT IT DOES";
-        TURN_ON = "HOW TO SWITCH IT ON";
-        KEYS = "KEYS AND CONTROLLER";
-        PLACES = "WHERE IT WORKS";
-        SETTINGS = "SETTINGS IN THE GAME";
+        TURN_ON = "How to switch it on";
+        KEYS = "Keys and controller";
+        PLACES = "Where it works";
+        SETTINGS = "Settings in the game";
         NO_SETTINGS = "None.";
         NO_KEYS = "No keys of its own.";
 
@@ -900,13 +951,13 @@ pub mod addon {
         MOUSE = "Mouse";
         CONTROLLER = "Controller";
 
-        KART_1 = "Drive through an item box and your empty hand gets one of twelve items: Boost, Brake trap, Shield, Tracer, Dart, Comet, Oil slick, Surge, Volley, Recoil, Winch and Fence. The further behind you are, the more it helps you to catch up.";
+        KART_1 = "Drive through an item box and your empty hand gets an item: Green, Triple, Red or Blue Hubcap, Banana Peel, Star, Turbo or Bomb, and five extra items if you switch them on. The further behind you are, the more it helps you to catch up.";
         KART_2 = "On a track without boxes the checkpoints give the items. The track editor gets tools for item boxes and rows of them.";
         KART_KEYBOARD = "Q uses the item. If you gave Q another job it is X, then the key left of the right Shift key.";
         KART_SHARED = "Q for the player on W A S D, the key left of the right Shift key for the one on the arrows.";
         KART_PAD = "LB uses the item. If you gave LB another job it is RB, then Back.";
         KART_WHICH = "Which items";
-        KART_WHICH_TEXT = "Each of the twelve on or off.";
+        KART_WHICH_TEXT = "Each one on or off.";
         KART_TIME = "Box returns after";
         KART_TIME_TEXT = "2, 5, 10, 20 or 30 seconds. At first 5.";
         KART_AT = "Item boxes at";
@@ -932,7 +983,7 @@ pub mod addon {
         COOP_ALONE = "No. You can drive such a track alone, but all its gates are open.";
         COOP_SERVER = "Yes, except in Time Attack and without fire and water.";
         COOP_FIRE = "Fire and water";
-        COOP_FIRE_TEXT = "Players 1 and 3 are fire, 2 and 4 water; on a divided field each may only drive on the own half. In split screen only. At first off.";
+        COOP_FIRE_TEXT = "Players 1 and 3 are fire, 2 and 4 water; on the wrong half of a divided field a car slows down. In split screen only. At first off.";
         COOP_HELP = "Way opens after";
         COOP_HELP_TEXT = "After 1, 3, 5 or 10 respawns without getting on, or never. At first 3.";
 

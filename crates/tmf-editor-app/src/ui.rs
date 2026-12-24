@@ -263,7 +263,7 @@ impl Overlay {
                 }
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key
-                    && let Some(key) = egui_key(code)
+                    && let Some(key) = egui_key(crate::keys::shortcut(code, &event.logical_key, self.mods.control_key()))
                 {
                     self.events.push(egui::Event::Key {
                         key,

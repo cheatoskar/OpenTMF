@@ -153,6 +153,14 @@ fn stage_and_swap(
             return Ok(Outcome::Ask(NewRights { id: m.id, name: m.name, version: m.version, rights }));
         }
     }
+    // A package without a switch of its own follows `enabled_by_default`; an update must not turn it on or off.
+    if let Some(old) = old.as_ref().filter(|o| o.enabled_by_default != m.enabled_by_default) {
+        let mut p = Profile::load(profile_path)?;
+        if p.enabled(&m.id).is_none() {
+            p.set_enabled(&m.id, &m.version, old.enabled_by_default);
+            p.save(profile_path, written_by).map_err(|e| io_err(profile_path, e))?;
+        }
+    }
     let replaced = old.map(|o| o.version);
 
     // A new package starts off; the player turns it on after seeing its permissions.
@@ -233,13 +241,13 @@ pub fn load_indexes(hub: Option<(&HubSource, Option<&Path>)>, urls: &[String], p
     (index::merge(offers, platform), errors)
 }
 
-/// The bytes of a hub icon (the caller checked the link with `hub::icon_allowed`).
-pub fn fetch_icon(url: &str) -> Result<Vec<u8>, String> {
+/// The bytes of a picture of the hub (the caller checked the link with `hub::icon_allowed` or `hub::banner_allowed`).
+pub fn fetch_picture(url: &str, max: u64) -> Result<Vec<u8>, String> {
     if index::is_file_url(url) {
-        return read_local(url, MAX_ICON);
+        return read_local(url, max);
     }
     let _slot = budget_slot(url, Lane::Media)?;
-    client().fetch_small(url, MAX_ICON)
+    client().fetch_small(url, max)
 }
 
 /// Downloads the ZIP of `offer` into the new file `dest` and checks its SHA-256 before anything is unpacked.
@@ -417,6 +425,8 @@ pub(crate) mod tests {
             changelog: String::new(),
             min_host: None,
             icon_link: String::new(),
+            banner_link: String::new(),
+            published: None,
             source: index_url,
         }
     }

@@ -14,6 +14,7 @@ use crate::reliable::Channel;
 use crate::secure::{Caller, Id, Identity, Session};
 use crate::state::Stamped;
 use crate::stream::{Kind, Stream};
+use crate::wire::WireError;
 use crate::{MAX_PLAYERS, PROTOCOL};
 use std::collections::VecDeque;
 
@@ -373,6 +374,8 @@ impl Client {
             for m in self.channel.receive(seq, m) {
                 match ToClient::read(&m) {
                     Ok(m) => self.message(m),
+                    // From a newer server; what this program has to know comes with another protocol number.
+                    Err(WireError::Kind) => {}
                     Err(_) => return self.close(Reason::Protocol),
                 }
             }
@@ -393,10 +396,8 @@ impl Client {
                         self.fetching.clear();
                         self.events.push(ClientEvent::TrackFile { round_of, bytes });
                     }
-                    Kind::Reply => match Reply::from_json(&bytes) {
-                        Ok(r) => self.events.push(ClientEvent::Reply(r)),
-                        Err(_) => return self.close(Reason::Protocol),
-                    },
+                    // One this program does not know is from a newer server.
+                    Kind::Reply => self.events.extend(Reply::from_json(&bytes).ok().map(ClientEvent::Reply)),
                     Kind::Request => {}
                 }
             }

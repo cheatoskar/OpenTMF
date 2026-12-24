@@ -7,10 +7,16 @@ use crate::scene::Runtime;
 use crate::set::MenuSet;
 
 mod checklist;
+pub(crate) mod cup;
 mod dialogs;
+mod front;
+mod net_race;
 pub(crate) mod network;
 pub use checklist::*;
+pub use cup::*;
 pub use dialogs::*;
+pub use front::*;
+pub use net_race::{NetMenuValues, net_race_help, net_race_list, net_race_menu, net_race_menu_advanced, net_race_vote, texts as net_race_texts};
 pub use network::*;
 
 /// A frame ready to draw: the tree with its grids filled and the runtime values.
@@ -237,6 +243,8 @@ pub fn solo(set: &MenuSet, group: usize, tracks: &[TrackEntry], medals: u32, zon
 
 /// Card on [`cup_next`] that goes on to the next list.
 pub const CUP_LIST_CARD: &str = "CardDifficultyStart";
+/// Card on [`cup_next`] that opens the track browser.
+pub const CUP_SEARCH_CARD: &str = "CardDifficultyEasy";
 
 /// Choice of the next track of a split-screen cup: the solo page with the tracks of one list on its picture cards, that
 /// list on the first card of the difficulties, and none of the player's scores. `race`: "Race 2 / 4". An addition.
@@ -246,10 +254,12 @@ pub fn cup_next(set: &MenuSet, race: &str, list: &str, tracks: &[TrackEntry], pa
     s.runtime.set_literal("CardHeader/EntryStrInt2", race);
     s.runtime.set("CardHeader/EnumNat1", "Inputs");
     for (card, ..) in GROUPS {
-        if card != CUP_LIST_CARD {
+        if card != CUP_LIST_CARD && card != CUP_SEARCH_CARD {
             s.hide(&[card]);
         }
     }
+    s.runtime.set(&format!("{CUP_SEARCH_CARD}/EntryStrInt1"), "|Cup|Search a track");
+    s.runtime.set(&format!("{CUP_SEARCH_CARD}/EnumNat1"), "Browse");
     s.runtime.set_literal(&format!("{CUP_LIST_CARD}/EntryStrInt1"), list);
     s.runtime.set(&format!("{CUP_LIST_CARD}/EnumNat1"), "Browse");
     s.hide(&["FrameScores", "EntryMedals"]);
@@ -1364,8 +1374,63 @@ pub struct RaceHudValues {
     pub hotseat: Vec<HotSeatCard>,
     /// Time left in a mode with a time limit ("4:01"), the network interface's `FrameCountDownEndMatch`.
     pub time_left: Option<String>,
+    pub net: Option<NetHud>,
     /// Drawn by the client over the interface.
     pub crosshair: Option<Crosshair>,
+    /// Drawn by the client over the interface.
+    pub item: Option<ItemHud>,
+}
+
+/// The item in hand and what comes at the car. Pictures are numbers in `tmf_modes::items::Item::ALL`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ItemHud {
+    pub picture: Option<usize>,
+    /// Of the picture; 1 = fills its field.
+    pub size: f32,
+    pub name: String,
+    pub hint: Option<String>,
+    /// What the key or button for it says.
+    pub key: String,
+    pub danger: Option<ItemDanger>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ItemDanger {
+    pub picture: usize,
+    /// Where it comes from: -1 left, 1 right.
+    pub side: f32,
+    /// 0 far, 1 there.
+    pub near: f32,
+    pub lit: bool,
+}
+
+/// What only a network race shows (manual p. 24, items 1 and 9).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetHud {
+    /// Own rank, once there is one, and the number of players.
+    pub rank: Option<(Option<usize>, usize)>,
+    /// The ranking beside the clock, at most [`RANK_ROWS`].
+    pub rows: Vec<RankRow>,
+    pub chat: Option<ChatHud>,
+    /// Line of a running or just ended vote, with format codes.
+    pub vote: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatHud {
+    /// All lines, oldest first, with format codes.
+    pub text: String,
+    /// The large window instead of the last lines.
+    pub open: bool,
+    /// What is being written.
+    pub entry: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RankRow {
+    pub rank: usize,
+    pub name: String,
+    pub score: String,
 }
 
 /// Where a player aims with portals: half a ring for each of the two.
@@ -1428,12 +1493,49 @@ pub fn race_hud(set: &MenuSet) -> Option<Screen> {
         f.translate(x, y);
         s.root.children.push(f);
     }
+    let [x, y] = crate::set::NET_FRAME_POS;
+    if let Some(mut f) = set.frame(crate::set::NET_FRAME.0).and_then(|f| f.find(NET_INTERFACE)).cloned() {
+        f.translate(x, y);
+        s.root.children.push(f);
+    }
+    if let Some(mut f) = set.frame(crate::set::NET_FRAME.0).and_then(|f| f.find(VOTE_LINE)).cloned() {
+        f.translate(x, y);
+        s.root.children.push(f);
+    }
+    if let Some(mut f) = set.frame(CHAT).cloned() {
+        let [x, y] = crate::set::CHAT_FRAME_POS;
+        f.translate(x, y);
+        s.root.children.push(f);
+    }
+    s.runtime.tail.extend([("/LabelHistory".into(), CHAT_LINES), ("/LabelHistoryUnfold".into(), CHAT_LINES_OPEN)]);
+    if let Some(card) = set.frame(crate::set::RANK_CARD.0) {
+        for i in 0..RANK_ROWS {
+            let mut c = card.clone();
+            // The list control clones the frame per row; as a card its texts have keys of their own.
+            (c.id, c.class) = (Some(format!("{RANK_LIST}#{i}")), crate::classes::CGAME_CONTROL_CARD);
+            c.translate(x + RANK_LIST_POS[0], y + RANK_LIST_POS[1] - i as f32 * RANK_ROW);
+            s.root.children.push(c);
+        }
+    }
     s.set_race_hud(&RaceHudValues::default());
     Some(s)
 }
 
 /// Remaining time of the match with its sand timer icon, in `FrameNet.Frame.Gbx`.
 const TIME_LEFT: &str = "FrameCountDownEndMatch";
+
+/// Own rank, number of spectators and the bar at the bottom, in `FrameNet.Frame.Gbx`.
+const NET_INTERFACE: &str = "FrameRaceNetInterface";
+const RANK_LIST: &str = "FrameCheckPointList";
+const VOTE_LINE: &str = "CallVoteLabel";
+const CHAT: &str = crate::set::CHAT_FRAME.0;
+/// Lines of the small chat (analysis of the original executable shows the last five) and `MaxLine` of the large one.
+const CHAT_LINES: usize = 5;
+const CHAT_LINES_OPEN: usize = 28;
+/// Place of `FrameCheckPointList` in `FrameNet`; its box is six cards high.
+const RANK_LIST_POS: [f32; 2] = [-1.46875, -1.296875];
+const RANK_ROW: f32 = 0.03125;
+pub const RANK_ROWS: usize = 6;
 
 /// Scale and opacity of a countdown quad `age` seconds after it appeared. The style `321Go`
 /// carries a `CControlEffectMaster` with a `CControlEffectSimi` (a scaling effect), but its keys
@@ -1465,7 +1567,7 @@ impl Screen {
         r.texts.clear();
         r.hidden.clear();
         r.colors.clear();
-        r.coded.retain(|k| !k.starts_with("GridPositions#"));
+        r.coded.retain(|k| !k.starts_with("GridPositions#") && !k.starts_with(RANK_LIST));
         self.hide(&[
             // Not in a solo race: downloads, pack info, links, multiplayer
             // positions, stunt names, official-race tag, race messages, the ad under the time.
@@ -1530,6 +1632,66 @@ impl Screen {
         match &v.time_left {
             Some(t) => self.runtime.set("/EntryCountDownEndMatch", t),
             None => self.hide(&[TIME_LEFT]),
+        }
+        // Nobody can only watch yet.
+        self.hide(&["FrameSpectators"]);
+        match v.net.as_ref().and_then(|n| n.rank) {
+            Some((rank, of)) => {
+                self.runtime.set("/EntryPlayerCount", &of.to_string());
+                match rank {
+                    Some(r) => self.runtime.set("/EntryPlayerPosition", &r.to_string()),
+                    None => self.hide(&["EntryPlayerPosition"]),
+                }
+            }
+            None => self.hide(&["FramePosition"]),
+        }
+        if v.net.is_none() {
+            self.hide(&[NET_INTERFACE]);
+        }
+        match v.net.as_ref().and_then(|n| n.vote.as_ref()) {
+            Some(line) => {
+                self.runtime.set_literal("/CallVoteLabel", line);
+                self.runtime.coded.insert("/CallVoteLabel".into());
+            }
+            None => self.hide(&[VOTE_LINE]),
+        }
+        match v.net.as_ref().and_then(|n| n.chat.as_ref()) {
+            Some(c) => {
+                // Paging and the pictures of who writes are not built.
+                self.hide(&["ButtonChatNext", "ButtonChatPrevious", "ButtonChatFold", "ButtonChatFold2", "FrameChatBorder>QuadBgButton", "FrameChatUnfold>QuadBgButton", "FrameChatAvatarControl"]);
+                self.hide(&[if c.open { "FrameChatBorder" } else { "FrameChatUnfold" }]);
+                for key in ["/LabelHistory", "/LabelHistoryUnfold"] {
+                    self.runtime.set_literal(key, &c.text);
+                    self.runtime.coded.insert(key.into());
+                }
+                match &c.entry {
+                    Some(t) => {
+                        self.runtime.set_literal("/OverlayChatInput", t);
+                        self.runtime.editable.insert("/OverlayChatInput".into());
+                    }
+                    None => self.hide(&["OverlayChatInput"]),
+                }
+            }
+            None => self.hide(&[CHAT]),
+        }
+        for i in 0..RANK_ROWS {
+            let id = format!("{RANK_LIST}#{i}");
+            // The manual's picture shows the bars of empty rows too; without any time there are none (the original on a
+            // server, 14.11.2026).
+            match v.net.as_ref().filter(|n| !n.rows.is_empty()).map(|n| n.rows.get(i)) {
+                Some(Some(row)) => {
+                    self.runtime.set_literal(&format!("{id}/LabelRank"), &format!("{}.", row.rank));
+                    self.runtime.set_literal(&format!("{id}/LabelPlayerName"), &row.name);
+                    self.runtime.coded.insert(format!("{id}/LabelPlayerName"));
+                    self.runtime.set_literal(&format!("{id}/LabelScore"), &row.score);
+                    if i == 0 {
+                        // White for the first only, as on p. 24 of the manual.
+                        self.runtime.colors.insert(format!("{id}/LabelScore"), [1.0; 4]);
+                    }
+                }
+                Some(None) => ["LabelRank", "LabelPlayerName", "LabelScore"].iter().for_each(|l| self.runtime.hide(&format!("{id}/{l}"))),
+                None => self.runtime.hide(&id),
+            }
         }
         match &v.score {
             Some(p) => self.runtime.set("/LabelTotalStuntPoints", p),
@@ -1867,18 +2029,33 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("Not enough gamepads: one keyboard serves two players at most!", "Zu wenige Gamepads: Eine Tastatur reicht nur für zwei Spieler!"),
             ("Every player needs an input device!", "Jeder Spieler braucht ein Eingabegerät!"),
             ("Every player needs a profile!", "Jeder Spieler braucht ein Profil!"),
-            ("|Modes|Boost", "Schub"),
-            ("|Modes|Brake trap", "Klemme"),
+            ("|Modes|Turbo", "Turbo"),
+            ("|Modes|Brake Trap", "Klemme"),
             ("|Modes|Shield", "Schild"),
-            ("|Modes|Tracer", "Verfolger"),
-            ("|Modes|Dart", "Pfeil"),
-            ("|Modes|Comet", "Komet"),
-            ("|Modes|Oil slick", "Ölfleck"),
-            ("|Modes|Surge", "Starkstrom"),
-            ("|Modes|Volley", "Salve"),
+            ("|Modes|Red Hubcap", "Rote Radkappe"),
+            ("|Modes|Green Hubcap", "Grüne Radkappe"),
+            ("|Modes|Blue Hubcap", "Blaue Radkappe"),
+            ("|Modes|Banana Peel", "Bananenschale"),
+            ("|Modes|Star", "Stern"),
+            ("|Modes|Extra items", "Extra-Items"),
+            ("|Modes|Bomb", "Bombe"),
+            ("|Modes|Blows up ahead of you. Keep away.", "Explodiert vor dir. Halte Abstand."),
+            ("|Modes|Triple Hubcap", "Dreifach-Radkappe"),
             ("|Modes|Recoil", "Rückstoß"),
             ("|Modes|Winch", "Seilwinde"),
             ("|Modes|Fence", "Sperre"),
+            ("|Modes|A strong push.", "Ein kräftiger Schub."),
+            ("|Modes|Slows whoever drives over it.", "Bremst, wer darüberfährt."),
+            ("|Modes|Stops the next hit.", "Hält den nächsten Treffer ab."),
+            ("|Modes|Chases the car ahead of you.", "Jagt das Auto vor dir."),
+            ("|Modes|Rolls straight on, bounces off walls.", "Rollt geradeaus, prallt an Wänden ab."),
+            ("|Modes|Rolls to the leader.", "Rollt zum Ersten."),
+            ("|Modes|Lies behind you. Who hits it spins.", "Liegt hinter dir. Wer drauffährt, dreht sich."),
+            ("|Modes|Fast, and nothing can hit you.", "Schnell und unverwundbar."),
+            ("|Modes|Three green hubcaps at once.", "Drei grüne Radkappen auf einmal."),
+            ("|Modes|Shoots back and pushes you on.", "Schießt nach hinten und schiebt dich an."),
+            ("|Modes|Pulls you to the car ahead.", "Zieht dich zum Auto vor dir."),
+            ("|Modes|A wide trap across the road behind you.", "Eine breite Falle quer hinter dir."),
             ("|Modes|Team", "Team"),
             ("|Modes|Waiting for the others", "Warten auf die anderen"),
             ("|Modes|Gate closed", "Tor geschlossen"),
@@ -1887,15 +2064,42 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("|Modes|Add-ons", "Erweiterungen"),
             ("|Modes|Add-ons (preview)", "Erweiterungen (Vorschau)"),
             ("|Modes|OpenTMF (preview)", "OpenTMF (Vorschau)"),
-            (NEEDS_OTHERS, "Braucht einen zweiten Spieler"),
+            (NEEDS_OTHERS, "Ab zwei Spielern"),
             (NOT_TOGETHER, "Jeder startet zu anderer Zeit"),
             (NOT_FOR_POINTS, "Nicht bei Punkten gegeneinander"),
             (ONE_RACE, "Im Zeitrennen starten dann alle zusammen."),
             // The same words as in the launcher (`assets/addons/addons.json`); a test compares them.
-            ("Item boxes on the track: boost, shield, traps and things that fly at the others. On every track with checkpoints, alone, in split screen and online.", "Item-Boxen auf der Strecke: Schub, Schild, Fallen und Geschosse gegen die anderen. Auf jeder Strecke mit Checkpoints, allein, im Splitscreen und online."),
+            ("Item boxes on the track: drive through one and use what you get. On every track with checkpoints, alone, in split screen and online.", "Item-Boxen auf der Strecke: Fahr durch eine und setz ein, was du bekommst. Auf jeder Strecke mit Checkpoints, allein, im Splitscreen und online."),
             ("Place two linked gates on road or walls and drive in at one and out at the other, at full speed.", "Setz zwei verbundene Tore auf Straße oder Wände, fahr in das eine hinein und mit vollem Tempo aus dem anderen heraus."),
             ("Tracks for two: some ways only open when both players do their part.", "Strecken für zwei: Manche Wege öffnen sich nur, wenn beide mithelfen."),
             ("Cars in split screen touch and push each other. They only start to collide once they have driven apart.", "Die Wagen berühren und schieben sich im Splitscreen. Das beginnt erst, wenn sie einmal auseinandergefahren sind."),
+            ("Item boxes on the track: drive through one and use what you get.", "Item-Boxen auf der Strecke: Fahr durch eine und setz ein, was du bekommst."),
+            ("Place two linked portals and drive through at full speed.", "Setz zwei verbundene Portale und fahr mit vollem Tempo hindurch."),
+            ("Some ways only open when both players do their part.", "Manche Wege öffnen sich nur, wenn beide mithelfen."),
+            ("Camera 3 becomes the view from the driver's seat.", "Kamera 3 wird zur Sicht vom Fahrersitz."),
+            ("Drive on your own 3D models instead of tracks made of blocks.", "Fahr auf eigenen 3D-Modellen statt auf Strecken aus Blöcken."),
+            ("The cars touch and push each other in split screen.", "Im Splitscreen berühren und schieben sich die Wagen."),
+            ("Add", "Hinzufügen"),
+            ("Add %1?", "%1 hinzufügen?"),
+            ("Choose", "Auswählen"),
+            ("Switches the add-on on", "Schaltet die Erweiterung ein"),
+            ("Camera 3 in every race", "Kamera 3 in jedem Rennen"),
+            ("Build and drive own tracks", "Eigene Strecken bauen und fahren"),
+            ("Party Play, split screen", "Party-Spiel, Splitscreen"),
+            ("%1 (preview)", "%1 (Vorschau)"),
+            ("New in %1", "Neu in %1"),
+            ("OpenTMF %1 is available", "OpenTMF %1 ist da"),
+            ("The launcher installs the new version.", "Die neue Version installiert der Launcher."),
+            ("|News|Kart Items reworked", "Kart-Items überarbeitet"),
+            ("Hubcaps, banana peel, star and bomb, with pictures, 3D models and a warning sound.", "Radkappen, Bananenschale, Stern und Bombe, mit Bildern, 3D-Modellen und Warnton."),
+            ("|News|Tracks for your cup", "Strecken für deinen Cup"),
+            ("Folders, search, sorting and a preview; change the order or take tracks out again.", "Ordner, Suche, Sortierung und Vorschau; umordnen und wieder entfernen."),
+            ("|News|Chat and votes", "Chat und Abstimmung"),
+            ("On OpenTMF servers, with the menu on Escape and the race display of the original.", "Auf OpenTMF-Servern, dazu Escape-Menü und Rennanzeige wie im Original."),
+            ("|News|One menu on Insert", "Ein Menü auf Einfg"),
+            ("Mods, add-ons and graphics in one place, in the look of the launcher.", "Mods, Erweiterungen und Grafik an einer Stelle, im Aussehen des Launchers."),
+            ("|News|Camera in loops", "Kamera im Looping"),
+            ("Stays inside until the loop is done and changes in split screen too.", "Bleibt innen, bis der Looping vorbei ist, und wechselt auch im Splitscreen."),
             ("|Modes|%1 active", "%1 aktiv"),
             ("|Modes|3D Tracks", "3D-Strecken"),
             ("|Modes|None", "Keine"),
@@ -1930,6 +2134,45 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("|Modes|Done", "Fertig"),
             ("|Modes|First Person", "First Person"),
             ("|Modes|Graphics", "Grafik"),
+            ("|Modes|Mods & Graphics", "Mods & Grafik"),
+            ("|Modes|Horizon and external mods", "Horizon- und externe Mods"),
+            ("|Modes|External mods", "Externe Mods"),
+            ("|Modes|TM Vibrant Shaders is one of them. Your choices are kept.", "Auch TM Vibrant Shaders gehört dazu. Deine Auswahl bleibt erhalten."),
+            ("|Menu|General", "Allgemein"),
+            ("|Menu|Hotkeys", "Tasten"),
+            ("|Menu|Log", "Protokoll"),
+            ("|Menu|About", "Info"),
+            ("|Menu|Menu", "Menü"),
+            ("|Menu|Layout", "Anordnen"),
+            ("|Menu|On", "An"),
+            ("|Menu|Off", "Aus"),
+            ("|Menu|Failed", "Fehler"),
+            ("|Menu|Restart", "Neustart"),
+            ("|Menu|Restart needed", "Neustart nötig"),
+            ("|Menu|Safe mode", "Ohne Mods"),
+            ("|Menu|No mods this start.", "Dieser Start läuft ohne Mods."),
+            ("|Menu|Game: online", "Spiel: online"),
+            ("|Menu|Game: offline", "Spiel: offline"),
+            ("|Menu|Solo-only modules pause online.", "Mods nur für Solo pausieren online."),
+            ("|Menu|Insert", "Einfg"),
+            ("|Menu|Ins", "Einfg"),
+            ("|Menu| or Esc", " oder Esc"),
+            ("|Menu| closes", " schließt"),
+            ("|Menu|Ctrl + wheel: text size ", "Strg + Mausrad: Textgröße "),
+            ("|Menu|Close", "Schließen"),
+            ("|Menu|Back", "Zurück"),
+            ("|Menu|Ctrl", "Strg"),
+            ("|Menu|+ Wheel  ·  text size ", "+ Mausrad  ·  Textgröße "),
+            ("|Menu|This mod is off.", "Diese Mod ist aus."),
+            ("|Menu|Preparing shaders", "Shader werden vorbereitet"),
+            ("|Menu|The picture changes when they are ready.", "Das Bild wechselt, sobald sie fertig sind."),
+            ("|Menu| on", " an"),
+            ("|Menu|Online", "Online"),
+            ("|Menu|Offline", "Offline"),
+            ("|Modes|From the next start", "Ab dem nächsten Start"),
+            ("|Modes|Off from the next start.", "Aus ab dem nächsten Start."),
+            ("|Modes|This start is without mods (--safe-mode).", "Dieser Start läuft ohne Mods (--safe-mode)."),
+            ("|Modes|Open", "Öffnen"),
             ("|Modes|Improved visuals", "Improved visuals"),
             ("|Modes|Paused while a shader pack is on", "Ruht, solange ein Shader-Paket an ist"),
             ("|Modes|Add-ons are added in the launcher.", "Erweiterungen werden im Launcher hinzugefügt."),
@@ -1939,7 +2182,7 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("|Modes|What changes the race cannot be chosen in hot seat.", "Was das Rennen ändert, lässt sich im Hot Seat nicht wählen."),
             ("|Modes|Fire", "Feuer"),
             ("|Modes|Water", "Wasser"),
-            ("|Modes|Wrong field!", "Falsches Feld!"),
+            ("|Modes|Wrong colour: you slow down", "Falsche Farbe: du wirst langsamer"),
             ("|Modes|No fields on this track", "Keine Felder auf dieser Strecke"),
         ],
         _ => &[],
@@ -1948,7 +2191,7 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
 
 /// Whether an own text has its translation, for tests of texts that are put together elsewhere.
 pub fn has_own_text(lang: &str, msgid: &str) -> bool {
-    own_texts(lang).iter().chain(network::texts(lang)).any(|(m, _)| *m == msgid)
+    own_texts(lang).iter().chain(network::texts(lang)).chain(net_race_texts(lang)).chain(cup::texts(lang)).any(|(m, _)| *m == msgid)
 }
 
 /// Clones template `template` (searched in the screen, then in the other frames) as `id`, centred vertically at `y`
@@ -2226,6 +2469,7 @@ impl Screen {
         r.icons.extend(runtime.icons);
         r.colors.extend(runtime.colors);
         r.inner_buttons.extend(runtime.inner_buttons);
+        r.inner_keys.extend(runtime.inner_keys);
         r.backdrops.extend(runtime.backdrops);
         r.clickable.extend(runtime.clickable);
         r.grow.extend(runtime.grow);
@@ -2247,7 +2491,7 @@ pub fn environment_picture(set: &mut MenuSet, packs: &tmf_pak::PackSet, collecti
 }
 
 /// The car picture of a collection (`IconCollection<Env>`): the original shows it on the mod cards of mods without an
-/// `Icon.dds` (reference `162536`: orangesmooth, bowsers Castle, DarkBlue have none and show the same car).
+/// `Icon.dds` (reference `162536`: three of the mods have none and show the same car).
 pub fn collection_picture(set: &mut MenuSet, packs: &tmf_pak::PackSet, collection: &str) -> Option<usize> {
     collection_texture(set, packs, collection, "IconCollection")
 }
@@ -3211,6 +3455,31 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
         "stereo" => stereoscopy_settings(set, &StereoValues::new()),
         "editors" => editors(set),
         "race-menu" => race_menu(set),
+        "net-race-menu" | "net-race-menu-host" | "net-race-menu-admin" | "net-race-menu-advanced" | "net-race-menu-advanced-host" => {
+            let host = name.ends_with("-host");
+            let v = NetMenuValues { favourite: (!host).then_some(false), admin: host || name.ends_with("-admin"), host, lobby: true, invitation: Some(false), ballots: true, ballot: host };
+            if name.contains("advanced") { net_race_menu_advanced(set, &v) } else { net_race_menu(set, &v) }
+        }
+        "net-race-help" => net_race_help(set, Some("FrameTimeAttack"), None),
+        "net-race-rules" => {
+            let tr = |m: &str| set.assets.catalog.tr(m).to_string();
+            let line = |n: &str, about: &str| format!("$f00{}$fff\n{}", tr(n), tr(about));
+            let text = [
+                tr("Every track lasts %1 minutes.").replace("%1", "5"),
+                String::new(),
+                line("Kart Items", "Boxes on the track give items for and against the others."),
+                line("Collisions", "Cars touch and push each other."),
+                line("Portals", "In at one portal, out at the other at full speed."),
+                line("Co-op", "Some ways only open when all help."),
+            ];
+            net_race_help(set, Some("FrameTimeAttack"), Some((&tr("Time Attack"), &text.join("\n"))))
+        }
+        "net-race-vote" => net_race_vote(set, set.assets.catalog.tr("Next challenge")),
+        "net-race-manage" => {
+            let rows = ["Next challenge", "End the race", "Remove a player", "Server settings"].map(|m| set.assets.catalog.tr(m).to_string());
+            net_race_list(set, "Manage the server", &rows)
+        }
+        "net-race-players" => net_race_list(set, "Remove a player", &(1..=12).map(|n| format!("Player {n}")).collect::<Vec<_>>()),
         "input-settings" => input_settings(
             set,
             &InputSettingsValues { sensitivity: (0.0, "1.0".into()), dead_zone: (0.1, "10 %".into()), ..Default::default() },
@@ -3230,29 +3499,9 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
             let tr = |m: &str| set.assets.catalog.tr(m).to_string();
             cup_next(set, &format!("{} 3 / 4", tr("|Net|Race")), &tr("My tracks"), &(1..=15).map(track).collect::<Vec<_>>(), (1, 3))
         }
-        // As `menu_cup.rs` of the client fills it.
-        "split-cup" => {
-            let tr = |m: &str| set.assets.catalog.tr(m).to_string();
-            let track = |n: usize| format!("Sample track {n:02}");
-            let v = LobbyValues {
-                title: "Split screen",
-                list: "Choose the tracks",
-                server: tr("Tracks of the cup"),
-                rows: vec![("Cup:", tr("Five Lap Cup")), ("List:", tr("My tracks")), ("Tracks:", tr("by hand")), ("Start order:", tr("last one first")), ("Points:", tr("Kart (15, 12, 10 ...)"))],
-                notes: (1..=5).map(|n| format!("{n}. {}", track(n))).chain(["... (8)".into(), format!("{} 5", tr("Laps:")), format!("{} E05-Endurance", tr("Not here:"))]).collect(),
-                players: (1..=PLAYER_PAGE).map(|n| if n <= 8 { format!("{n}. {}", track(n)) } else { track(n) }).collect(),
-                total: 40,
-                page: (1, 4),
-                cards: [Some(("Start", "Launch")), None],
-                more: Vec::new(),
-                back: "Back",
-                targets: ((0..5).collect(), Vec::new(), true),
-            };
-            let mut s = network_lobby(set, &v)?;
-            mode_header(&mut s, "Split screen", "Inputs");
-            s.runtime.set("/LabelTitle", "Cup");
-            Some(s)
-        }
+        "split-cup" => cup::sample_cup(set, true),
+        "split-cup-random" => cup::sample_cup(set, false),
+        "split-cup-browse" => cup::sample_browser(set),
         "checklist" => {
             let tr = |m: &str| set.assets.catalog.tr(m).to_string();
             let row = |text: &str, value| CheckRow { text: tr(text), value };
@@ -3264,7 +3513,7 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
                 row("|Modes|Box returns after", text("5 s")),
                 row("|Modes|Item boxes at", text("|Modes|every checkpoint")),
             ];
-            let about = format!("{}\n{}", tr("Item boxes on the track: boost, shield, traps and things that fly at the others. On every track with checkpoints, alone, in split screen and online."), tr(ONE_RACE));
+            let about = format!("{}\n{}", tr("Item boxes on the track: drive through one and use what you get. On every track with checkpoints, alone, in split screen and online."), tr(ONE_RACE));
             let quick = Some(row("|Modes|Quick choice", text("|Modes|Own choice")));
             picks(set, &Picks { title: "|Modes|Add-ons (preview)", quick, picks: picked.into(), about, settings, buttons: ["Ok", "Cancel"] })
         }
@@ -3430,6 +3679,31 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
             });
             Some(s)
         }
+        "race-hud-net" | "race-hud-net-chat" => {
+            let mut s = race_hud(set)?;
+            let line = |n: usize, text: &str| format!("$z$s[$<Player {n}$>] {text}");
+            let long = "this one is too long for the window and goes on in a line of its own, however wide the picture is";
+            let text = [line(1, "hello"), line(2, "$f00red$g and not"), line(3, long), line(1, "go!")].join("\n");
+            let open = name.ends_with("-chat");
+            let chat = ChatHud { text, open, entry: open.then(|| "one more line".into()) };
+            let next = set.assets.catalog.tr("Next challenge");
+            let asks = set.assets.catalog.tr("$<%1$> asks: %2 ?").replace("%2", next).replace("%1", "Player 2");
+            let vote = format!("$0F0{asks} [F1]{}=1, [F2]{}=0, {{25s}}", set.assets.catalog.tr("Yes"), set.assets.catalog.tr("No"));
+            let row = |rank, name: &str, score: &str| RankRow { rank, name: name.into(), score: score.into() };
+            s.set_race_hud(&RaceHudValues {
+                time: race_clock(8_570),
+                speed: "254".into(),
+                distance: Some("0".into()),
+                challenge_name: "C15-Speed".into(),
+                author: "Nadeo".into(),
+                previous: Some("0:58.43".into()),
+                best: Some("0:58.43".into()),
+                time_left: Some("4:01".into()),
+                net: Some(NetHud { rank: Some((Some(1), 3)), rows: vec![row(1, "Player 1", "0:58.43"), row(2, "Player 2", "+0:00.10"), row(3, "Player 3", "+0:00.38")], chat: Some(chat), vote: Some(vote) }),
+                ..Default::default()
+            });
+            Some(s)
+        }
         "hotseat-message" => message_avatar(set, &tr_name(set, "It's $<%1$> turn to play!", "Player 1"), Some(0)),
         "hotseat-eliminated" => message_avatar(set, &tr_name(set, "$<%1$> is eliminated!\nTime expired!", "Player 1"), Some(0)),
         "hotseat-match-result" => {
@@ -3489,7 +3763,9 @@ pub fn by_name(set: &mut MenuSet, packs: &tmf_pak::PackSet, game_dir: &std::path
                 ],
                 hotseat: Vec::new(),
                 time_left: None,
+                net: None,
                 crosshair: None,
+                item: None,
             });
             Some(s)
         }
@@ -3615,7 +3891,7 @@ A02-Race_1'02''11"),
             choose_decoration(editors(set)?, set, &[icons[0], icons[1], icons[2], icons[3]])
         }
         "editors-mod" => {
-            let names = ["minecraft", "NEONglowSTICKS", "orangesmooth", "bowsers Castle", "DarkBlue", "AlternativeStadium"];
+            let names = ["Sample mod 1", "Sample mod 2", "Sample mod 3", "Sample mod 4", "Sample mod 5", "Sample mod 6"];
             // Environment pictures stand in for the mods' icons; the third shows the fallback of a mod without one.
             let mut pics: Vec<Option<usize>> = ENVIRONMENTS.iter().take(6).map(|(_, coll)| environment_picture(set, packs, coll)).collect();
             pics[2] = collection_picture(set, packs, "Stadium");

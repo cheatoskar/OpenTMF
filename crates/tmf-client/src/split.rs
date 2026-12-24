@@ -60,9 +60,10 @@ pub fn cells(players: usize, layout: Layout, (w, h): (u32, u32)) -> Vec<[u32; 4]
 pub enum Device {
     /// The whole keyboard with the profile's bindings (the only keyboard player).
     Keyboard,
-    /// Left half: W A S D drive, E respawn, R restart, C camera.
+    /// Left half: W A S D drive, E respawn, R restart, C next camera, 1 2 3 cameras.
     Wasd,
-    /// Right half: arrows drive, Enter / right Ctrl respawn, Backspace / Delete restart, End / Numpad 0 camera.
+    /// Right half: arrows drive, Enter / right Ctrl respawn, Backspace / Delete restart, End / Numpad 0 next
+    /// camera, 8 9 0 cameras.
     Arrows,
     /// A gamepad (gilrs id).
     Pad(usize),
@@ -200,6 +201,8 @@ pub enum KeyRole {
     Respawn,
     GiveUp,
     Camera,
+    /// Camera 1, 2 or 3.
+    View(u8),
 }
 
 const WASD_KEYS: &[(KeyCode, KeyRole)] = &[
@@ -210,6 +213,9 @@ const WASD_KEYS: &[(KeyCode, KeyRole)] = &[
     (KeyCode::KeyE, KeyRole::Respawn),
     (KeyCode::KeyR, KeyRole::GiveUp),
     (KeyCode::KeyC, KeyRole::Camera),
+    (KeyCode::Digit1, KeyRole::View(1)),
+    (KeyCode::Digit2, KeyRole::View(2)),
+    (KeyCode::Digit3, KeyRole::View(3)),
 ];
 
 const ARROW_KEYS: &[(KeyCode, KeyRole)] = &[
@@ -224,6 +230,10 @@ const ARROW_KEYS: &[(KeyCode, KeyRole)] = &[
     (KeyCode::Delete, KeyRole::GiveUp),
     (KeyCode::End, KeyRole::Camera),
     (KeyCode::Numpad0, KeyRole::Camera),
+    // 1 to 3 are the other half's, and 1 of the number pad uses an item.
+    (KeyCode::Digit8, KeyRole::View(1)),
+    (KeyCode::Digit9, KeyRole::View(2)),
+    (KeyCode::Digit0, KeyRole::View(3)),
 ];
 
 fn half_table(d: Device) -> &'static [(KeyCode, KeyRole)] {
@@ -681,6 +691,8 @@ pub struct Rider {
     pub sight: crate::sicht::Sight,
     /// The car turns after a hit (`Modes::spinning`).
     pub spinning: bool,
+    /// The track's zones for this player alone (`media::Scope::View`).
+    pub clips: Option<crate::media::MediaRun>,
     scratch: Vec<Input>,
 }
 
@@ -712,6 +724,7 @@ impl Rider {
             fx,
             sight: Default::default(),
             spinning: false,
+            clips: None,
             scratch: Vec::new(),
         }
     }
@@ -802,7 +815,20 @@ impl Rider {
             _ => {}
         }
         let car = (Vec3::from_array(self.interp.car.position), Quat::from_array(self.interp.car.rotation));
-        match self.camera.mode {
+        let moment = crate::media::Moment {
+            dt: if paused { 0.0 } else { dt },
+            start,
+            finished: self.view.curr.snap.race_completed,
+            end_replay: false,
+            skip: false,
+        };
+        let clip_camera = crate::media::follow(self.clips.as_mut(), None, &self.view, &self.interp, moment, &mut self.camera);
+        match self.camera.shown_mode() {
+            _ if clip_camera.is_some() => {
+                if let Some(pose) = &clip_camera {
+                    self.camera.set_race_pose(pose);
+                }
+            }
             CamMode::Race(camera::CAM3_INTERNAL) => {
                 let tilt = self.interp.tilt.filter(|_| crate::body_tilt_enabled());
                 let body = self.car.as_ref().map_or(glam::Mat4::IDENTITY, |c| c.body_matrix(tilt));
@@ -818,7 +844,9 @@ impl Rider {
                 self.camera.update_chase(dt, car.0, car.1, speed);
             }
         }
-        self.sight.turn(&mut self.camera, car.0, dt, self.run_id);
+        if clip_camera.is_none() {
+            self.sight.turn(&mut self.camera, car.0, dt, self.run_id);
+        }
         let s = &self.view.curr.snap;
         if s.race_completed {
             self.camera.start_finish_clip();
@@ -1098,6 +1126,18 @@ fn mirror_quad_v(q: &mut tmf_menu::draw::Quad, height: f32) {
     }
 }
 
+/// The views of the left column have the speed at their lower left, where the item is: it moves up over what is there.
+pub fn above_the_speed(hud: &[tmf_menu::draw::Quad], item: &mut [tmf_menu::draw::Quad], height: f32) {
+    let low = |q: &&mut tmf_menu::draw::Quad| q.rect[1] > 0.5 * height;
+    let Some(field) = item.first().map(|q| q.rect).filter(|r| r[1] > 0.5 * height) else { return };
+    // The sentence beside the field is wide and clear of it.
+    let Some(b) = bounds(item.iter().filter(|q| q.rect[0] < field[2] || q.rect[1] >= field[3])) else { return };
+    let under = |q: &&tmf_menu::draw::Quad| q.rect[1] > 0.8 * height && q.rect[0] < b[2] && q.rect[2] > b[0];
+    let Some(top) = hud.iter().filter(under).map(|q| q.rect[1]).reduce(f32::min) else { return };
+    let up = (b[3] - top + 0.01 * height).max(0.0);
+    item.iter_mut().filter(low).for_each(|q| move_quad(q, 0.0, -up));
+}
+
 /// Where a split-screen view sits in the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Place {
@@ -1266,6 +1306,20 @@ mod tests {
     }
 
     #[test]
+    fn an_item_stands_over_the_speed_on_the_left_and_stays_beside_it_on_the_right() {
+        let quad = |x0: f32, y0: f32, x1: f32, y1: f32| tmf_menu::draw::Quad::new([x0, y0, x1, y1], [0.0, 0.0, 1.0, 1.0], [1.0; 4], None);
+        // A field with its name below and a sentence beside it; the time in the middle of the lower edge.
+        let item = || vec![quad(38.0, 880.0, 200.0, 1042.0 - 28.0), quad(38.0, 1014.0, 230.0, 1042.0), quad(240.0, 960.0, 800.0, 1000.0), quad(400.0, 100.0, 500.0, 200.0)];
+        let time = quad(400.0, 1040.0, 600.0, 1080.0);
+        let mut q = item();
+        above_the_speed(&[time.clone(), quad(860.0, 1040.0, 960.0, 1080.0)], &mut q, 1080.0);
+        assert!(q.iter().zip(item()).all(|(a, b)| a.rect == b.rect), "nothing is in its way");
+        above_the_speed(&[time, quad(0.0, 1020.0, 90.0, 1080.0)], &mut q, 1080.0);
+        assert!(q[1].rect[3] < 1020.0 && q[0].rect[1] > 800.0);
+        assert_eq!(q[3].rect, item()[3].rect, "the warning stays");
+    }
+
+    #[test]
     fn a_wheel_only_skin_is_no_car_for_a_player() {
         let part = |body: bool| tmf_scene::CarPart {
             mesh: 0,
@@ -1412,6 +1466,17 @@ mod tests {
         let mut seats = vec![Some(Device::Keyboard), None];
         stand_in(&mut seats, &[None; 2], &[]);
         assert_eq!(seats, [Some(Device::Keyboard), None]);
+    }
+
+    #[test]
+    fn both_halves_of_the_keyboard_have_keys_for_cameras_1_to_3() {
+        use KeyCode::*;
+        for (d, other, codes) in [(Device::Wasd, Device::Arrows, [Digit1, Digit2, Digit3]), (Device::Arrows, Device::Wasd, [Digit8, Digit9, Digit0])] {
+            for (n, code) in (1..).zip(codes) {
+                assert_eq!((key_role(d, code), key_role(other, code)), (Some(KeyRole::View(n)), None), "{code:?}");
+            }
+        }
+        assert!(!half_key(&[Device::Keyboard, Device::Pad(0)], Digit1), "one player has the keys of the settings");
     }
 
     #[test]

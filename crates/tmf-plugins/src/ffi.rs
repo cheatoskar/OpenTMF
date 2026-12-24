@@ -49,6 +49,7 @@ pub struct OtmfUiHostRow {
     pub enabled: i32,
     pub sub: i32,
     pub focus: i32,
+    pub picture: u64,
 }
 
 #[repr(C)]
@@ -126,7 +127,8 @@ unsafe extern "C" {
     pub fn otmf_ui_set_plugins(rows: *const OtmfUiPluginRow, count: u32);
     pub fn otmf_ui_set_host_page(name: *const c_char, rows: *const OtmfUiHostRow, count: u32);
     pub fn otmf_ui_take_host_click(row: *mut u32, step: *mut i32) -> i32;
-    pub fn otmf_ui_show_host_page();
+    pub fn otmf_ui_show_page(page: *const c_char);
+    pub fn otmf_ui_set_text(id: *const c_char, text: *const c_char);
     pub fn otmf_ui_set_info(host_version: *const c_char, menu_key: *const c_char, log_path: *const c_char, safe_mode: i32);
     pub fn otmf_ui_frame_begin(input: *const OtmfUiFrameIn) -> i32;
     pub fn otmf_ui_set_hud_rects(rects: *const crate::abi::OtmfHudRect, count: i32);

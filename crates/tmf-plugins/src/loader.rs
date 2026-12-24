@@ -173,8 +173,22 @@ impl Profile {
         Profile { raw }
     }
 
+    /// Takes what is in the file now, which the launcher writes too; an unreadable one changes nothing.
+    pub fn refresh(&mut self, path: &Path) {
+        let now = Profile::load(path);
+        if !now.raw.is_empty() {
+            *self = now;
+        }
+    }
+
     pub fn safe_mode(&self) -> bool {
         self.raw.get("safe_mode").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    pub fn set_safe_mode(&mut self, on: bool) {
+        self.raw.entry("format").or_insert(Value::from(1));
+        self.raw.entry("game").or_insert(Value::from("opentmf"));
+        self.raw.insert("safe_mode".into(), Value::from(on));
     }
 
     pub fn menu_key(&self) -> Option<String> {

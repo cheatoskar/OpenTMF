@@ -1,5 +1,5 @@
 use super::*;
-use tmf_gbx::mediatracker::{ClipTrigger, Effect, FadeKey, FileRef, TimeKey, Track};
+use tmf_gbx::mediatracker::{Effect, FadeKey, FileRef, TimeKey, Track};
 
 fn key(time: f32, interpolation: Interpolation, position: [f32; 3], pyr: [f32; 3], fov: f32) -> CameraKey {
     CameraKey {
@@ -223,12 +223,103 @@ fn triggers_fire_on_entering() {
     assert_eq!(trigger_at(&group, [170.0, 75.0, 140.0], cell), Some(1));
     assert_eq!(trigger_at(&group, [170.0, 90.0, 140.0], cell), None);
     let mut w = TriggerWatcher::default();
-    assert_eq!(w.update(&group, [100.0, 75.0, 140.0], cell), Some(0));
-    assert_eq!(w.update(&group, [101.0, 75.0, 140.0], cell), None);
-    assert_eq!(w.update(&group, [140.0, 75.0, 140.0], cell), Some(1));
-    assert_eq!(w.update(&group, [170.0, 75.0, 140.0], cell), None);
-    assert_eq!(w.update(&group, [0.0, 75.0, 0.0], cell), None);
-    assert_eq!(w.update(&group, [100.0, 75.0, 140.0], cell), Some(0));
+    let mut at = |x: f32, z: f32| w.update(&group, &car([x, 75.0, z]), cell);
+    assert_eq!(at(100.0, 140.0), Some(0));
+    assert_eq!(at(101.0, 140.0), None);
+    assert_eq!(at(0.0, 0.0), None);
+    assert_eq!(at(100.0, 140.0), None, "back in the zone that fired last");
+    assert_eq!(at(140.0, 140.0), Some(1));
+    assert_eq!(at(170.0, 140.0), None);
+    assert_eq!(at(100.0, 140.0), Some(0), "another zone fired in between");
+    w.forget_last();
+    assert_eq!(w.update(&group, &car([100.0, 75.0, 140.0]), cell), Some(0), "after a respawn");
+}
+
+fn car(position: [f32; 3]) -> CarAt {
+    CarAt { position, ..Default::default() }
+}
+
+/// Zones side by side along x, one cell each, with a camera clip of 3 s (`Some(keep playing)`) or an empty clip.
+fn camera_zones(zones: &[Option<bool>]) -> Session {
+    let camera = |keep_playing| Clip {
+        tracks: vec![Track {
+            keep_playing,
+            blocks: vec![Block::CameraGame { start: 0.0, end: 3.0, camera: "Internal".into(), clip_ent_id: -1 }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let group = ClipGroup {
+        clips: zones.iter().map(|z| z.map(camera).unwrap_or_default()).collect(),
+        triggers: (0..zones.len() as i32).map(|i| ClipTrigger { coords: vec![[1 + 2 * i, 0, 0]], ..Default::default() }).collect(),
+    };
+    Session::new(tmf_gbx::MediaClips { in_game: Some(group), ..Default::default() }, [32.0, 8.0, 32.0])
+}
+
+/// One frame at grid cell `x`; whether the clip camera shows.
+fn drive(s: &mut Session, x: f32, dt: f32) -> bool {
+    s.advance(dt);
+    s.car_moved(&car([x * 32.0 + 1.0, 1.0, 1.0]), false);
+    s.frame(None).is_some_and(|f| f.camera.is_some())
+}
+
+/// B13-Obstacle: the clip at the loop has a track that keeps playing, the one after the loop is empty.
+#[test]
+fn a_camera_that_keeps_playing_stays_until_another_zone() {
+    let mut s = camera_zones(&[Some(true), None]);
+    assert!(!drive(&mut s, 0.0, 0.01));
+    assert!(drive(&mut s, 1.0, 0.01));
+    assert!(drive(&mut s, 2.0, 2.0), "outside the zone");
+    assert!(drive(&mut s, 2.0, 5.0), "after the block's 3 s");
+    assert!(drive(&mut s, 1.0, 5.0) && drive(&mut s, 2.0, 60.0), "in the same zone again");
+    drive(&mut s, 3.0, 0.01);
+    assert!(!drive(&mut s, 3.0, 0.01) && s.active().is_none(), "the empty clip hands the camera back");
+    assert!(drive(&mut s, 1.0, 0.01), "the first zone fires again");
+}
+
+#[test]
+fn a_camera_without_keep_playing_ends_with_its_block() {
+    let mut s = camera_zones(&[Some(false), None]);
+    assert!(drive(&mut s, 1.0, 0.01) && drive(&mut s, 1.0, 2.9));
+    assert!(!drive(&mut s, 1.0, 0.2), "over, still in the zone");
+    assert!(!drive(&mut s, 2.0, 0.1) && !drive(&mut s, 1.0, 0.1), "no new start before another zone fired");
+    drive(&mut s, 3.0, 0.1);
+    assert!(drive(&mut s, 1.0, 0.1));
+}
+
+#[test]
+fn a_respawn_and_a_jump_of_the_watched_car_give_the_camera_back() {
+    let mut s = camera_zones(&[Some(true)]);
+    assert!(drive(&mut s, 1.0, 0.01));
+    s.respawned();
+    assert!(!drive(&mut s, 2.0, 0.01));
+    assert!(drive(&mut s, 1.0, 0.01), "the same zone may fire after a respawn");
+    s.viewer_moved([33.0, 1.0, 1.0]);
+    s.viewer_moved([130.0, 1.0, 1.0]);
+    assert!(s.active().is_some(), "97 m");
+    s.viewer_moved([20.0, 1.0, 1.0]);
+    assert!(s.active().is_none(), "110 m");
+}
+
+#[test]
+fn zone_conditions() {
+    let mut w = TriggerWatcher::default();
+    let zone = |x, condition, condition_value| ClipTrigger { coords: vec![[x, 0, 0]], condition, condition_value, ..Default::default() };
+    let zones = [(0, 0.0), (1, 20.0), (2, 20.0), (3, 0.0), (6, 0.0), (4, 100.0), (5, 100.0), (9, 0.0)];
+    let group = ClipGroup {
+        clips: vec![Clip::default(); zones.len()],
+        triggers: zones.iter().enumerate().map(|(x, z)| zone(x as i32, z.0, z.1)).collect(),
+    };
+    let mut fires = |x: usize, race_s: f32, speed_kmh: f32| {
+        w.forget_last();
+        w.update(&group, &CarAt { position: [x as f32 + 0.5, 0.5, 0.5], race_s, speed_kmh }, [1.0; 3]) == Some(x)
+    };
+    assert!(!fires(3, 0.0, 0.0) && fires(4, 0.0, 0.0), "clip 0 has not fired");
+    assert!(fires(0, 0.0, 0.0));
+    assert!(fires(3, 0.0, 0.0) && !fires(4, 0.0, 0.0), "clip 0 has fired");
+    assert!(fires(1, 19.0, 0.0) && !fires(1, 21.0, 0.0) && !fires(2, 19.0, 0.0) && fires(2, 21.0, 0.0));
+    assert!(fires(5, 0.0, 99.0) && !fires(5, 0.0, 101.0) && !fires(6, 0.0, 99.0) && fires(6, 0.0, 101.0));
+    assert!(!fires(7, 0.0, 0.0), "unknown condition");
 }
 
 /// Evaluates the intro clips of a few campaign challenges over time; prints numbers only.
@@ -344,8 +435,12 @@ fn campaign_challenges_and_replays_play() {
                 for (i, t) in group.triggers.iter().enumerate() {
                     let Some(c) = t.coords.first() else { continue };
                     session.reset_triggers();
+                    // Zone conditions have their own test.
+                    if t.condition != 0 {
+                        continue;
+                    }
                     let p = [(c[0] as f32 + 0.5) * 32.0, (c[1] as f32 + 0.5) * 8.0, (c[2] as f32 + 0.5) * 32.0];
-                    let fired = session.car_moved(p, finished);
+                    let fired = session.car_moved(&car(p), finished);
                     let first = group.triggers.iter().position(|t| t.coords.contains(c)).unwrap();
                     let expect = if finished { ClipSource::EndRace(first) } else { ClipSource::InGame(first) };
                     assert_eq!(fired, Some(expect), "{} zone {i}", f.display());
@@ -372,8 +467,8 @@ fn session_plays_triggers_and_stops() {
     assert!(s.active().is_some());
     s.advance(0.6);
     assert!(s.active().is_none() && s.frame(None).is_none());
-    assert_eq!(s.car_moved([40.0, 10.0, 40.0], false), Some(ClipSource::InGame(0)));
-    assert_eq!(s.car_moved([41.0, 10.0, 41.0], false), None, "no refire inside the zone");
+    assert_eq!(s.car_moved(&car([40.0, 10.0, 40.0]), false), Some(ClipSource::InGame(0)));
+    assert_eq!(s.car_moved(&car([41.0, 10.0, 41.0]), false), None, "no refire inside the zone");
     s.seek(1.5);
     assert!(s.frame(None).unwrap().trails);
     s.stop();

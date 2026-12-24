@@ -10,6 +10,8 @@
 #include "ui_theme.h"
 
 struct ImFont;
+struct ImDrawList;
+struct ImVec2;
 
 // rpcndr.h (pulled in by shellapi.h / OLE headers) defines "small" as char.
 #ifdef small
@@ -335,6 +337,15 @@ unsigned long long iconFor(const std::string& key);
 void setLogo(unsigned long long wordmark, float wordmarkAspect, unsigned long long mark);
 unsigned long long logoWordmark(float* aspect);
 unsigned long long logoMark();
+// The host's own mark (drawn into the square at p) with productName() beside it, in place of Horizon's logo and of the
+// game's name under it, in every theme; footer: said before the version at the bottom of the menu. nullptr: neither.
+using MarkFn = void (*)(ImDrawList* dl, ImVec2 p, float size);
+void setBrand(MarkFn mark, const char* footer);
+MarkFn brandMark();
+const char* brandFooter();
+// The host's word for one of the menu's own (tabs, state, footer); without one tr() gives the id back.
+void setText(const char* id, const char* text);
+const char* tr(const char* id);
 
 // The big menu. Call every frame while it is open; sets *open = false when the user closes it.
 void drawMenu(const Model& model, const Actions& actions, bool* open);

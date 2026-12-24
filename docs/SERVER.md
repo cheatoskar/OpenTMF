@@ -129,6 +129,9 @@ server's own `127.0.0.1`; ports and tunnel are the same as above.
 - **Walls.** Projectiles bounce off the walls of 3D tracks on every server. On tracks of the game that takes the same build
   and `packs`; otherwise they fly straight on and the shooter's program says where a wall ends them.
 - **Tracks.** Only put tracks on a server that you may pass on.
+- **Chat and votes.** Players can write to each other and vote on the next track. `chat = false` and `ballots = false` in
+  `server.toml` switch them off, as do the server settings in the race menu. What is written goes to the players and is
+  not kept: no log, no status. Players with a program from before there was a chat play along without it.
 - **One address only.** `address` in `server.toml` makes the server listen on that IP address alone; `"127.0.0.1"` is good for
   a try on one computer.
 - **Passwords.** Do not use one that you also use elsewhere. Neither the launcher nor the game puts it on a command line.

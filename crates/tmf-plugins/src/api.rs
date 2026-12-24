@@ -904,6 +904,8 @@ static BARLOW_SEMIBOLD: &[u8] = include_bytes!("../../../cpp/horizon-ui-core/fon
 static BARLOW_COND_BOLD: &[u8] = include_bytes!("../../../cpp/horizon-ui-core/fonts/BarlowCondensed-Bold.ttf");
 static BARLOW_COND_XBI: &[u8] = include_bytes!("../../../cpp/horizon-ui-core/fonts/BarlowCondensed-ExtraBoldItalic.ttf");
 static LUCIDE: &[u8] = include_bytes!("../../../cpp/horizon-ui-core/fonts/lucide-subset.ttf");
+// The launcher's font, for the look of its own (cpp/otmf_host/otmf_look.h).
+static UBUNTU_LIGHT: &[u8] = epaint_default_fonts::UBUNTU_LIGHT;
 // Letters and symbols in player names that Barlow lacks (horizon-ui-core merges it behind body, bold and small).
 static NOTO_FALLBACK: &[u8] = include_bytes!("../../../cpp/horizon-ui-core/fonts/NotoFallback-Subset.ttf");
 
@@ -915,6 +917,7 @@ unsafe extern "C" fn hk_bundled_font(file: *const c_char, data: *mut *const c_vo
             "Barlow-SemiBold.ttf" => BARLOW_SEMIBOLD,
             "BarlowCondensed-Bold.ttf" => BARLOW_COND_BOLD,
             "BarlowCondensed-ExtraBoldItalic.ttf" => BARLOW_COND_XBI,
+            "Ubuntu-Light.ttf" => UBUNTU_LIGHT,
             "lucide-subset.ttf" => LUCIDE,
             "NotoFallback-Subset.ttf" => NOTO_FALLBACK,
             _ => return 0,

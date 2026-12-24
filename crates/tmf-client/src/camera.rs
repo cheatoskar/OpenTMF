@@ -340,6 +340,10 @@ pub struct Camera {
     /// Path point ahead of the car for the trackside view, set by the caller each frame when the
     /// replay's future is known (`replay::path_point_ahead`); consumed by `update_chase`.
     pub replay_ahead: Option<Vec3>,
+    /// Race camera a playing clip shows in place of the chosen one, and whether a clip dictates the pose
+    /// (`media::follow`).
+    pub clip_view: Option<RaceCamera>,
+    pub clip_shot: bool,
 }
 
 pub fn yaw_pitch_to_dir(yaw: f32, pitch: f32) -> Vec3 {
@@ -386,7 +390,19 @@ impl Camera {
             replay_view: None,
             replay_rig: ReplayRig::default(),
             replay_ahead: None,
+            clip_view: None,
+            clip_shot: false,
         }
+    }
+
+    /// The camera on screen: `mode`, or the race camera a clip switches to for a while.
+    pub fn shown_mode(&self) -> CamMode {
+        self.clip_view.map_or(self.mode, CamMode::Race)
+    }
+
+    /// The view from inside the car is on screen, where the game hides the own car.
+    pub fn inside(&self) -> bool {
+        self.shown_mode() == CamMode::Race(CAM3_INTERNAL) && !self.clip_shot
     }
 
     /// Shows a replay camera (or the chase camera again with `None`); switches to `CamMode::Chase`.
@@ -759,7 +775,7 @@ pub mod diag {
         let aim = (f.car - eye).normalize_or_zero().dot(fwd.normalize_or_zero()).clamp(-1.0, 1.0).acos().to_degrees();
         let _ = writeln!(
             st.file,
-            "t {:8.3} race {:6} watch {} fin {} clip {} phase {} mode {:?} rv {:?} eye {:.2} {:.2} {:.2} fwd {:.3} {:.3} {:.3} fov {:.1} car {:.2} {:.2} {:.2} dist {:.1} off {:.1} seen {}",
+            "t {:8.3} race {:6} watch {} fin {} clip {} phase {} mode {:?} shown {:?} rv {:?} eye {:.2} {:.2} {:.2} fwd {:.3} {:.3} {:.3} fov {:.1} car {:.2} {:.2} {:.2} dist {:.1} off {:.1} seen {}",
             now.duration_since(st.start).as_secs_f32(),
             f.race_ms,
             u8::from(f.watching),
@@ -767,6 +783,7 @@ pub mod diag {
             u8::from(f.clip),
             f.phase,
             cam.mode,
+            cam.shown_mode(),
             cam.replay_view,
             eye.x,
             eye.y,

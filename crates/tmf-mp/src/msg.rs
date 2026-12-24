@@ -13,6 +13,7 @@ use crate::secure::{Id, OPEN_BYTES, SEAL_BYTES};
 use crate::state::{STAMPED_BYTES, Stamped};
 use crate::wire::{Reader, Wire, WireError, Writer};
 use crate::{MAX_PACKET, PROTOCOL};
+use tmf_modes::items::{Item, ItemSet};
 use tmf_modes::options::{CollisionOptions, CoopOptions, ItemOptions, Options, PortalOptions};
 
 const MAGIC: [u8; 4] = *b"OTMF";
@@ -509,14 +510,25 @@ impl TrackOffer {
     }
 }
 
-fn put_options(w: &mut Writer, o: &Options) {
+fn put_options(w: &mut Writer, o: &Options, sent: bool) {
     let Options { items: i, portal: p, coop: c, collision: k } = o;
-    w.flag(i.allowed.is_some()).text(i.allowed.as_deref().unwrap_or(""), 255).u8(i.box_seconds).u8(i.checkpoints);
+    // Up to 0.4.1 there is no bomb, a list with an unknown word is no list at all, and in the checksum of the race all items are
+    // written as no list. So the word is left out; in what is sent a space before the first word says that it belongs there.
+    let bomb = ItemSet::NONE.with(Item::Bomb);
+    let old = i.item_set().without(bomb);
+    let list = i.allowed.as_ref().filter(|_| sent || old != ItemSet::ALL.without(bomb)).map(|_| {
+        let mark = if sent && i.item_set().has(Item::Bomb) { " " } else { "" };
+        format!("{mark}{old}")
+    });
+    w.flag(list.is_some()).text(list.as_deref().unwrap_or(""), 255).u8(i.box_seconds).u8(i.checkpoints);
     w.u16(p.distance).flag(p.own_only).u8(c.help_after).u8(k.bounce).u8(k.spin);
 }
 
 fn get_options(r: &mut Reader) -> Wire<Options> {
-    let (some, words) = (r.flag()?, r.text(255)?);
+    let (some, mut words) = (r.flag()?, r.text(255)?);
+    if words.starts_with(' ') {
+        words = format!("{} {}", words.trim_start(), Item::Bomb.word());
+    }
     let items = ItemOptions { allowed: some.then_some(words), box_seconds: r.u8()?, checkpoints: r.u8()? };
     let portal = PortalOptions { distance: r.u16()?, own_only: r.flag()? };
     let (coop, collision) = (CoopOptions { help_after: r.u8()? }, CollisionOptions { bounce: r.u8()?, spin: r.u8()? });
@@ -530,7 +542,7 @@ pub fn digest<'a>(sha256: &Hash, laps: Option<u32>, options: &Options, names: im
     names.sort_unstable();
     let mut w = Writer::new();
     w.bytes(sha256).opt_u32(laps);
-    put_options(&mut w, options);
+    put_options(&mut w, options, false);
     for n in names {
         let d = modes::def(n);
         w.text(n, modes::MAX_NAME).u8(d.map_or(0, |d| d.version)).bytes(&crypto::sha256(d.map(|d| (d.numbers)()).unwrap_or_default().as_bytes()));
@@ -620,7 +632,7 @@ impl ToClient {
                 w.u8(1).u16(t.round_of).text(&t.uid, MAX_UID_BYTES).bytes(&t.sha256).text(&t.title, MAX_TITLE_BYTES).u8(t.mode as u8).opt_u32(t.laps);
                 w.u8(t.races).flag(t.model).opt_u32(t.size);
                 put_tags(&mut w, &t.modes);
-                put_options(&mut w, &t.options);
+                put_options(&mut w, &t.options, true);
             }
             ToClient::Player(p) => {
                 w.u8(2).u8(p.id).flag(p.online).u8(p.role as u8).flag(p.ready).bytes(&p.key.0).text(&p.name, MAX_NAME_BYTES);
@@ -924,6 +936,25 @@ mod tests {
         assert_eq!(Welcome::read(&w.write()), Ok(w.clone()));
         // The key, two tags and the counter come on top.
         assert!(l.write().len() + 80 <= MAX_HANDSHAKE && w.write().len() + SEAL_BYTES <= MAX_HANDSHAKE);
+    }
+
+    #[test]
+    fn a_bomb_in_the_list_does_not_lock_out_who_does_not_know_it() {
+        let offer = |words: &str| {
+            let mut o = Options::default();
+            o.items.allow(ItemSet::parse(words).unwrap());
+            TrackOffer { options: o, ..offer() }
+        };
+        let (with, without) = (offer("dart bomb"), offer("dart"));
+        assert_eq!(with.digest(), without.digest());
+        for t in [&with, &without, &offer("bomb"), &offer(&ItemSet::ALL.to_string())] {
+            let b = ToClient::Track(t.clone()).write();
+            assert_eq!(ToClient::read(&b), Ok(ToClient::Track(t.clone())));
+        }
+        // As 0.4.1 reads it: only words, whatever is around them.
+        let mut w = Writer::new();
+        put_options(&mut w, &with.options, true);
+        assert_eq!(&w.buf[..7], b"\x01\x05 dart", "{:?}", w.buf);
     }
 
     #[test]

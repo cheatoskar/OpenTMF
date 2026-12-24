@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glam::{Mat4, Quat, Vec3};
-use tmf_menu::screens::{PositionCard, RaceHudValues};
+use tmf_menu::screens::{NetHud, PositionCard, RANK_ROWS, RaceHudValues, RankRow, race_clock, race_delta};
 use tmf_modes::items::Flight;
 use tmf_modes::options::RaceModes;
 use tmf_modes::portals::Change;
@@ -27,6 +27,7 @@ use tmf_mp::modes::{Tag, collision, portal, rules};
 use tmf_mp::msg::{PhaseInfo, Reason, ScoreRow, ToServer, TrackOffer, digest};
 use tmf_mp::secure::{Id, Identity};
 use tmf_mp::server::{Server, ServerConfig};
+use tmf_mp::talk::{Motion, Switches};
 use tmf_mp::track::Track;
 use tmf_mp::udp::{self, ClientHandle, ServerHandle};
 use tmf_mp::verify::Verifier;
@@ -38,8 +39,10 @@ use tmf_ui::{LoadingInfo, Screen};
 use crate::catalog::Catalog;
 use crate::ghost::OPPONENT_TINT;
 use crate::input::{KeyMap, Pad};
+use crate::menu::menu_race_net::NetRace;
 use crate::modes::Modes;
 use crate::net_sim::{self, BumperSim, Online, lock};
+use crate::net_talk::Talk;
 use crate::net_track::{Finder, Local};
 use crate::cup_table::{Area, Sheet};
 use crate::podium::Podium;
@@ -138,8 +141,6 @@ struct Other {
 const WHEEL_RADIUS_M: f32 = 0.364;
 /// Before a start without own places all cars stand on the same spot as the own one.
 const START_SPOT_M: f32 = 3.0;
-/// Rows of the result beside the road.
-const MAX_ROWS: usize = 12;
 
 pub struct NetPlay {
     // Dropped in this order: the goodbye still reaches the own server.
@@ -147,6 +148,11 @@ pub struct NetPlay {
     host: Option<ServerHandle>,
     /// Settings of the own game, for changes from the lobby.
     settings: Option<Settings>,
+    /// Settings of the server as it told them, for who runs it.
+    server_settings: Option<Settings>,
+    /// What the server refused last.
+    refused: Option<String>,
+    pub talk: Talk,
     /// The tracks this computer hosts, or the file of `--track`.
     given: Vec<PathBuf>,
     /// Session of the menu: it has a lobby.
@@ -191,6 +197,7 @@ pub struct NetPlay {
     fresh: bool,
     cars: BTreeMap<u8, Other>,
     names: BTreeMap<u8, String>,
+    keys: BTreeMap<u8, Id>,
     ready: BTreeSet<u8>,
     scores: BTreeMap<u8, ScoreRow>,
     offline: BTreeSet<u8>,
@@ -245,6 +252,17 @@ pub enum NetRequest {
     Fetch,
     /// Host: pass the own tracks on to players who lack them.
     Share(bool),
+    /// Who runs the server, in a race: end it, remove or ban a player, change the settings.
+    End,
+    Kick(Id),
+    Ban(Id),
+    AskSettings,
+    Settings(Box<Settings>),
+    CancelBallot,
+    /// To all players of the race.
+    Chat(String),
+    CallNext,
+    Ballot(bool),
     /// Leave the session; the host ends it.
     Leave,
     /// Clear the addresses joined last and the keys known with them.
@@ -523,6 +541,9 @@ fn session(link: ClientHandle, opened: Option<(ServerHandle, Settings)>, given: 
         link,
         host,
         settings,
+        server_settings: None,
+        refused: None,
+        talk: Talk::default(),
         given,
         menu,
         anonymous,
@@ -555,6 +576,7 @@ fn session(link: ClientHandle, opened: Option<(ServerHandle, Settings)>, given: 
         fresh: false,
         cars: BTreeMap::new(),
         names: BTreeMap::new(),
+        keys: BTreeMap::new(),
         ready: BTreeSet::new(),
         scores: BTreeMap::new(),
         offline: BTreeSet::new(),
@@ -581,13 +603,42 @@ enum Search {
     Missing(String),
 }
 
+fn shown_name(names: &BTreeMap<u8, String>, anonymous: bool, id: u8) -> String {
+    names.get(&id).filter(|_| !anonymous).cloned().unwrap_or_else(|| format!("Player {}", u32::from(id) + 1))
+}
+
 impl NetPlay {
     fn name(&self, id: u8) -> String {
-        self.names.get(&id).filter(|_| !self.anonymous).cloned().unwrap_or_else(|| format!("Player {}", u32::from(id) + 1))
+        shown_name(&self.names, self.anonymous, id)
     }
 
     fn mode(&self) -> NetMode {
         self.offer.as_ref().map(|o| o.mode).unwrap_or_default()
+    }
+
+    /// What the race menu has to know.
+    pub fn race_menu(&self) -> NetRace {
+        let room = self.menu.as_ref();
+        NetRace {
+            mode: self.mode(),
+            modes: self.offer.as_ref().map(|o| named(&o.modes)).unwrap_or_default(),
+            changed: self.offer.as_ref().is_some_and(|o| !o.options.is_default()),
+            game: room.map(|_| self.lobby.game.clone()),
+            races: (self.table.races() as u8 + 1, self.offer.as_ref().map_or(0, |o| o.races)),
+            laps: self.laps,
+            admin: self.role >= Role::Admin,
+            host: self.host.is_some(),
+            port: self.host.as_ref().map(|h| h.port),
+            key: room.and_then(|r| r.key),
+            players: self.keys.iter().filter(|(id, _)| **id != self.me).map(|(id, key)| (*key, tmf_ui::colorcode::strip(&self.name(*id)))).collect(),
+            settings: self.server_settings.clone(),
+            refused: self.refused.clone(),
+            ballots: self.talk.on.ballots,
+            asked: self.talk.asked(),
+            copied: false,
+            server: room.map(|r| r.server.clone()).unwrap_or_default(),
+            address: room.filter(|_| self.host.is_none()).map(|r| r.address.clone()).filter(|a| !a.is_empty()),
+        }
     }
 
     fn mode_index(&self, name: &str) -> Option<u8> {
@@ -737,11 +788,15 @@ impl NetPlay {
                     if again {
                         self.cars.clear();
                         self.names.clear();
+                        self.keys.clear();
                         self.ready.clear();
                         self.scores.clear();
                         self.offline.clear();
                         self.delays.clear();
                         self.table = Table::default();
+                    }
+                    if let Some(r) = self.talk.connected(Switches::of(&j.modes), again) {
+                        self.link.request(r);
                     }
                     if self.menu.is_some() {
                         self.link.request(Request::Tracks);
@@ -783,6 +838,7 @@ impl NetPlay {
                     if p.id == self.me {
                         self.role = p.role;
                     }
+                    self.keys.insert(p.id, p.key);
                     let before = self.names.insert(p.id, p.name);
                     self.table.join(p.id);
                     if p.id != self.me && (before.is_none() || !p.online) {
@@ -793,6 +849,7 @@ impl NetPlay {
                     println!("Network: {} left", self.name(id));
                     self.cars.remove(&id);
                     self.names.remove(&id);
+                    self.keys.remove(&id);
                     self.ready.remove(&id);
                     self.scores.remove(&id);
                     self.offline.remove(&id);
@@ -824,7 +881,7 @@ impl NetPlay {
                     self.result = Some(r);
                 }
                 ClientEvent::Mode { index, data } => self.mode_news(index, &data, portals),
-                ClientEvent::Reply(r) => self.answer(r),
+                ClientEvent::Reply(r) => self.answer(r, now),
                 ClientEvent::States(states) => {
                     let Some(at) = self.link.session_ms(now) else { continue };
                     for (id, s) in states {
@@ -847,6 +904,7 @@ impl NetPlay {
         let round_of = t.round_of;
         self.offer = Some(t);
         self.finder = Finder::default();
+        self.talk.new_track();
         (self.searching, self.ready_sent, self.launched, self.open, self.gave_up) = (true, false, false, false, false);
         (self.go, self.result) = (None, None);
         self.fresh = true;
@@ -928,12 +986,24 @@ impl NetPlay {
         }
     }
 
-    fn answer(&mut self, r: Reply) {
+    fn answer(&mut self, r: Reply, now: Instant) {
+        let (names, anonymous) = (&self.names, self.anonymous);
+        if self.talk.take(&r, self.me, now, |id| shown_name(names, anonymous, id)) {
+            return;
+        }
         match r {
             Reply::Lobby { lobby } => self.lobby = lobby,
             Reply::Tracks { tracks } => self.tracks = tracks,
+            Reply::Settings { settings } => {
+                if let Some(own) = self.settings.as_mut() {
+                    // The answer never has the password in it.
+                    *own = Settings { password: own.password.take(), has_password: false, ..settings.clone() };
+                }
+                self.server_settings = Some(settings);
+            }
             Reply::Error { text, .. } => {
                 eprintln!("Network: the server refuses: {text}");
+                self.refused = Some(text.clone());
                 self.note(text);
             }
             _ => {}
@@ -1102,6 +1172,9 @@ impl NetPlay {
         if let (Some(index), Some(data), Some(o)) = (self.mode_index("collision"), &self.body, &self.offer) {
             self.link.send(ToServer::Mode { round_of: o.round_of, index, data: data.clone() });
         }
+        if let (Some(index), Some(o)) = (self.mode_index("items"), &self.offer) {
+            self.link.send(ToServer::Mode { round_of: o.round_of, index, data: rules::Wall::known_items().write() });
+        }
         if let (Some(index), Some(rows), Some(o)) = (self.mode_index("items"), self.modes.as_ref().and_then(Modes::reported_rows), &self.offer) {
             for data in rules::Rows::write(rows) {
                 self.link.send(ToServer::Mode { round_of: o.round_of, index, data });
@@ -1222,10 +1295,50 @@ impl NetPlay {
     }
 
     /// Cards beside the road: the others and how they stand, and what the modes have to say.
-    pub fn hud(&self, v: &mut RaceHudValues, now: Instant, tr: impl Fn(&str) -> String) {
+    /// Own rank and the ranking beside the clock: the leader's time, for the others how far they are behind, as in the
+    /// manual's picture. Points where they count.
+    fn places(&self) -> NetHud {
+        let mode = self.mode();
+        let over = self.phase.is_some_and(|p| matches!(p.phase, NetPhase::Results | NetPhase::MatchOver));
+        let score = |id: &u8| self.scores.get(id).copied().unwrap_or_default();
+        let time = |id: &u8| if mode == NetMode::TimeAttack { score(id).best_ms } else { score(id).last_ms.filter(|_| self.done.contains(id)) };
+        let ranking = self.ranking();
+        let rank = ranking.iter().position(|id| *id == self.me).map(|i| i + 1);
+        let points = matches!(mode, NetMode::Rounds | NetMode::Cup);
+        // The table of the cup says it all.
+        let listed: Vec<(usize, u8)> = ranking.iter().enumerate().map(|(i, id)| (i + 1, *id)).filter(|(_, id)| !self.table_up() && (points || time(id).is_some())).collect();
+        let lead = listed.first().and_then(|(_, id)| time(id));
+        let mut rows = listed.clone();
+        rows.truncate(RANK_ROWS);
+        // The own row is always there.
+        if let (Some(own), Some(last)) = (listed.iter().skip(RANK_ROWS).find(|(_, id)| *id == self.me), rows.last_mut()) {
+            *last = *own;
+        }
+        let rows = rows.into_iter().map(|(rank, id)| {
+            let s = score(&id);
+            let score = match time(&id) {
+                _ if points && self.podium.is_some() => s.points.to_string(),
+                _ if points && over => format!("+{}  {}", s.last_points, s.points),
+                None => s.points.to_string(),
+                Some(t) => match lead.filter(|l| rank > 1 && !points && t >= *l) {
+                    Some(l) => race_delta(i64::from(t) - i64::from(l)),
+                    None => race_clock(t),
+                },
+            };
+            RankRow { rank, name: self.name(id), score }
+        });
+        NetHud { rank: rank.map(|r| (Some(r).filter(|_| points || time(&self.me).is_some()), ranking.len())), rows: rows.collect(), ..Default::default() }
+    }
+
+    /// `chat`: the player wants to see it.
+    pub fn hud(&self, v: &mut RaceHudValues, now: Instant, chat: bool, tr: impl Fn(&str) -> String, key: impl Fn() -> String) {
         v.positions.clear();
-        // Best times of the player have no meaning in a session.
-        (v.best, v.previous) = (None, None);
+        // Of this session, on this track.
+        let own = self.scores.get(&self.me).copied().unwrap_or_default();
+        // The original's server interface has both lines from the start.
+        let line = |ms: Option<u32>| Some(ms.map_or_else(|| "-".to_string(), race_clock));
+        (v.best, v.previous) = (line(own.best_ms), line(own.last_ms));
+        v.net = Some(NetHud { chat: self.talk.hud(chat, &tr), vote: self.talk.vote_line(self.link.session_ms(now), now, &tr), ..self.places() });
         let over = self.phase.is_some_and(|p| matches!(p.phase, NetPhase::Results | NetPhase::MatchOver));
         let mode = self.mode();
         let mut card = |name: String, score: String, active: bool| v.positions.push(PositionCard { name, score, active, medal: None, icon: None });
@@ -1236,28 +1349,13 @@ impl NetPlay {
         if let Some(t) = self.result.as_ref().filter(|_| over).and_then(|r| r.team_ms) {
             card(tr("|Net|Team"), tmf_ui::format_time(t), true);
         }
-        // The table of the cup says it all.
-        let rows = if self.table_up() { 0 } else { MAX_ROWS };
-        for (i, id) in self.ranking().into_iter().take(rows).enumerate() {
-            let s = self.scores.get(&id).copied().unwrap_or_default();
-            let time = |t: Option<u32>| t.map_or_else(|| "--".to_string(), tmf_ui::format_time);
-            let last = s.last_ms.filter(|_| self.done.contains(&id));
-            let score = match mode {
-                NetMode::TimeAttack => time(s.best_ms),
-                NetMode::Coop => time(last),
-                _ if self.podium.is_some() => s.points.to_string(),
-                _ if over => format!("+{}  {}", s.last_points, s.points),
-                _ => last.map_or_else(|| s.points.to_string(), tmf_ui::format_time),
-            };
-            card(format!("{}. {}", i + 1, self.name(id)), score, id == self.me);
-        }
         if self.phase.is_some_and(|p| matches!(p.phase, NetPhase::Loading)) {
             card(tr("|Net|Waiting for the others"), String::new(), false);
         } else if self.racing() && !self.launched && self.go.is_none() {
             card(tr("|Net|You drive in the next race"), String::new(), false);
         }
         if let Some(m) = &self.modes {
-            m.hud(usize::from(self.me), v, now, tr);
+            m.hud(usize::from(self.me), v, now, tr, key);
         }
     }
 }
@@ -1316,6 +1414,9 @@ impl App {
             && let (Some(st), Some(m)) = (net.status(), self.menu.as_mut())
         {
             m.net_status(st, &self.catalog);
+        }
+        if let Some(m) = self.menu.as_mut().filter(|m| m.net_menu_open()) {
+            m.net_race_news(net.race_menu());
         }
         match net.search(&self.catalog) {
             Some(Search::Load(path)) => {
@@ -1484,7 +1585,17 @@ impl App {
                     }
                 }
             },
-            NetRequest::Leave => self.net = None,
+            NetRequest::Leave if matches!(self.phase, Phase::Menu) => self.net = None,
+            NetRequest::Leave => {
+                if self.net.take().is_some_and(|n| n.menu.is_some()) {
+                    self.net_leave_race();
+                    if let Some(m) = self.menu.as_mut() {
+                        m.net_closed(None, &self.catalog);
+                    }
+                } else {
+                    self.leave_track();
+                }
+            }
             NetRequest::Forget => {
                 self.ui.settings.network.last_addresses.clear();
                 self.save_settings();
@@ -1518,6 +1629,8 @@ impl App {
 impl NetPlay {
     /// What the player wants in a running session.
     fn wish(&mut self, r: NetRequest) {
+        self.refused = None;
+        let player = |key: Id| self.keys.iter().find(|(_, k)| **k == key).map(|(id, _)| *id);
         match r {
             NetRequest::Start => {
                 self.link.request(Request::Start);
@@ -1544,6 +1657,25 @@ impl NetPlay {
                     s.share_tracks = on;
                     self.link.request(Request::ChangeSettings { settings: s.clone() });
                 }
+            }
+            NetRequest::End => self.link.request(Request::End),
+            NetRequest::Kick(key) => {
+                if let Some(player) = player(key) {
+                    self.link.request(Request::Kick { player });
+                }
+            }
+            NetRequest::Ban(key) => self.link.request(Request::Ban { id: key.text() }),
+            NetRequest::AskSettings => self.link.request(Request::Settings),
+            NetRequest::Settings(settings) => {
+                self.link.request(Request::ChangeSettings { settings: *settings });
+                self.link.request(Request::Settings);
+            }
+            NetRequest::CancelBallot => self.link.request(Request::CancelBallot),
+            NetRequest::Chat(text) => self.link.request(Request::Chat { text }),
+            NetRequest::CallNext => self.link.request(Request::Call { what: Motion::Next }),
+            NetRequest::Ballot(yes) => {
+                self.talk.voted(yes);
+                self.link.request(Request::Ballot { yes });
             }
             NetRequest::Host(_) | NetRequest::Join { .. } | NetRequest::Leave | NetRequest::Forget => {}
         }

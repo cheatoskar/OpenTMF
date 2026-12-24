@@ -59,6 +59,7 @@ mod placing_run;
 mod placing_ui;
 pub use placing_run::DriveAsk;
 pub use openmap::OpenMap;
+pub mod keys;
 mod state;
 pub mod touch;
 mod ui;
@@ -1469,6 +1470,16 @@ impl App {
         self.on_key(code, false, false);
     }
 
+    fn key_input(&mut self, place: KeyCode, label: &winit::keyboard::Key, pressed: bool, repeat: bool) {
+        let ctrl = self.mods.control_key() && self.drive.is_none();
+        let code = if pressed { keys::shortcut(place, label, ctrl) } else { place };
+        self.on_key(code, pressed, repeat);
+        if code != place {
+            // Its release comes with the other code.
+            self.held.keys.remove(&code);
+        }
+    }
+
     fn on_key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
         if pressed {
             self.held.keys.insert(code);
@@ -1981,7 +1992,7 @@ impl App {
             WindowEvent::KeyboardInput { .. } if ui_took || self.painter.is_some() => {}
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    self.on_key(code, event.state == ElementState::Pressed, event.repeat);
+                    self.key_input(code, &event.logical_key, event.state == ElementState::Pressed, event.repeat);
                 }
             }
             WindowEvent::CursorLeft { .. } => self.pointer_inside = false,
@@ -2220,6 +2231,22 @@ pub fn cell_center(s: &EditorState, c: [i32; 3]) -> Vec3 {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    /// A German keyboard: Z is where the game's Y is.
+    #[test]
+    #[ignore = "needs the game packs"]
+    fn undo_goes_by_the_letter_on_the_key() {
+        let mut app = App::new(Args::default()).unwrap();
+        app.state.toolbar.select_name("StadiumPlatformRoad");
+        app.state.set_cursor([10, 2, 10]);
+        let n = app.state.map.blocks().len();
+        app.state.place().unwrap();
+        app.on_window_event(&WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into()));
+        app.key_input(KeyCode::KeyY, &winit::keyboard::Key::Character("z".into()), true, false);
+        assert_eq!(app.state.map.blocks().len(), n, "undo");
+        app.key_input(KeyCode::KeyZ, &winit::keyboard::Key::Character("y".into()), true, false);
+        assert_eq!(app.state.map.blocks().len(), n + 1, "redo");
+    }
 
     #[test]
     #[ignore = "needs the game packs"]

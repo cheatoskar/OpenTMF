@@ -115,6 +115,12 @@ impl Config {
         Ok(Config { machine: m, settings })
     }
 
+    /// Lines nobody understands: a typing mistake, or from a newer version.
+    pub fn unknown(&self) -> Option<String> {
+        let all: Vec<&str> = self.settings.other.keys().map(String::as_str).collect();
+        (!all.is_empty()).then(|| all.join(", "))
+    }
+
     /// The file and the folder its relative paths belong to.
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -213,6 +219,9 @@ fn with_settings(text: &str, s: &Settings) -> Result<String, String> {
     let mut doc = document(text)?;
     let mut new = toml_edit::ser::to_document(s).map_err(|e| e.to_string())?;
     new.remove("has_password");
+    // Left out while they are on; then an older line in the file would stay.
+    new["chat"] = toml_edit::value(s.chat);
+    new["ballots"] = toml_edit::value(s.ballots);
     if s.password.is_none() {
         new["password"] = toml_edit::value("");
     }
@@ -222,7 +231,9 @@ fn with_settings(text: &str, s: &Settings) -> Result<String, String> {
             new.insert(k, Item::Table(t));
         }
     }
-    for k in MACHINE {
+    // Not understood, so taken from the file and from nowhere else.
+    s.other.keys().for_each(|k| drop(new.remove(k)));
+    for k in MACHINE.into_iter().chain(s.other.keys().map(String::as_str)) {
         new.extend(doc.get(k).map(|v| (k, v.clone())));
     }
     merge(doc.as_table_mut(), new.as_table());
@@ -372,9 +383,10 @@ mod tests {
 
     #[test]
     fn mistakes_are_named() {
-        for bad in ["prot = 5", "address = \"localhost\"", "port = 0", "port = 70000", "[game]\nsession = \"laps\"", "max_players = 33", "updates_per_second = 5", "has_password = true", "owner = \"me\"", "[game]\nsession = \"cup\"\n[sessions]\ncup = false"] {
+        for bad in ["address = \"localhost\"", "port = 0", "port = 70000", "[game]\nsession = \"laps\"", "max_players = 33", "updates_per_second = 5", "has_password = true", "owner = \"me\"", "[game]\nsession = \"cup\"\n[sessions]\ncup = false"] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+        assert_eq!(Config::parse("prot = 5\nname = \"x\"").unwrap().unknown().as_deref(), Some("prot"));
         let c = Config::parse("password = \"x\"\n[game]\nsession = \"rounds\"\npoints_limit = 30").unwrap().settings;
         assert_eq!((c.game.session, c.password.as_deref(), c.game.points_limit), (Mode::Rounds, Some("x"), 30));
     }
@@ -397,6 +409,19 @@ mod tests {
         // Back again.
         let text = with_settings(&text, &Config::default().settings).unwrap();
         assert_eq!(Config::parse(&text).unwrap().settings, Config::default().settings);
+    }
+
+    #[test]
+    fn what_a_newer_version_wrote_stays_in_the_file() {
+        let file = "weather = \"rain\" # new\nchat = false\n[season]\nmonth = 5\n";
+        let mut s = Config::parse(file).unwrap().settings;
+        assert!(!s.chat && s.other.len() == 2);
+        s.chat = true;
+        s.other.insert("owner".into(), "somebody".into());
+        let text = with_settings(file, &s).unwrap();
+        assert!(text.contains("weather = \"rain\" # new") && text.contains("[season]\nmonth = 5"), "{text}");
+        assert!(text.contains("chat = true") && !text.contains("owner"), "{text}");
+        assert!(Config::parse(&text).unwrap().settings.chat);
     }
 
     #[test]

@@ -16,9 +16,11 @@
 
 use crate::game::{Choice, Frame, Game, Lobby, MAX_PRESETS, Modes, Needs, Obstacle, Preset, Sessions, obstacle};
 use crate::name::MAX_NAME_BYTES;
+use crate::talk::{Ballot, Motion};
 use crate::track::Track;
 use crate::MAX_PLAYERS;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Longest request or reply as JSON.
 pub const MAX_JSON: usize = 1024 * 1024;
@@ -45,9 +47,13 @@ pub enum Role {
     Owner,
 }
 
+fn yes(on: &bool) -> bool {
+    *on
+}
+
 /// Everything about a server that can be changed while it runs; `server.toml` holds the same.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Settings {
     pub name: String,
     /// `None` in a reply: see `has_password`. In a request `None` keeps the password, an empty one removes it.
@@ -80,6 +86,16 @@ pub struct Settings {
     pub start_when_ready: u8,
     /// Or until so many seconds after the first player came; 0 = not by itself.
     pub start_after_seconds: u32,
+    /// Players write to each other. This and `ballots` are left out while they are on: programs from before there was a
+    /// chat refuse a field they do not know.
+    #[serde(skip_serializing_if = "yes")]
+    pub chat: bool,
+    /// Players vote on the next track, and with [`Choice::Vote`] on another game, while one is on.
+    #[serde(skip_serializing_if = "yes")]
+    pub ballots: bool,
+    /// Fields of a newer version, kept as they are. A server never takes them from a request.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for Settings {
@@ -102,6 +118,9 @@ impl Default for Settings {
             max_ping_ms: 0,
             start_when_ready: 0,
             start_after_seconds: 0,
+            chat: true,
+            ballots: true,
+            other: BTreeMap::new(),
         }
     }
 }
@@ -168,6 +187,16 @@ pub enum Request {
     Vote { proposal: u8 },
     /// Open to every player. Answer: [`Reply::Lobby`], then again with every change.
     Lobby,
+    /// This and the next three are open to every player. Only for servers that say so ([`crate::talk::Switches`]).
+    /// Answer: [`Reply::Listening`], then [`Reply::Chat`] and [`Reply::Ballot`] with everything new.
+    Listen,
+    /// A line for everybody.
+    Chat { text: String },
+    /// Asks the players; the caller's own vote is a yes. Alone on the server it is done at once.
+    Call { what: Motion },
+    /// May be changed until the end.
+    Ballot { yes: bool },
+    CancelBallot,
     /// Starts from the lobby.
     Start,
     /// Next track now.
@@ -184,6 +213,7 @@ impl Request {
     pub fn needs(&self) -> Role {
         match self {
             Request::Pair { .. } | Request::Tracks | Request::Lobby | Request::Propose { .. } | Request::Vote { .. } => Role::Player,
+            Request::Listen | Request::Chat { .. } | Request::Call { .. } | Request::Ballot { .. } => Role::Player,
             Request::SetRole { .. } | Request::NewCode | Request::Stop => Role::Owner,
             _ => Role::Admin,
         }
@@ -201,6 +231,11 @@ pub enum Reply {
     Settings { settings: Settings },
     Code { code: String },
     Lobby { lobby: Lobby },
+    /// What is switched on; comes again when that changes.
+    Listening { chat: bool, ballots: bool },
+    Chat { player: u8, text: String },
+    /// `None`: there is none any more. `passed`: how the last one ended; `None`: it was called off.
+    Ballot { ballot: Option<Ballot>, passed: Option<bool> },
 }
 
 /// For a page that has own words for it; [`Reply::Error`] also carries an English text.
@@ -401,6 +436,26 @@ mod tests {
     }
 
     #[test]
+    fn settings_of_a_newer_version_stay_whole() {
+        let s = br#"{"name":"Kart","chat":false,"weather":{"rain":[1,2]}}"#;
+        let s: Settings = serde_json::from_slice(s).unwrap();
+        assert!(s.name == "Kart" && !s.chat && s.ballots && s.check().is_ok());
+        let again = serde_json::to_value(&s).unwrap();
+        assert_eq!((&again["weather"]["rain"][1], &again["chat"]), (&2.into(), &false.into()));
+        assert_eq!(serde_json::from_value::<Settings>(again).unwrap(), s);
+        let usual = serde_json::to_value(Settings::default()).unwrap();
+        assert!(usual.get("chat").is_none() && usual.get("ballots").is_none(), "version 0.4.1 would refuse them");
+    }
+
+    #[test]
+    fn ballots_read_as_a_page_would_write_them() {
+        assert_eq!(Request::from_json(br#"{"do":"call","what":"next"}"#), Ok(Request::Call { what: Motion::Next }));
+        let game = Request::Call { what: Motion::Game(Game::default()) };
+        assert_eq!(Request::from_json(&game.to_json()), Ok(game));
+        assert_eq!(Request::from_json(br#"{"do":"ballot","yes":true}"#), Ok(Request::Ballot { yes: true }));
+    }
+
+    #[test]
     fn replies_round_trip() {
         let all = [
             Reply::Done,
@@ -408,6 +463,10 @@ mod tests {
             Reply::Status(Status { players: vec![PlayerRow::default()], ..Default::default() }),
             Reply::Tracks { tracks: vec![TrackRow { credit: Some("A, CC BY 4.0".into()), ..Default::default() }] },
             Reply::Settings { settings: Settings::default() },
+            Reply::Listening { chat: true, ballots: false },
+            Reply::Chat { player: 3, text: "Hi".into() },
+            Reply::Ballot { ballot: Some(Ballot { what: Motion::Next, by: None, yes: 1, no: 2, ends_ms: 5 }), passed: None },
+            Reply::Ballot { ballot: None, passed: Some(true) },
         ];
         for r in all {
             assert_eq!(Reply::from_json(&r.to_json()), Ok(r));

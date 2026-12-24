@@ -137,7 +137,7 @@ impl PluginHost {
         }
         tmf_plugins::control::set_inspector(inspect_file);
         tmf_plugins::control::set_roots(control_roots(packs));
-        tmf_plugins::page::set(crate::modes_page::NAME, &[]);
+        tmf_plugins::page::set("Mods & Graphics", &[]);
         println!("Plugin host: {}", tmf_plugins::log_path().unwrap_or_default());
         // Screenshots of the plugin menu without sending keys to the window.
         if automated && std::env::var_os("TMF_PLUGIN_MENU").is_some() {

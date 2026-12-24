@@ -89,20 +89,7 @@ const GERMAN: &[(&str, &str)] = &[
 
 /// Msgids of the race display (`tmf_menu::screens::own_texts`).
 pub fn item_name(i: Item) -> &'static str {
-    match i {
-        Item::Boost => "|Modes|Boost",
-        Item::Clamp => "|Modes|Brake trap",
-        Item::Shield => "|Modes|Shield",
-        Item::Tracer => "|Modes|Tracer",
-        Item::Dart => "|Modes|Dart",
-        Item::Comet => "|Modes|Comet",
-        Item::Oil => "|Modes|Oil slick",
-        Item::Surge => "|Modes|Surge",
-        Item::Volley => "|Modes|Volley",
-        Item::Recoil => "|Modes|Recoil",
-        Item::Winch => "|Modes|Winch",
-        Item::Fence => "|Modes|Fence",
-    }
+    i.name()
 }
 
 /// What the widgets draw with.
@@ -256,7 +243,9 @@ impl Kit<'_> {
     pub fn items(&mut self, ui: &mut Ui, now: ItemSet) -> Option<ItemSet> {
         let mut new = now;
         self.title(ui, "Items in the boxes");
-        for group in Item::ALL.chunks(3) {
+        // What is left over shares its row with the two buttons for all: the sheet has no room for another one.
+        let (rows, rest) = Item::ALL.split_at(Item::ALL.len() / 3 * 3);
+        for group in rows.chunks(3) {
             let names: Vec<&str> = group.iter().map(|i| item_name(*i)).collect();
             if let Some(i) = self.row(ui, &names, |i| now.has(group[i])) {
                 new = without(now, group[i]);
@@ -265,8 +254,10 @@ impl Kit<'_> {
                 }
             }
         }
-        match self.row(ui, &["|Place|All", "|Place|None"], |_| false) {
-            Some(0) => new = ItemSet::ALL,
+        let names: Vec<&str> = rest.iter().map(|i| item_name(*i)).chain(["|Place|All", "|Place|None"]).collect();
+        match self.row(ui, &names, |i| rest.get(i).is_some_and(|r| now.has(*r))) {
+            Some(i) if i < rest.len() => new = if now.has(rest[i]) { without(now, rest[i]) } else { now.with(rest[i]) },
+            Some(i) if i == rest.len() => new = ItemSet::ALL,
             Some(_) => new = ItemSet::NONE,
             None => {}
         }

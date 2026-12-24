@@ -255,11 +255,12 @@ struct Kept {
     /// The password itself is not kept: without it such a server must not start by itself.
     needs_password: bool,
     start_with_launcher: bool,
+    last_joined: String,
 }
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { settings: Form::default().settings, tracks: Vec::new(), port: DEFAULT_PORT, address: String::new(), needs_password: false, start_with_launcher: false }
+        Kept { settings: Form::default().settings, tracks: Vec::new(), port: DEFAULT_PORT, address: String::new(), needs_password: false, start_with_launcher: false, last_joined: String::new() }
     }
 }
 
@@ -567,6 +568,8 @@ pub struct ServersState {
     /// As in the file, which the game changes too.
     pub favourites: Vec<Favourite>,
     favourites_read: Instant,
+    /// Invitation or address of the server the launcher joined last.
+    pub last_joined: String,
     pub join_name: String,
     pub join_address: String,
     pub join_password: String,
@@ -618,6 +621,7 @@ impl ServersState {
             message: None,
             favourites: dir.as_deref().and_then(Path::parent).map(favourites::load).unwrap_or_default(),
             favourites_read: Instant::now(),
+            last_joined: kept.last_joined.clone(),
             join_name: String::new(),
             join_address: String::new(),
             join_password: String::new(),
@@ -997,7 +1001,7 @@ impl ServersState {
         let mut settings = self.form.settings.clone();
         (settings.password, settings.has_password) = (None, false);
         settings.game.points = form::parse_points(&self.form.points).unwrap_or_default();
-        let now = Kept { settings, tracks: self.chosen.iter().map(|c| c.path.clone()).collect(), port: self.port, address: self.address.clone(), needs_password: self.form.needs_password, start_with_launcher: self.start_with_launcher };
+        let now = Kept { settings, tracks: self.chosen.iter().map(|c| c.path.clone()).collect(), port: self.port, address: self.address.clone(), needs_password: self.form.needs_password, start_with_launcher: self.start_with_launcher, last_joined: self.last_joined.clone() };
         if now == self.kept {
             return;
         }
@@ -1182,18 +1186,18 @@ mod tests {
         let g = f.finish().unwrap().game;
         assert_eq!((g.modes.items, g.modes.portal, g.modes.collision), (true, true, false));
         let o = g.race_options();
-        assert_eq!((o.portal.distance, o.items.item_set().has(Item::Oil), o.items.item_set().iter().count()), (100, false, 11));
+        assert_eq!((o.portal.distance, o.items.item_set().has(Item::Oil), o.items.item_set().iter().count()), (100, false, 7));
         assert_eq!(Form::of(f.finish().unwrap()).settings.game, f.settings.game);
     }
 
     #[test]
     fn the_last_item_stays() {
         let mut f = Form::default();
-        Item::ALL.into_iter().for_each(|i| f.toggle_item(i));
+        ItemSet::USUAL.iter().for_each(|i| f.toggle_item(i));
         assert_eq!(f.items().iter().count(), 1);
         let left = f.items().iter().next().unwrap();
-        Item::ALL.into_iter().filter(|i| *i != left).for_each(|i| f.toggle_item(i));
-        assert_eq!(f.settings.game.items, None, "all of them is no list");
+        ItemSet::USUAL.iter().filter(|i| *i != left).for_each(|i| f.toggle_item(i));
+        assert_eq!(f.settings.game.items, None, "the usual ones are no list");
     }
 
     #[test]

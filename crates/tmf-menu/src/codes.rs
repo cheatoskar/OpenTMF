@@ -31,7 +31,10 @@ pub fn parse(input: &str) -> (String, Vec<Mark>) {
         }
         let Some(&code) = chars.get(i) else { break };
         i += 1;
-        if code == '$' {
+        // A code ends with its line: whoever writes one line of several cannot reach the next.
+        if code == '\n' {
+            i -= 1;
+        } else if code == '$' {
             text.push('$');
             marks.push(cur);
         } else if let Some(first) = code.to_digit(16) {
@@ -61,8 +64,8 @@ pub fn parse(input: &str) -> (String, Vec<Mark>) {
                         cur = m;
                     }
                 }
-                'l' | 'h' | 'p' if chars.get(i) == Some(&'[') => match chars[i..].iter().position(|&c| c == ']') {
-                    Some(p) => i += p + 1,
+                'l' | 'h' | 'p' if chars.get(i) == Some(&'[') => match chars[i..].iter().position(|&c| c == ']' || c == '\n') {
+                    Some(p) => i += p + usize::from(chars[i + p] == ']'),
                     None => i = chars.len(),
                 },
                 _ => {}
@@ -85,6 +88,12 @@ mod tests {
         let (t, m) = parse("$09fK$fff7$z0");
         assert_eq!(t, "K70");
         assert_eq!(color(&m), vec![Some([0, 153, 255]), Some([255, 255, 255]), None]);
+    }
+
+    #[test]
+    fn codes_end_with_their_line() {
+        assert_eq!(parse("a$\nb").0, "a\nb");
+        assert_eq!(parse("a$l[x\nb]").0, "a\nb]");
     }
 
     #[test]

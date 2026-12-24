@@ -166,11 +166,11 @@ inline void drawIcon(ImDrawList* dl, ImVec2 centre, float radius, const std::str
 
 inline const char* statusLabel(PluginStatus s, bool shortForm) {
     switch (s) {
-    case PluginStatus::On: return "On";
-    case PluginStatus::Off: return "Off";
-    case PluginStatus::Failed: return "Failed";
+    case PluginStatus::On: return tr("On");
+    case PluginStatus::Off: return tr("Off");
+    case PluginStatus::Failed: return tr("Failed");
     case PluginStatus::Blocked: return "Blocked";
-    case PluginStatus::NeedsRestart: return shortForm ? "Restart" : "Restart needed";
+    case PluginStatus::NeedsRestart: return tr(shortForm ? "Restart" : "Restart needed");
     case PluginStatus::WrongGame: return "Wrong game";
     }
     return "";

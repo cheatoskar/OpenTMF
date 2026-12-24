@@ -1,6 +1,6 @@
-//! The item box: a clear cube with round edges and coloured dots, and a question mark inside. Own design.
+//! The item box: a clear cube with round edges and coloured dots, and a hubcap inside. Own design.
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 use glam::{Vec2, Vec3};
 use tmf_scene::{Mesh, Vertex};
@@ -92,46 +92,11 @@ fn dots(m: &mut Mesh, n: Vec3, u: Vec3, v: Vec3, inside: bool) {
     }
 }
 
-/// The mark: white on a wider blue one, upright, readable from both sides.
-pub fn mark() -> Mesh {
-    let mut m = Mesh::default();
-    let mut line: Vec<Vec2> = (0..=16)
-        .map(|i| (200.0 - i as f32 * 250.0 / 16.0f32).to_radians())
-        .map(|a| Vec2::new(0.24 * a.cos(), 0.2 + 0.24 * a.sin()))
-        .collect();
-    line.push(Vec2::new(0.0, -0.1));
-    line.push(Vec2::new(0.0, -0.16));
-    let dot = [Vec2::new(0.0, -0.42), Vec2::new(0.0, -0.421)];
-    for (r, depth, color) in [(0.155, 0.09, Vec3::new(0.1, 0.35, 1.0)), (0.085, 0.13, Vec3::ONE)] {
-        stroke(&mut m, &line, r, depth, color);
-        stroke(&mut m, &dot, r, depth, color);
-    }
-    m
-}
-
-/// Every piece of the line as a slab with round ends, `depth` to the front and back.
-fn stroke(m: &mut Mesh, line: &[Vec2], r: f32, depth: f32, color: Vec3) {
-    const CAP: usize = 8;
-    for w in line.windows(2) {
-        let along = (w[1] - w[0]).normalize_or(Vec2::NEG_Y);
-        let start = along.y.atan2(along.x) + 0.5 * PI;
-        let outline: Vec<Vec2> = [(w[0], start), (w[1], start + PI)]
-            .into_iter()
-            .flat_map(|(c, from)| (0..=CAP).map(move |i| c + Vec2::from_angle(from + PI * i as f32 / CAP as f32) * r))
-            .collect();
-        let middle = (w[0] + w[1]) * 0.5;
-        for k in 0..outline.len() {
-            let (a, b) = (outline[k], outline[(k + 1) % outline.len()]);
-            for z in [depth, -depth] {
-                let n = Vec3::Z * z.signum();
-                tri(m, [middle, a, b].map(|p| vertex(p.extend(z), n, color, 1.0)), n);
-            }
-            let n = ((a + b) * 0.5 - middle).normalize_or(Vec2::X).extend(0.0);
-            let side = color * 0.8;
-            tri(m, [a.extend(depth), a.extend(-depth), b.extend(-depth)].map(|p| vertex(p, n, side, 1.0)), n);
-            tri(m, [a.extend(depth), b.extend(-depth), b.extend(depth)].map(|p| vertex(p, n, side, 1.0)), n);
-        }
-    }
+/// What stands in the middle.
+pub fn core() -> Mesh {
+    let mut s = tmf_kart::shape::Shape::default();
+    s.add(&tmf_kart::models::in_the_box(), glam::Mat4::from_scale(Vec3::splat(1.05)));
+    s.mesh()
 }
 
 #[cfg(test)]
@@ -140,7 +105,7 @@ mod tests {
 
     #[test]
     fn every_face_turns_the_way_its_normals_point() {
-        for (m, reach) in [(shell(), HALF + 0.01), (mark(), HALF - ROUND)] {
+        for (m, reach) in [(shell(), HALF + 0.01), (core(), HALF - ROUND)] {
             assert!(m.indices.len() < 30_000, "drawn for every box of a track");
             for t in m.indices.as_chunks::<3>().0 {
                 let v = t.map(|i| m.vertices[i as usize]);

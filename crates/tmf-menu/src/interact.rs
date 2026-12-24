@@ -126,7 +126,8 @@ fn collect<'a>(
         if let Some(card_id) = card.filter(|_| runtime.inner_buttons.contains(&button)) {
             let id = format!("{card_id}/{button}");
             let enabled = !runtime.disabled.contains(&id);
-            out.push(Target { path: path.clone(), id, button, rect, enabled, pointer_only: true });
+            let pointer_only = !runtime.inner_keys.contains(&button);
+            out.push(Target { path: path.clone(), id, button, rect, enabled, pointer_only });
         } else {
             let (unit, id) = match (card_path, card) {
                 (Some(p), Some(c)) => (p.clone(), c.to_string()),

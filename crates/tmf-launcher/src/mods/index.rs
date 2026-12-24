@@ -34,6 +34,11 @@ pub struct Offer {
     pub source: String,
     /// `icon_link` of the product; loaded only for hub entries (`hub::icon_allowed`).
     pub icon_link: String,
+    /// `banner_link` of the product, a 16:9 picture; empty when the index names none. Rules as for the icon.
+    pub banner_link: String,
+    /// `published` of the version, seconds since 1970.
+    #[allow(dead_code, reason = "for the news on the start page")]
+    pub published: Option<i64>,
 }
 
 impl Offer {
@@ -109,6 +114,8 @@ pub fn read_index_doc(doc: &Value, source: &str, platform: &str) -> Result<Vec<O
                 min_host,
                 source: source.to_string(),
                 icon_link: text(p, "icon_link"),
+                banner_link: text(p, "banner_link"),
+                published: super::hub::parse_iso(&text(e, "published")),
             };
             if best.as_ref().is_none_or(|b| better(&offer, b, platform)) {
                 best = Some(offer);

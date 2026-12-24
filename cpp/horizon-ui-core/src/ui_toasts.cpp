@@ -61,7 +61,7 @@ void drawToasts(const std::vector<ToastView>& toasts) {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const float width = 340.0f * s, pad = 14.0f * s, gap = 10.0f * s;
     float y = 64.0f * s; // below the bar
-    const bool exchange = t.theme == kThemeExchange;
+    const bool exchange = exchangeShapes(t.theme);
     const bool classic = t.theme == kThemeClassic; // the toast of 0.3: a dark rounded card, the title as written
     for (const ToastView& v : toasts) {
         const float a = v.alpha;

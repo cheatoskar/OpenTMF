@@ -7,6 +7,7 @@
 
 pub mod bank;
 pub mod desc;
+pub mod kart;
 pub mod media;
 pub mod mixer;
 pub mod model;
@@ -302,6 +303,12 @@ impl AudioControl {
     /// Call on the key-down edge, not while the key is held: the sound is a one-shot of 0.26 to 1.75 s.
     pub fn horn(&mut self) {
         self.events.push(Event::Horn);
+    }
+
+    /// A sound of the kart items; it follows the volume of the effects.
+    pub fn kart(&mut self, sound: kart::KartSound, gain: f32, pan: f32, pitch: f32) {
+        kart::prepare();
+        self.events.push(Event::Kart { sound, gain: gain.clamp(0.0, 1.0), pan: pan.clamp(-1.0, 1.0), pitch: pitch.clamp(0.5, 3.0) });
     }
 
     /// A skin's own horn (`horn.wav` inside the skin, WAV or OGG bytes) replaces the environment's from the next `horn`.

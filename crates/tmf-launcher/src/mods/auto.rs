@@ -1,7 +1,7 @@
 //! Automatic updates of installed packages at launcher start (docs/PLUGIN-API.md 11.3), as the TM Horizon launcher
 //! does for its mods (`apps/launcher/src/data/autoUpdates.ts`, `ui/ModUpdates.tsx`): once per start, a switch "Auto-update
-//! mods" that is on by default, only mods that are switched on, never while the game runs. The install itself is the
-//! manual "Update" path (`install::install_offer`).
+//! mods" that is on by default, never while the game runs. Unlike there, mods that are switched off are updated too and
+//! stay off. The install itself is the manual "Update" path (`install::install_offer`).
 
 use std::path::Path;
 
@@ -30,7 +30,7 @@ pub enum Skip {
     NotOurs(Option<String>),
     GameRunning,
     NoSource,
-    NothingOn,
+    NothingInstalled,
 }
 
 /// Inputs of the decision whether to look for updates at all.
@@ -40,7 +40,7 @@ pub struct Gate<'a> {
     pub updates: Option<&'a str>,
     pub game_running: bool,
     pub sources: usize,
-    pub enabled_packages: usize,
+    pub packages: usize,
 }
 
 /// `Ok`: read the index sources once. Nothing is fetched otherwise, so a start without anything to update sends no
@@ -61,18 +61,17 @@ pub fn gate(g: &Gate) -> Result<(), Skip> {
     if g.sources == 0 {
         return Err(Skip::NoSource);
     }
-    if g.enabled_packages == 0 {
-        return Err(Skip::NothingOn);
+    if g.packages == 0 {
+        return Err(Skip::NothingInstalled);
     }
     Ok(())
 }
 
-/// Index entries to install now: per installed package that is switched on and readable, the offer with its id if it
+/// Index entries to install now: per installed package that is readable, the offer with its id if it
 /// is newer and fits this OpenTMF (`min_host`). The index reader already dropped other platforms and ABIs.
-pub fn due(packages: &[Package], offers: &[Offer], enabled: impl Fn(&Package) -> bool, host: &Version) -> Vec<Offer> {
+pub fn due(packages: &[Package], offers: &[Offer], host: &Version) -> Vec<Offer> {
     packages
         .iter()
-        .filter(|p| enabled(p))
         .filter_map(|p| {
             let m = p.manifest.as_ref().ok()?;
             let have = Version::parse(&m.version)?;
@@ -87,7 +86,7 @@ mod tests {
     use crate::mods::install::tests::{Temp, manifest_json};
 
     fn gate_ok() -> Gate<'static> {
-        Gate { offline: false, switch_on: true, updates: Some("self"), game_running: false, sources: 1, enabled_packages: 1 }
+        Gate { offline: false, switch_on: true, updates: Some("self"), game_running: false, sources: 1, packages: 1 }
     }
 
     #[test]
@@ -99,7 +98,7 @@ mod tests {
         assert_eq!(gate(&Gate { switch_on: false, ..gate_ok() }), Err(Skip::SwitchedOff));
         assert_eq!(gate(&Gate { offline: true, ..gate_ok() }), Err(Skip::Offline));
         assert_eq!(gate(&Gate { sources: 0, ..gate_ok() }), Err(Skip::NoSource));
-        assert_eq!(gate(&Gate { enabled_packages: 0, ..gate_ok() }), Err(Skip::NothingOn), "no request without a package to update");
+        assert_eq!(gate(&Gate { packages: 0, ..gate_ok() }), Err(Skip::NothingInstalled), "no request without a package to update");
     }
 
     #[test]
@@ -130,14 +129,16 @@ mod tests {
             changelog: String::new(),
             min_host: min_host.and_then(Version::parse),
             icon_link: String::new(),
+            banner_link: String::new(),
+            published: None,
             source: String::new(),
         }
     }
 
     #[test]
-    fn newer_fitting_versions_of_packages_that_are_on() {
+    fn newer_fitting_versions_of_installed_packages() {
         let t = Temp::new("autodue");
-        for (id, v) in [("newer", "1.0.0"), ("same", "1.0.0"), ("older", "2.0.0"), ("off", "1.0.0"), ("future", "1.0.0")] {
+        for (id, v) in [("newer", "1.0.0"), ("same", "1.0.0"), ("older", "2.0.0"), ("future", "1.0.0")] {
             let d = t.0.join(id);
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("plugin.json"), manifest_json(id, v)).unwrap();
@@ -149,13 +150,12 @@ mod tests {
             offer("newer", "1.1.0", None),
             offer("same", "1.0.0", None),
             offer("older", "1.9.0", None),
-            offer("off", "9.0.0", None),
             offer("future", "1.1.0", Some("99.0.0")),
             offer("broken", "1.0.0", None),
             offer("absent", "1.0.0", None),
         ];
         let host = Version::parse("0.4.0").unwrap();
-        let ids: Vec<String> = due(&packages, &offers, |p| p.folder != "off", &host).into_iter().map(|o| o.id).collect();
+        let ids: Vec<String> = due(&packages, &offers, &host).into_iter().map(|o| o.id).collect();
         assert_eq!(ids, ["newer"]);
     }
 }

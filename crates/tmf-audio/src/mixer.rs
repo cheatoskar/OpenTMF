@@ -327,7 +327,9 @@ pub fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
 struct Shot {
     pcm: Arc<Pcm>,
     pos: f64,
-    gain: f32,
+    /// Left and right.
+    gain: [f32; 2],
+    speed: f64,
 }
 
 struct MusicVoice {
@@ -483,7 +485,7 @@ impl Mixer {
         let fx = &mut self.fx_bus[..n];
         let out_rate = self.out_rate;
         self.shots.retain_mut(|s| {
-            let step = rate_ratio(&s.pcm, out_rate);
+            let step = rate_ratio(&s.pcm, out_rate) * s.speed;
             let len = s.pcm.frames.len();
             for out in fx.iter_mut() {
                 let idx = s.pos as usize;
@@ -492,8 +494,8 @@ impl Mixer {
                 }
                 let frac = (s.pos - idx as f64) as f32;
                 let (a, b) = (s.pcm.frames[idx], s.pcm.frames[idx + 1]);
-                out[0] += (a[0] + (b[0] - a[0]) * frac) * s.gain;
-                out[1] += (a[1] + (b[1] - a[1]) * frac) * s.gain;
+                out[0] += (a[0] + (b[0] - a[0]) * frac) * s.gain[0];
+                out[1] += (a[1] + (b[1] - a[1]) * frac) * s.gain[1];
                 s.pos += step;
             }
             true
@@ -543,11 +545,15 @@ impl Mixer {
     }
 
     fn start(&mut self, pcm: Option<Arc<Pcm>>, gain: f32) {
+        self.start_at(pcm, [gain; 2], 1.0);
+    }
+
+    fn start_at(&mut self, pcm: Option<Arc<Pcm>>, gain: [f32; 2], speed: f64) {
         let Some(pcm) = pcm else { return };
         if self.shots.len() >= MAX_SHOTS {
             self.shots.remove(0);
         }
-        self.shots.push(Shot { pcm, pos: 0.0, gain });
+        self.shots.push(Shot { pcm, pos: 0.0, gain, speed });
     }
 
     fn handle(&mut self, e: Event) {
@@ -591,6 +597,10 @@ impl Mixer {
             Event::Landing(k) => {
                 let p = if k > 0.5 { &b.landing[1] } else { &b.landing[0] };
                 self.start(p.clone(), (0.25 + 0.75 * k) * b.levels.wheels * SHOT_SCALE);
+            }
+            Event::Kart { sound, gain, pan, pitch } => {
+                let (l, r) = pan_gains(gain * SHOT_SCALE, pan);
+                self.start_at(crate::kart::pcm(sound), [l, r], f64::from(pitch));
             }
             Event::Turbo => self.start(b.turbo.clone(), b.volumes.turbo * SHOT_SCALE),
             Event::Horn => {

@@ -10,6 +10,8 @@ use tmf_fx::{
 use tmf_render::{Camera, ParticleBatch, ParticleBlend, ParticleTextureId, RibbonBatch, SceneRenderer};
 use tmf_scene::{CarModel, CarWheel, SimSnapshot, WheelState};
 
+use crate::item_fx::Puffs;
+
 /// Asphalt, for the fallback without surface data.
 const FALLBACK_SURFACE: u16 = 16;
 /// Fallback skid detection: sideways speed (m/s) above which a wheel on the ground slides.
@@ -186,13 +188,14 @@ impl ClientFx {
     }
 
     /// Hands this frame's particles to the renderer; `alpha` is `SimView::alpha`.
-    pub fn draw(&mut self, renderer: &mut SceneRenderer, camera: &Camera, alpha: f32) {
-        ClientFx::draw_all(&mut [(self, alpha)], renderer, camera);
+    pub fn draw(&mut self, renderer: &mut SceneRenderer, camera: &Camera, alpha: f32, items: Option<&Puffs>) {
+        ClientFx::draw_all(&mut [(self, alpha)], renderer, camera, items);
     }
 
     /// [`ClientFx::draw`] for several cars at once (split screen: every player's effects in every view), each with
     /// the `alpha` of its own simulation view. The renderer takes one list per frame, so they are handed over together.
-    pub fn draw_all(cars: &mut [(&mut ClientFx, f32)], renderer: &mut SceneRenderer, camera: &Camera) {
+    /// `items`: what the items of a race add.
+    pub fn draw_all(cars: &mut [(&mut ClientFx, f32)], renderer: &mut SceneRenderer, camera: &Camera, items: Option<&Puffs>) {
         let inv = camera.view.inverse();
         let forward = (-inv.z_axis.truncate()).normalize_or_zero();
         let fx_cam = FxCamera::looking(camera.position.to_array(), forward.to_array());
@@ -208,11 +211,19 @@ impl ClientFx {
             bb_ids.extend(frame.billboards.iter().map(|b| car.texture(renderer, &b.texture)));
             frames.push(frame);
         }
+        let items = items.filter(|p| !p.is_empty()).and_then(|p| match uploaded(renderer, "kart", |r| r.add_particle_texture(crate::item_fx::picture())) {
+            Ok(id) => Some((p, p.seen(camera.position), id)),
+            Err(e) => {
+                eprintln!("Particles of the items: {e}");
+                None
+            }
+        });
         let ribbons: Vec<RibbonBatch> = frames
             .iter()
             .flat_map(|f| &f.ribbons)
             .zip(&rib_ids)
             .map(|(r, &texture)| RibbonBatch { texture, blend: blend(r.blend), vertices: bytemuck::cast_slice(&r.vertices) })
+            .chain(items.iter().flat_map(|(p, ..)| p.ribbons()))
             .collect();
         let billboards: Vec<ParticleBatch> = frames
             .iter()
@@ -223,6 +234,7 @@ impl ClientFx {
                 blend: blend(b.blend),
                 particles: bytemuck::cast_slice(&b.billboards),
             })
+            .chain(items.iter().flat_map(|(_, seen, id)| seen.batches(*id)))
             .collect();
         renderer.set_ribbons(&ribbons);
         renderer.set_particles(&billboards);
@@ -243,7 +255,7 @@ impl ClientFx {
             return *id;
         }
         let id = match &t.texture {
-            Some(path) => uploaded(renderer, path).unwrap_or_else(|e| {
+            Some(path) => uploaded(renderer, path, |r| r.load_particle_texture(path)).unwrap_or_else(|e| {
                 eprintln!("Partikeltextur {path}: {e}");
                 ParticleTextureId::WHITE
             }),
@@ -265,7 +277,7 @@ struct Uploaded {
 
 static UPLOADED: LazyLock<Mutex<Uploaded>> = LazyLock::new(Mutex::default);
 
-fn uploaded(renderer: &mut SceneRenderer, path: &str) -> Result<ParticleTextureId, String> {
+fn uploaded(renderer: &mut SceneRenderer, path: &str, load: impl FnOnce(&mut SceneRenderer) -> Result<ParticleTextureId, String>) -> Result<ParticleTextureId, String> {
     let mut cache = UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
     let owner = (renderer.device().clone(), renderer as *const SceneRenderer as usize);
     if cache.owner.as_ref() != Some(&owner) {
@@ -274,7 +286,7 @@ fn uploaded(renderer: &mut SceneRenderer, path: &str) -> Result<ParticleTextureI
     if let Some(&id) = cache.ids.get(path) {
         return Ok(id);
     }
-    let id = renderer.load_particle_texture(path)?;
+    let id = load(renderer)?;
     cache.ids.insert(path.to_owned(), id);
     Ok(id)
 }

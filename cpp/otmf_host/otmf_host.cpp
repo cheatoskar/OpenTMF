@@ -23,6 +23,7 @@
 #include "horizon_ui/ui.h"
 #include "horizon_ui/ui_common.h"
 #include "otmf_host.h"
+#include "otmf_look.h"
 
 using namespace horizon;
 
@@ -46,7 +47,6 @@ float g_monitorH = 1080.0f;
 bool g_reload = false;
 bool g_menu = false;
 bool g_layout = false;
-bool g_welcome = false;
 bool g_barShown = false;
 bool g_pluginWinShown = false;
 bool g_captureKeys = false;
@@ -79,6 +79,7 @@ struct HostRow {
     std::string label, value, status;
     int kind = 0;
     bool on = false, enabled = false, sub = false, focus = false;
+    uint64_t picture = 0;
 };
 std::string g_hostPage;
 std::vector<HostRow> g_hostRows;
@@ -116,6 +117,14 @@ void hostSetInt(const std::string& key, int v) {
 }
 void logLine(int level, const char* text) {
     if (g_hooks.log) g_hooks.log(level, "host", text);
+}
+
+// OpenTMF's look until the player picks one. Before it existed the first-start screen wrote the preselected Stadium (0),
+// which is no choice; one made since then has the mark.
+const char* const kThemePicked = "ui.theme_picked";
+int themeSetting() {
+    const int v = ui::themeFromSetting(hostInt(ui::keys::kTheme, ui::kThemeHost));
+    return v == ui::kThemeStadium && !hostInt(kThemePicked, 0) ? static_cast<int>(ui::kThemeHost) : v;
 }
 
 int menuModeSetting() {
@@ -216,8 +225,7 @@ void buildAtlas() {
 
 // Fonts, style and HorizonStyle for a new scale or theme, between frames.
 void applyScale(float w, float h, bool force) {
-    const int theme = ui::themeFromSetting(hostInt(ui::keys::kTheme, ui::kThemeStadium));
-    const bool themeChanged = ui::setTheme(theme, OTMF_GAME_OPENTMF);
+    const bool themeChanged = ui::setTheme(themeSetting(), OTMF_GAME_OPENTMF);
     const float s = wantedScale(w, h);
     if (!force && !themeChanged && std::fabs(s - g_scale) < 0.001f) return;
     if (g_scale <= 0.0f) ui::loadFonts(s);
@@ -228,8 +236,71 @@ void applyScale(float w, float h, bool force) {
     fillStyle();
 }
 
-// The first-start screen is about how the mods look; without any it would only stand before the one page.
-bool welcomeShown() { return g_welcome && !g_rows.empty(); }
+// The tiles from row `first` on, side by side over the width w. Returns the row after them.
+size_t drawTiles(const ck::Look& L, size_t first, float x0, float w) {
+    const float s = L.scale, gap = 10.0f * s, pad = 10.0f * s;
+    size_t end = first;
+    while (end < g_hostRows.size() && g_hostRows[end].kind == g_hostRows[first].kind) ++end;
+    const bool large = g_hostRows[first].kind == OTMF_HOST_ROW_TILE;
+    const int cols = std::max(1, static_cast<int>((w + gap) / ((large ? 200.0f : 230.0f) * s + gap)));
+    const float tw = std::floor((w - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
+    const ui::Fonts& f = ui::fonts();
+    const float picH = large ? std::floor(tw * 9.0f / 16.0f) : 0.0f;
+    const float bodyH = f.bodyBold->FontSize + f.small->FontSize + 22.0f * s, h = picH + bodyH;
+    const ImVec2 sw(42.0f * s, 24.0f * s);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImGui::SetCursorPosX(x0);
+    const ImVec2 o = ImGui::GetCursorScreenPos();
+    for (size_t i = first; i < end; ++i) {
+        const HostRow& r = g_hostRows[i];
+        const int n = static_cast<int>(i - first);
+        const ImVec2 p(o.x + static_cast<float>(n % cols) * (tw + gap), o.y + static_cast<float>(n / cols) * (h + gap)), b(p.x + tw, p.y + h);
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::BeginDisabled(!r.enabled);
+        ImGui::SetCursorScreenPos(p);
+        ImGui::SetNextItemAllowOverlap();
+        int step = ImGui::InvisibleButton("##tile", ImVec2(tw, h)) ? (large ? 1 : 2) : 0;
+        const bool hov = ImGui::IsItemHovered();
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const float round = L.radius;
+        dl->AddRectFilled(p, b, ck::col(hov ? L.surface3 : L.surface2), round);
+        const float shade = r.enabled ? (r.on ? 1.0f : 0.62f) : 0.3f;
+        float tx = p.x + pad;
+        const float by = p.y + picH;
+        if (large) {
+            if (r.picture) dl->AddImageRounded(static_cast<ImTextureID>(r.picture), p, ImVec2(b.x, by), ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                                ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, shade)), round, ImDrawFlags_RoundCornersTop);
+        } else {
+            const float ir = 15.0f * s;
+            ui::detail::drawIcon(dl, ImVec2(tx + ir, by + bodyH * 0.5f), ir, r.value, r.label, f.small);
+            tx += ir * 2.0f + 10.0f * s;
+        }
+        dl->AddRect(p, b, ck::col(r.focus || (r.on && r.enabled) ? L.accent : L.line), round, 0, (r.focus ? 3.0f : r.on && r.enabled ? 1.5f : 1.0f) * s);
+        const float room = b.x - pad - sw.x - 8.0f * s - tx;
+        const float textH = f.bodyBold->FontSize + (r.status.empty() ? 0.0f : 3.0f * s + f.small->FontSize);
+        float ty = std::floor(by + (bodyH - textH) * 0.5f);
+        dl->AddText(f.bodyBold, f.bodyBold->FontSize, ImVec2(tx, ty), ck::col(r.enabled ? L.text : L.muted), ui::detail::ellipsize(f.bodyBold, r.label, room).c_str());
+        ty += f.bodyBold->FontSize + 3.0f * s;
+        if (!r.status.empty()) {
+            const std::string shown = ui::detail::ellipsize(f.small, r.status, room);
+            dl->AddText(f.small, f.small->FontSize, ImVec2(tx, ty), ck::col(L.muted), shown.c_str());
+            if (shown != r.status && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(p, b)) ImGui::SetTooltip("%s", r.status.c_str());
+        }
+        ImGui::SetCursorScreenPos(ImVec2(b.x - pad - sw.x, std::floor(by + (bodyH - sw.y) * 0.5f)));
+        if (ck::toggle(L, "##on", sw, r.on, r.enabled)) step = 1;
+        ImGui::EndDisabled();
+        if (r.focus && g_hostFocus != static_cast<int>(i)) {
+            ImGui::SetScrollFromPosY(p.y + h * 0.5f - ImGui::GetWindowPos().y, 0.5f);
+            g_hostFocus = static_cast<int>(i);
+        }
+        ImGui::PopID();
+        if (step) g_hostClicks.emplace_back(static_cast<uint32_t>(i), step);
+    }
+    const int lines = (static_cast<int>(end - first) + cols - 1) / cols;
+    ImGui::SetCursorScreenPos(o);
+    ImGui::Dummy(ImVec2(w, static_cast<float>(lines) * (h + gap) - gap));
+    return end;
+}
 
 // The client's own page: rows as on the module pages (ckui.h, "settings pages"), one centred column.
 void drawHostPage() {
@@ -238,10 +309,14 @@ void drawHostPage() {
     const float s = L.scale;
     const bool rounded = ck::exchange(L) || L.legacy;
     const float room = ImGui::GetContentRegionAvail().x;
-    const float w = std::min(room, (rounded ? 640.0f : 860.0f) * s);
+    const float w = std::min(room, 1060.0f * s); // five large tiles
     const float x0 = ImGui::GetCursorPosX() + std::floor((room - w) * 0.5f);
     const float rowH = ImGui::GetFrameHeight() + 12.0f * s;
     for (size_t i = 0; i < g_hostRows.size(); i++) {
+        if (g_hostRows[i].kind == OTMF_HOST_ROW_TILE || g_hostRows[i].kind == OTMF_HOST_ROW_PACKAGE) {
+            i = drawTiles(L, i, x0, w) - 1;
+            continue;
+        }
         const HostRow& r = g_hostRows[i];
         const float in = r.sub ? 24.0f * s : 0.0f;
         ImGui::PushID(static_cast<int>(i));
@@ -258,6 +333,10 @@ void drawHostPage() {
             ImGui::PopTextWrapPos();
             ImGui::PopStyleColor();
         } else {
+            if (i && !r.sub && g_hostRows[i - 1].sub) {
+                ImGui::Dummy(ImVec2(0.0f, 14.0f * s));
+                ImGui::SetCursorPosX(x0);
+            }
             ck::rowBeginL(L, w - in, rowH, r.label.c_str(), nullptr, r.status.c_str(), r.enabled);
             if (r.focus) {
                 const ImVec2 o = ck::rowState().origin;
@@ -364,7 +443,6 @@ ui::Model buildModel(int gameState) {
     m.blur = hostInt(ui::keys::kBlur, 1) != 0;
     m.background = ui::backgroundFromSetting(hostInt(ui::keys::kBackground, ui::kBackgroundMedium));
     m.blurTex = blurOn() ? OTMF_TEX_MENU_BLUR : 0;
-    m.welcome = g_menu && welcomeShown();
     m.hostPage = g_hostPage;
     return m;
 }
@@ -411,6 +489,7 @@ ui::Actions makeActions() {
     };
     a.setTheme = [](int theme) {
         hostSetInt(ui::keys::kTheme, ui::themeFromSetting(theme));
+        hostSetInt(kThemePicked, 1);
         g_reload = true;
     };
     a.setMenuMode = [](int mode) {
@@ -423,14 +502,6 @@ ui::Actions makeActions() {
         hostSetInt(ui::keys::kBackground, level);
         ui::setBackground(level);
     };
-    a.finishWelcome = []() {
-        hostSetInt(ui::keys::kWelcomeDone, 1);
-        hostSetInt(ui::keys::kWelcomeVersion, ui::kWelcomeVersion);
-        hostSetInt(ui::keys::kTheme, ui::theme());
-        hostSetInt(ui::keys::kMenuMode, ui::menuFullscreen(menuModeSetting(), ui::theme()) ? ui::kMenuFullscreen : ui::kMenuWindow);
-        g_welcome = false;
-    };
-    a.showWelcome = []() { g_welcome = true; };
     a.setIconStyle = [](int style) { hostSetInt(ui::keys::kIconStyle, style == 1 ? 1 : 0); };
     a.setWidgetOpacity = [](int pct) {
         hostSetInt(ui::keys::kWidgetOpacity, std::max(20, std::min(100, pct)));
@@ -530,10 +601,12 @@ int32_t otmf_ui_init(const OtmfRustHooks* hooks) {
     pio.Platform_SetClipboardTextFn = &clipboardSet;
 
     ui::setProductLabel("OpenTMF");
+    ui::setProductName("OpenTMF");
+    ui::setBrand(&otmf::mark, "Powered by Horizon");
+    ui::hostTheme() = otmf::look();
     ui::setBundledFontReader(&bundledFont);
     ui::setSystemFontResolver([](const char* f) { return systemFont(f); });
     ui::setBackground(ui::backgroundFromSetting(hostInt(ui::keys::kBackground, ui::kBackgroundMedium)));
-    g_welcome = ui::welcomeWantedVersion(hostInt(ui::keys::kWelcomeVersion, 0));
 
     ui::PanelHost h;
     h.ownerInfo = &ownerInfo;
@@ -718,6 +791,7 @@ void otmf_ui_set_host_page(const char* name, const OtmfUiHostRow* rows, uint32_t
         w.enabled = r.enabled != 0;
         w.sub = r.sub != 0;
         w.focus = r.focus != 0;
+        w.picture = r.picture;
         if (w.focus) focus = static_cast<int>(i);
         g_hostRows.push_back(w);
     }
@@ -730,9 +804,9 @@ int32_t otmf_ui_take_host_click(uint32_t* row, int32_t* step) {
     g_hostClicks.pop_front();
     return 1;
 }
-void otmf_ui_show_host_page(void) {
-    if (!g_hostPage.empty()) ui::showPage("host");
-}
+void otmf_ui_show_page(const char* page) { ui::showPage(page); }
+
+void otmf_ui_set_text(const char* id, const char* text) { ui::setText(id, text); }
 
 void otmf_ui_set_info(const char* host_version, const char* menu_key, const char* log_path, int32_t safe_mode) {
     g_hostVersion = host_version ? host_version : "";
@@ -856,7 +930,7 @@ void otmf_ui_frame_end(void) {
         ui::drawMenu(model, actions, &open);
         if (!open) g_menu = false;
         pf.menuOpen = true;
-        if (!welcomeShown()) panels = ui::panelsDrawWindows(pf) || panels;
+        panels = ui::panelsDrawWindows(pf) || panels;
     }
     g_pluginWinShown = capture ? false : ui::drawPluginWindows(model, actions);
     if (!g_photoStatus.empty()) {

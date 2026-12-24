@@ -42,7 +42,7 @@ Linux), never in the game folder.
 
 1. Install and switch on **Horizon Scripts** on the launcher's *Mods* page.
 2. Copy `docs/plugin-api/examples/script-hello` to `<data folder>/scripts/hello`.
-3. Start the game, press **Insert** and show the widget "Hello" on the Horizon Scripts page.
+3. Start the game, open the OpenTMF menu (**Insert**) and show the widget "Hello" on the Horizon Scripts page.
 
 `info.toml` holds name, version and rights, `main.as` the code (AngelScript). The functions are described in
 [scripting.md](https://github.com/cheatoskar/horizon-client/blob/main/docs/scripting.md) of Horizon.

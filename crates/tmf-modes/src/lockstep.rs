@@ -89,6 +89,7 @@ impl Lockstep {
         self.game.restart(k);
         if (0..self.links.len()).all(|j| self.links[j].fresh || self.game.left(j)) {
             self.game.reset();
+            self.events.push_back(Event::Restarted);
             self.tick = 0;
             for (j, l) in self.links.iter_mut().enumerate() {
                 *l = Link { on: !self.game.left(j), ..Link::new() };

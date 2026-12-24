@@ -445,6 +445,9 @@ pub fn race_help(base: Option<Screen>, set: &MenuSet, mode: &str, show_again: bo
         s.runtime.hide(m);
     }
     buttons(&mut s, &[("ButtonOk", "Ok"), ("ButtonIsDisplayRaceHelp", "Display race help at startup")]);
+    // The texts have words in colour and lines longer than the window.
+    s.runtime.coded.insert(k("LabelExplaination"));
+    s.runtime.tail.insert(k("LabelExplaination"), usize::MAX);
     if !show_again {
         s.runtime.hide("CheckIsDisplayRaceHelp");
     }

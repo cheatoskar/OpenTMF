@@ -2,7 +2,7 @@
 //! in the original.
 
 use egui::epaint::CornerRadius;
-use egui::{Align, CursorIcon, Layout, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, pos2, vec2};
+use egui::{Align, CursorIcon, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, pos2, vec2};
 use tmf_admin::form::{KNOBS, item_name, missing, mode_mut, mode_name, why_not};
 use tmf_library::cups::{Cup, Folders};
 use tmf_modes::items::Item;
@@ -21,19 +21,20 @@ use crate::cups::{Cups, set_game};
 use crate::router::{Firewall, News, Port, Reach, Router};
 use crate::servers::{Connection, Form, ServersState, Step, Tab};
 use crate::strings::servers as S;
-use crate::theme::{ACCENT_LIGHT, BAD, BORDER, BORDER_STRONG, CARD_GAP, GOOD, R_ROW, SURFACE_HOVER, SURFACE_ROW, TEXT, TEXT_DIM, WARN, ty};
+use crate::theme::{ACCENT, ACCENT_LIGHT, BAD, BORDER, BORDER_STRONG, CARD_GAP, GOOD, H_REGULAR, R_ROW, SURFACE_HOVER, SURFACE_ROW, TEXT, TEXT_DIM, WARN, ty};
 use crate::thumbs::Thumbs;
 use crate::tracks::Tracks;
-use crate::widgets::{BtnSize, StatusKind, activated, banner, button, chip, combo, draw_focus_ring, ellipsize_right, font, r, row, section_card, setting_row, status_badge, text, text_field, tick, toggle};
+use crate::widgets::{BtnSize, Icon, StatusKind, activated, alpha, banner, button, button_width, combo, draw_focus_ring, ellipsize_right, font, icon, r, row, section_card, setting_row, status_badge, tab, text, text_field, tick, toggle};
 
 pub fn show(ui: &mut Ui, st: &mut LauncherState) {
     let s = &mut st.servers;
     s.enter(st.packs.as_deref());
     s.thumbs.begin(ui.ctx());
     ui.horizontal(|ui| {
-        for (tab, name) in [(Tab::Host, S::TAB_HOST()), (Tab::Join, S::TAB_JOIN()), (Tab::Remote, S::TAB_REMOTE())] {
-            if chip(ui, name, s.tab == tab) {
-                s.tab = tab;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (which, name) in [(Tab::Host, S::TAB_HOST()), (Tab::Join, S::TAB_JOIN()), (Tab::Remote, S::TAB_REMOTE())] {
+            if tab(ui, name, s.tab == which) {
+                s.tab = which;
             }
         }
     });
@@ -110,37 +111,91 @@ fn host(ui: &mut Ui, s: &mut ServersState, join: &mut Join) {
     }
 }
 
-/// How far one is, and the way on. Starting is possible from everywhere.
+/// How far one is and, at the right end, the way on. Starting is possible from everywhere.
 fn steps(ui: &mut Ui, s: &mut ServersState) {
+    const GAP: f32 = 8.0;
     crate::widgets::card(ui, |ui, _| {
-        ui.horizontal_wrapped(|ui| {
-            for (step, name) in Step::ALL.into_iter().zip([S::STEP_GAME(), S::STEP_TRACKS(), S::STEP_PEOPLE()]) {
-                if chip(ui, name, s.step == step) {
-                    s.step = step;
-                }
-            }
-        });
-        ui.add_space(6.0);
         let problem = s.form.finish().err();
-        ui.horizontal_wrapped(|ui| {
-            if button(ui, S::BACK(), BtnSize::Regular, false, s.step.before().is_some()) {
-                s.step = s.step.before().unwrap_or_default();
+        let (at, before, next) = (s.step, s.step.before(), s.step.next());
+        let sizes = [S::BACK(), S::NEXT_STEP(), S::START()].map(|l| button_width(ui, l, BtnSize::Regular));
+        let buttons = sizes.iter().sum::<f32>() + 2.0 * GAP;
+        let full = ui.available_width();
+        let (line, _) = ui.allocate_exact_size(vec2(full, H_REGULAR), Sense::hover());
+        let mut end = line.left();
+        for (i, (step, name)) in Step::ALL.into_iter().zip([S::STEP_GAME(), S::STEP_TRACKS(), S::STEP_PEOPLE()]).enumerate() {
+            if i > 0 {
+                let done = i <= at as usize;
+                ui.painter().hline(end + 10.0..=end + 34.0, line.center().y, Stroke::new(1.5, if done { ACCENT_LIGHT } else { BORDER_STRONG }));
+                end += 44.0;
             }
-            if let Some(next) = s.step.next()
-                && button(ui, S::NEXT_STEP(), BtnSize::Regular, true, true)
-            {
-                s.step = next;
+            let (right, clicked) = step_mark(ui, pos2(end, line.center().y), i, name, at);
+            end = right;
+            if clicked {
+                s.step = step;
             }
-            // The list of tracks may still be on its way when none is chosen.
-            let ready = problem.is_none() && (!s.chosen.is_empty() || !s.tracks.is_loading());
-            if button(ui, S::START(), BtnSize::Regular, s.step.next().is_none(), ready) {
-                s.start();
-                s.save();
-            }
-            let hint = if s.chosen.is_empty() { S::START_ANY() } else { S::START_HINT() };
-            text(ui, problem.clone().unwrap_or_else(|| hint.to_string()), ty::CONTROL, if problem.is_some() { WARN } else { TEXT_DIM });
+        }
+        let line = if end + 24.0 + buttons <= line.right() { line } else { ui.allocate_exact_size(vec2(full, H_REGULAR), Sense::hover()).0 };
+
+        // Each has its place, also while one of them is not needed: the others stay where they are.
+        let mut x = line.right() - buttons;
+        let places = sizes.map(|w| {
+            let place = Rect::from_min_size(pos2(x, line.top()), vec2(w, H_REGULAR));
+            x += w + GAP;
+            place
         });
+        let place = |ui: &mut Ui, i: usize, label: &str, primary: bool, enabled: bool| {
+            let area = egui::UiBuilder::new().id_salt(("step-button", i)).max_rect(places[i]);
+            ui.scope_builder(area, |ui| button(ui, label, BtnSize::Regular, primary, enabled)).inner
+        };
+        if let Some(before) = before
+            && place(ui, 0, S::BACK(), false, true)
+        {
+            s.step = before;
+        }
+        if let Some(next) = next
+            && place(ui, 1, S::NEXT_STEP(), true, true)
+        {
+            s.step = next;
+        }
+        // The list of tracks may still be on its way when none is chosen.
+        let ready = problem.is_none() && (!s.chosen.is_empty() || !s.tracks.is_loading());
+        if place(ui, 2, S::START(), next.is_none(), ready) {
+            s.start();
+            s.save();
+        }
+
+        let hint = match at {
+            _ if problem.is_some() => problem.as_deref().unwrap_or_default(),
+            Step::Game if s.chosen.is_empty() => S::START_ANY(),
+            Step::Game | Step::People => S::START_HINT(),
+            Step::Tracks => return,
+        };
+        text(ui, hint, ty::SMALL, if problem.is_some() { WARN } else { TEXT_DIM });
     });
+}
+
+/// Number and name of a step, a tick instead of the number once it is behind; its right end, and whether it was clicked.
+fn step_mark(ui: &mut Ui, left: Pos2, i: usize, name: &str, at: Step) -> (f32, bool) {
+    const R: f32 = 11.0;
+    let (here, done) = (i == at as usize, i < at as usize);
+    let word = ui.painter().layout_no_wrap(name.to_string(), font(ty::CONTROL), TEXT);
+    let rect = Rect::from_min_size(left - vec2(0.0, 16.0), vec2(2.0 * R + 8.0 + word.size().x, 32.0));
+    let resp = ui.interact(rect, ui.scope_id().with(("step", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter();
+    let (c, light) = (left + vec2(R, 0.0), here || resp.hovered());
+    if here {
+        p.circle_filled(c, R, ACCENT);
+    } else {
+        p.circle(c, R, alpha(ACCENT, if done { 70 } else { 0 }), Stroke::new(1.5, if done { ACCENT_LIGHT } else { BORDER_STRONG }));
+    }
+    if done {
+        icon(p, Icon::Check, c, 6.0, TEXT);
+    } else {
+        p.text(c, egui::Align2::CENTER_CENTER, i + 1, font(ty::SMALL), if light { TEXT } else { TEXT_DIM });
+    }
+    p.galley(pos2(c.x + R + 8.0, left.y - word.size().y / 2.0), word, if light { TEXT } else { TEXT_DIM });
+    draw_focus_ring(p, rect.expand(2.0), 8, resp.has_focus());
+    (rect.right(), activated(ui, &resp))
 }
 
 /// Of the first tracks of two cups, for the templates without an add-on.
@@ -1039,6 +1094,7 @@ mod tests {
     struct Bench {
         ctx: egui::Context,
         st: LauncherState,
+        width: f32,
     }
 
     impl Bench {
@@ -1046,11 +1102,11 @@ mod tests {
             let mut st = LauncherState::new(true);
             st.page = Page::Servers;
             st.servers.tracks = Tracks::of(crate::tracks::made_up(30));
-            Bench { ctx: egui::Context::default(), st }
+            Bench { ctx: egui::Context::default(), st, width: 1000.0 }
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
-            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 4000.0))), events, ..Default::default() };
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(self.width, 4000.0))), events, ..Default::default() };
             let mut out = self.ctx.run_ui(raw, |ui| show(ui, &mut self.st));
             out.textures_delta.clear();
             let mut texts = Vec::new();
@@ -1094,6 +1150,43 @@ mod tests {
         // Without data there is no server in a test: the click got as far as looking for tracks.
         b.click(S::START());
         assert!(b.st.servers.message.is_some());
+    }
+
+    #[test]
+    fn the_way_on_stays_in_its_place_and_has_one_bright_button() {
+        for width in [620.0, 1000.0] {
+            let mut b = Bench::new();
+            let place = |b: &mut Bench, s: &str| b.frame(Vec::new()).into_iter().find(|t| t.0 == s).map(|t| t.1);
+            b.width = width;
+            b.texts();
+            let start = place(&mut b, S::START()).expect("always there");
+            let next = place(&mut b, S::NEXT_STEP()).expect("a next step");
+            assert_eq!(place(&mut b, S::BACK()), None, "nothing before the first step");
+            assert!(next.x < start.x && (start.y - next.y).abs() < 0.5);
+            let below = start.y > place(&mut b, S::STEP_GAME()).expect("steps").y + 20.0;
+            assert_eq!(below, width < 700.0, "{width}");
+            b.click(S::NEXT_STEP());
+            b.texts();
+            let back = place(&mut b, S::BACK());
+            assert!(back.is_some_and(|b| b.x < next.x));
+            assert_eq!((place(&mut b, S::NEXT_STEP()), place(&mut b, S::START())), (Some(next), Some(start)));
+            b.click(S::NEXT_STEP());
+            b.texts();
+            assert_eq!((place(&mut b, S::BACK()), place(&mut b, S::NEXT_STEP()), place(&mut b, S::START())), (back, None, Some(start)));
+        }
+    }
+
+    #[test]
+    fn steps_can_be_reached_with_the_keyboard() {
+        let mut b = Bench::new();
+        b.texts();
+        let key = |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+        // Three tabs, then the steps.
+        for _ in 0..5 {
+            b.frame(key(egui::Key::Tab));
+        }
+        b.frame(key(egui::Key::Space));
+        assert_eq!(b.st.servers.step, Step::Tracks);
     }
 
     #[test]
