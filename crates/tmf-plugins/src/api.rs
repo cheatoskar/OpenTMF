@@ -975,7 +975,14 @@ unsafe extern "C" fn hk_draw_plugin_page(tag: u64) {
 }
 
 unsafe extern "C" fn hk_set_plugin_enabled(tag: u64, on: i32) {
-    guard((), || lock(&host().toggles).push((tag, on != 0)))
+    guard((), || {
+        // The client shows the rights first ([`crate::packages::take_ask`]).
+        if let Some(p) = plugin_by_tag(tag).filter(|p| on != 0 && !p.was_loaded()) {
+            *lock(&host().ask) = Some(p.m.id.clone());
+        } else {
+            lock(&host().toggles).push((tag, on != 0));
+        }
+    })
 }
 
 unsafe extern "C" fn hk_plugin_crashed(tag: u64, place: *const c_char) {

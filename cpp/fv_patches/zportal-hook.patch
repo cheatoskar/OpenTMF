@@ -1,0 +1,75 @@
+diff --git a/src/engine/physics/collision/collision_response.cpp b/src/engine/physics/collision/collision_response.cpp
+index 5de91bb..6f3de84 100644
+--- a/src/engine/physics/collision/collision_response.cpp
++++ b/src/engine/physics/collision/collision_response.cpp
+@@ -5,9 +5,16 @@
+ #include "engine/physics/dynamics/hms_corpus.h"
+ #include "engine/physics/dynamics/hms_dyna.h"
+ #include "engine/physics/dynamics/hms_item.h"
++#include "engine/physics/world/hms_portal_hook.h"
+ #include "engine/physics/world/hms_zone.h"
+ 
+ void CHmsZoneDynamic::ComputeCollisionResponse() {
++    if (t_portalHook != nullptr && collisionManagerZone_ != nullptr &&
++        collisionManagerZone_->activeCorpusA != nullptr) {
++        t_portalHook->BeforeCollisionResponse(
++                *this, *collisionManagerZone_, collisionBuffer_,
++                *collisionManagerZone_->activeCorpusA);
++    }
+     ComputeCollisionResponse(collisionBuffer_);
+ }
+ 
+diff --git a/src/engine/physics/dynamics/dyna_core.cpp b/src/engine/physics/dynamics/dyna_core.cpp
+index 4411476..3abd48f 100644
+--- a/src/engine/physics/dynamics/dyna_core.cpp
++++ b/src/engine/physics/dynamics/dyna_core.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "engine/physics/dynamics/hms_dyna.h"
+ #include "engine/physics/geometry/geometry_helpers.h"
++#include "engine/physics/world/hms_portal_hook.h"
+ #include "engine/core/binary32_math.h"
+ namespace {
+ 
+@@ -363,6 +364,9 @@ void CHmsDyna::IntegrateStep(
+ }
+ 
+ void CHmsDyna::DoPreCollisionDynamic(float dt) {
++    if (t_portalHook != nullptr) {
++        t_portalHook->BeforeIntegration(*this);
++    }
+     CHmsDyna *dyna = this;
+     CHmsDyna::CHmsStateDyna srcCopy;
+     CopyDynaState(srcCopy, dyna->currentState);
+diff --git a/src/engine/physics/world/hms_portal_hook.h b/src/engine/physics/world/hms_portal_hook.h
+new file mode 100644
+index 0000000..ac0fbfc
+--- /dev/null
++++ b/src/engine/physics/world/hms_portal_hook.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include "engine/physics/collision/hms_collision_manager.h"
++
++struct CHmsCollisionBuffer;
++struct CHmsCorpus;
++struct CHmsDyna;
++struct CHmsZoneDynamic;
++
++// For the C shim of TMNF-Rust (fv_shim_portal.cpp): a body that reaches through a portal touches the world on both
++// sides. Set by the embedding library on the thread that advances a simulation. Unset (default): nothing changes.
++class CHmsPortalHook {
++public:
++    // The forces of the coming substep are complete.
++    virtual void BeforeIntegration(CHmsDyna &dyna) = 0;
++    // `buffer` holds the contacts found for `corpus` in this substep, not yet sorted.
++    virtual void BeforeCollisionResponse(CHmsZoneDynamic &zone,
++                                         CHmsCollisionManager::SZone &collisionZone,
++                                         CHmsCollisionBuffer &buffer,
++                                         CHmsCorpus &corpus) = 0;
++
++protected:
++    ~CHmsPortalHook() = default;
++};
++
++inline thread_local CHmsPortalHook *t_portalHook = nullptr;

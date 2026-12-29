@@ -12,16 +12,10 @@ use crate::sim_thread::{SimView, StartPhase, cam_index};
 #[cfg_attr(not(feature = "fv"), allow(dead_code))]
 pub const CELL: [f32; 3] = [32.0, 8.0, 32.0];
 
-/// Block cell of an environment pack (`packs::track_environment`); the values measured from FV instance
-/// positions against the map blocks of all stock campaigns (`tmf_bink::skins::cell_size`).
-#[cfg_attr(not(feature = "fv"), allow(dead_code))]
+/// Block cell of an environment pack (`packs::track_environment`).
+#[cfg(feature = "fv")]
 pub fn cell_of(environment: Option<&str>) -> [f32; 3] {
-    match environment {
-        Some("Island") => [64.0, 8.0, 64.0],
-        Some("Coast") => [16.0, 4.0, 16.0],
-        Some("Alpine" | "Speed") => [32.0, 16.0, 32.0],
-        _ => CELL,
-    }
+    tmf_media::cell_size(environment)
 }
 
 /// Which clips of a file play.
@@ -614,7 +608,7 @@ mod real {
             while players[1].view.curr.snap.tick < 230 {
                 assert!(Instant::now() < end, "the simulations stand");
                 for p in &mut players {
-                    p.update(Instant::now(), 0.005, Duration::ZERO, tmf_rules::GameMode::Race, false);
+                    p.update(Instant::now(), 0.005, Duration::ZERO, tmf_rules::GameMode::Race, false, None);
                 }
                 let [still, loops, chosen] = &players;
                 assert_eq!(still.camera.shown_mode(), CamMode::Race(CAM1_BEHIND), "player 1 is in no zone");

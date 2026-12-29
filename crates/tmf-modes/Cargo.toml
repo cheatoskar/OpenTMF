@@ -9,3 +9,6 @@ description = "Rules of the added game modes (fire and water, items): pure, dete
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 tmf-scene = { path = "../tmf-scene" }
+
+[dev-dependencies]
+serde_json = "1"

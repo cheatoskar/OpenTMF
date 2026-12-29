@@ -335,7 +335,7 @@ pub fn render(gpu: &Gpu, list: &DrawList) -> Result<Rgba, String> {
             let y0 = c[1].clamp(0.0, h as f32) as u32;
             let x1 = c[2].clamp(0.0, w as f32).ceil() as u32;
             let y1 = c[3].clamp(0.0, h as f32).ceil() as u32;
-            if x1 > x0 && y1 > y0 {
+            if x1 > x0 && y1 > y0 && q.blend != Blend::Blur {
                 pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
                 pass.set_pipeline(&pipelines[usize::from(q.blend == Blend::Add)]);
                 pass.set_bind_group(1, &binds[&(slot(q.texture), slot(q.mask))], &[]);

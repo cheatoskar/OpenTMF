@@ -23,7 +23,7 @@ const MAX_HANDSHAKE: usize = 1024;
 pub struct Id(pub [u8; 32]);
 
 /// Without 0, 1, l and o, which look like others.
-const LETTERS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+pub(crate) const LETTERS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
 
 impl Id {
     /// 52 letters and digits.

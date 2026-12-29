@@ -1,0 +1,117 @@
+# Everything here needs somebody at another place: on a plate that opens a door or a window for the other, and in the last
+# hall a cube goes from hand to hand through the wall. Whoever sees a panel through a window opens the way for both.
+name Portals Co-op 1 - Hand over
+uid OpenTMF_Portals_Coop_1
+mood Day
+players 2
+reach 300
+medals 370000 284000 236000 181500
+view 606 55 706 690 41 640
+text needs portal coop machines
+text portal area 416 40 432 0 1 32 8 panel
+text portal area 496 40 672 0 32 1 8 panel
+text portal area 656 40 608 0 32 1 8 panel
+text portal area 896 40 656 0 1 32 8 panel
+water 11 2 31 25
+
+block StadiumRoadMainStartLine 15 5 3 N
+block StadiumPlatformToRoadMain 15 4 4 S
+
+# one holds the door for the other, first from this side, then from that
+block StadiumPlatformRoad 14 4 5 N to 16 4 7
+block StadiumCircuitBase 13 5 5 N to 13 5 7
+block StadiumPlatformRoad 13 6 5 N to 13 7 7
+block StadiumCircuitBase 17 5 5 N to 17 5 7
+block StadiumPlatformRoad 17 6 5 N to 17 7 7
+block StadiumCircuitBase 14 5 4 N
+block StadiumPlatformRoad 14 6 4 N to 14 7 4
+block StadiumCircuitBase 16 5 4 N
+block StadiumPlatformRoad 16 6 4 N to 16 7 4
+block StadiumCircuitBase 14 5 8 N
+block StadiumPlatformRoad 14 6 8 N to 14 7 8
+block StadiumCircuitBase 16 5 8 N
+block StadiumPlatformRoad 16 6 8 N to 16 7 8
+text plate 464 40 208 0 12 8 1 hold
+block StadiumPlatformRoad 15 4 8 N
+text gate 496 40 272 0 32 16 1 slide in square 0 0
+block StadiumPlatformRoad 14 4 9 N to 16 4 10
+block StadiumCircuitBase 13 5 9 N to 13 5 10
+block StadiumPlatformRoad 13 6 9 N to 13 7 10
+block StadiumCircuitBase 17 5 9 N to 17 5 10
+block StadiumPlatformRoad 17 6 9 N to 17 7 10
+block StadiumCircuitBase 14 5 11 N
+block StadiumPlatformRoad 14 6 11 N to 14 7 11
+block StadiumCircuitBase 16 5 11 N
+block StadiumPlatformRoad 16 6 11 N to 16 7 11
+text plate 528 40 304 0 12 8 1 hold
+text join 496 40 330 0 60 36 2
+block StadiumPlatformRoad 15 4 11 N
+text gate 496 40 368 0 32 16 2 roll in square 0 0
+
+# the window over the water is open while somebody is on the plate far from it
+block StadiumPlatformCheckpoint 15 4 12 N
+block StadiumCircuitBase 12 5 12 N to 14 5 12
+block StadiumPlatformRoad 12 6 12 N to 14 7 12
+block StadiumCircuitBase 16 5 12 N to 18 5 12
+block StadiumPlatformRoad 16 6 12 N to 18 7 12
+block StadiumPlatformRoad 13 4 13 N to 17 4 14
+block StadiumCircuitBase 12 5 13 N to 12 5 14
+block StadiumPlatformRoad 12 6 13 N to 12 7 14
+block StadiumCircuitBase 18 5 13 N to 18 5 14
+block StadiumPlatformRoad 18 6 13 N to 18 7 14
+block StadiumCircuitBase 13 5 15 N to 14 5 15
+block StadiumPlatformRoad 13 6 15 N to 14 7 15
+block StadiumCircuitBase 16 5 15 N to 17 5 15
+block StadiumPlatformRoad 16 6 15 N to 17 7 15
+hole round 496 38.5 496 0 12 12 40
+block StadiumCircuitBase 15 5 15 N to 15 6 15 bored
+block StadiumPlatformRoad 15 7 15 N
+text plate 560 40 464 0 12 8 3 hold
+text gate 496 38.5 484 0 12 12 3 iris in round 0 0
+block StadiumPlatformRoad 13 4 19 N to 17 4 20
+block StadiumCircuitBase 12 5 19 N to 12 5 20
+block StadiumPlatformRoad 12 6 19 N to 12 7 20
+block StadiumCircuitBase 18 5 19 N
+block StadiumPlatformRoad 18 6 19 N to 18 7 19
+block StadiumCircuitBase 13 5 21 N to 18 5 21
+block StadiumPlatformRoad 13 6 21 N to 18 7 21
+
+# the cube: one lets the other out to the far hall, who opens the window, and the cube goes through the wall
+block StadiumPlatformCheckpoint 18 4 20 W
+block StadiumPlatformRoad 19 4 19 N to 21 4 22
+block StadiumCircuitBase 19 5 18 N to 21 5 18
+block StadiumPlatformRoad 19 6 18 N to 21 7 18
+block StadiumCircuitBase 18 5 22 N
+block StadiumPlatformRoad 18 6 22 N to 18 7 22
+block StadiumCircuitBase 19 5 23 N to 20 5 23
+block StadiumPlatformRoad 19 6 23 N to 20 7 23
+text plate 624 40 720 0 12 8 4 hold
+block StadiumPlatformRoad 21 4 23 N to 25 4 23
+text gate 712 40 752 90 32 16 4 roll in square 0 0
+block StadiumCircuitBase 21 5 24 N to 25 5 24
+block StadiumPlatformRoad 21 6 24 N to 25 7 24
+block StadiumCircuitBase 22 5 22 N to 24 5 22
+block StadiumPlatformRoad 22 6 22 N to 24 7 22
+block StadiumCircuitBase 26 5 23 N to 27 5 23
+block StadiumPlatformRoad 26 6 23 N to 27 7 23
+block StadiumCircuitBase 22 5 19 N
+block StadiumPlatformRoad 22 6 19 N to 22 7 19
+block StadiumCircuitBase 22 5 21 N
+block StadiumPlatformRoad 22 6 21 N to 22 7 21
+hole round 720 38.5 656 90 12 12 40
+block StadiumCircuitBase 22 5 20 N to 22 6 20 bored
+block StadiumPlatformRoad 22 7 20 N
+text gate 708 38.5 656 90 12 12 5 iris in round 0 0
+block StadiumPlatformRoad 25 4 19 N to 27 4 22
+block StadiumCircuitBase 25 5 18 N to 28 5 18
+block StadiumPlatformRoad 25 6 18 N to 28 7 18
+block StadiumCircuitBase 28 5 20 N to 28 5 22
+block StadiumPlatformRoad 28 6 20 N to 28 7 22
+text plate 848 40 720 0 12 8 5 hold
+text cube 656 40 648 0 12 80 4
+text cube 856 40 656 90 12 80 4 empty
+text plate 832 40 656 90 28 20 6 latch 3
+block StadiumPlatformRoad 28 4 19 N
+text gate 900 40 624 90 32 16 6 slide in square 0 0
+block StadiumPlatformToRoadMain 29 4 19 W
+block StadiumRoadMainFinishLine 30 5 19 W

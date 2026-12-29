@@ -1,6 +1,10 @@
 //! Test hook `TMF_DRIVE=<replay>`: a live simulation that is fed the inputs of a replay, so automated runs
 //! can drive a track to the finish (result screen, replay controls) without a keyboard. `<a>;<b>;...`: each run
-//! after the first takes the next replay, the last one for good.
+//! after the first takes the next replay, the last one for good. `gas <ms> <ms> ...`: accelerates from the first time to the
+//! second and so on, without a replay; `gas ...;gas ...`: the players of a split screen in turn.
+//! `run <file>`: with portals, see `modes/portal/run.rs`.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tmf_physics::ForeverSimulation;
 use tmf_scene::{
@@ -23,6 +27,19 @@ impl ScriptedSim {
         let mut later = replays.iter().map(Self::inputs_of).collect::<SimResult<std::collections::VecDeque<_>>>()?;
         let (events, times) = later.pop_front().unwrap_or_default();
         Ok(ScriptedSim { inner, later, events, times, next: 0, race_time_ms: 0 })
+    }
+
+    /// `times`: when the accelerator is pressed, released, pressed ...
+    pub fn gas(inner: Box<dyn Simulation>, times: Vec<i64>) -> ScriptedSim {
+        let events = (0..times.len()).map(|i| Input::Switch { action: InputAction::Accelerate, pressed: i % 2 == 0 }).collect();
+        ScriptedSim { inner, later: Default::default(), events, times, next: 0, race_time_ms: 0 }
+    }
+
+    pub fn gas_times(of: &str) -> Option<Vec<i64>> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let all = of.split(';').map(|p| p.trim().strip_prefix("gas ")?.split_whitespace().map(|t| t.parse().ok()).collect()).collect::<Option<Vec<Vec<i64>>>>()?;
+        let n = NEXT.fetch_add(1, Ordering::Relaxed) % all.len();
+        all.into_iter().nth(n)
     }
 
     fn inputs_of(replay: &ForeverSimulation) -> SimResult<(Vec<Input>, Vec<i64>)> {
@@ -111,6 +128,15 @@ impl Simulation for ScriptedSim {
     }
     fn set_motion(&mut self, motion: &tmf_scene::CarMotion) -> SimResult<()> {
         self.inner.set_motion(motion)
+    }
+    fn set_portals(&mut self, portals: &[tmf_scene::PortalHole]) -> bool {
+        self.inner.set_portals(portals)
+    }
+    fn set_lifts(&mut self, lifts: &[tmf_scene::LiftBox]) -> bool {
+        self.inner.set_lifts(lifts)
+    }
+    fn portal_inside(&self) -> Option<usize> {
+        self.inner.portal_inside()
     }
     fn car_body(&self) -> Option<tmf_scene::CarBody> {
         self.inner.car_body()

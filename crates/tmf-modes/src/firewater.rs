@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use crate::fields::Fields;
+use crate::math;
 use crate::race::Race;
+use crate::ruleset::ModeRules;
 use crate::{Effect, Event, Outcome, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,13 +34,16 @@ const TOLERANCE: f32 = 0.5;
 const GRACE: u32 = 12;
 /// No fault for this long after a respawn.
 const REST: u32 = 150;
-/// Speed kept per tick on the wrong half: from 300 km/h to the floor of [`Effect::Slow`] in about 1.2 s without gas.
+/// Speed kept per tick on the wrong half, whatever gas and turbo add: from 300 km/h to the floor of [`Effect::Slow`] in
+/// about 1.2 s.
 const KEEP: f32 = 0.99;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Car {
     wrong: u32,
     rest: u32,
+    /// On the wrong half: no faster than this.
+    top: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +52,33 @@ pub struct FireWater {
     cars: Vec<Car>,
     /// Who has been told in which field.
     told: BTreeSet<(usize, usize)>,
+}
+
+impl ModeRules for FireWater {
+    fn tick(&mut self, race: &Race, out: &mut Outcome) {
+        self.tick(race, out);
+    }
+    fn view(&self, _: &Race, v: &mut View) {
+        self.view(v);
+    }
+    fn restart(&mut self, k: usize) {
+        self.restart(k);
+    }
+    fn reset(&mut self, _: u64) {
+        self.reset();
+    }
+    fn least(&self, players: usize) -> usize {
+        players
+    }
+    fn team(&self) -> bool {
+        true
+    }
+    fn turn(&self) -> u8 {
+        0
+    }
+    fn copy(&self) -> Box<dyn ModeRules> {
+        Box::new(self.clone())
+    }
 }
 
 impl FireWater {
@@ -81,7 +113,10 @@ impl FireWater {
             if car.wrong < GRACE {
                 continue;
             }
-            out.effects.push((k, Effect::Slow { step: KEEP, ticks: 1 }));
+            let speed = math::length(p.motion.velocity);
+            car.top = if car.wrong == GRACE { speed } else { car.top.min(speed) } * KEEP;
+            let step = if speed > 0.0 { (car.top / speed).min(KEEP) } else { KEEP };
+            out.effects.push((k, Effect::Slow { step, ticks: 1 }));
             if self.told.insert((tile.field, k)) {
                 out.events.push(Event::WrongField { player: k, field: tile.field });
             }
@@ -182,6 +217,23 @@ mod tests {
             tick.motion = drive.step(&tick.motion, true).unwrap_or(tick.motion);
         }
         assert!((tick.motion.velocity[2] - crate::drive::SLOW_FLOOR).abs() < 1e-3, "{:?}", tick.motion.velocity);
+    }
+
+    /// A turbo adds up to 0.6 m/s per tick, and there are fields on turbo blocks.
+    #[test]
+    fn gas_and_turbo_do_not_help_on_the_wrong_half() {
+        let mut g = Game::new(2, 0).with_fire_water(fields());
+        let mut drive = crate::drive::Drive::default();
+        let mut tick = on(half(Element::Water));
+        tick.motion.velocity = [0.0, 0.0, 300.0 / 3.6];
+        for t in 0..200 {
+            for (_, e) in run(&mut g, [Some(tick), None], 1).effects {
+                drive.start(e);
+            }
+            tick.motion = drive.step(&tick.motion, true).unwrap_or(tick.motion);
+            tick.motion.velocity[2] += 0.6;
+            assert!(t < 150 || tick.motion.velocity[2] < 95.0 / 3.6, "tick {t}: {} km/h", tick.motion.velocity[2] * 3.6);
+        }
     }
 
     #[test]

@@ -1,0 +1,90 @@
+# Towers that push away whoever they see, and cubes to hide behind. The first tower only slows down.
+name Portals 13 - Cover
+uid OpenTMF_Portals_13
+mood Day
+reach 300
+view 438 47 330 508 43 342
+medals 67850 51980 43250 33090
+text needs portal machines
+text portal area 448 40 464 0 1 32 8 panel
+text portal area 448 40 528 0 1 32 8 panel
+water 1 1 22 22
+
+block StadiumRoadMainStartLine 5 5 3 N
+block StadiumPlatformToRoadMain 5 4 4 S
+
+# first hall: walls to stay behind
+block StadiumPlatformRoad 5 4 5 N
+block StadiumCircuitBase 4 5 5 N
+block StadiumPlatformRoad 4 6 5 N to 4 7 5
+block StadiumCircuitBase 6 5 5 N
+block StadiumPlatformRoad 6 6 5 N to 6 7 5
+block StadiumPlatformRoad 4 4 6 N to 6 4 10
+block StadiumCircuitBase 3 5 6 N to 3 5 10
+block StadiumPlatformRoad 3 6 6 N to 3 7 10
+block StadiumCircuitBase 7 5 6 N to 7 5 9
+block StadiumPlatformRoad 7 6 6 N to 7 7 9
+block StadiumCircuitBase 4 5 11 N to 7 5 11
+block StadiumPlatformRoad 4 6 11 N to 7 7 11
+block StadiumCircuitBase 5 5 7 N
+block StadiumCircuitBase 4 5 9 N to 5 5 9
+text tower 144 40 336 160 110 140 14 slow
+
+# second hall: the cube goes ahead
+block StadiumPlatformCheckpoint 7 4 10 W
+block StadiumPlatformRoad 8 4 10 N to 15 4 10
+block StadiumCircuitBase 8 5 9 N to 15 5 9
+block StadiumPlatformRoad 8 6 9 N to 15 7 9
+block StadiumCircuitBase 8 5 11 N to 14 5 11
+block StadiumPlatformRoad 8 6 11 N to 14 7 11
+block StadiumCircuitBase 16 5 9 N to 16 5 11
+block StadiumPlatformRoad 16 6 9 N to 16 7 11
+text cube 368 40 336 90 12 192 4
+text plate 460 40 336 90 12 8 1 hold
+text tower 504 40 336 270 120 100 40 push off 1
+block StadiumPlatformRoad 15 4 11 N
+text gate 496 40 356 0 32 16 1 roll in square 0 0
+
+# third hall: it has to come out of the wall there, in front of the car
+block StadiumPlatformCheckpoint 15 4 12 N
+block StadiumCircuitBase 14 5 12 N
+block StadiumPlatformRoad 14 6 12 N to 14 7 12
+block StadiumCircuitBase 16 5 12 N to 18 5 12
+block StadiumPlatformRoad 16 6 12 N to 18 7 12
+block StadiumPlatformRoad 14 4 13 N to 17 4 14
+block StadiumPlatformRoad 14 4 15 N to 15 4 15
+block StadiumCircuitBase 13 5 12 N to 13 5 17
+block StadiumPlatformRoad 13 6 12 N to 13 7 17
+block StadiumCircuitBase 18 5 13 N to 18 5 14
+block StadiumPlatformRoad 18 6 13 N to 18 7 14
+block StadiumCircuitBase 16 5 15 N to 21 5 15
+block StadiumPlatformRoad 16 6 15 N to 21 7 15
+text cube 488 40 464 90 12 80 4
+block StadiumPlatformRoad 14 4 16 N to 20 4 16
+block StadiumCircuitBase 14 5 17 N to 19 5 17
+block StadiumPlatformRoad 14 6 17 N to 19 7 17
+block StadiumCircuitBase 21 5 16 N to 21 5 17
+block StadiumPlatformRoad 21 6 16 N to 21 7 17
+text cube 528 40 528 90 12 160 4 empty
+text plate 604 40 528 90 12 8 2 hold
+text tower 664 40 528 270 120 100 40 push off 2
+block StadiumPlatformRoad 20 4 17 N
+text gate 656 40 548 0 32 16 2 slide in square 0 0
+block StadiumPlatformToRoadMain 20 4 18 N
+block StadiumRoadMainFinishLine 20 5 19 N
+
+# beams under the sky
+block StadiumCircuitBase 4 8 7 N to 6 8 7
+block StadiumCircuitBase 4 8 9 N to 6 8 9
+block StadiumCircuitBase 9 8 10 N
+block StadiumCircuitBase 11 8 10 N
+block StadiumCircuitBase 13 8 10 N
+block StadiumCircuitBase 15 8 11 N
+block StadiumCircuitBase 14 8 13 N to 17 8 13
+block StadiumCircuitBase 14 8 15 N to 15 8 15
+block StadiumCircuitBase 17 8 16 N
+block StadiumCircuitBase 19 8 16 N
+block StadiumInflatablePalmTree 24 1 5 N
+block StadiumInflatablePalmTree 24 1 12 E
+block StadiumInflatablePalmTree 24 1 20 S
+block StadiumSculptA 26 1 9 E

@@ -12,14 +12,15 @@ use super::servers::number;
 use crate::cups::{Cups, MAX_CUP_NAME};
 use crate::servers::ServersState;
 use crate::strings::servers as S;
-use crate::theme::{ACCENT, ACCENT_LIGHT, BORDER, BORDER_STRONG, CARD_GAP, R_ROW, ROW_GAP, SURFACE_HOVER, SURFACE_ROW, TEXT, TEXT_DIM, WARN, ty};
+use crate::theme::{ACCENT, ACCENT_LIGHT, BORDER, CARD_GAP, R_ROW, ROW_GAP, SURFACE_ROW, TEXT, TEXT_DIM, WARN, ty};
 use crate::thumbs::{Source, Thumbs};
 use crate::tracks::{Length, Tracks};
-use crate::widgets::{BtnSize, activated, button, combo, draw_focus_ring, ellipsize_right, font, r, row, text, text_field, tick};
+use crate::widgets::{BtnSize, activated, button, combo, draw_focus_ring, ellipsize_right, font, r, row, semi, text, text_field, tick};
 
 const TILE_W: f32 = 170.0;
 const TILE_TEXT: f32 = 50.0;
 const PAD: f32 = 10.0;
+const GAP: f32 = 16.0;
 /// Rows of the list of all tracks; the cut one shows that there is more.
 const ROWS_SEEN: f32 = 2.4;
 /// Of a chosen track.
@@ -32,17 +33,17 @@ struct Grid {
 
 impl Grid {
     fn of(width: f32) -> Grid {
-        let columns = (((width + CARD_GAP) / (TILE_W + CARD_GAP)) as usize).max(1);
-        let w = ((width - CARD_GAP * (columns - 1) as f32) / columns as f32).floor();
+        let columns = (((width + GAP) / (TILE_W + GAP)) as usize).max(1);
+        let w = ((width - GAP * (columns - 1) as f32) / columns as f32).floor();
         Grid { columns, size: vec2(w, (w * 2.0 / 3.0).round() + TILE_TEXT) }
     }
 
     fn step(&self) -> f32 {
-        self.size.y + CARD_GAP
+        self.size.y + GAP
     }
 
     fn rect(&self, from: egui::Pos2, i: usize) -> Rect {
-        let at = vec2((i % self.columns) as f32 * (self.size.x + CARD_GAP), (i / self.columns) as f32 * self.step());
+        let at = vec2((i % self.columns) as f32 * (self.size.x + GAP), (i / self.columns) as f32 * self.step());
         Rect::from_min_size(from + at, self.size)
     }
 
@@ -79,30 +80,29 @@ fn badge(ui: &Ui, pic: Rect, s: String) {
 fn tile(ui: &Ui, rect: Rect, id: Id, look: &Look, picture: impl FnOnce(&Ui, Rect)) -> Response {
     let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
-    p.rect_filled(rect, r(R_ROW), if resp.hovered() { SURFACE_HOVER } else { SURFACE_ROW });
     let pic = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height() - TILE_TEXT));
     picture(ui, pic);
     let (width, border) = match (look.selected, resp.hovered()) {
-        (true, _) => (2.0, ACCENT_LIGHT),
-        (_, true) => (1.0, BORDER_STRONG),
-        _ => (1.0, BORDER),
+        (true, _) => (3.0, ACCENT_LIGHT),
+        (_, true) => (1.0, TEXT_DIM),
+        _ => (0.0, Color32::TRANSPARENT),
     };
-    p.rect_stroke(rect, r(R_ROW), Stroke::new(width, border), StrokeKind::Inside);
+    p.rect_stroke(pic, r(R_ROW), Stroke::new(width, border), StrokeKind::Outside);
     if let Some(b) = &look.badge {
         badge(ui, pic, b.clone());
     }
-    let w = rect.width() - 2.0 * PAD;
-    p.galley(pos2(rect.left() + PAD, pic.bottom() + 7.0), line(ui, look.title, ty::BODY, TEXT, w), TEXT);
+    let w = rect.width();
+    p.galley(pos2(rect.left(), pic.bottom() + 6.0), line(ui, look.title, ty::BODY, TEXT, w), TEXT);
     let c = if look.warn { WARN } else { TEXT_DIM };
-    p.galley(pos2(rect.left() + PAD, pic.bottom() + 27.0), line(ui, look.detail, ty::SMALL, c, w), c);
+    p.galley(pos2(rect.left(), pic.bottom() + 27.0), line(ui, look.detail, ty::SMALL, c, w), c);
     draw_focus_ring(p, rect, R_ROW, resp.has_focus());
     if resp.gained_focus() {
-        ui.scroll_to_rect(rect.expand(CARD_GAP), None);
+        ui.scroll_to_rect(rect.expand(GAP), None);
     }
     resp
 }
 
-const TOP: CornerRadius = CornerRadius { nw: R_ROW, ne: R_ROW, sw: 0, se: 0 };
+const TOP: CornerRadius = CornerRadius { nw: R_ROW, ne: R_ROW, sw: R_ROW, se: R_ROW };
 
 /// The first four tracks, or the cup's own picture.
 fn cup_picture(ui: &Ui, rect: Rect, own: Option<TextureId>, name: &str, four: &[(Option<TextureId>, &str)]) {
@@ -120,7 +120,7 @@ fn cup_picture(ui: &Ui, rect: Rect, own: Option<TextureId>, name: &str, four: &[
 
 fn heading(ui: &mut Ui, title: &str, hint: &str) {
     ui.horizontal(|ui| {
-        text(ui, title, ty::BODY, TEXT);
+        ui.label(egui::RichText::new(title).font(semi(ty::BODY)).color(TEXT));
         text(ui, hint, ty::SMALL, TEXT_DIM);
     });
     ui.add_space(4.0);
@@ -175,6 +175,10 @@ pub fn show(ui: &mut Ui, s: &mut ServersState) {
         }
         text(ui, S::DRAW_TRACKS_HINT(), ty::SMALL, TEXT_DIM);
     });
+    if s.form.plain {
+        ui.add_space(CARD_GAP);
+        return all(ui, s);
+    }
     if !s.chosen.is_empty() {
         ui.add_space(ROW_GAP);
         egui::CollapsingHeader::new(egui::RichText::new(S::KEEP_CUP()).font(font(ty::CONTROL)).color(TEXT_DIM)).id_salt("keep-cup").show_unindented(ui, |ui| edit(ui, s));
@@ -187,6 +191,10 @@ pub fn show(ui: &mut Ui, s: &mut ServersState) {
     for b in &s.cups.broken {
         text(ui, format!("cups/{}: {}", b.folder, b.why), ty::SMALL, WARN);
     }
+    all(ui, s);
+}
+
+fn all(ui: &mut Ui, s: &mut ServersState) {
     heading(ui, S::ALL_TRACKS(), S::ALL_TRACKS_HINT());
     filters(ui, &mut s.tracks);
     if let Some(p) = library(ui, s) {
@@ -200,7 +208,7 @@ fn order(ui: &mut Ui, s: &mut ServersState) {
     let last = s.chosen.len().saturating_sub(1);
     let size = vec2(CHOSEN_W, CHOSEN_W * 2.0 / 3.0 + 60.0);
     egui::ScrollArea::horizontal().id_salt("chosen-tracks").auto_shrink([false, true]).show(ui, |ui| {
-        let step = size.x + CARD_GAP;
+        let step = size.x + GAP;
         // Room for the scroll bar below.
         let (all, _) = ui.allocate_exact_size(vec2(step * s.chosen.len() as f32, size.y + 12.0), Sense::hover());
         for (i, c) in s.chosen.iter().enumerate() {
@@ -320,7 +328,8 @@ fn filters(ui: &mut Ui, tracks: &mut Tracks) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         text_field(ui, &mut f.find, "server-find", S::FIND(), 230.0);
-        for (name, on) in [(S::CIRCUITS(), &mut f.circuits), (S::TRACKS_3D(), &mut f.models)] {
+        let kinds = if f.plain { 1 } else { 2 };
+        for (name, on) in [(S::CIRCUITS(), &mut f.circuits), (S::TRACKS_3D(), &mut f.models)].into_iter().take(kinds) {
             if tick(ui, name, *on) {
                 *on = !*on;
             }
@@ -378,11 +387,11 @@ mod tests {
     fn tiles_fill_the_width_and_never_vanish() {
         for w in [100.0, 360.0, 700.0, 940.0, 1900.0] {
             let g = Grid::of(w);
-            assert!(g.columns >= 1 && g.columns as f32 * (g.size.x + CARD_GAP) <= w + CARD_GAP + 0.5, "{w}");
+            assert!(g.columns >= 1 && g.columns as f32 * (g.size.x + GAP) <= w + GAP + 0.5, "{w}");
             assert_eq!((g.height(0), g.height(1), g.height(g.columns + 1)), (0.0, g.step(), 2.0 * g.step()));
         }
         let g = Grid::of(940.0);
         assert_eq!(g.columns, 5);
-        assert_eq!(g.rect(pos2(0.0, 0.0), 6).min, pos2(g.size.x + CARD_GAP, g.step()));
+        assert_eq!(g.rect(pos2(0.0, 0.0), 6).min, pos2(g.size.x + GAP, g.step()));
     }
 }

@@ -40,6 +40,8 @@ pub struct RaceHud {
     /// attempt some ticks later.
     pub splits: u32,
     pub split_ms: u32,
+    /// Time of the newest split since the last lap line, from the second lap on.
+    pub split_lap_ms: Option<u32>,
 }
 
 impl RaceHud {
@@ -225,6 +227,7 @@ impl RaceTracker {
             finished,
             splits: self.splits.len() as u32,
             split_ms: self.splits.last().map_or(0, |s| s.race_time_ms),
+            split_lap_ms: self.splits.last().filter(|s| s.lap > 0).map(|s| s.lap_time_ms),
         }
     }
 }
@@ -369,6 +372,7 @@ mod tests {
         let rules = ChallengeRules::from_header_xml(LAPS3).unwrap();
         let mut t = RaceTracker::new(rules.clone());
         let mut laps = Vec::new();
+        let mut lap_ms = Vec::new();
         let mut result = None;
         for s in [
             lap_snap(0, 0, 0, None),
@@ -392,8 +396,10 @@ mod tests {
                 assert_eq!((hud.lap, hud.laps_total, hud.show_laps), (3, 3, true));
                 assert_eq!((hud.checkpoints_in_lap, hud.checkpoints_per_lap, hud.current_lap_time_ms), (0, 1, 3280));
             }
+            lap_ms.push(t.hud().split_lap_ms);
         }
         assert_eq!(laps, [(1, 26230), (2, 20490), (3, 18970)]);
+        assert_eq!(lap_ms, [None, None, None, Some(12_580), Some(20_490), Some(20_490), Some(11_300), Some(18_970)]);
         let r = result.unwrap();
         let times: Vec<u32> = r.splits.iter().map(|x| x.race_time_ms).collect();
         assert_eq!(times, [17310, 26230, 38810, 46720, 58020, 65690]);

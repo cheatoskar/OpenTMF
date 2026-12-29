@@ -1,0 +1,52 @@
+# A public server nobody has to look after: car football in the arenas that come with OpenTMF, match after match.
+# For scripts/server/install.sh; the guide is docs/PUBLIC-SERVER.md. All settings: opentmf-server --example
+name = "OpenTMF Football"
+comment = "Car football, 1 against 1 up to 5 against 5. Who comes later watches until the next match."
+port = 23601
+# Ten play, the others watch.
+max_players = 16
+# A household counts as one address.
+max_players_per_address = 4
+tracks_folder = "tracks"
+# The list on the same machine: 127.0.0.1 and the key that `install.sh list-key` prints. For any other list its "name#key".
+list = ""
+
+# Shown to everybody, with the internet address of this machine.
+public = true
+visible_in_lan = false
+player_names = "nobody"
+
+# Passes on what is in the folder. The arenas belong to OpenTMF: this helps a game that has other ones, being older or newer.
+# Put no tracks of others there, or switch this off.
+share_tracks = true
+track3d = false
+
+# Always the game below. Whoever is alone practises until a second player is there; the teams are drawn for every match.
+choice = "rotation"
+start_after_seconds = 10
+# A draw goes on until the next goal: a match nobody plays any more must not last for ever.
+longest_race_minutes = 15
+idle_minutes = 3
+max_ping_ms = 250
+# Nobody is there to look after what is written.
+chat = false
+ballots = false
+
+[modes]
+football = true
+
+[game]
+session = "timeattack"
+pick = "in_turn"
+
+[game.modes]
+football = true
+
+[game.options.football]
+minutes = 5
+# Small up to 3 against 3, large from 4 against 4.
+arena = "auto"
+
+# Nothing listens for a browser. The launcher manages the server over the port of the game.
+[web]
+enabled = false

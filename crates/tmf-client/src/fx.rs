@@ -10,7 +10,7 @@ use tmf_fx::{
 use tmf_render::{Camera, ParticleBatch, ParticleBlend, ParticleTextureId, RibbonBatch, SceneRenderer};
 use tmf_scene::{CarModel, CarWheel, SimSnapshot, WheelState};
 
-use crate::item_fx::Puffs;
+use crate::modes::items::fx::Puffs;
 
 /// Asphalt, for the fallback without surface data.
 const FALLBACK_SURFACE: u16 = 16;
@@ -211,7 +211,7 @@ impl ClientFx {
             bb_ids.extend(frame.billboards.iter().map(|b| car.texture(renderer, &b.texture)));
             frames.push(frame);
         }
-        let items = items.filter(|p| !p.is_empty()).and_then(|p| match uploaded(renderer, "kart", |r| r.add_particle_texture(crate::item_fx::picture())) {
+        let items = items.filter(|p| !p.is_empty()).and_then(|p| match uploaded(renderer, "kart", |r| r.add_particle_texture(crate::modes::items::fx::picture())) {
             Ok(id) => Some((p, p.seen(camera.position), id)),
             Err(e) => {
                 eprintln!("Particles of the items: {e}");

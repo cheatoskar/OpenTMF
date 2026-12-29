@@ -268,6 +268,10 @@ impl Plugin {
     fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
+    /// Its library or its shaders were in use at some time of this run; both stay until the end.
+    fn was_loaded(&self) -> bool {
+        lock(&self.lib).is_some() || self.granted.load(Ordering::Relaxed) != 0
+    }
     fn has(&self, perm: u32) -> bool {
         self.granted.load(Ordering::Relaxed) & perm != 0
     }
@@ -363,7 +367,15 @@ struct Host {
     flags: AtomicU32,
     /// No package was loaded at the start ([`packages::All`]).
     safe: AtomicBool,
-    from_hub: std::collections::HashSet<String>,
+    from_hub: Mutex<std::collections::HashSet<String>>,
+    /// Versions for the next start by package id, and when the packages were last looked at ([`packages::look`]).
+    waiting: Mutex<std::collections::BTreeMap<String, String>>,
+    looked: Mutex<(Option<Instant>, Option<std::time::SystemTime>)>,
+    /// Ids of packages that came while the game runs ([`packages::take_new`]).
+    new: Mutex<Vec<String>>,
+    _in_use: Option<std::fs::File>,
+    /// [`packages::take_ask`].
+    ask: Mutex<Option<String>>,
     /// [`packages::set_all`] since the last frame.
     all_wanted: Mutex<Option<bool>>,
 }
@@ -480,6 +492,9 @@ fn start_if(cfg: Config, wanted: fn(usize) -> bool) -> bool {
         return active();
     }
     let plugins_dir = cfg.data_dir.join("plugins");
+    let swapped = tmf_update::packages::install_waiting(&plugins_dir);
+    let in_use = tmf_update::packages::hold(&plugins_dir);
+    let stamp = packages::stamp(&plugins_dir);
     let found = loader::scan(&plugins_dir);
     if !wanted(found.len()) {
         return false;
@@ -531,7 +546,12 @@ fn start_if(cfg: Config, wanted: fn(usize) -> bool) -> bool {
         frame_index: AtomicU64::new(0),
         flags: AtomicU32::new(0),
         safe: AtomicBool::new(safe_mode),
-        from_hub: packages::from_hub(&plugins_dir),
+        from_hub: Mutex::new(packages::from_hub(&plugins_dir)),
+        waiting: Mutex::new(tmf_update::packages::waiting(&plugins_dir)),
+        looked: Mutex::new((None, stamp)),
+        new: Mutex::default(),
+        _in_use: in_use,
+        ask: Mutex::default(),
         all_wanted: Mutex::new(None),
     };
     let _ = HOST.set(h);
@@ -547,6 +567,12 @@ fn start_if(cfg: Config, wanted: fn(usize) -> bool) -> bool {
     for (name, why) in &h.broken {
         log_line(LOG_ERROR, "host", &format!("package \"{name}\" skipped: {why}"));
     }
+    for (id, done) in swapped {
+        match done {
+            Ok(()) => log_line(LOG_INFO, &id, "the waiting update is installed"),
+            Err(e) => log_line(LOG_WARN, &id, &format!("the update keeps waiting: {e}")),
+        }
+    }
 
     // A crash marker from the last run: that plugin stays off for this start (spec 6.6).
     let marker = plugins_dir.join(".crash");
@@ -556,39 +582,9 @@ fn start_if(cfg: Config, wanted: fn(usize) -> bool) -> bool {
     // SAFETY: opens the descriptor the signal handler writes to.
     unsafe { ffi::otmf_crash_marker_open(mc.as_ptr()) };
 
-    for (i, m) in manifests.into_iter().enumerate() {
-        let id_c = cstring(&m.id);
-        let p: &'static Plugin = Box::leak(Box::new(Plugin {
-            tag: i as u64 + 1,
-            perms: perm_bits(&m.permissions),
-            id_c,
-            settings: Mutex::new(settings::SettingsFile::open(&plugins_dir.join("settings").join(format!("{}.json", m.id)))),
-            m,
-            granted: AtomicU32::new(0),
-            info_flags: AtomicU32::new(0),
-            status: Mutex::new(Status::Off),
-            disable_request: Mutex::new(None),
-            running: AtomicBool::new(false),
-            callbacks: Mutex::new(OtmfPluginCallbacks::default()),
-            api: AtomicPtr::new(std::ptr::null_mut()),
-            lib: Mutex::new(None),
-            data_folder: OnceLock::new(),
-            owner: AtomicPtr::new(std::ptr::null_mut()),
-            events: AtomicU64::new(0),
-            all_players: AtomicBool::new(false),
-            capture_keys: AtomicBool::new(false),
-            textures: Mutex::new(Vec::new()),
-            scratch: Mutex::new(Vec::new()),
-        }));
-        lock(&h.plugins).push(p);
-        let name = cstring(&p.m.name);
-        // SAFETY: the C++ half copies the strings.
-        let owner = unsafe { ffi::otmf_owner_new(p.id_c.as_ptr(), name.as_ptr(), p.tag) };
-        p.owner.store(owner, Ordering::Release);
-        let [min_w, min_h, pref_w, pref_h] = p.m.ui_size;
-        // SAFETY: as above.
-        unsafe { ffi::otmf_owner_set_ui(owner, min_w, min_h, pref_w, pref_h) };
-        let wanted = lock(&h.profile).enabled(&p.m.id).unwrap_or(p.m.enabled_by_default);
+    for m in manifests {
+        let p = add(m);
+        let wanted = packages::wanted(h, p);
         if crashed.as_deref() == Some(p.m.id.as_str()) {
             p.set_status(Status::Failed("crashed during the last start; off for this start".into()));
             log_line(LOG_ERROR, &p.m.id, "crashed during the last start: not loaded this time");
@@ -600,6 +596,44 @@ fn start_if(cfg: Config, wanted: fn(usize) -> bool) -> bool {
     }
     sync_rows();
     true
+}
+
+/// Lists a package, switched off. Main thread.
+fn add(m: loader::Manifest) -> &'static Plugin {
+    static TAG: AtomicU64 = AtomicU64::new(1);
+    let h = host();
+    let p: &'static Plugin = Box::leak(Box::new(Plugin {
+        tag: TAG.fetch_add(1, Ordering::Relaxed),
+        perms: perm_bits(&m.permissions),
+        id_c: cstring(&m.id),
+        settings: Mutex::new(settings::SettingsFile::open(&h.plugins_dir.join("settings").join(format!("{}.json", m.id)))),
+        m,
+        granted: AtomicU32::new(0),
+        info_flags: AtomicU32::new(0),
+        status: Mutex::new(Status::Off),
+        disable_request: Mutex::new(None),
+        running: AtomicBool::new(false),
+        callbacks: Mutex::new(OtmfPluginCallbacks::default()),
+        api: AtomicPtr::new(std::ptr::null_mut()),
+        lib: Mutex::new(None),
+        data_folder: OnceLock::new(),
+        owner: AtomicPtr::new(std::ptr::null_mut()),
+        events: AtomicU64::new(0),
+        all_players: AtomicBool::new(false),
+        capture_keys: AtomicBool::new(false),
+        textures: Mutex::new(Vec::new()),
+        scratch: Mutex::new(Vec::new()),
+    }));
+    lock(&h.plugins).push(p);
+    let name = cstring(&p.m.name);
+    // SAFETY: the C++ half copies the strings.
+    let owner = unsafe { ffi::otmf_owner_new(p.id_c.as_ptr(), name.as_ptr(), p.tag) };
+    p.owner.store(owner, Ordering::Release);
+    let [min_w, min_h, pref_w, pref_h] = p.m.ui_size;
+    // SAFETY: as above.
+    unsafe { ffi::otmf_owner_set_ui(owner, min_w, min_h, pref_w, pref_h) };
+    h.rows_dirty.store(true, Ordering::Release);
+    p
 }
 
 /// What the menu says about the host.
@@ -1045,6 +1079,9 @@ pub struct FrameOutput {
 /// plugin's overlay, panels, bar, menu and toasts, then `on_frame`, queued tasks and the settings files.
 pub fn frame(input: &FrameInput) -> FrameOutput {
     let Some(h) = HOST.get() else { return FrameOutput::default() };
+    if h.flags.load(Ordering::Relaxed) & ffi::UI_MENU != 0 {
+        packages::look(false);
+    }
     apply_disable_requests();
     apply_toggles();
     sync_rows();
@@ -1385,8 +1422,9 @@ pub mod input {
         if !down || repeat {
             return false;
         }
-        if h.ui() && !ctrl && !alt && !shift && name.eq_ignore_ascii_case(&h.menu_key) {
-            let f = flags();
+        let f = flags();
+        let may = MENU_ALLOWED.load(Ordering::Relaxed) || f & ffi::UI_MENU != 0;
+        if may && h.ui() && !ctrl && !alt && !shift && name.eq_ignore_ascii_case(&h.menu_key) {
             // SAFETY: plain setter on the main thread.
             unsafe { ffi::otmf_ui_set_menu(i32::from(f & ffi::UI_MENU == 0)) };
             h.flags.store(f ^ ffi::UI_MENU, Ordering::Relaxed);
@@ -1423,6 +1461,15 @@ pub mod input {
             unsafe { ffi::otmf_io_char(c as u32) };
         }
         typing || f & ffi::UI_WANT_KEYS != 0
+    }
+
+    static MENU_ALLOWED: AtomicBool = AtomicBool::new(true);
+
+    /// `false`: neither the menu key nor the bar opens the menu; one that is open can still be closed.
+    pub fn allow_menu(on: bool) {
+        MENU_ALLOWED.store(on, Ordering::Relaxed);
+        // SAFETY: plain setter.
+        unsafe { ffi::otmf_ui_allow_menu(i32::from(on)) };
     }
 
     pub fn set_menu(open: bool) {

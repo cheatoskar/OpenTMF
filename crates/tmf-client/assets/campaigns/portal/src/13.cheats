@@ -1,0 +1,81 @@
+# past the cube with the whole run-up
+to 176 195 speed 15 within 4
+to 144 215 speed 10 within 4
+to 144 262 speed 14 within 4
+to 200 280 speed 10 within 4
+to 210 320 speed 10 within 4
+to 240 336 speed 10 within 4
+to 262 336 speed 30 within 6
+try
+to 340 331 speed 60 within 4
+to 380 331 speed 60 within 4
+to 460 334 for 12
+gas 1
+wait 3
+
+# the car itself on the plate, and quickly to the gate
+to 176 195 speed 15 within 4
+to 144 215 speed 10 within 4
+to 144 262 speed 14 within 4
+to 200 280 speed 10 within 4
+to 210 320 speed 10 within 4
+to 240 336 speed 10 within 4
+to 262 336 speed 30 within 6
+try
+to 340 331 speed 60 within 4
+to 440 331 for 8
+to 480 338 for 8
+to 496 380 for 8
+
+# the cube only half the way
+to 176 195 speed 15 within 4
+to 144 215 speed 10 within 4
+to 144 262 speed 14 within 4
+to 200 280 speed 10 within 4
+to 210 320 speed 10 within 4
+to 240 336 speed 10 within 4
+to 262 336 speed 14 within 6
+try
+to 340 336 speed 25 within 4
+to 420 336 speed 18 within 4
+gas 0
+brake 1
+wait 1
+brake 0
+to 415 326 speed 10 within 4
+to 480 330 for 8
+to 496 380 for 8
+
+# the last corridor without the cube
+to 176 195 speed 15 within 4
+to 144 215 speed 10 within 4
+to 144 262 speed 14 within 4
+to 200 280 speed 10 within 4
+to 210 320 speed 10 within 4
+to 240 336 speed 10 within 4
+to 340 336 speed 25 within 4
+to 456 336 speed 18 within 4
+gas 0
+brake 1
+wait 2
+brake 0
+to 456 326 speed 10 within 3
+to 470 325 speed 12 within 4
+to 496 340 speed 12 within 4
+to 496 400 speed 20
+to 500 415 speed 12 within 5
+try
+to 512 436 speed 14 within 4
+to 526 448 speed 9 within 3
+to 530 452 speed 8 within 3
+stop
+shoot 1 448 44 464
+aim 2 448 44 528
+to 500 453 speed 14 within 4
+to 478 455 speed 10 within 3
+to 465 462 speed 10 within 3
+through 440 464 speed 40
+to 560 528 speed 60
+to 610 528 for 15
+to 650 535 for 6
+to 656 580 for 6

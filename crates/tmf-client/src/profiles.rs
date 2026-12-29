@@ -701,6 +701,19 @@ mod tests {
         assert_eq!(p.stats_file(DEFAULT_ID), Some(d.join("stats.txt")));
     }
 
+    /// The launcher finds the records of the active profile without this module.
+    #[test]
+    fn the_shared_reader_agrees_on_the_active_profile() {
+        let d = tmp("active");
+        let mut p = OfflineProfiles::open_with(Some(d.join("profiles")), Some(d.clone()), "Oskar", Vec::new);
+        let read = || tmf_library::bests::ActiveProfile::read(&d);
+        assert_eq!(Some(read().records), p.records_dir(DEFAULT_ID));
+        let new = p.create("Ann B").unwrap();
+        p.set_active(&new.id).unwrap();
+        assert_eq!((Some(read().records), read().original), (p.records_dir(&new.id), Some("Ann B".into())));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     fn bs(s: &str) -> String {
         s.replace('/', &char::from(92).to_string())
     }

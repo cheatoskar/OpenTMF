@@ -166,6 +166,7 @@ impl SplitCup {
         for v in &mut m.views {
             v.clone_from(&scene);
         }
+        m.cuts.iter_mut().for_each(Vec::clear);
     }
 }
 

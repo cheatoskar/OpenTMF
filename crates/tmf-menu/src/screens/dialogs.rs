@@ -9,6 +9,7 @@
 use super::{POSITION_MEDALS, Screen, dialog};
 use crate::classes;
 use crate::model::Item;
+use crate::scene;
 use crate::set::MenuSet;
 
 /// Opens `d` over `base` (a page or the race menu), or alone when there is none.
@@ -513,7 +514,35 @@ pub fn save_as_files(base: Option<Screen>, set: &MenuSet, title: &str, path: &st
     if page.0 + 1 >= page.1 {
         s.runtime.disabled.insert("ListButtonNext".into());
     }
+    // One page needs no pager (reference `mediatracker/07`, `23`, `24` and `25`).
+    if page.1 <= 1 {
+        s.hide(&["ListButtonPrev", "ListButtonNext", "ListLabelPage"]);
+    }
+    // The name is an entry: strip and gold ink (reference `mediatracker/07` and `25`).
+    s.runtime.editable.insert(k("EntryFileName"));
     Some(place(base, s))
+}
+
+/// "Open" (analysis of the original executable): the window of [`save_as_files`] without the file name, `ButtonSave`
+/// reads "Open" (reference `mediatracker/23`).
+pub fn open_files(set: &MenuSet, title: &str, path: &str, rows: &[String], page: (usize, usize)) -> Option<Screen> {
+    let mut s = save_as_files(None, set, title, path, "", rows, page)?;
+    let entry = k("EntryFileName");
+    let field = s.root.find(entry.trim_start_matches('/')).and_then(scene::geometry);
+    if let Some((c, half)) = field {
+        let mut all = Vec::new();
+        s.root.walk(&mut all);
+        // The dark strip under the entry goes with it.
+        let strip = all.into_iter().filter(|it| classes::is_kind_of(it.class, classes::CCONTROL_QUAD)).find_map(|it| {
+            let (q, h) = scene::geometry(it)?;
+            let around = (q[1] - c[1]).abs() < half[1] + h[1] && h[1] < 0.06 && h[0] > half[0] * 0.5;
+            around.then(|| it.id.clone()).flatten()
+        });
+        s.runtime.hidden.extend(strip);
+    }
+    s.runtime.hidden.insert(entry.trim_start_matches('/').to_string());
+    buttons(&mut s, &[("ButtonSave", "Open"), ("ButtonCancel", "Cancel")]);
+    Some(s)
 }
 
 /// "Challenge other players" from the result (`FrameDialogSendScore`): the score link
@@ -651,6 +680,14 @@ pub fn popup_list(set: &MenuSet, title: &str, items: &[&str], page: (u32, u32)) 
     Some(s)
 }
 
+/// How large a new track of the editor "OpenTMF" is and what it lies on (own addition, **draft**): the game's choice list over the page. The
+/// entries are the cards `GridContainer#<i>`.
+pub fn choose_ground(base: Option<Screen>, set: &MenuSet, title: &str, items: &[&str]) -> Option<Screen> {
+    let mut s = popup_list(set, title, items, (1, 1))?;
+    set_texts(&mut s, &[("LabelCurPage", "")]);
+    Some(place(base, s))
+}
+
 /// Confirmation over a list of files (`FrameDialogFilesListConfirm`): `ButtonOk` confirms, `ButtonCancel` declines.
 /// The list control of the frame is not drawn by the client; the names are put into the message.
 pub fn files_confirm(base: Option<Screen>, set: &MenuSet, message: &str) -> Option<Screen> {
@@ -663,8 +700,9 @@ pub fn files_confirm(base: Option<Screen>, set: &MenuSet, message: &str) -> Opti
 
 // ------------------------------------------------------------------ editor
 
-/// Editor choice (`FrameDialogChooseEditor`): `ButtonSimple` and `ButtonAdvanced`; a missing one is greyed.
-pub fn choose_editor(base: Option<Screen>, set: &MenuSet, simple: bool, advanced: bool) -> Option<Screen> {
+/// Editor choice (`FrameDialogChooseEditor`): `ButtonSimple` and `ButtonAdvanced`; a missing one is greyed. `own`: with
+/// the editor of OpenTMF.
+pub fn choose_editor(base: Option<Screen>, set: &MenuSet, simple: bool, advanced: bool, own: bool) -> Option<Screen> {
     let mut s = open(set, "FrameDialogChooseEditor")?;
     buttons(&mut s, &[("ButtonSimple", "Simple"), ("ButtonAdvanced", "Advanced")]);
     for (id, on) in [("ButtonSimple", simple), ("ButtonAdvanced", advanced)] {
@@ -672,7 +710,9 @@ pub fn choose_editor(base: Option<Screen>, set: &MenuSet, simple: bool, advanced
             grey(&mut s, id);
         }
     }
-    add_own_editor(&mut s);
+    if own {
+        add_own_editor(&mut s);
+    }
     Some(place(base, s))
 }
 

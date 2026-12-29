@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::archive::{Archive, Library, Node, Value};
 use crate::classes;
+use crate::effect::Master;
 use crate::model::{self, NodeRef};
 use crate::texture::Textures;
 
@@ -87,6 +88,9 @@ pub struct Atlas {
     /// buttons: Off, On, FocusedOff, FocusedOn, Off, Off), indexed by state flags:
     /// selected + 2 focused + 4 disabled. Empty when every state uses [`Atlas::texture`].
     pub states: Vec<Option<usize>>,
+    /// Colour per control state when the states' shaders share one texture and differ only in their colour
+    /// (`TrackerIcons`, `TrackerIconsFocused`, `TrackerIconsGrayed`). Empty otherwise.
+    pub tints: Vec<[f32; 3]>,
 }
 
 impl Atlas {
@@ -125,6 +129,11 @@ impl Atlas {
             };
         }
     }
+
+    /// Colour of the state index (see [`Atlas::tints`]).
+    pub fn tint_for(&self, state: usize) -> [f32; 3] {
+        self.tints.get(state).or(self.tints.first()).copied().unwrap_or([1.0; 3])
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,6 +148,8 @@ pub struct Style {
     pub bar_atlas: Option<Arc<Atlas>>,
     /// Font file of the style (`Interface\Media\Font\Led.Font.Gbx`); `None` = the menu font.
     pub font: Option<String>,
+    /// Effects of the style's texts and quads.
+    pub effect: Option<Arc<Master>>,
 }
 
 impl Style {
@@ -228,6 +239,11 @@ pub fn load_style(lib: &mut Library, tex: &mut Textures, r: &NodeRef) -> Style {
     {
         st.font = Some(fr.archive.path.clone());
     }
+    if let Some(i) = n.node("effect").filter(|i| *i != u32::MAX)
+        && let Some(er) = model::resolve(lib, &r.archive, i)
+    {
+        st.effect = Master::load(lib, &er).map(Arc::new);
+    }
     // Icon styles keep their atlas in 0701_7010; the enum of 0701_700e is then a check box.
     for k in ["icon_enum", "func_enum"] {
         if let Some(fe) = n.node(k).filter(|i| *i != u32::MAX)
@@ -265,6 +281,7 @@ pub fn load_style(lib: &mut Library, tex: &mut Textures, r: &NodeRef) -> Style {
             shading: Shading::Plain,
             texel: [0.0; 2],
             states: Vec::new(),
+            tints: Vec::new(),
         }));
     }
     st
@@ -301,10 +318,16 @@ pub fn load_atlas(lib: &mut Library, tex: &mut Textures, r: &NodeRef) -> Option<
         shading: Shading::Plain,
         texel: [0.0; 2],
         states: Vec::new(),
+        tints: Vec::new(),
     };
     let nodes: Vec<u32> = n.get("enum_nodes").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_node).collect()).unwrap_or_default();
     if nodes.len() > 1 && nodes.iter().any(|i| *i != nodes[0]) {
         atlas.states = nodes.iter().map(|i| surface_texture(lib, tex, &r.archive, *i).0).collect();
+        if atlas.states[0].is_some() && atlas.states.iter().flatten().all(|t| Some(*t) == atlas.states[0]) {
+            // A state without a shader falls back like its texture ([`Atlas::texture_for`]).
+            let own = |i: usize| if nodes[i] != u32::MAX { nodes[i] } else if i > 1 && i % 2 == 1 && nodes[1] != u32::MAX { nodes[1] } else { nodes[0] };
+            atlas.tints = (0..nodes.len()).map(|i| shader_colour(lib, &r.archive, own(i))).collect::<Option<_>>().unwrap_or_default();
+        }
     }
     if let Some(&i) = nodes.first() {
         let (t, sh) = surface_texture(lib, tex, &r.archive, i);
@@ -341,6 +364,13 @@ fn read_icon_index(a: &Archive, atlas: &mut Atlas) {
         atlas.icons.insert(id.to_string(), Icon { cells: c, border: n.f32("icon_border").unwrap_or(0.0) });
         atlas.order.push(id.to_string());
     }
+}
+
+/// Colour an unlit interface shader multiplies its texture with (values 11 to 13 of its material block).
+fn shader_colour(lib: &mut Library, a: &Arc<Archive>, index: u32) -> Option<[f32; 3]> {
+    let r = model::resolve(lib, a, index)?;
+    let n = r.node().filter(|n| classes::is_kind_of(n.class, 0x0900_2000))?;
+    n.floats("material")?.get(11..14)?.try_into().ok()
 }
 
 /// Texture of a bitmap, material or shader node, and how it is shaded.
@@ -415,7 +445,7 @@ fn surface_texture_node(lib: &mut Library, tex: &mut Textures, r: &NodeRef) -> (
     }
 }
 
-fn bitmap(_lib: &mut Library, tex: &mut Textures, a: &Arc<Archive>, index: u32) -> Option<usize> {
+pub(crate) fn bitmap(_lib: &mut Library, tex: &mut Textures, a: &Arc<Archive>, index: u32) -> Option<usize> {
     let p = a.external.get(&index)?;
     crate::engine_res::load_texture(tex, p)
 }
@@ -445,6 +475,7 @@ mod tests {
             shading: Shading::Plain,
             texel: [1.0 / 1024.0, 1.0 / 512.0],
             states: Vec::new(),
+            tints: Vec::new(),
         };
         assert_eq!(a.cell_uv(0), [0.0, 0.75, 0.125, 1.0]);
         assert_eq!(a.cell_uv(9), [0.125, 0.5, 0.25, 0.75]);
@@ -466,6 +497,7 @@ mod tests {
             shading: Shading::Plain,
             texel: [0.0; 2],
             states: Vec::new(),
+            tints: Vec::new(),
         };
         assert_eq!(a.texture_for(3), Some(9));
         a.states = vec![Some(0), Some(1), None, Some(3)];

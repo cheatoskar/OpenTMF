@@ -81,7 +81,7 @@ fn quantize_quat(q: [f32; 4]) -> [i16; 4] {
     q.map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16)
 }
 
-fn normalize(q: [f32; 4]) -> [f32; 4] {
+pub(crate) fn normalize(q: [f32; 4]) -> [f32; 4] {
     let n = q.iter().map(|v| v * v).sum::<f32>().sqrt();
     if n > 0.0 { q.map(|v| v / n) } else { [0.0, 0.0, 0.0, 1.0] }
 }
@@ -270,6 +270,19 @@ impl GhostTrack {
         let rotation = if f == 0.0 { a_rot } else { normalize(lerp4(a_rot, b_rot, f)) };
         let velocity = if f == 0.0 { a.velocity } else { lerp3(a.velocity, b.velocity, f) };
         let near = if f < 0.5 { a } else { b };
+        if self.source == GhostSource::RecordedSamples && crate::samples::torn(a, b, self.period_ms) {
+            let s = (f - f.round()) * self.period_ms as f32 / 1000.0;
+            return Some(GhostPose {
+                race_time_ms,
+                position: std::array::from_fn(|k| near.position[k] + near.velocity[k] * s),
+                rotation: near.rotation(),
+                velocity: near.velocity,
+                speed: near.velocity.iter().map(|v| v * v).sum::<f32>().sqrt(),
+                rpm: near.rpm,
+                gear: i32::from(near.gear),
+                wheel_contact: std::array::from_fn(|w| near.wheel_contact >> w & 1 != 0),
+            });
+        }
         Some(GhostPose {
             race_time_ms: race_time_ms.clamp(0.0, f64::from(self.duration_ms())),
             position: if f == 0.0 { a.position } else { lerp3(a.position, b.position, f) },
@@ -294,13 +307,13 @@ fn ghost_player(file: &ReplayFile, ghost: &crate::file::GhostRecord) -> String {
     own.unwrap_or_else(|| ghost.nickname.clone())
 }
 
-fn lerp3(a: [f32; 3], b: [f32; 3], f: f32) -> [f32; 3] {
+pub(crate) fn lerp3(a: [f32; 3], b: [f32; 3], f: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f)
 }
-fn lerp4(a: [f32; 4], b: [f32; 4], f: f32) -> [f32; 4] {
+pub(crate) fn lerp4(a: [f32; 4], b: [f32; 4], f: f32) -> [f32; 4] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f)
 }
-fn dot4(a: [f32; 4], b: [f32; 4]) -> f32 {
+pub(crate) fn dot4(a: [f32; 4], b: [f32; 4]) -> f32 {
     (0..4).map(|i| a[i] * b[i]).sum()
 }
 

@@ -2,9 +2,16 @@
 //! let loose. `cargo test -p tmf-client --features fv -- --ignored --nocapture ride`; `TMF_RIDE=B13,C15` picks tracks.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use glam::{Quat, Vec3};
+use tmf_audio::kart::KartSound;
+use tmf_modes::items::{Item, Walls};
+use tmf_modes::PlayerTick;
 use tmf_scene::{Mode, Simulation};
 
+use super::car::motion_of;
+use super::items::Items;
 use super::*;
 use crate::sim_thread::Frame;
 
@@ -43,7 +50,7 @@ pub(super) fn drive(file: &Path) -> Drive {
         let s = sim.step(1).unwrap();
         let surface = sim.wheel_ground();
         let ground = std::array::from_fn(|i| s.car.wheel_contact[i].then(|| surface.map_or(0, |g| g[i].0)));
-        ticks.push(PlayerTick { motion: motion_of(&sim, &s.car), ground, progress: s.checkpoints_collected + s.laps_completed, respawns: s.respawn_count, finish_ms: None, button: false });
+        ticks.push(PlayerTick { motion: motion_of(&sim, &s.car), ground, progress: s.checkpoints_collected + s.laps_completed, respawns: s.respawn_count, finish_ms: None, button: false, burned: 0 });
         let done = s.race_completed;
         frames.push(Frame::capture(&sim, s));
         if done {
@@ -101,8 +108,7 @@ fn follow(d: &Drive, near: &Near, item: Item, from: usize, sum: &mut Sum, talk: 
         return;
     }
     sum.flights += 1;
-    let kind = Kind { fire_water: false, coop: false, items: true };
-    let modes = Modes { faces: Some(d.faces.clone()), ..Modes::new(kind, Arc::new(Shown::default()), 0, 1, Arc::new(Course::default()), false) };
+    let face = Items::new(Some(d.faces.clone()), 1);
     let mut old: Option<(Vec3, Vec3)> = None;
     let (mut n, mut first, mut bounce) = (0, 0.0f32, None::<(Vec3, Vec3)>);
     sum.still = 0;
@@ -110,7 +116,7 @@ fn follow(d: &Drive, near: &Near, item: Item, from: usize, sum: &mut Sum, talk: 
         let (a, b) = (Vec3::from_array(a), Vec3::from_array(b));
         n += 1;
         sum.ticks += 1;
-        let shown = modes.ground(b);
+        let shown = face.ground(b);
         let (road, wheels, passed) = near.at(d, b);
         match shown {
             Some((p, n)) => {
@@ -136,7 +142,7 @@ fn follow(d: &Drive, near: &Near, item: Item, from: usize, sum: &mut Sum, talk: 
             let wall = if was.length() > 0.1 { d.faces.face((a - was * 0.5).to_array(), (a + was.normalize() * 2.5).to_array()).map(|(_, n)| Vec3::from_array(n)).filter(|n| n.dot(is) > 0.0) } else { None };
             // The way of the tick of a bounce has a corner in it; the next one is straight again.
             if let Some((n, before)) = bounce.take() {
-                let up = modes.ground(b).map_or(Vec3::Y, |g| g.1);
+                let up = face.ground(b).map_or(Vec3::Y, |g| g.1);
                 let n = n.reject_from(up).normalize_or_zero();
                 let mirror = before - n * 2.0 * before.dot(n);
                 let skew = mirror.reject_from(up).angle_between(is.reject_from(up)).to_degrees();
@@ -145,7 +151,7 @@ fn follow(d: &Drive, near: &Near, item: Item, from: usize, sum: &mut Sum, talk: 
                 }
                 sum.skew = sum.skew.max(skew);
             }
-            match wall.filter(|n| was.normalize().angle_between(is.normalize_or_zero()) > 0.05 && modes.ground(a).is_some_and(|g| g.1.dot(*n) < 0.5)) {
+            match wall.filter(|n| was.normalize().angle_between(is.normalize_or_zero()) > 0.05 && face.ground(a).is_some_and(|g| g.1.dot(*n) < 0.5)) {
                 Some(n) if !seeks => {
                     sum.bounced += 1;
                     bounce = Some((n, was));
@@ -261,8 +267,7 @@ fn warnings_on_the_campaign() {
             }
             g.give(0, Item::Tracer);
             let hub = Arc::new(super::tests::Still(Mutex::new(View::default())));
-            let kind = Kind { fire_water: false, coop: false, items: true };
-            let mut m = Modes { faces: Some(d.faces.clone()), ..Modes::new(kind, hub.clone(), 0, 2, Arc::default(), false) };
+            let mut m = Modes::new(vec![(&items::MODE, Box::new(Items::new(Some(d.faces.clone()), 2)))], hub.clone(), 0, 2, &Arc::default(), false);
             let start = Instant::now();
             let (mut beeps, mut silent, mut n) = (Vec::new(), 0, 0u64);
             loop {
@@ -281,7 +286,7 @@ fn warnings_on_the_campaign() {
                 }
                 if Vec3::from_array(shot.2).distance(Vec3::from_array(cars[1].position)) < 100.0 {
                     near += 1;
-                    if m.dangers[1].is_some() {
+                    if m.face::<Items>().dangers[1].is_some() {
                         warned += 1;
                         silent = 0;
                     } else {

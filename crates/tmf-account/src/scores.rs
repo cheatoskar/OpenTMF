@@ -80,6 +80,11 @@ impl PlayerScores {
         parse(&std::fs::read(path).ok()?)
     }
 
+    /// Best time by track UID.
+    pub fn best_times(&self) -> std::collections::HashMap<String, u32> {
+        self.scores.iter().filter_map(|c| Some((c.uid.clone(), c.best_time_ms?))).collect()
+    }
+
     pub fn by_uid(&self, uid: &str) -> Option<&ChallengeScore> {
         self.scores.iter().find(|s| s.uid == uid)
     }

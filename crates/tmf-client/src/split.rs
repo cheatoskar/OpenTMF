@@ -12,11 +12,12 @@ use glam::{Quat, Vec3};
 use tmf_modes::options::RaceModes;
 use tmf_render::{CarHandle, DynamicObject};
 use tmf_scene::Input;
+use tmf_ui::player_keys::{PlayerAction, Seat};
 use tmf_ui::{FinishInfo, RaceHud, RacePhase};
 use winit::keyboard::KeyCode;
 
 use crate::camera::{self, CamMode, Camera, FreeMove};
-use crate::input::{Action, Controls, InputDiff, KeyState, Pad};
+use crate::input::{Action, Controls, InputDiff, KeyMap, KeyState, Pad};
 use crate::interp::{self, InterpolatedCar};
 use crate::race_hud::{HudFeed, Tracker};
 use crate::sim_thread::{Cmd, SimThread, SimView, StartPhase, cam_index};
@@ -60,10 +61,8 @@ pub fn cells(players: usize, layout: Layout, (w, h): (u32, u32)) -> Vec<[u32; 4]
 pub enum Device {
     /// The whole keyboard with the profile's bindings (the only keyboard player).
     Keyboard,
-    /// Left half: W A S D drive, E respawn, R restart, C next camera, 1 2 3 cameras.
+    /// The left half; its keys are in `tmf_ui::player_keys`.
     Wasd,
-    /// Right half: arrows drive, Enter / right Ctrl respawn, Backspace / Delete restart, End / Numpad 0 next
-    /// camera, 8 9 0 cameras.
     Arrows,
     /// A gamepad (gilrs id).
     Pad(usize),
@@ -72,6 +71,16 @@ pub enum Device {
 }
 
 impl Device {
+    /// Whose keys of the settings; `None` for a gamepad, whose name only [`Pad::pad_id`] knows.
+    pub fn seat(self) -> Option<Seat> {
+        match self {
+            Device::Keyboard => Some(Seat::Keyboard),
+            Device::Wasd => Some(Seat::Left),
+            Device::Arrows => Some(Seat::Right),
+            Device::Pad(_) | Device::Scripted => None,
+        }
+    }
+
     pub fn label(self, pads: &[usize]) -> String {
         match self {
             Device::Keyboard => "Keyboard".into(),
@@ -124,12 +133,14 @@ pub fn choose_device(seats: &mut [Option<Device>], seat: usize, pads: &[usize]) 
     true
 }
 
-/// The name the setup page shows for a device, through the menu's translation `tr`.
-pub fn device_label(d: Device, pads: &[usize], tr: &dyn Fn(&str) -> String) -> String {
+/// The name the setup page shows for a device, through the menu's translation `tr`. `driving`: what
+/// [`crate::modes::keys::driving`] says of the device.
+pub fn device_label(d: Device, driving: &str, pads: &[usize], tr: &dyn Fn(&str) -> String) -> String {
     match d {
         Device::Keyboard => tr("Keyboard"),
-        Device::Wasd => tr("Keyboard (W A S D)"),
-        Device::Arrows => tr("Keyboard (arrow keys)"),
+        Device::Wasd if driving == "W A S D" => tr("Keyboard (W A S D)"),
+        Device::Arrows if driving == "|Keys|Arrow keys" => tr("Keyboard (arrow keys)"),
+        Device::Wasd | Device::Arrows => format!("{} ({})", tr("Keyboard"), crate::modes::keys::in_words(driving, tr)),
         Device::Pad(id) => tr("Gamepad %1").replace("%1", &pads.iter().position(|p| *p == id).map_or(id + 1, |i| i + 1).to_string()),
         Device::Scripted => String::new(),
     }
@@ -191,67 +202,26 @@ fn too_few_pads(players: usize, pads: usize) -> String {
     format!("{players} players need at least {} gamepads ({pads} connected): one keyboard serves two players at most", players.saturating_sub(2))
 }
 
-/// Action of a key on a keyboard half (split screen only).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyRole {
-    Gas,
-    Brake,
-    Left,
-    Right,
-    Respawn,
-    GiveUp,
-    Camera,
-    /// Camera 1, 2 or 3.
-    View(u8),
-}
-
-const WASD_KEYS: &[(KeyCode, KeyRole)] = &[
-    (KeyCode::KeyW, KeyRole::Gas),
-    (KeyCode::KeyS, KeyRole::Brake),
-    (KeyCode::KeyA, KeyRole::Left),
-    (KeyCode::KeyD, KeyRole::Right),
-    (KeyCode::KeyE, KeyRole::Respawn),
-    (KeyCode::KeyR, KeyRole::GiveUp),
-    (KeyCode::KeyC, KeyRole::Camera),
-    (KeyCode::Digit1, KeyRole::View(1)),
-    (KeyCode::Digit2, KeyRole::View(2)),
-    (KeyCode::Digit3, KeyRole::View(3)),
-];
-
-const ARROW_KEYS: &[(KeyCode, KeyRole)] = &[
-    (KeyCode::ArrowUp, KeyRole::Gas),
-    (KeyCode::ArrowDown, KeyRole::Brake),
-    (KeyCode::ArrowLeft, KeyRole::Left),
-    (KeyCode::ArrowRight, KeyRole::Right),
-    (KeyCode::Enter, KeyRole::Respawn),
-    (KeyCode::NumpadEnter, KeyRole::Respawn),
-    (KeyCode::ControlRight, KeyRole::Respawn),
-    (KeyCode::Backspace, KeyRole::GiveUp),
-    (KeyCode::Delete, KeyRole::GiveUp),
-    (KeyCode::End, KeyRole::Camera),
-    (KeyCode::Numpad0, KeyRole::Camera),
-    // 1 to 3 are the other half's, and 1 of the number pad uses an item.
-    (KeyCode::Digit8, KeyRole::View(1)),
-    (KeyCode::Digit9, KeyRole::View(2)),
-    (KeyCode::Digit0, KeyRole::View(3)),
-];
-
-fn half_table(d: Device) -> &'static [(KeyCode, KeyRole)] {
-    match d {
-        Device::Wasd => WASD_KEYS,
-        Device::Arrows => ARROW_KEYS,
-        _ => &[],
-    }
-}
-
-/// The role of `code` for a keyboard half (`None` for other devices and other keys).
-pub fn key_role(d: Device, code: KeyCode) -> Option<KeyRole> {
-    half_table(d).iter().find(|(k, _)| *k == code).map(|(_, r)| *r)
+/// What `code` does on a keyboard half (`None` for other devices and other keys); the keys of the added modes are
+/// [`crate::modes::keys::keys`].
+pub fn key_role(d: Device, code: KeyCode, map: &KeyMap) -> Option<PlayerAction> {
+    let half = d.seat().filter(|_| d != Device::Keyboard)?;
+    map.player_actions(&half, code).find(|a| !a.of_modes())
 }
 
 /// Keys that belong to some keyboard half of this match: the full-keyboard bindings must not also act on them.
-pub fn half_key(devices: &[Device], code: KeyCode) -> bool {
-    devices.iter().any(|d| key_role(*d, code).is_some())
+pub fn half_key(devices: &[Device], code: KeyCode, map: &KeyMap) -> bool {
+    devices.iter().any(|d| key_role(*d, code, map).is_some())
+}
+
+/// Number of a player's own camera key.
+pub fn view_of(a: PlayerAction) -> Option<u8> {
+    match a {
+        PlayerAction::Camera1 => Some(1),
+        PlayerAction::Camera2 => Some(2),
+        PlayerAction::Camera3 => Some(3),
+        _ => None,
+    }
 }
 
 /// Driving controls of one player from its own device only. `free_cam`: the free camera fills the frame and takes its
@@ -260,13 +230,13 @@ pub fn controls(d: Device, keys: &KeyState, pad: &mut Pad, free_cam: bool) -> Co
     match d {
         Device::Keyboard => keys.controls(free_cam, &Default::default()),
         Device::Wasd | Device::Arrows => {
-            let held = |role: KeyRole| half_table(d).iter().any(|(k, r)| *r == role && keys.is_held(*k));
+            let held = |a| d.seat().is_some_and(|s| keys.map().player_keys(&s, a).any(|k| keys.is_held(k)));
             Controls {
-                gas: held(KeyRole::Gas),
-                brake: held(KeyRole::Brake),
-                left: held(KeyRole::Left),
-                right: held(KeyRole::Right),
-                respawn: held(KeyRole::Respawn),
+                gas: held(PlayerAction::Accelerate),
+                brake: held(PlayerAction::Brake),
+                left: held(PlayerAction::SteerLeft),
+                right: held(PlayerAction::SteerRight),
+                respawn: held(PlayerAction::Respawn),
                 steer: None,
             }
         }
@@ -284,16 +254,17 @@ pub fn spectator_move(devices: &[Device], keys: &KeyState, free_cam: bool) -> Fr
     keys.free_move_with(true, |code| {
         let drives = |a| matches!(a, Action::Accelerate | Action::Brake | Action::SteerLeft | Action::SteerRight | Action::Respawn | Action::GiveUp | Action::CameraNext);
         let camera = free_cam && keys.map().actions(code).any(crate::input::flies);
-        !half_key(devices, code) && (camera || !(full && keys.map().actions(code).any(drives)))
+        !half_key(devices, code, keys.map())
+            && !crate::modes::is_mode_key(code, devices, keys.map())
+            && (camera || !(full && keys.map().actions(code).any(drives)))
     })
 }
 
-/// Edge presses of a pad player since the last frame: (give up, camera).
-pub fn pad_edges(d: Device, pad: &mut Pad) -> (bool, bool) {
-    match d {
-        Device::Pad(id) => pad.device(id).map_or((false, false), |p| (p.take_give_up(), p.take_camera())),
-        _ => (false, false),
-    }
+/// Edge presses of a pad player since the last frame: give up, and a camera (`Some(None)`: the next one).
+pub fn pad_edges(d: Device, pad: &mut Pad) -> (bool, Option<Option<CamMode>>) {
+    let Some(p) = (if let Device::Pad(id) = d { pad.device(id) } else { None }) else { return (false, None) };
+    let view = p.take_view().and_then(camera::view_for_key);
+    (p.take(PlayerAction::Restart), p.take(PlayerAction::CameraNext).then_some(None).or(view.map(Some)))
 }
 
 /// What a split-screen match was started with.
@@ -526,6 +497,7 @@ pub struct Match {
     pub p1_run: u64,
     /// Cars per view (index = player, then the free camera).
     pub views: Vec<Vec<DynamicObject>>,
+    pub cuts: Vec<crate::modes::portal::view::Cuts>,
     /// Free camera (camera 7): in the view three players leave empty, or over the whole frame.
     pub spectator: Camera,
     pub spectator_full: bool,
@@ -554,6 +526,7 @@ impl Match {
             p1_split: None,
             p1_run: 0,
             views: vec![Vec::new(); n + 1],
+            cuts: vec![Vec::new(); n + 1],
             spectator,
             spectator_full: false,
             hud: vec![None; n],
@@ -646,9 +619,9 @@ impl Match {
     }
 
     /// Item buttons of the gamepads; a player whose pad stays away gives up a round or lap race.
-    pub fn mode_inputs(&mut self, pad: &mut Pad, blocked: bool) {
+    pub fn mode_inputs(&mut self, keys: &KeyState, pad: &mut Pad, blocked: bool) {
         let Some(g) = self.modes.as_mut() else { return };
-        g.pads(&self.setup.devices, pad, blocked);
+        g.pads(&self.setup.devices, keys, pad, blocked);
         for k in g.gone() {
             self.mode.give_up(k);
         }
@@ -781,7 +754,8 @@ impl Rider {
     }
 
     /// New snapshot, interpolation, camera and HUD model for this frame.
-    pub fn update(&mut self, now: Instant, dt: f32, countdown: Duration, mode: tmf_rules::GameMode, paused: bool) {
+    /// `modes`: the game modes of the race and which of their players this is.
+    pub fn update(&mut self, now: Instant, dt: f32, countdown: Duration, mode: tmf_rules::GameMode, paused: bool, mut modes: Option<(&mut crate::modes::Modes, usize)>) {
         if self.begin_at.is_some_and(|t| now >= t) {
             self.begin_at = None;
             self.sim.send(Cmd::Begin);
@@ -845,7 +819,14 @@ impl Rider {
             }
         }
         if clip_camera.is_none() {
+            self.camera.keep_above_water(car.0, car.1);
+            if let Some((m, seat)) = &mut modes {
+                m.follow_car(*seat, &mut self.camera, &self.interp.car, dt);
+            }
             self.sight.turn(&mut self.camera, car.0, dt, self.run_id);
+            if let Some((m, _)) = &modes {
+                m.film(&mut self.camera, now);
+            }
         }
         let s = &self.view.curr.snap;
         if s.race_completed {
@@ -929,7 +910,7 @@ pub fn view_values(mut v: tmf_menu::screens::RaceHudValues, player: &str) -> tmf
 /// Tracker values of a player for its HUD feed.
 pub fn tracker_of(view: &SimView, run_id: u64) -> Tracker {
     let rh = view.race.hud;
-    Tracker { split_ms: rh.split_ms, lap: rh.lap, checkpoints_in_lap: rh.checkpoints_in_lap, run_id, cards: Vec::new() }
+    Tracker { splits: rh.splits, split_ms: rh.split_ms, split_lap_ms: rh.split_lap_ms, lap: rh.lap, run_id, cards: Vec::new() }
 }
 
 /// Checkpoint times of each player's current run; a player passing a checkpoint gets the difference to the fastest
@@ -1471,12 +1452,52 @@ mod tests {
     #[test]
     fn both_halves_of_the_keyboard_have_keys_for_cameras_1_to_3() {
         use KeyCode::*;
+        let map = KeyMap::new(crate::input::Layout::WithExtras);
         for (d, other, codes) in [(Device::Wasd, Device::Arrows, [Digit1, Digit2, Digit3]), (Device::Arrows, Device::Wasd, [Digit8, Digit9, Digit0])] {
             for (n, code) in (1..).zip(codes) {
-                assert_eq!((key_role(d, code), key_role(other, code)), (Some(KeyRole::View(n)), None), "{code:?}");
+                assert_eq!((key_role(d, code, &map).and_then(view_of), key_role(other, code, &map)), (Some(n), None), "{code:?}");
             }
         }
-        assert!(!half_key(&[Device::Keyboard, Device::Pad(0)], Digit1), "one player has the keys of the settings");
+        assert!(!half_key(&[Device::Keyboard, Device::Pad(0)], Digit1, &map), "one player has the keys of the settings");
+    }
+
+    #[test]
+    fn the_overview_lists_every_action_of_both_halves() {
+        use tmf_ui::key_list::Keys;
+        let split = tmf_ui::key_list::SECTIONS.iter().find(|s| s.id == "split").unwrap();
+        let of = |r: &tmf_ui::key_list::Row| match r.keys {
+            Keys::Left(a) => (a.to_vec(), Vec::new()),
+            Keys::Right(a) => (Vec::new(), a.to_vec()),
+            _ => Default::default(),
+        };
+        let (left, right): (Vec<_>, Vec<_>) = split.rows.iter().map(of).unzip();
+        for mut half in [left.concat(), right.concat()] {
+            half.sort();
+            assert_eq!(half, PlayerAction::ALL);
+        }
+    }
+
+    #[test]
+    fn players_drive_with_the_keys_they_chose() {
+        let mut c = tmf_ui::settings::Controls::default();
+        for (a, k) in [(PlayerAction::Accelerate, "KeyI"), (PlayerAction::SteerLeft, "KeyJ"), (PlayerAction::Brake, "KeyK"), (PlayerAction::SteerRight, "KeyL"), (PlayerAction::Item, "KeyV")] {
+            c.set_player_inputs(&Seat::Right, a, vec![k.into()]);
+        }
+        let mut keys = KeyState::new(crate::input::Layout::WithExtras);
+        keys.set_map(KeyMap::with_settings(crate::input::Layout::WithExtras, &c));
+        let mut pad = Pad::without_devices();
+        keys.set(KeyCode::KeyI, true);
+        keys.set(KeyCode::ArrowDown, true);
+        let right = controls(Device::Arrows, &keys, &mut pad, false);
+        assert!(right.gas && !right.brake, "the arrows are nobody's now");
+        assert!(!controls(Device::Wasd, &keys, &mut pad, false).gas);
+        assert_eq!(crate::modes::keys::keys(PlayerAction::Item, Device::Arrows, keys.map()), [KeyCode::KeyV]);
+        let tr = |t: &str| t.to_string();
+        let label = |d| device_label(d, &crate::modes::keys::driving(d, keys.map()), &[], &tr);
+        assert_eq!([Device::Wasd, Device::Arrows].map(label), ["Keyboard (W A S D)", "Keyboard (I J K L)"]);
+        c.set_player_inputs(&Seat::Right, PlayerAction::Brake, vec!["Numpad5".into()]);
+        let map = KeyMap::with_settings(crate::input::Layout::WithExtras, &c);
+        assert_eq!(crate::modes::keys::in_words(&crate::modes::keys::driving(Device::Arrows, &map), &tr), "I, J, Num 5, L");
     }
 
     #[test]
@@ -1511,10 +1532,12 @@ mod tests {
 
     #[test]
     fn keyboard_halves_never_share_a_key() {
-        for (k, _) in WASD_KEYS {
-            assert!(key_role(Device::Arrows, *k).is_none(), "{k:?}");
-        }
         let mut keys = KeyState::new(crate::input::Layout::WithExtras);
+        for a in PlayerAction::ALL {
+            for k in keys.map().player_keys(&Seat::Left, a) {
+                assert_eq!(keys.map().player_actions(&Seat::Right, k).count(), 0, "{k:?}");
+            }
+        }
         keys.set(KeyCode::KeyW, true);
         keys.set(KeyCode::ArrowLeft, true);
         let mut pad = Pad::default();
@@ -1632,6 +1655,6 @@ mod tests {
         assert!(!device_free(Device::Pad(3), &[Device::Pad(3)]));
         assert!(device_free(Device::Pad(4), &[Device::Pad(3)]));
         let tr = |m: &str| m.to_string();
-        assert_eq!(device_label(Device::Pad(9), &[4, 9], &tr), "Gamepad 2");
+        assert_eq!(device_label(Device::Pad(9), "", &[4, 9], &tr), "Gamepad 2");
     }
 }

@@ -81,13 +81,15 @@ fn medal_cars(gpu: &mut TrackGpu, models: &SlotModels, slots: impl Iterator<Item
     }
 }
 
-/// Cars of the ghosts from ordinary replays, with the skin stored there.
+/// Cars of the ghosts from ordinary replays, with the skin stored there. One per call: eight at once would hold the
+/// picture before the start.
 #[cfg(feature = "fv")]
 pub fn replay_cars<'a>(gpu: &mut TrackGpu, ghosts: impl Iterator<Item = &'a Ghost>, build: impl Fn(&std::path::Path) -> CarModel, scene: &mut SceneRenderer) {
     for g in ghosts.filter(|g| g.has_recorded_skin()) {
         if !gpu.replay_cars.iter().any(|(p, _)| *p == g.source) {
             let car = add(&build(&g.source), scene);
             gpu.replay_cars.push((g.source.clone(), car));
+            return;
         }
     }
 }
@@ -145,7 +147,7 @@ mod tests {
             ..Default::default()
         }))
         .unwrap();
-        let mut r = SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, Default::default(), Some(&adapter));
+        let mut r = SceneRenderer::new(&device, &queue, tmf_render::OFFSCREEN_FORMAT, Default::default(), Some(&adapter));
         r.resize(SIDE, SIDE);
         r.set_time(Some(100.0));
         match look {

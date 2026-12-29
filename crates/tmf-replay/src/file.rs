@@ -160,7 +160,7 @@ impl ReplayFile {
         })
     }
 
-    fn parse_current(bytes: &[u8]) -> Result<ReplayFile> {
+    pub(crate) fn parse_current(bytes: &[u8]) -> Result<ReplayFile> {
         let c = Container::parse(bytes)?;
         if normalize_class(c.class_id) != CLASS_REPLAY {
             return err(format!("not a replay file (class {:08x})", c.class_id));

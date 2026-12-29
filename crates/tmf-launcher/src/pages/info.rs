@@ -2,6 +2,7 @@
 
 use egui::{Align, Color32, Layout, Ui, vec2};
 
+use crate::edition::Half;
 use crate::app::LauncherState;
 use crate::branding::{self, APP_NAME};
 use crate::strings::{info as S, play as SP, update as SU};
@@ -27,7 +28,7 @@ pub fn show(ui: &mut Ui, st: &mut LauncherState) {
         kv_row(
             ui,
             S::CLIENT_BIN(),
-            &st.shown_path(&LauncherState::client_path()),
+            &st.shown_path(&LauncherState::client_path(st.edition)),
             Some(if st.client_exists { (StatusKind::Good, SP::READY()) } else { (StatusKind::Warn, SP::NOT_BUILT()) }),
         );
         let packs_txt = st.packs.as_deref().map_or_else(|| SP::MISSING().into(), |p| st.shown_path(p));
@@ -49,15 +50,17 @@ pub fn show(ui: &mut Ui, st: &mut LauncherState) {
     updates_card(ui, st);
 
     section_card(ui, S::SEC_SCOPE(), |ui| {
-        for line in [S::SCOPE_1(), S::SCOPE_2(), S::SCOPE_3(), S::SCOPE_4(), S::SCOPE_5()] {
+        let online = if st.edition.has_mods() { S::SCOPE_3() } else { S::SCOPE_3_ORIGINAL() };
+        for line in [S::SCOPE_1(), S::SCOPE_2(), online, S::SCOPE_4(), S::SCOPE_5()] {
             text(ui, line, ty::CONTROL, TEXT);
             ui.add_space(4.0);
         }
     });
 
     section_card(ui, S::SEC_SHORTCUTS(), |ui| {
+        let n = crate::app::Menu::of(st.edition).len().to_string();
         for (key, desc) in S::shortcuts() {
-            kv_row(ui, key, desc, None);
+            kv_row(ui, &key.replace("{n}", &n), desc, None);
         }
     });
 }

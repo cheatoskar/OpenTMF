@@ -1,7 +1,7 @@
 //! Encoder backends behind one trait, and the PNG sequence + WAV fallback.
 
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::accum::OutputFormat;
@@ -72,14 +72,19 @@ pub struct PngSequenceEncoder {
     skip: usize,
     format: OutputFormat,
     next: u64,
+    /// Pictures begun: one more than `next` after a failure.
+    begun: u64,
     bytes: u64,
+    sound: bool,
 }
 
 impl PngSequenceEncoder {
     pub fn open(settings: &ExportSettings, audio: Option<AudioTrack>) -> Result<Self> {
         let dir = settings.output.clone();
         fs::create_dir_all(&dir)?;
-        if let Some(a) = audio.as_ref().filter(|a| !a.samples.is_empty()) {
+        let audio = audio.filter(|a| !a.samples.is_empty());
+        let sound = audio.is_some();
+        if let Some(a) = &audio {
             write_wav(&dir.join("audio.wav"), a, WavFormat::I16)?;
         }
         let format = match settings.bit_depth {
@@ -88,7 +93,7 @@ impl PngSequenceEncoder {
         };
         let height = settings.output_height();
         let skip = format.frame_bytes(settings.width, (settings.height - height) / 2);
-        Ok(Self { dir, width: settings.width, height, skip, format, next: 0, bytes: 0 })
+        Ok(Self { dir, width: settings.width, height, skip, format, next: 0, begun: 0, bytes: 0, sound })
     }
 
     pub fn frame_path(dir: &Path, index: u64) -> PathBuf {
@@ -104,24 +109,9 @@ impl VideoEncoder for PngSequenceEncoder {
     fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
         let frame = &frame[self.skip..self.skip + self.format.frame_bytes(self.width, self.height)];
         let path = Self::frame_path(&self.dir, self.next);
-        let file = BufWriter::new(File::create(&path)?);
-        let mut enc = png::Encoder::new(file, self.width, self.height);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_compression(png::Compression::Fast);
-        if self.format == OutputFormat::Rgb16 {
-            enc.set_depth(png::BitDepth::Sixteen);
-            // PNG stores 16 bit big endian
-            let mut be = frame.to_vec();
-            for p in be.chunks_exact_mut(2) {
-                p.swap(0, 1);
-            }
-            let mut w = enc.write_header().map_err(|e| VideoError::Encode(e.to_string()))?;
-            w.write_image_data(&be).map_err(|e| VideoError::Encode(e.to_string()))?;
-        } else {
-            enc.set_depth(png::BitDepth::Eight);
-            let mut w = enc.write_header().map_err(|e| VideoError::Encode(e.to_string()))?;
-            w.write_image_data(frame).map_err(|e| VideoError::Encode(e.to_string()))?;
-        }
+        let file = File::create(&path)?;
+        self.begun = self.next + 1;
+        write_png(file, (self.width, self.height), self.format, frame)?;
         self.bytes += fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.next += 1;
         Ok(())
@@ -137,7 +127,16 @@ impl VideoEncoder for PngSequenceEncoder {
         })
     }
 
-    fn abort(self: Box<Self>) {}
+    fn abort(self: Box<Self>) {
+        for i in 0..self.begun {
+            let _ = fs::remove_file(Self::frame_path(&self.dir, i));
+        }
+        if self.sound {
+            let _ = fs::remove_file(self.dir.join("audio.wav"));
+        }
+        // Stays when something else lies in it.
+        let _ = fs::remove_dir(&self.dir);
+    }
 
     fn description(&self) -> String {
         let depth = if self.format == OutputFormat::Rgb16 { 16 } else { 8 };
@@ -145,9 +144,59 @@ impl VideoEncoder for PngSequenceEncoder {
     }
 }
 
+/// Ends the picture and empties the buffer itself: dropping them would hide what fails there.
+fn write_png(out: impl Write, (width, height): (u32, u32), format: OutputFormat, frame: &[u8]) -> Result<()> {
+    let failed = |e: png::EncodingError| VideoError::Encode(e.to_string());
+    let mut out = BufWriter::new(out);
+    let mut enc = png::Encoder::new(&mut out, width, height);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_compression(png::Compression::Fast);
+    // PNG stores 16 bit big endian
+    let mut be = Vec::new();
+    let data = if format == OutputFormat::Rgb16 {
+        enc.set_depth(png::BitDepth::Sixteen);
+        be.extend(frame.chunks_exact(2).flat_map(|p| [p[1], p[0]]));
+        &be[..]
+    } else {
+        enc.set_depth(png::BitDepth::Eight);
+        frame
+    };
+    let mut w = enc.write_header().map_err(failed)?;
+    w.write_image_data(data).map_err(failed)?;
+    w.finish().map_err(failed)?;
+    out.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk with `0` bytes left.
+    struct Full(usize);
+
+    impl Write for Full {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let n = b.len().min(self.0);
+            self.0 -= n;
+            if n == 0 { Err(std::io::ErrorKind::StorageFull.into()) } else { Ok(n) }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_full_disk_is_noticed_up_to_the_last_byte() {
+        let frame = [7; 16 * 16 * 3];
+        let mut whole = Vec::new();
+        write_png(&mut whole, (16, 16), OutputFormat::Rgb8, &frame).unwrap();
+        for room in [0, 20, whole.len() - 1] {
+            assert!(write_png(Full(room), (16, 16), OutputFormat::Rgb8, &frame).is_err(), "{room}");
+        }
+        write_png(Full(whole.len()), (16, 16), OutputFormat::Rgb8, &frame).unwrap();
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("tmf-video-test-{}-{name}", std::process::id()));

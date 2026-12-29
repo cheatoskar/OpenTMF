@@ -1,0 +1,36 @@
+# Made by an agent through the server alone: a cube opens the gate, a bridge from a .glb, a bent tunnel, a pair of portals.
+name MCP Probe
+mood Day
+medals 40000 30000 20000 10000
+text needs portal machines
+text portal on StadiumCircuit
+water 11 1 23 30
+
+block StadiumRoadMainStartLine 16 5 3 N
+block StadiumPlatformToRoadMain 16 4 4 S
+
+# the cube's lane beside the one to the gate
+block StadiumPlatformRoad 15 4 5 N to 16 4 10
+block StadiumCircuitBase 15 5 11 N to 15 6 11
+text cube 496 40 240 0 10 80 3
+text plate 496 40 277 0 10 8 1 hold
+text gate 528 40 352 0 32 16 1 slide in square 0 0
+
+# over the gap
+block StadiumPlatformRoad 16 4 11 N to 16 4 12
+model bridge 528 39 448 on asphalt
+block StadiumPlatformCheckpoint 16 4 15 N
+block StadiumPlatformRoad 16 4 16 N
+
+# one block, three times its size, with a tunnel through it
+free StadiumCircuitBase 544 30 592 size 3
+tunnel square 14 8 1 2 2  528 40 545 0 0 0  544 41 592 0 0 0  528 40 639 0 0 0  first gate iris front 0 0 opens 16 40 20 all 2 cars 1 16
+
+# the panel at the end of the deck, and the one to come out of
+block StadiumPlatformCheckpoint 16 4 20 N
+block StadiumPlatformRoad 16 4 21 N
+block StadiumCircuitBase 16 5 22 N to 16 6 22
+block StadiumCircuitBase 19 5 29 N to 19 6 29
+block StadiumPlatformRoad 19 4 26 N to 19 4 28
+block StadiumPlatformToRoadMain 19 4 25 S
+block StadiumRoadMainFinishLine 19 5 24 S

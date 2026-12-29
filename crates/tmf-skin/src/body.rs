@@ -272,7 +272,7 @@ fn vehicle_name(name: &str) -> &str {
 
 /// `base` with its visual parts replaced by the skin body. Materials stay those of the vehicle (the letter picks
 /// one); wheel pivots move to the centre of the body's wheels, as the shim derives them for the vehicle's own model.
-/// The `Body` trees take the tilt of the vehicle's feedback springs about their own origin, the suspension parts
+/// The `Body` trees pitch with a turbo about their own origin, `PilHead` follows the feedback springs, the suspension parts
 /// (`ArmTop`, `Susp`, `Cardan`, ...) follow the hubs: the renderer finds both by the vehicle names.
 /// Parts whose material the vehicle lacks are left out.
 pub fn apply(base: &CarModel, body: &SkinBody) -> CarModel {

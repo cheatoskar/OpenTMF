@@ -145,7 +145,7 @@ fn association(args: &Args) -> Result<Next, String> {
     let exe = std::env::current_exe().map_err(|e| format!("program file: {e}"))?;
     let backup = std::env::var_os("TMF_SHELL_BACKUP")
         .map(std::path::PathBuf::from)
-        .or_else(|| tmf_paths::data_dir().map(|d| d.join("shell-backup.json")))
+        .or_else(|| tmf_paths::shared_dir().map(|d| d.join("shell-backup.json")))
         .ok_or("no own data folder found")?;
     let targets = match args.register.as_deref() {
         Some("links") => register::Targets { links: true, files: false },

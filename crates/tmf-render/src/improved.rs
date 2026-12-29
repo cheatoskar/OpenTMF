@@ -4,7 +4,7 @@
 //! stays pixel-identical.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
 /// Soft sun shadows: contact-hardening filter on the static cascade (penumbra grows with the blocker distance).
 pub const IMPROVED_SHADOWS: u32 = 1;
@@ -83,12 +83,13 @@ pub(crate) const SPOT_RANGE: f32 = 1500.0;
 
 /// The scene shader with the hooks of the enabled effects turned into calls.
 pub(crate) fn apply(src: String, effects: u32) -> String {
-    if effects & SCENE_EFFECTS == 0 {
+    if !crate::MODS || effects & SCENE_EFFECTS == 0 {
         return src;
     }
     let mut s = src;
     if effects & IMPROVED_SHADOWS != 0 {
-        s = s.replace("//#HOOK shadow", "if (true) { return imp_shadow(layer, metres_per_uv, uv, z, world); }");
+        s = s.replace("//#HOOK shadow", "if (true) { return imp_shadow(layer, metres_per_uv, uv, z, world); }")
+            .replace("//#HOOK on_car", "imp_on_car = shading_model(m) == SHADING_CAR;");
     }
     if effects & IMPROVED_NIGHT_SKY != 0 {
         s = s.replace(
@@ -124,8 +125,12 @@ pub(crate) fn apply(src: String, effects: u32) -> String {
         s = s.replace("//#HOOK mirror_tie", "o.clip.z *= imp_tie(v.misc.w, o, vec3<f32>(g.cam_pos.x, 2.0 * g.wave.x - g.cam_pos.y, g.cam_pos.z));");
     }
     if effects & IMPROVED_GRASS != 0 {
-        s = s.replace("depth > FENCE_MAX_Z);", "depth > IMP_BLADES);\n        pos.y *= 1.0 - smoothstep(0.4 * IMP_BLADES, IMP_BLADES, depth);");
-        s.push_str(&format!("const IMP_BLADES: f32 = {BLADE_REACH:?};\n"));
+        s = s.replace(BLADE_HOOKS[0], "depth > IMP_BLADES);\n        pos.y *= 1.0 - smoothstep(IMP_BLADES_SHORTER, IMP_BLADES, depth);");
+        s = s.replace(BLADE_HOOKS[1], "smoothstep(IMP_BLADES_MELT, IMP_BLADES, abs(i.fence_eye.y))");
+        s = s.replace(BLADE_HOOKS[2], "albedo_bias(m.slot, i.fence_uv, -saturate(abs(i.fence_eye.y) / (0.5 * IMP_BLADES)))");
+        s.push_str(&format!(
+            "const IMP_BLADES: f32 = {BLADE_REACH:?};\nconst IMP_BLADES_SHORTER: f32 = {BLADES_SHORTER:?};\nconst IMP_BLADES_MELT: f32 = {BLADES_MELT:?};\n"
+        ));
     }
     s.push_str(include_str!("improved.wgsl"));
     s
@@ -146,6 +151,20 @@ pub(crate) fn needs_depth(effects: u32) -> bool {
 
 /// Reach of the grass blades (m), 3 x the original's (the highest step of TMVS's GrassReach).
 const BLADE_REACH: f32 = 96.0;
+/// From here on (m) the blades grow shorter.
+const BLADES_SHORTER: f32 = 80.0;
+/// From here on (m) the blades take on the colour of the ground behind them. The game does that at half the reach within
+/// a metre, which shows as an edge across the lawn.
+const BLADES_MELT: f32 = 60.0;
+/// The game's reach, its step to the ground behind and its sampling of the blades in the scene shader.
+const BLADE_HOOKS: [&str; 3] = ["depth > FENCE_MAX_Z);", "saturate(abs(i.fence_eye.y) - 0.5 * FENCE_MAX_Z)", "albedo_tex(m.slot, i.fence_uv)"];
+
+/// Whether the vertex shader collapses every strip of these blade meshes: it keeps a strip up to the reach along its
+/// normal and half of that sideways, at any height. The game's own reach is shorter.
+pub(crate) fn blades_collapsed(center: Vec3, radius: f32, eye: Vec3) -> bool {
+    let d = Vec2::new(center.x - eye.x, center.z - eye.z).length() - radius;
+    d > 1.25 * BLADE_REACH
+}
 
 /// Class bit (`crate::matmask::SHIFT`, one TMVS leaves free) of the materials with lamp lenses (glossy discs in `Specular`).
 const LENS: u32 = 0x20;
@@ -901,6 +920,32 @@ pub(crate) fn pick_spots(lights: &[crate::blocklight::BlockLight], cam: Vec3, li
 mod tests {
     use super::*;
 
+    /// What the vertex shader leaves of a strip lies nearer than the distance at which a group is dropped.
+    #[test]
+    fn dropped_blades_are_collapsed_ones() {
+        let eye = Vec3::new(10.0, 300.0, -5.0);
+        let farthest = Vec2::new(BLADE_REACH, 0.5 * BLADE_REACH).length();
+        for a in 0..16 {
+            let dir = Vec2::from_angle(a as f32 * 0.4);
+            let at = |d: f32| Vec3::new(eye.x + dir.x * d, 9.0, eye.z + dir.y * d);
+            assert!(!blades_collapsed(at(farthest + 20.0), 20.0, eye));
+            assert!(blades_collapsed(at(1.25 * BLADE_REACH + 20.5), 20.0, eye));
+        }
+        assert!(farthest < 1.25 * BLADE_REACH);
+    }
+
+    /// The scene shader still holds each piece the longer blades replace, once.
+    #[test]
+    fn longer_blades_find_their_places() {
+        let src = include_str!("shader.wgsl");
+        for h in BLADE_HOOKS {
+            assert_eq!(src.matches(h).count(), 1, "{h}");
+        }
+        let far = apply(src.to_string(), IMPROVED_GRASS);
+        assert!(BLADE_HOOKS.iter().all(|h| !far.contains(h)));
+        assert!(BLADES_MELT < BLADE_REACH && BLADES_SHORTER < BLADE_REACH);
+    }
+
     #[test]
     fn screens_have_no_beam() {
         use crate::blocklight::{BlockLight, is_surface_light};
@@ -937,7 +982,7 @@ mod tests {
     fn scene_shader_with_every_effect_validates() {
         for bindless in [true, false] {
             let src = apply(crate::renderer::shader_source(bindless, 1024), IMPROVED_ALL);
-            assert!(!src.contains("//#HOOK shadow") && !src.contains("//#HOOK water") && !src.contains("//#HOOK spots"));
+            assert!(!src.contains("//#HOOK shadow") && !src.contains("//#HOOK on_car") && !src.contains("//#HOOK water") && !src.contains("//#HOOK spots"));
             assert!(!src.contains("//#HOOK tie") && !src.contains("//#HOOK mirror_tie") && !src.contains("//#HOOK dome") && !src.contains("//#HOOK pano"));
             assert!(!src.contains("//#HOOK cutout") && !src.contains("//#HOOK coverage") && !src.contains("//#HOOK sea"));
             assert!(src.contains("depth > IMP_BLADES);"));

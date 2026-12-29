@@ -1,0 +1,32 @@
+# from the wall over the water without the ferry
+to 528 215 speed 18 within 6
+shoot 1 720 26 448
+shoot 2 528 26 288
+through 528 288
+try
+to 720 300
+wait 4
+
+# past the wall
+to 560 280 within 6
+gas 1
+wait 5
+
+# to the finish without the wall up there
+to 528 215 speed 18 within 6
+shoot 1 720 26 448
+shoot 2 528 26 288
+through 528 288
+to 720 412 speed 14
+to 720 404 speed 5 within 2
+brake 1
+wait 0.35
+brake 0
+gas 0
+wait 11.6
+to 720 175 speed 25 within 5
+shoot 1 416 28 48
+try
+to 640 100
+gas 1
+wait 5

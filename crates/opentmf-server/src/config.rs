@@ -5,17 +5,19 @@ use serde::Deserialize;
 use std::io::Write;
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use tmf_mp::admin::{Person, Settings, Store};
+use tmf_mp::admin::{Person, PlayerNames, Scan, Settings, Store};
 use tmf_mp::game::Choice;
+use tmf_mp::records::Records;
 use tmf_mp::secure::Id;
 use tmf_mp::server::ServerConfig;
 use tmf_mp::track::{self, Track};
-use tmf_mp::{DEFAULT_PORT, MAX_PLAYERS, identity, udp};
+use tmf_mp::{DEFAULT_PORT, MAX_PLAYERS, identity, listing, udp};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 pub const EXAMPLE: &str = include_str!("../server.example.toml");
 const KEY_FILE: &str = "server.key";
 const PEOPLE_FILE: &str = "people.json";
+const RECORDS_FILE: &str = "records.json";
 /// Below the folder of the tracks: what an admin took off the list. Never read.
 const REMOVED: &str = "removed";
 /// Folders below the one of the tracks.
@@ -35,11 +37,13 @@ pub struct Machine {
     pub packs: PathBuf,
     pub log_addresses: bool,
     pub owner: String,
+    /// The public list for [`Settings::public`], "name#key"; empty: the usual one.
+    pub list: String,
     pub web: WebConfig,
 }
 
 /// Keys of [`Machine`] in the file.
-const MACHINE: [&str; 10] = ["address", "port", "max_players_per_address", "tracks_folder", "tracks", "updates_per_second", "packs", "log_addresses", "owner", "web"];
+const MACHINE: [&str; 11] = ["address", "port", "max_players_per_address", "tracks_folder", "tracks", "updates_per_second", "packs", "log_addresses", "owner", "list", "web"];
 
 impl Default for Machine {
     fn default() -> Self {
@@ -53,6 +57,7 @@ impl Default for Machine {
             packs: PathBuf::new(),
             log_addresses: false,
             owner: String::new(),
+            list: String::new(),
             web: WebConfig::default(),
         }
     }
@@ -67,7 +72,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         // Nobody may be there to choose.
-        Config { machine: Machine::default(), settings: Settings { choice: Choice::Vote, ..Default::default() } }
+        let mut settings = Settings { choice: Choice::Vote, ..Default::default() };
+        // Programs before 0.5 cannot read settings that name them.
+        (settings.modes.football, settings.modes.machines) = (false, false);
+        Config { machine: Machine::default(), settings }
     }
 }
 
@@ -93,11 +101,14 @@ impl Config {
         if all.contains_key("has_password") {
             return Err("has_password: unknown".into());
         }
-        let choice_missing = !all.contains_key("choice");
+        let (choice_missing, modes_missing) = (!all.contains_key("choice"), !all.contains_key("modes"));
         let m: Machine = own.try_into().map_err(|e: toml::de::Error| complaint("", None, e.message()))?;
         let mut settings: Settings = all.try_into().map_err(|e: toml::de::Error| complaint("", None, e.message()))?;
         if choice_missing {
             settings.choice = Config::default().settings.choice;
+        }
+        if modes_missing {
+            settings.modes = Config::default().settings.modes;
         }
         settings.password = settings.password.filter(|p| !p.is_empty());
         settings.check()?;
@@ -112,6 +123,7 @@ impl Config {
         if !m.owner.is_empty() && Id::parse(&m.owner).is_none() {
             return Err("owner: not an id of a player".into());
         }
+        listing::parse_list(&m.list).map_err(|e| format!("list: {e}"))?;
         Ok(Config { machine: m, settings })
     }
 
@@ -150,19 +162,22 @@ impl Config {
             settings: self.settings.clone(),
             me: identity::load_or_create(&path.with_file_name(KEY_FILE))?,
             owner: Id::parse(&self.machine.owner),
-            people: load_people(&path.with_file_name(PEOPLE_FILE))?,
+            people: load(&path.with_file_name(PEOPLE_FILE))?,
+            records: load::<Records>(&path.with_file_name(RECORDS_FILE))?,
             per_address: self.machine.max_players_per_address,
             state_hz: self.machine.updates_per_second,
             port: self.machine.port,
+            list: listing::parse_list(if self.machine.list.trim().is_empty() { listing::DEFAULT_LIST } else { &self.machine.list })?,
             ..Default::default()
         })
     }
 }
 
-/// A list that is there but cannot be read is an error: starting without it would let banned players in.
-fn load_people(path: &Path) -> Result<Vec<Person>, String> {
+/// A list that is there but cannot be read is an error: starting without it would let banned players in, or write over
+/// the records.
+fn load<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     match std::fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
         Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", path.display())),
     }
@@ -219,9 +234,24 @@ fn with_settings(text: &str, s: &Settings) -> Result<String, String> {
     let mut doc = document(text)?;
     let mut new = toml_edit::ser::to_document(s).map_err(|e| e.to_string())?;
     new.remove("has_password");
+    // Left out when they are as usual; then an older line in the file would stay.
+    new["public"] = toml_edit::value(s.public);
+    new["comment"] = toml_edit::value(s.comment.as_str());
+    let names = match s.player_names {
+        PlayerNames::Nobody => "nobody",
+        PlayerNames::Lan => "lan",
+        PlayerNames::Everybody => "everybody",
+    };
+    new["player_names"] = toml_edit::value(names);
     // Left out while they are on; then an older line in the file would stay.
     new["chat"] = toml_edit::value(s.chat);
     new["ballots"] = toml_edit::value(s.ballots);
+    // The same while they are 0.
+    new["start_min_players"] = toml_edit::value(i64::from(s.start_min_players));
+    new["longest_race_minutes"] = toml_edit::value(i64::from(s.longest_race_minutes));
+    new["idle_minutes"] = toml_edit::value(i64::from(s.idle_minutes));
+    let panels = toml_edit::ser::to_document(&s.panels).map_err(|e| e.to_string())?;
+    new["panels"] = Item::Table(panels.as_table().clone());
     if s.password.is_none() {
         new["password"] = toml_edit::value("");
     }
@@ -283,6 +313,10 @@ impl Store for Files {
         replace(&self.config.with_file_name(PEOPLE_FILE), &serde_json::to_vec_pretty(people).map_err(|e| e.to_string())?)
     }
 
+    fn save_records(&mut self, records: &Records) -> Result<(), String> {
+        replace(&self.config.with_file_name(RECORDS_FILE), &serde_json::to_vec(records).map_err(|e| e.to_string())?)
+    }
+
     fn add_track(&mut self, track: &Track, bytes: &[u8]) -> Result<Track, String> {
         let path = self.tracks.join(track.file_name());
         replace(&path, bytes)?;
@@ -313,6 +347,16 @@ impl Store for Files {
     fn save_order(&mut self, tracks: &[Track]) -> Result<(), String> {
         let uids: Vec<String> = tracks.iter().map(|t| t.uid.clone()).collect();
         self.change(|t| with_tracks(t, &uids))
+    }
+
+    fn scan(&self) -> Option<Scan> {
+        let folder = self.tracks.clone();
+        Some(Box::new(move || scan(&folder)))
+    }
+
+    fn save_found(&mut self, tracks: &[Track]) -> Result<(), String> {
+        // An empty list means all.
+        if self.listed()?.is_empty() { Ok(()) } else { self.save_order(tracks) }
     }
 }
 
@@ -372,13 +416,45 @@ mod tests {
 
     fn track(uid: &str, path: &Path) -> Track {
         let info = TrackInfo { is_lap_race: false, nb_laps: 0, author_time_ms: 0 };
-        Track { uid: uid.into(), sha256: tmf_mp::crypto::sha256(uid.as_bytes()), title: uid.into(), info, course: Default::default(), model: false, credit: None, size: 3, path: path.into() }
+        Track { uid: uid.into(), sha256: tmf_mp::crypto::sha256(uid.as_bytes()), title: uid.into(), info, size: 3, path: path.into(), ..Track::none() }
     }
 
     #[test]
     fn the_example_shows_the_defaults() {
         assert_eq!(Config::parse(EXAMPLE), Ok(Config::default()));
         assert_eq!(Config::parse(""), Ok(Config::default()));
+    }
+
+    /// The settings the guide for a public server starts from.
+    #[test]
+    fn the_kart_cup_of_the_guide_is_what_it_says() {
+        let c = Config::parse(include_str!("../../../scripts/server/kart-cup.toml")).unwrap();
+        let (m, s) = (&c.machine, &c.settings);
+        assert_eq!((c.unknown(), m.web.enabled, m.list.as_str(), m.log_addresses), (None, false, "", false));
+        assert_eq!((s.choice, s.game.session, s.game.races, s.game.modes.items), (Choice::Rotation, Mode::Cup, 4, true));
+        assert_eq!((s.start_min_players, s.start_after_seconds, s.start_when_ready), (1, 15, 0));
+        assert!(s.public && !s.share_tracks && s.longest_race_minutes > 0 && s.idle_minutes == 3 && s.password.is_none() && !s.track3d);
+    }
+
+    #[test]
+    fn the_football_of_the_guide_is_what_it_says() {
+        let c = Config::parse(include_str!("../../../scripts/server/football.toml")).unwrap();
+        let (m, s) = (&c.machine, &c.settings);
+        assert_eq!((c.unknown(), m.port, m.web.enabled, m.list.as_str(), m.log_addresses), (None, 23601, false, "", false));
+        assert_eq!((s.choice, s.game.session, s.game.modes.football, s.game.options.football.arena), (Choice::Rotation, Mode::TimeAttack, true, 0));
+        assert_eq!((s.game.options.football.minutes, s.start_min_players, s.idle_minutes, s.few_places()), (5, 0, 3, None));
+        assert!(s.public && s.share_tracks && s.longest_race_minutes > 0 && s.password.is_none() && !s.track3d);
+    }
+
+    #[test]
+    fn the_portals_co_op_of_the_guide_is_what_it_says() {
+        let c = Config::parse(include_str!("../../../scripts/server/portal-coop.toml")).unwrap();
+        let (m, s) = (&c.machine, &c.settings);
+        assert_eq!((c.unknown(), m.port, m.web.enabled, m.list.as_str(), m.log_addresses), (None, 23602, false, "", false));
+        assert_eq!((m.owner.is_empty(), s.password.is_none(), s.public, s.share_tracks), (true, true, true, true));
+        assert_eq!((s.choice, s.game.session, s.max_players), (Choice::Rotation, Mode::Coop, 4));
+        assert!(s.modes.portal && s.modes.coop && s.modes.machines && s.sessions.coop);
+        assert_eq!((s.game.options.coop.help_after, s.start_min_players, s.ballots), (0, 2, true));
     }
 
     #[test]
@@ -398,6 +474,9 @@ mod tests {
         assert_eq!(same, EXAMPLE.replace("\r\n", "\n"));
         s.name = "Kart \"1\"".into();
         s.password = Some("x".into());
+        (s.comment, s.player_names) = ("$f00Welcome".into(), PlayerNames::Nobody);
+        (s.start_min_players, s.longest_race_minutes, s.idle_minutes) = (2, 15, 3);
+        s.panels = tmf_mp::admin::Panels { live: true, own: true, welcome_text: "Hi\n$f00Have fun".into(), ..Default::default() };
         s.game = presets()[0].game.clone();
         s.game.tracks = vec!["ab".repeat(32)];
         s.game.laps = Some(3);
@@ -446,6 +525,11 @@ mod tests {
         let p = Person { name: "Ada".into(), ..Default::default() };
         f.save_people(std::slice::from_ref(&p)).unwrap();
         assert_eq!(c.server(&config).unwrap().people, [p]);
+        let mut r = Records::default();
+        assert_eq!(c.server(&config).unwrap().records, r);
+        r.add("ab", tmf_mp::records::Record { id: "k".into(), name: "Ada".into(), time_ms: 5000 });
+        f.save_records(&r).unwrap();
+        assert_eq!(c.server(&config).unwrap().records, r);
         assert!(std::fs::read_to_string(&config).unwrap().starts_with("# mine\nmax_players = 5"));
         std::fs::write(dir.join(PEOPLE_FILE), "{").unwrap();
         assert!(c.server(&config).is_err(), "bans are not forgotten silently");

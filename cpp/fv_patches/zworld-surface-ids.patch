@@ -1,0 +1,62 @@
+diff --git a/include/forevervalidator/experimental/physics_sandbox.h b/include/forevervalidator/experimental/physics_sandbox.h
+index 4c166d6..91eea39 100644
+--- a/include/forevervalidator/experimental/physics_sandbox.h
++++ b/include/forevervalidator/experimental/physics_sandbox.h
+@@ -154,6 +154,8 @@ struct PhysicsSandboxCollisionTriangle {
+     Vector3 a{};
+     Vector3 b{};
+     Vector3 c{};
++    // EPlugSurfaceMaterialId
++    std::uint8_t surface = 0;
+ };
+ 
+ struct PhysicsSandboxEllipsoid {
+diff --git a/src/simulation/runtime/replay_simulation_session.cpp b/src/simulation/runtime/replay_simulation_session.cpp
+index 7fc6f50..9d86f36 100644
+--- a/src/simulation/runtime/replay_simulation_session.cpp
++++ b/src/simulation/runtime/replay_simulation_session.cpp
+@@ -196,7 +196,17 @@ void AppendTree(std::vector<ReplayStaticCollisionTriangle> &triangles,
+     if (tree.AllowsSurfaceCollision()) {
+         const CPlugSurface *surface = tree.Surface();
+         if (surface != nullptr && surface->Geometry() != nullptr) {
+-            AppendSurface(triangles, *surface->Geometry(), iso);
++            const std::size_t first = triangles.size();
++            const GmSurf &geometry = *surface->Geometry();
++            AppendSurface(triangles, geometry, iso);
++            const auto *mesh = dynamic_cast<const GmSurfMesh *>(&geometry);
++            for (std::size_t i = first; i < triangles.size(); ++i) {
++                triangles[i].surface = static_cast<std::uint8_t>(
++                        surface->SurfaceMaterialIdFromLocalIndex(
++                                mesh != nullptr
++                                        ? mesh->Triangle(static_cast<u32>(i - first)).material
++                                        : geometry.material));
++            }
+         }
+     }
+     for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
+diff --git a/src/simulation/runtime/replay_simulation_session.h b/src/simulation/runtime/replay_simulation_session.h
+index 36d7be4..da2834b 100644
+--- a/src/simulation/runtime/replay_simulation_session.h
++++ b/src/simulation/runtime/replay_simulation_session.h
+@@ -87,6 +87,7 @@ struct ReplayStaticCollisionTriangle {
+     GmVec3 a{};
+     GmVec3 b{};
+     GmVec3 c{};
++    std::uint8_t surface = 0;
+ };
+ 
+ struct ReplaySimulationInstanceClone {
+diff --git a/src/validation/api/validation_api.cpp b/src/validation/api/validation_api.cpp
+index 933916d..3364a21 100644
+--- a/src/validation/api/validation_api.cpp
++++ b/src/validation/api/validation_api.cpp
+@@ -1276,7 +1276,8 @@ PhysicsSandboxSceneView BuildSandboxScene(
+         scene.collisionTriangles.push_back({
+                 ToPublicVector(triangle.a),
+                 ToPublicVector(triangle.b),
+-                ToPublicVector(triangle.c)});
++                ToPublicVector(triangle.c),
++                triangle.surface});
+     }
+ 
+     const std::vector<VehicleCollisionShapeEntry> &shapes =

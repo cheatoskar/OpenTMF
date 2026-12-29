@@ -45,7 +45,14 @@ pub struct Previewer {
 /// Where preview and test-drive files go: `<data dir>/editor`.
 #[cfg_attr(not(feature = "fv"), allow(dead_code))]
 pub fn work_dir() -> PathBuf {
-    tmf_paths::data_dir().unwrap_or_else(std::env::temp_dir).join("editor")
+    tmf_paths::shared_dir().unwrap_or_else(std::env::temp_dir).join("editor")
+}
+
+/// A track file in `dir` nobody else writes: other threads and other running editors ask at the same time.
+pub(crate) fn own_file(dir: &Path, name: &str) -> PathBuf {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!("{name}-{}-{n}.Challenge.Gbx", std::process::id()))
 }
 
 impl Previewer {
@@ -123,13 +130,20 @@ pub(crate) fn mood_for(packs: &Path, bytes: &[u8], cache: &mut Option<(String, M
 
 #[cfg(feature = "fv")]
 fn load(packs: Option<&Path>, req: Request, recorder: Option<&crate::Recorder>) -> Result<Loaded, String> {
-    let t0 = std::time::Instant::now();
     let packs = packs.ok_or("game packs not found")?;
     let dir = work_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", crate::state::log_path(&dir)))?;
-    let path = dir.join("Preview.Challenge.Gbx");
-    std::fs::write(&path, &req.bytes).map_err(|e| format!("{}: {e}", crate::state::log_path(&path)))?;
-    let sim = tmf_physics::ForeverSimulation::open(packs, &path, tmf_scene::Mode::Live).map_err(|e| e.to_string())?;
+    let path = own_file(&dir, "Preview");
+    let loaded = load_from(packs, &path, req, recorder);
+    let _ = std::fs::remove_file(&path);
+    loaded
+}
+
+#[cfg(feature = "fv")]
+fn load_from(packs: &Path, path: &Path, req: Request, recorder: Option<&crate::Recorder>) -> Result<Loaded, String> {
+    let t0 = std::time::Instant::now();
+    std::fs::write(path, &req.bytes).map_err(|e| format!("{}: {e}", crate::state::log_path(path)))?;
+    let sim = tmf_physics::ForeverSimulation::open(packs, path, tmf_scene::Mode::Live).map_err(|e| e.to_string())?;
     let car = sim.car_model().ok().flatten();
     let scene = req.want_scene.then(|| -> SceneData {
         let scene = sim.render_scene().map_err(|e| e.to_string())?;
@@ -141,7 +155,7 @@ fn load(packs: Option<&Path>, req: Request, recorder: Option<&crate::Recorder>) 
         car,
         scene,
         sim: req.hidden.is_empty().then(|| match recorder {
-            Some(r) => (r.0)(sim, &path),
+            Some(r) => (r.0)(sim, path),
             None => Box::new(sim) as Box<dyn Simulation>,
         }),
         hidden: req.hidden,

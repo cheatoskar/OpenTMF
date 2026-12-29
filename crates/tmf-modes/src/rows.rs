@@ -501,7 +501,7 @@ mod tests {
             let mut out = crate::Outcome::default();
             for i in 0..100 {
                 let at = add(add(r[lane].ground, scale(r[lane].up, 0.5)), [0.0, 0.0, -10.0 + 0.2 * i as f32]);
-                let p = crate::PlayerTick { motion: tmf_scene::CarMotion { position: at, rotation: [0.0, 0.0, 0.0, 1.0], velocity: [0.0, 0.0, 20.0], ..Default::default() }, ground: [Some(0); 4], progress: 0, respawns: 0, finish_ms: None, button: false };
+                let p = crate::PlayerTick { motion: tmf_scene::CarMotion { position: at, rotation: [0.0, 0.0, 0.0, 1.0], velocity: [0.0, 0.0, 20.0], ..Default::default() }, ground: [Some(0); 4], progress: 0, respawns: 0, finish_ms: None, button: false, burned: 0 };
                 g.tick(&[Some(p)], &mut out);
             }
             let left = g.view().boxes;

@@ -1,0 +1,22 @@
+[
+  {
+    "id": "club",
+    "at": "left",
+    "size": [0.19, 0.13],
+    "items": [
+      { "kind": "icon", "area": [0.03, 0.06, 0.1, 0.22], "icon": "star", "color": "fc0" },
+      { "kind": "text", "area": [0.15, 0.06, 0.81, 0.22], "text": "$fc0Club night$g on Friday" },
+      { "kind": "table", "area": [0.04, 0.34, 0.92, 0.36], "rows": [["Season", "3 of 8"], ["Leader", "$0f0Ada"]] },
+      { "kind": "bar", "area": [0.04, 0.8, 0.92, 0.1], "value": 0.375, "color": "0af" }
+    ]
+  },
+  {
+    "id": "join",
+    "at": "left",
+    "size": [0.19, 0.036],
+    "back": false,
+    "items": [
+      { "kind": "button", "area": [0, 0, 1, 1], "text": "I will be there", "action": 1, "color": "063c" }
+    ]
+  }
+]

@@ -45,7 +45,7 @@ fn skin_roots(user_dirs: &[PathBuf], game_dir: &Path) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = user_dirs.to_vec();
     roots.push(tmf_paths::child_ci(game_dir, "GameData"));
     // Skins of our painter live in `<data>/Skins/Vehicles` (`tmf_skin::own_skins_root`): the data folder is a root too.
-    roots.extend(tmf_paths::data_dir());
+    roots.extend(tmf_paths::shared_dir());
     roots
 }
 

@@ -10,22 +10,34 @@ use tmf_render::DynamicObject;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::KeyCode;
 
-use crate::placing::{Act, Placing};
+use crate::pieces::OwnBlocks;
+use crate::placing::{Act, BarTile, Placing};
+use crate::toolbox::Tab;
 use crate::ui::UiAction;
 use crate::{App, preview, view};
 
-/// A test drive the editor cannot do itself, because its own drive knows no added rules.
+/// A drive the host does as a race of its own: the drive of the editor knows no added rules and no countdown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DriveAsk {
     /// The track as it is now, a file of its own.
     pub track: PathBuf,
     pub players: usize,
+    /// The run that validates the track, from its start and with the countdown. A test drive starts at once.
+    pub validate: bool,
+    /// The car starts on the ground under this place.
+    pub from: Option<Spot>,
+}
+
+/// The tile of the bar a digit stands for; 0 is the tenth.
+pub(crate) fn digit(code: KeyCode) -> Option<usize> {
+    use KeyCode::{Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9};
+    [Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9, Digit0].iter().position(|k| *k == code)
 }
 
 impl App {
     /// For the track as it was opened.
     pub(crate) fn begin_placing(&mut self) {
-        let blocks_only = self.state.simple.is_some() || self.state.puzzle.is_some() || self.replay.is_some() || self.painter_only;
+        let blocks_only = !crate::MODS || self.state.simple.is_some() || self.state.puzzle.is_some() || self.replay.is_some() || self.painter_only;
         self.placing = if blocks_only {
             None
         } else {
@@ -40,24 +52,29 @@ impl App {
 
     /// The blocks' own cursor is away while objects are placed.
     pub(crate) fn hides_cursor(&self) -> bool {
-        self.placing_open()
+        self.placing_open() || self.pieces_open()
     }
 
     /// Before the interface of the frame.
     pub(crate) fn placing_frame(&mut self) {
         let shapes = self.view.take_shapes();
+        if let Some(p) = self.placing.as_mut() {
+            if let Some(s) = shapes {
+                p.blocks_changed(s);
+            }
+            p.poll();
+        }
+        self.aim_placing();
+    }
+
+    fn aim_placing(&mut self) {
         let free = self.drive.is_none() && self.pointer_inside && !self.alt() && !self.held.drag.active();
         let ray = self.gfx.as_ref().filter(|g| free && !g.overlay.over_ui()).and_then(|g| {
             let (w, h) = g.size();
             Some(view::pixel_ray(&self.cam.camera(g.aspect()), self.mouse_px?, [w as f32, h as f32]))
         });
         let ahead = self.cam.target - self.cam.eye();
-        let Some(p) = self.placing.as_mut() else { return };
-        if let Some(s) = shapes {
-            p.blocks_changed(s);
-        }
-        p.poll();
-        if p.open {
+        if let Some(p) = self.placing.as_mut().filter(|p| p.open) {
             p.point(ray, heading_of(ahead));
         }
     }
@@ -74,22 +91,43 @@ impl App {
 
     /// Names over the things in window pixels.
     pub(crate) fn object_labels(&self) -> Vec<([f32; 2], Text)> {
-        let (Some(p), Some(g)) = (self.placing.as_ref().filter(|p| p.open), self.gfx.as_ref()) else { return Vec::new() };
-        let (w, h) = g.size();
-        let cam = self.cam.camera(g.aspect());
+        let Some(p) = self.placing.as_ref().filter(|p| p.open) else { return Vec::new() };
         let eye = self.cam.eye();
         let all = p.labels().into_iter().filter(|(at, _)| at.distance(eye) < 1500.0);
-        all.filter_map(|(at, text)| {
-            let v = cam.proj * cam.view * at.extend(1.0);
-            let ndc = (v.w > 0.1).then(|| v.truncate() / v.w)?;
-            Some(([(ndc.x + 1.0) * 0.5 * w as f32, (1.0 - ndc.y) * 0.5 * h as f32], text))
-        })
-        .collect()
+        all.filter_map(|(at, text)| Some((self.on_screen(at)?, text))).collect()
+    }
+
+    /// In window pixels.
+    pub(crate) fn on_screen(&self, at: Vec3) -> Option<[f32; 2]> {
+        let g = self.gfx.as_ref()?;
+        let (w, h) = g.size();
+        let cam = self.cam.camera(g.aspect());
+        let v = cam.proj * cam.view * at.extend(1.0);
+        let ndc = (v.w > 0.1).then(|| v.truncate() / v.w)?;
+        Some([(ndc.x + 1.0) * 0.5 * w as f32, (1.0 - ndc.y) * 0.5 * h as f32])
     }
 
     pub(crate) fn draw_placed(&self, out: &mut Vec<DynamicObject>) {
         let (Some(p), Some(g)) = (&self.placing, &self.gfx) else { return };
-        let (solid, glass) = p.picture();
+        let (mut solid, mut glass) = p.picture_without(!self.models.surfaces().is_empty(), |o, look| self.models.draw(o, look, out));
+        out.extend_from_slice(self.models.surfaces());
+        // The piece that is being cut has those of the preview.
+        let own = self.pieces.as_ref().filter(|o| !o.previewed().is_empty()).map(OwnBlocks::doors);
+        for d in own.as_deref().unwrap_or(p.doors()) {
+            if !self.models.draw(d, tmf_place::Look::Placed, out) {
+                tmf_place::shape(&tmf_place::Item::Object(*d), tmf_place::Look::Placed, &mut solid, &mut glass);
+            }
+        }
+        for d in self.pieces.as_ref().map_or(Vec::new(), OwnBlocks::coming_doors) {
+            tmf_place::shape(&tmf_place::Item::Object(d), tmf_place::Look::Coming, &mut solid, &mut glass);
+        }
+        if let (true, Some(clip), Some(m)) = (self.region.pasting && self.region_active(), &self.state.clipboard, self.paste_motion()) {
+            for i in clip.carried.items.iter().map(|i| m.item(i)) {
+                if !matches!(&i, tmf_place::Item::Object(o) if self.models.draw(o, tmf_place::Look::Coming, out)) {
+                    tmf_place::shape(&i, tmf_place::Look::Coming, &mut solid, &mut glass);
+                }
+            }
+        }
         // The shapes stand on the middle of their foot, the helper cube on its corner.
         let corner = Mat4::from_translation(Vec3::new(-0.5, 0.0, -0.5));
         for (mesh, boxes) in [(g.helpers.cube, solid), (g.helpers.glass, glass)] {
@@ -103,6 +141,10 @@ impl App {
             return false;
         }
         let alt = self.alt();
+        // The pointer may have moved since the last picture.
+        if !over_ui && matches!(event, WindowEvent::MouseInput { .. }) {
+            self.aim_placing();
+        }
         let Some(p) = self.placing.as_mut() else { return false };
         match event {
             // Also ends over a panel; the camera drag of the editor ends with the same event.
@@ -145,10 +187,12 @@ impl App {
         let turn = if shift { 45.0 } else { 5.0 };
         let Some(p) = self.placing.as_mut() else { return false };
         match code {
-            KeyCode::KeyZ if ctrl => p.undo(!shift),
-            KeyCode::KeyY if ctrl => p.undo(false),
-            KeyCode::KeyU => p.undo(true),
-            KeyCode::KeyR => p.undo(false),
+            KeyCode::KeyZ if ctrl => self.undo_step(!shift),
+            KeyCode::KeyY if ctrl => self.undo_step(false),
+            KeyCode::KeyU => self.undo_step(true),
+            KeyCode::KeyR => self.undo_step(false),
+            KeyCode::KeyB if !ctrl => self.choose_tab(Tab::Area),
+            KeyCode::KeyO if !ctrl => self.choose_tab(Tab::Free),
             KeyCode::KeyQ => p.turn(turn),
             KeyCode::KeyE => p.turn(-turn),
             KeyCode::NumpadAdd | KeyCode::Equal => p.widen(1.0),
@@ -156,19 +200,17 @@ impl App {
             KeyCode::PageUp | KeyCode::PageDown => p.reorder(code == KeyCode::PageDown),
             KeyCode::Delete => p.delete(),
             KeyCode::Escape => p.escape(),
-            KeyCode::Backquote => {
+            KeyCode::KeyP => {
                 p.placer.cancel();
                 p.open = false;
             }
-            KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 | KeyCode::Digit5 | KeyCode::Digit6 | KeyCode::Digit7 if !ctrl => {
-                let keys = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7];
-                let tool = keys.iter().position(|k| *k == code).and_then(|n| p.tools.objects().get(n).copied());
-                if let Some(t) = tool {
-                    p.placer.set_tool(t);
-                }
-            }
+            KeyCode::Backquote => p.leave(),
             KeyCode::KeyS | KeyCode::KeyG | KeyCode::Comma | KeyCode::F5 | KeyCode::Numpad2 | KeyCode::Numpad4 | KeyCode::Numpad6 | KeyCode::Numpad8 => return false,
-            _ => {}
+            _ => match digit(code).filter(|_| !ctrl).and_then(|n| p.bar().get(n).copied()) {
+                Some(BarTile::Tile(t)) => p.take(t),
+                Some(BarTile::Folder(g)) => p.inside = Some(g),
+                None => {}
+            },
         }
         true
     }
@@ -180,25 +222,13 @@ impl App {
         self.sync_objects();
         let Some(p) = self.placing.as_mut() else { return false };
         match a {
-            UiAction::Undo if open => p.undo(true),
-            UiAction::Redo if open => p.undo(false),
             // Never without a word: what is not finished would be missing in the file.
             UiAction::Save | UiAction::QuitKeep => match p.unfinished() {
                 Some(why) => p.say(Text::new("Not saved. %1").and(why)),
                 None => return false,
             },
-            UiAction::TestDrive if self.args.host_drives && p.has_modes() => self.ask_drive(),
-            UiAction::Validate => {
-                if p.has_modes() {
-                    p.say("The author time is driven without the objects of the track.");
-                }
-                return false;
-            }
             // The arrow leads from the objects back to the block pages.
-            UiAction::FolderUp if open => {
-                p.placer.cancel();
-                p.open = false;
-            }
+            UiAction::FolderUp if open => p.leave(),
             // These work on blocks: the objects make room for them.
             UiAction::Underground | UiAction::Entry(_) | UiAction::Block(_) | UiAction::ToggleErase | UiAction::ToggleSkin | UiAction::ToggleTestMode if open => {
                 p.placer.cancel();
@@ -206,6 +236,7 @@ impl App {
                 return false;
             }
             UiAction::Objects(act) => self.placing_act(*act),
+            UiAction::Region(act) => self.region_act(*act),
             _ => return false,
         }
         true
@@ -217,22 +248,20 @@ impl App {
             Act::Open(on) => {
                 p.placer.set_tool(Tool::Select);
                 p.open = on && p.offered();
+                p.inside = None;
                 if p.open {
-                    self.state.erase = false;
-                    self.state.skin_tool = false;
-                    self.state.area = None;
-                    self.state.copy_anchor = None;
-                    self.test_mode = false;
-                    self.select_mode = false;
-                    if self.underground {
-                        self.underground = false;
-                        self.view.set_hide_terrain(false);
-                    }
+                    self.unmark(crate::region_run::Mark::Off);
+                    self.close_block_tools();
                 }
             }
-            Act::Undo(back) => p.undo(back),
+            Act::Turn(degrees) => p.turn(degrees),
+            Act::Widen(metres) => p.widen(metres),
+            Act::Order(later) => p.reorder(later),
+            Act::Delete => p.delete(),
             Act::Check => p.check(),
             Act::Tool(t) => p.placer.set_tool(t),
+            Act::Tile(t) => p.take(t),
+            Act::Group(g) => p.inside = Some(g),
             Act::Grid => {
                 let start = self.start_spot();
                 if let Some(p) = self.placing.as_mut() {
@@ -243,10 +272,16 @@ impl App {
                 p.allowed = set;
                 p.commit();
             }
-            Act::Collide(on) => p.set_collide(on),
+            Act::Collide(on) => p.set_need("collision", on),
+            Act::PortalsForAll(on) => p.set_need("portal", on),
             Act::Players(n) => p.players = n,
             // Several players only drive in the host, also without added rules on the track.
-            Act::Drive if self.args.host_drives && p.players > 1 => self.ask_drive(),
+            Act::Drive if self.args.host_drives && p.players > 1 => {
+                let players = p.players;
+                if let Err(why) = self.ask_drive(players, false, None) {
+                    self.say(why);
+                }
+            }
             Act::Drive => self.handle_action(UiAction::TestDrive),
             Act::Show(i) => self.show_object(i),
             Act::ShowLost => {
@@ -256,6 +291,22 @@ impl App {
             }
             Act::DeleteLost => p.delete_lost(),
             Act::CloseNotice => p.notice = None,
+            Act::Ground(g) => p.set_ground(g),
+        }
+    }
+
+    /// The tools for blocks make room for those of the added things.
+    pub(crate) fn close_block_tools(&mut self) {
+        self.state.erase = false;
+        self.state.skin_tool = false;
+        self.state.area = None;
+        self.state.copy_anchor = None;
+        self.test_mode = false;
+        self.select_mode = false;
+        self.taking = false;
+        if self.underground {
+            self.underground = false;
+            self.view.set_hide_terrain(false);
         }
     }
 
@@ -279,20 +330,67 @@ impl App {
         Some(Spot { ground: car.position, heading: heading_of(Quat::from_array(car.rotation) * Vec3::Z) })
     }
 
-    fn ask_drive(&mut self) {
-        let ready = if self.state.map.is_complete(&self.state.cat) {
-            let dir = preview::work_dir();
-            let track = dir.join("Objects.Challenge.Gbx");
-            let written = self.state.file_bytes().and_then(|b| std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&track, b)).map_err(|e| e.to_string()));
-            written.map(|()| track).map_err(Text::from)
-        } else {
-            Err(Text::new("The track needs a start and a finish first."))
-        };
-        let Some(p) = self.placing.as_mut() else { return };
-        match ready {
-            Ok(track) => self.drive_ask = Some(DriveAsk { track, players: p.players }),
-            Err(why) => p.say(why),
+    /// The track has nothing the original does not know; the rest only works in a race of the host.
+    fn is_plain(&self) -> bool {
+        let c = &self.state.map.challenge;
+        matches!(c.mode_text(), Ok(None)) && matches!(c.pieces(), Ok(None))
+    }
+
+    /// `from`: another place than the start. The original starts at once and without a countdown.
+    pub(crate) fn test_drive(&mut self, from: Option<Spot>) -> Result<(), String> {
+        if self.args.host_drives && !self.is_plain() {
+            let players = self.placing.as_ref().map_or(1, |p| p.players);
+            return self.ask_drive(players, false, from);
         }
+        self.drive_record = false;
+        self.drive_from = from;
+        self.try_start_drive().map(|_| ())
+    }
+
+    /// A normal race, whose time becomes that of the author.
+    pub(crate) fn validation_run(&mut self) -> Result<(), String> {
+        if self.args.host_drives && self.state.puzzle.is_none() {
+            return self.ask_drive(1, true, None);
+        }
+        if !self.is_plain() {
+            self.say("This track can only be validated in the editor of the game window.".into());
+            return Ok(());
+        }
+        self.drive_record = true;
+        self.drive_from = None;
+        self.try_start_drive().map(|_| ())
+    }
+
+    fn ask_drive(&mut self, players: usize, validate: bool, from: Option<Spot>) -> Result<(), String> {
+        if !self.state.map.is_complete(&self.state.cat) {
+            self.say("The track needs a start and a finish first.".into());
+            return Ok(());
+        }
+        let dir = preview::work_dir();
+        let track = dir.join(format!("Objects-{}.Challenge.Gbx", std::process::id()));
+        let bytes = self.state.file_bytes()?;
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&track, bytes)).map_err(|e| e.to_string())?;
+        self.host_drive = Some((self.state.revision, validate));
+        self.drive_ask = Some(DriveAsk { track, players, validate, from });
+        Ok(())
+    }
+
+    /// The best time of the runs the host did for the last [`DriveAsk`]; `None`: nobody reached the finish.
+    pub fn driven(&mut self, best_ms: Option<u32>) {
+        if let (Some((revision, true)), Some(ms)) = (self.host_drive.take(), best_ms)
+            && revision == self.state.revision
+        {
+            self.state.set_author_time(ms);
+            // As after a run of our own: only the info field shows it.
+            self.state.status.clear();
+        }
+    }
+
+    /// The top of the cell under the cursor, looking where the cursor does.
+    pub(crate) fn cursor_spot(&self) -> Spot {
+        let c = self.state.cursor;
+        let top = crate::cell_center(&self.state, [c.cell[0], c.cell[1] + 1, c.cell[2]]);
+        Spot { ground: top.to_array(), heading: (360.0 - 90.0 * f32::from(c.dir as u8)) % 360.0 }
     }
 
     /// The host drives this and calls [`App::resume`] afterwards.
@@ -313,8 +411,9 @@ impl App {
 
     /// Why a drive did not start.
     pub fn say(&mut self, why: String) {
-        if let Some(p) = self.placing.as_mut() {
-            p.say(why);
+        match self.placing.as_mut() {
+            Some(p) => p.say(why),
+            None => self.state.status = why,
         }
     }
 }
@@ -333,6 +432,86 @@ impl Kept {
     pub fn add(&mut self, mesh: &Arc<tmf_scene::Mesh>, at: Mat4, material: u32) {
         if self.on {
             self.shapes.push((mesh.clone(), at, material));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Args, placing};
+    use tmf_editor::Dir;
+
+    fn put(app: &mut App, name: &str, cell: [i32; 3]) {
+        assert!(app.state.toolbar.select_name(name), "{name}");
+        app.state.set_cursor(cell);
+        app.state.place().unwrap();
+    }
+
+    fn straight(host_drives: bool) -> App {
+        let mut app = App::new(Args { objects: placing::Tools::ALL, host_drives, ..Args::default() }).unwrap();
+        app.state.cursor.dir = Dir::North;
+        put(&mut app, "StadiumRoadMainStartLine", [16, 1, 8]);
+        put(&mut app, "StadiumRoadMain", [16, 1, 9]);
+        put(&mut app, "StadiumRoadMainFinishLine", [16, 1, 10]);
+        app
+    }
+
+    #[test]
+    #[ignore = "needs the game packs"]
+    fn the_host_drives_the_validation_and_what_only_it_can_drive() {
+        let mut app = straight(true);
+        app.handle_action(UiAction::TestDrive);
+        assert!(app.take_drive_ask().is_none(), "a plain track is driven here, at once");
+        app.handle_action(UiAction::Validate);
+        let ask = app.take_drive_ask().unwrap();
+        assert!(ask.validate && ask.players == 1 && ask.from.is_none() && ask.track.is_file());
+        app.driven(None);
+        assert!(!app.state.is_validated(), "nobody reached the finish");
+        app.handle_action(UiAction::Validate);
+        app.driven(Some(5470));
+        assert!(app.state.is_validated() && app.state.map.challenge.parameters.author_time == 5470);
+        assert!(app.placing.as_ref().unwrap().notice.is_none());
+
+        // The drivers' portals change the track: the old time is void, and every drive is the host's.
+        app.handle_action(UiAction::Objects(Act::PortalsForAll(true)));
+        app.handle_action(UiAction::TestDrive);
+        assert!(!app.state.is_validated());
+        let ask = app.take_drive_ask().unwrap();
+        assert!(!ask.validate);
+        let text = tmf_editor::mode_chunk::read(&std::fs::read(&ask.track).unwrap()).unwrap().unwrap();
+        assert!(tmf_modes::objects::Course::parse(&text).unwrap().modes().eq(["portal"]), "{text}");
+        app.driven(Some(4000));
+        assert!(!app.state.is_validated(), "a test drive validates nothing");
+        app.handle_action(UiAction::Validate);
+        put(&mut app, "StadiumRoadMain", [4, 1, 4]);
+        app.driven(Some(4000));
+        assert!(!app.state.is_validated(), "of a track that is not this one any more");
+
+        let mut app = straight(false);
+        app.handle_action(UiAction::Objects(Act::PortalsForAll(true)));
+        app.handle_action(UiAction::Validate);
+        assert!(app.take_drive_ask().is_none() && !app.drive_requested && app.placing.as_ref().unwrap().notice.is_some(), "nobody here can drive it as it is");
+    }
+
+    #[test]
+    #[ignore = "needs the game packs"]
+    fn a_car_from_the_cursor_looks_where_a_start_there_would() {
+        for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
+            let mut app = App::new(Args::default()).unwrap();
+            app.state.cursor.dir = dir;
+            put(&mut app, "StadiumRoadMainStartLine", [16, 1, 16]);
+            app.request_sim();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !app.sim.as_ref().is_some_and(|s| s.0 == app.state.revision) && std::time::Instant::now() < end {
+                app.pump_sim(Some(std::time::Duration::from_millis(100)));
+            }
+            let (here, start) = (app.cursor_spot(), app.start_spot().unwrap());
+            let off = (here.heading - start.heading).rem_euclid(360.0);
+            assert!(off.min(360.0 - off) < 1.0, "{dir:?}: {} and {}", here.heading, start.heading);
+            let sim = app.sim.take().unwrap().1;
+            let car = crate::drive::Drive::from_spot(sim, &here).unwrap().snapshot().car;
+            assert!((car.position[1] - start.ground[1]).abs() < 0.2, "{dir:?}: {:?}, the start is at {:?}", car.position, start.ground);
         }
     }
 }

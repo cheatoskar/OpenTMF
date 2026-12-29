@@ -1,21 +1,16 @@
 //! The window in which a player ticks the add-ons of a race and sets how each plays: from the split-screen page, before
 //! a track is started alone, and for a game on a server.
 
-use super::menu_net::after;
 use super::*;
 use crate::experiment;
 use crate::split::Device;
 use tmf_menu::screens::{CheckRow, CheckValue, Checklist, Picks};
+use tmf_modes::catalog::{self, Unit};
 use tmf_modes::items::{Item, ItemSet};
 use tmf_mp::game::{Clash, Play, clash};
 use tmf_modes::options::RaceModes;
 use tmf_ui::addons::Addons;
 
-const BOX_SECONDS: [u8; 5] = [2, 5, 10, 20, 30];
-const DISTANCE: [u16; 4] = [0, 50, 100, 200];
-const HELP_AFTER: [u8; 5] = [1, 3, 5, 10, 0];
-const BOUNCE: [u8; 3] = [0, 25, 60];
-const SPIN: [u8; 3] = [0, 35, 70];
 /// Longest text the field on the split-screen page has room for.
 const FIELD_CHARS: usize = 22;
 
@@ -44,14 +39,9 @@ pub(crate) enum Line {
     Preset,
     Mode(&'static str),
     Items,
-    BoxTime,
-    Checkpoints,
-    Reach,
-    OwnOnly,
     FireWater,
-    Help,
-    Bounce,
-    Spin,
+    /// A setting by its mode and key ([`catalog::knob`]).
+    Knob(&'static str, &'static str),
     Item(Item),
     /// All the extra items at once.
     Extras,
@@ -95,17 +85,21 @@ pub(crate) fn reason(c: Clash) -> &'static str {
 }
 
 /// The settings of a mode; only what changes something in this race.
-pub(crate) fn settings(mode: &str, purpose: &Purpose) -> &'static [Line] {
-    match (mode, purpose) {
-        ("items", _) => &[Line::Items, Line::BoxTime, Line::Checkpoints],
-        ("portal", Purpose::Solo(_)) => &[Line::Reach],
-        ("portal", _) => &[Line::Reach, Line::OwnOnly],
+pub(crate) fn settings(mode: &str, purpose: &Purpose) -> Vec<Line> {
+    let mut out = match (mode, purpose) {
+        ("items", _) => vec![Line::Items],
         // Fire and water has no way over the network yet.
-        ("coop", Purpose::Server) => &[Line::Help],
-        ("coop", _) => &[Line::FireWater, Line::Help],
-        ("collision", _) => &[Line::Bounce, Line::Spin],
-        _ => &[],
-    }
+        ("coop", Purpose::Split | Purpose::Solo(_)) => vec![Line::FireWater],
+        _ => Vec::new(),
+    };
+    let knobs = catalog::info(mode).map_or(&[][..], |i| i.knobs);
+    let goes = |k: &&catalog::Knob| match purpose {
+        Purpose::Server => true,
+        Purpose::Split => k.unit != Unit::Arena,
+        Purpose::Solo(_) => !k.others,
+    };
+    out.extend(knobs.iter().filter(goes).map(|k| Line::Knob(k.mode, k.key)));
+    out
 }
 
 /// The quick choice, the modes, the settings of the chosen one.
@@ -134,14 +128,8 @@ pub(crate) fn turn(p: &mut Picker, line: Line, added: &Addons) {
         Line::Preset => next_preset(d, added, play),
         Line::Mode(m) => d.set(m, !d.has(m)),
         Line::Items => p.items = Some(o.items.item_set()),
-        Line::BoxTime => o.items.box_seconds = after(&BOX_SECONDS, o.items.box_seconds),
-        Line::Checkpoints => o.items.checkpoints = after(&[1, 2, 3], o.items.checkpoints),
-        Line::Reach => o.portal.distance = after(&DISTANCE, o.portal.distance),
-        Line::OwnOnly => o.portal.own_only = !o.portal.own_only,
         Line::FireWater => d.set("firewater", !d.has("firewater")),
-        Line::Help => o.coop.help_after = after(&HELP_AFTER, o.coop.help_after),
-        Line::Bounce => o.collision.bounce = after(&BOUNCE, o.collision.bounce),
-        Line::Spin => o.collision.spin = after(&SPIN, o.collision.spin),
+        Line::Knob(m, k) => catalog::knob(m, k).into_iter().for_each(|k| k.step(o)),
         Line::Extras => {
             let set = o.items.item_set();
             let on = set.and(ItemSet::EXTRA) == ItemSet::EXTRA;
@@ -195,11 +183,7 @@ fn next_preset(d: &mut RaceModes, added: &Addons, play: Play) {
 pub(crate) fn row(p: &Picker, line: Line, added: &Addons, tr: &dyn Fn(&str) -> String) -> CheckRow {
     let d = &p.draft;
     let o = &d.options;
-    let count = |n: u8, one: &str, more: &str| if n == 1 { tr(one) } else { tr(more).replace("%1", &n.to_string()) };
-    let strength = |all: [u8; 3], v: u8| match all.iter().position(|x| *x == v) {
-        Some(i) => tr(["|Modes|None", "|Modes|Normal", "|Modes|Strong"][i]),
-        None => format!("{v} %"),
-    };
+    let count = |n: u32, one: &str, more: &str| if n == 1 { tr(one) } else { tr(more).replace("%1", &n.to_string()) };
     let text = CheckValue::Text;
     let (label, value) = match line {
         Line::Preset => {
@@ -214,17 +198,29 @@ pub(crate) fn row(p: &Picker, line: Line, added: &Addons, tr: &dyn Fn(&str) -> S
             let t = if n == all { tr("|Modes|All") } else { tr("|Modes|%1 of %2").replace("%1", &n.to_string()).replace("%2", &all.to_string()) };
             ("|Modes|Which items", text(t))
         }
-        Line::BoxTime => ("|Modes|Box returns after", text(format!("{} s", o.items.box_seconds))),
-        Line::Checkpoints => ("|Modes|Item boxes at", text(count(o.items.checkpoints, "|Modes|every checkpoint", "|Modes|every %1. checkpoint"))),
-        Line::Reach => ("|Modes|Reach", text(if o.portal.distance == 0 { tr("|Modes|Unlimited") } else { format!("{} m", o.portal.distance) })),
-        Line::OwnOnly => ("|Modes|Only own portals", CheckValue::Lamp(o.portal.own_only)),
         Line::FireWater => ("|Modes|Fire and water", CheckValue::Lamp(d.has("firewater"))),
-        Line::Help => {
-            let t = if o.coop.help_after == 0 { tr("|Modes|Never") } else { count(o.coop.help_after, "|Modes|1 respawn", "|Modes|%1 respawns") };
-            ("|Modes|Way opens after", text(t))
+        Line::Knob(m, k) => {
+            let Some(k) = catalog::knob(m, k) else { return CheckRow { text: String::new(), value: text(String::new()) } };
+            let v = k.get(o);
+            let value = match (k.unit, v) {
+                (Unit::Switch, _) => CheckValue::Lamp(v == 1),
+                (Unit::Seconds, _) => text(format!("{v} s")),
+                (Unit::Metres, 0) => text(tr("|Modes|Unlimited")),
+                (Unit::Metres, _) => text(format!("{v} m")),
+                (Unit::Minutes | Unit::Goals, 0) => text(tr("|Modes|Unlimited")),
+                (Unit::Minutes, _) => text(format!("{v} min")),
+                (Unit::Goals, _) => text(v.to_string()),
+                (Unit::Checkpoints, _) => text(count(v, "|Modes|every checkpoint", "|Modes|every %1. checkpoint")),
+                (Unit::Respawns, 0) => text(tr("|Modes|Never")),
+                (Unit::Respawns, _) => text(count(v, "|Modes|1 respawn", "|Modes|%1 respawns")),
+                (Unit::Arena, _) => text(tr(["|Modes|By the number of players", "|Modes|Small arena", "|Modes|Large arena"][(v as usize).min(2)])),
+                (Unit::Strength, _) => text(match k.steps.iter().position(|s| *s == v) {
+                    Some(i) => tr(["|Modes|None", "|Modes|Normal", "|Modes|Strong"][i]),
+                    None => format!("{v} %"),
+                }),
+            };
+            (k.short, value)
         }
-        Line::Bounce => ("|Modes|Bounce", text(strength(BOUNCE, o.collision.bounce))),
-        Line::Spin => ("|Modes|Spin", text(strength(SPIN, o.collision.spin))),
         Line::Extras => ("|Modes|Extra items", CheckValue::Lamp(o.items.item_set().and(ItemSet::EXTRA) == ItemSet::EXTRA)),
         Line::Item(i) => (i.name(), CheckValue::Lamp(o.items.item_set().has(i))),
     };
@@ -286,10 +282,10 @@ pub(super) fn field_text(modes: &[&'static str], tr: &dyn Fn(&str) -> String) ->
 }
 
 /// What two players on one keyboard should know before the start; the mouse goes to `sicht::mouse_player`.
-pub(super) fn mouse_note(seats: &[Option<Device>], added: &Addons, chosen: &RaceModes, play: Play, tr: &dyn Fn(&str) -> String) -> Option<String> {
+pub(super) fn mouse_note(seats: &[Option<Device>], added: &Addons, modes: &[&'static str], tr: &dyn Fn(&str) -> String) -> Option<String> {
     let seat_of = |d| seats.iter().position(|s| *s == Some(d));
     let (wasd, arrows) = (seat_of(Device::Wasd)?, seat_of(Device::Arrows)?);
-    let text = if experiment::picked(added, chosen, play).contains(&"portal") {
+    let text = if modes.contains(&"portal") {
         screens::SPLIT_NOTE_AIM
     } else if added.unlocks("firstperson") {
         screens::SPLIT_NOTE_LOOK
@@ -314,7 +310,7 @@ fn into_game(d: &RaceModes, g: &mut tmf_mp::game::Game) {
 impl MenuFront {
     fn picker_screen(&mut self, p: &Picker) -> Option<Screen> {
         let d = self.data.as_mut()?;
-        let art = p.items.map(|_| *self.item_art.get_or_insert_with(|| crate::item_hud::textures(&mut d.set.textures)));
+        let art = p.items.map(|_| *self.item_art.get_or_insert_with(|| crate::modes::items::hud::textures(&mut d.set.textures)));
         let tr = |m: &str| d.set.assets.catalog.tr(m).to_string();
         match p.items {
             Some(_) => {
@@ -456,11 +452,11 @@ mod tests {
     use std::cell::RefCell;
 
     fn added(ids: &[&str]) -> Addons {
-        Addons { added: ids.iter().map(|s| s.to_string()).collect() }
+        Addons { added: ids.iter().map(|s| s.to_string()).collect(), ..Default::default() }
     }
 
     fn all() -> Addons {
-        added(&["kart", "portal", "coop", "collision", "firstperson", "track3d"])
+        added(&["kart", "portal", "coop", "collision", "football", "firstperson", "track3d"])
     }
 
     fn picker(purpose: Purpose) -> Picker {
@@ -485,7 +481,7 @@ mod tests {
     fn the_right_side_has_the_settings_of_the_chosen_one() {
         let a = all();
         let mut p = picker(Purpose::Split);
-        let left = [Line::Preset, Line::Mode("items"), Line::Mode("portal"), Line::Mode("coop"), Line::Mode("collision")];
+        let left = [Line::Preset, Line::Mode("items"), Line::Mode("portal"), Line::Mode("coop"), Line::Mode("collision"), Line::Mode("football")];
         assert_eq!((lines(&p, &a), p.chosen), (left.to_vec(), "items"));
         for m in ["portal", "coop", "collision"] {
             turn(&mut p, Line::Mode(m), &a);
@@ -493,9 +489,9 @@ mod tests {
         assert_eq!(experiment::picked(&a, &p.draft, p.play), ["portal", "coop", "collision"], "any combination");
         assert_eq!(lines(&p, &a), left, "items are not ticked");
         p.chosen = "portal";
-        assert_eq!(lines(&p, &a)[left.len()..], [Line::Reach, Line::OwnOnly]);
+        assert_eq!(lines(&p, &a)[left.len()..], [Line::Knob("portal", "distance"), Line::Knob("portal", "own_only")]);
         p.chosen = "coop";
-        assert_eq!(lines(&p, &a)[left.len()..], [Line::FireWater, Line::Help]);
+        assert_eq!(lines(&p, &a)[left.len()..], [Line::FireWater, Line::Knob("coop", "help_after")]);
         assert_eq!(Picker::new(Purpose::Split, Play::Cup, p.draft.clone(), &a).chosen, "portal", "opens on what is on");
         assert_eq!(lines(&picker(Purpose::Split), &added(&["portal"])), [Line::Preset, Line::Mode("portal")]);
     }
@@ -544,9 +540,11 @@ mod tests {
         p.chosen = "portal";
         let l = lines(&p, &a);
         let go = |key, from: usize, near: usize| step(&l, p.chosen, key, Some(from), Some(near));
-        assert_eq!(go(Key::Right, 2, 6), Some(5), "the first setting");
-        assert_eq!(go(Key::Left, 6, 3), Some(2), "back to the chosen one");
-        assert_eq!(go(Key::Down, 0, 5), Some(2));
+        // The template, the modes, then the settings.
+        let first = 1 + experiment::CHOICES.len();
+        assert_eq!(go(Key::Right, 2, first + 1), Some(first), "the first setting");
+        assert_eq!(go(Key::Left, first + 1, 3), Some(2), "back to the chosen one");
+        assert_eq!(go(Key::Down, 0, first), Some(2));
         assert_eq!(go(Key::Down, 2, 3), Some(3));
         p.draft.set("portal", false);
         let l = lines(&p, &a);
@@ -557,7 +555,7 @@ mod tests {
     fn two_on_one_keyboard_are_told_who_has_the_mouse() {
         let mut d = RaceModes::default();
         let halves = [Some(Device::Pad(0)), Some(Device::Arrows), Some(Device::Wasd)];
-        let note = |seats: &[Option<Device>], a: &Addons, d: &RaceModes| mouse_note(seats, a, d, Play::Race, &|m| m.to_string());
+        let note = |seats: &[Option<Device>], a: &Addons, d: &RaceModes| mouse_note(seats, a, &experiment::picked(a, d, Play::Race), &|m| m.to_string());
         let (portal, seat) = (added(&["portal", "kart"]), added(&["firstperson"]));
         assert_eq!(note(&halves, &portal, &d), None, "portals are not ticked");
         assert!(note(&halves, &seat, &d).unwrap().contains("player 3"));
@@ -576,7 +574,7 @@ mod tests {
         for m in experiment::CHOICES {
             p.draft.set(m, true);
         }
-        for line in experiment::CHOICES.into_iter().flat_map(|m| settings(m, &Purpose::Split)).copied().filter(|l| *l != Line::Items) {
+        for line in experiment::CHOICES.into_iter().flat_map(|m| settings(m, &Purpose::Split)).filter(|l| *l != Line::Items) {
             for d in round(&mut p, line, &a) {
                 assert_eq!(d.clone().cleaned(), d, "{line:?}");
             }
@@ -588,7 +586,7 @@ mod tests {
     fn back_undoes_forward() {
         let a = all();
         let mut p = picker(Purpose::Split);
-        for line in [Line::Preset, Line::Reach, Line::Help, Line::Bounce, Line::BoxTime, Line::OwnOnly] {
+        for line in [Line::Preset].into_iter().chain(catalog::knobs().map(|k| Line::Knob(k.mode, k.key))) {
             for _ in 0..3 {
                 let before = p.draft.clone();
                 turn(&mut p, line, &a);

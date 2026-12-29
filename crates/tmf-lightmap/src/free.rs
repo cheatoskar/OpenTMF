@@ -31,7 +31,13 @@ impl FreeLight {
         // The rows with lamps hold only where there are lamps; the empty stadium has forty.
         p.lights = vec![BakeLight { pos: [0.0; 3], dir: [0.0, -1.0, 0.0], color: [0.0; 3], radius: 1.0, cos_inner: 1.0, cos_outer: 0.0, source_size: 0.0 }];
         let p = if p.uses_lights() { p.with_scaled_lamps().unwrap_or(p) } else { p };
-        let of = |m: &str| p.material_table.as_deref().and_then(|t| crate::material_encoding::encoding(t, m)).map(|e| rows(&e));
+        let table = |m: &str| p.material_table.as_deref().and_then(|t| crate::material_encoding::encoding(t, m)).map(|e| rows(&e));
+        // Black, but by day the sun of the shell comes from the shadow buffer, not from G: keep that term.
+        let mut shell = [[0.0; 3]; 4];
+        if let Encoding::AmbDirOcc { g, .. } = &p.encoding {
+            shell[0][1] = g[0] + g[1];
+        }
+        let of = |m: &str| crate::bake::shell_stays_black(m).then_some(shell).or_else(|| table(m));
         Some(FreeLight {
             sky_and_sun: p.encoding.amb_dir_occ(),
             sun_cosine: p.sun_cosine,
@@ -69,6 +75,13 @@ mod tests {
             let g = l.materials[0].expect("grass has rows of its own");
             assert!(!l.sky_and_sun && l.materials[1].is_none() && g[3].iter().all(|v| *v > 0.5), "{mood}: the lamps light the grass");
             assert!(l.lamp_gain(2000.0) > 1.0);
+        }
+        let shell = ["StadiumWarpStands", "StadiumWarpAuvent2", "StadiumWarpGrassPreLightGen", "StadiumWarpGrass"].map(|m| format!("Stadium\\Media\\Material\\{m}.Material.Gbx"));
+        for mood in ["Day", "Sunrise", "Sunset", "Night"] {
+            let l = FreeLight::new("Stadium", mood, shell.iter().map(String::as_str)).unwrap();
+            let sun = if l.sky_and_sun { 1.0 } else { 0.0 };
+            let black = Some([[0.0, sun, 0.0], [0.0; 3], [0.0; 3], [0.0; 3]]);
+            assert_eq!(l.materials.iter().map(|m| *m == black).collect::<Vec<_>>(), [true, true, false, false], "{mood}");
         }
     }
 }

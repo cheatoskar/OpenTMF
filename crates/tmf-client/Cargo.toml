@@ -1,6 +1,6 @@
 [package]
 name = "tmf-client"
-version = "0.4.2"
+version = "0.5.0-beta.1"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -11,13 +11,14 @@ name = "tmf-client"
 path = "src/main.rs"
 
 [features]
+# `mods` is not a feature of this package: crates/tmf-client-mods builds this source with it.
 default = []
 # Real physics (ForeverValidator), ghosts/autosaves and textures from the paks instead of MockSimulation.
 # `cargo build --release -p tmf-client --features fv`
 fv = ["dep:tmf-physics", "dep:tmf-replay", "dep:tmf-gbx", "dep:tmf-media", "tmf-render/pak", "tmf-tmx/textures", "tmf-editor-app/fv", "tmf-skin/body"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv"))', 'cfg(tmf_android_stub)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv", "mods"))', 'cfg(tmf_android_stub)'] }
 
 [dependencies]
 tmf-scene = { path = "../tmf-scene" }
@@ -38,16 +39,13 @@ tmf-library = { path = "../tmf-library" }
 tmf-audio = { path = "../tmf-audio" }
 tmf-pak = { path = "../tmf-pak" }
 tmf-shell = { path = "../tmf-shell" }
-tmf-plugins = { path = "../tmf-plugins" }
 tmf-skin = { path = "../tmf-skin" }
 tmf-tmx = { path = "../tmf-tmx" }
 tmf-mood = { path = "../tmf-mood" }
 tmf-track3d = { path = "../tmf-track3d" }
-tmf-place = { path = "../tmf-place" }
 tmf-fx = { path = "../tmf-fx" }
 tmf-editor = { path = "../tmf-editor", default-features = false }
 tmf-modes = { path = "../tmf-modes" }
-tmf-kart = { path = "../tmf-kart" }
 tmf-editor-app = { path = "../tmf-editor-app", default-features = false }
 tmf-menu = { path = "../tmf-menu", default-features = false }
 tmf-gbx = { path = "../tmf-gbx", optional = true }
@@ -67,7 +65,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # The names in compare photos (photo_labels.rs).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 # Pictures of the pages without a window.

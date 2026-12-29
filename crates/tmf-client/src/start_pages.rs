@@ -23,24 +23,26 @@ pub(crate) static PICTURES: [(&str, &[u8]); ALL.len()] = [
     ("kart", include_bytes!("../../tmf-launcher/assets/addons/kart.jpg")),
     ("portal", include_bytes!("../../tmf-launcher/assets/addons/portal.jpg")),
     ("coop", include_bytes!("../../tmf-launcher/assets/addons/coop.jpg")),
+    ("machines", include_bytes!("../../tmf-launcher/assets/addons/machines.jpg")),
     ("firstperson", include_bytes!("../../tmf-launcher/assets/addons/firstperson.jpg")),
     ("track3d", include_bytes!("../../tmf-launcher/assets/addons/track3d.jpg")),
     ("collision", include_bytes!("../../tmf-launcher/assets/addons/collision.jpg")),
+    ("football", include_bytes!("../../tmf-launcher/assets/addons/football.jpg")),
 ];
 
 const LOGO: (&str, &[u8]) = ("opentmf", include_bytes!("../../../assets/brand/opentmf-front.jpg"));
 
 /// The version [`NEWS`] tells of, without a preview suffix. For a release set the number and the points together; until
 /// then the first page has no news rather than old ones.
-const NEWS_OF: &str = "0.4.2";
+const NEWS_OF: &str = "0.5.0";
 
 /// What is new, 3 to 5 points: heading and one sentence, both msgids of `screens::own_texts`.
 static NEWS: &[(&str, &str)] = &[
-    ("|News|Kart Items reworked", "Hubcaps, banana peel, star and bomb, with pictures, 3D models and a warning sound."),
-    ("|News|Tracks for your cup", "Folders, search, sorting and a preview; change the order or take tracks out again."),
-    ("|News|Chat and votes", "On OpenTMF servers, with the menu on Escape and the race display of the original."),
-    ("|News|One menu on Insert", "Mods, add-ons and graphics in one place, in the look of the launcher."),
-    ("|News|Camera in loops", "Stays inside until the loop is done and changes in split screen too."),
+    ("|News|Car Football", "Two teams, one big ball, two goals: alone, in split screen and on servers."),
+    ("|News|Portal campaign", "Tracks from easy to hard, over water, up towers and through gates."),
+    ("|News|Tracks that move", "Gates, platforms, jump plates and switches, placed in the editor."),
+    ("|News|Public servers", "Join from the list, race for places and vote for the next track."),
+    ("|News|Eight ghosts at once", "Drop replays on the window to race them; all your tracks and medals in the launcher."),
 ];
 
 /// The newer version the launcher knows of, handed over at the start of the game.
@@ -105,9 +107,11 @@ fn short(id: &str) -> &'static str {
         "kart" => "Item boxes on the track: drive through one and use what you get.",
         "portal" => "Place two linked portals and drive through at full speed.",
         "coop" => "Some ways only open when both players do their part.",
+        "machines" => "Gates, platforms and jump plates move on tracks that have them.",
         "firstperson" => "Camera 3 becomes the view from the driver's seat.",
         "track3d" => "Drive on your own 3D models instead of tracks made of blocks.",
         "collision" => "The cars touch and push each other in split screen.",
+        "football" => "Two teams, one big ball, two goals, on a track with a pitch.",
         _ => "",
     }
 }
@@ -117,7 +121,7 @@ fn card(a: &Addon, added: &Addons) -> [&'static str; 2] {
     match a.id {
         _ if !added.has(a.id) => ["Add", "Switches the add-on on"],
         "firstperson" => ["Solo", "Camera 3 in every race"],
-        "track3d" => ["Editors", "Build and drive own tracks"],
+        "track3d" | "machines" => ["Editors", "Build and drive own tracks"],
         _ => ["Choose", "Party Play, split screen"],
     }
 }
@@ -308,7 +312,7 @@ impl MenuFront {
     fn go_to_addon(&mut self, id: &str, catalog: &Catalog) -> Vec<Request> {
         match id {
             "firstperson" => self.open_frame("FrameSoloCampaign", catalog),
-            "track3d" => self.open_frame("FrameEditors", catalog),
+            "track3d" | "machines" => self.open_frame("FrameEditors", catalog),
             _ => {
                 let mut out = self.open_frame("FrameMultiLocal", catalog);
                 out.extend(self.control("FrameMultiLocal", screens::SPLIT_CARD, catalog));
@@ -483,7 +487,7 @@ mod tests {
                 assert!(m.addons.has(id));
                 let want = match id {
                     "firstperson" => "FrameSoloCampaign",
-                    "track3d" => "FrameEditors",
+                    "track3d" | "machines" => "FrameEditors",
                     _ => SPLIT_FRAME,
                 };
                 assert_eq!(m.nav.current(), want, "{id}");

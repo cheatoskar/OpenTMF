@@ -8,16 +8,19 @@ use std::path::PathBuf;
 use tmf_audio::UiSound;
 use tmf_menu::interact::Event;
 use tmf_menu::screens::{self, OnlineTab, Screen};
+use tmf_mp::details::{self, Details, Look, Page, TrackLine};
 use tmf_mp::flow::Mode;
-use tmf_mp::game::{Choice, Game, Modes, Pick, clash, presets};
+use tmf_mp::game::{Choice, Game, Modes, Pick, clash};
 use tmf_mp::invite::Invite;
 use tmf_mp::lan::{Found, Search};
+use tmf_mp::listing::Standing;
 use tmf_mp::{addresses, favourites, refusal};
 use tmf_track3d::library;
 
 use super::menu_online::{Online, Server, mode_icon};
 use super::{Catalog, MenuFront, Request};
-use crate::net_play::{HostSetup, NetRequest, STRANGER, Status, game_title, session_title};
+use crate::net_play::{self, HostSetup, NetRequest, STRANGER, Status, game_title, public_list, session_title};
+use crate::net_rules::RULES;
 
 const LAN: &str = "FrameNetworkLan";
 const CREATE: &str = "FrameNetworkCreate";
@@ -27,6 +30,8 @@ const NEXT_CARD: &str = "CardNetNext";
 const MAX_PASSWORD: usize = 64;
 /// Room for an invitation with the server's key.
 const MAX_ADDRESS: usize = 200;
+/// Room for a key.
+const MAX_KEY: usize = 100;
 pub(super) const RACES: [u8; 8] = [1, 2, 3, 4, 5, 6, 8, 12];
 const LAPS: [Option<u32>; 7] = [None, Some(1), Some(2), Some(3), Some(5), Some(7), Some(10)];
 const MINUTES: [u32; 6] = [3, 5, 7, 10, 15, 30];
@@ -50,6 +55,46 @@ enum Dialog {
     Fetch(u32),
     /// Pass the own tracks on.
     Share,
+    /// Put the game on the public list.
+    Public,
+    /// What the player's key is for, to copy it or to take another one.
+    Key,
+    /// Pasting one. `wrong`: it was not accepted.
+    OtherKey { text: String, wrong: bool },
+}
+
+/// What the server in the open window tells about itself, as far as it has answered.
+#[derive(Default)]
+struct Inside {
+    look: Option<Look>,
+    comment: String,
+    limit: details::Limit,
+    /// How many there are, and those of the page; `None`: not known.
+    names: Option<(usize, Vec<String>)>,
+    tracks: Option<(usize, Vec<TrackLine>)>,
+    /// Pages of the two lists.
+    at: (usize, usize),
+}
+
+impl Inside {
+    /// `true`: belongs to what is shown.
+    fn learn(&mut self, page: Page, d: Details) -> bool {
+        match (page, d) {
+            (Page::Players(from), Details::Players { comment, limit, named, names }) if usize::from(from) == self.at.0 * details::PLAYERS => {
+                (self.comment, self.limit) = (comment, limit);
+                self.names = (named > 0).then_some((usize::from(named), names));
+            }
+            (Page::Tracks(from), Details::Tracks { total, tracks }) if usize::from(from) == self.at.1 * details::TRACKS => self.tracks = Some((usize::from(total), tracks)),
+            _ => return false,
+        }
+        true
+    }
+
+    fn ask(&self, page: Page) {
+        if let Some(l) = &self.look {
+            l.want(page);
+        }
+    }
 }
 
 /// A line of the page on which a game is put together; a click goes on to the next value.
@@ -74,6 +119,8 @@ pub(super) struct NetMenu {
     search: Option<Search>,
     found: Vec<Found>,
     online: Online,
+    /// The public list of servers, if there is one.
+    list: Option<Invite>,
     page: usize,
     players_page: usize,
     addresses: Vec<String>,
@@ -90,6 +137,7 @@ pub(super) struct NetMenu {
     /// 3D tracks on this computer; the one to open a game with.
     models: Vec<library::Entry>,
     model: Option<usize>,
+    inside: Inside,
 }
 
 impl Default for NetMenu {
@@ -101,6 +149,7 @@ impl Default for NetMenu {
             search: None,
             found: Vec::new(),
             online: Online::default(),
+            list: None,
             page: 0,
             players_page: 0,
             addresses: Vec::new(),
@@ -113,6 +162,7 @@ impl Default for NetMenu {
             draft_page: 0,
             models: Vec::new(),
             model: None,
+            inside: Inside::default(),
         }
     }
 }
@@ -126,6 +176,8 @@ fn waits_for(st: &Status) -> &'static str {
         "The vote decides what is played"
     } else if l.ready_needed > 0 {
         "Starts when %1 players are ready"
+    } else if l.choice == Choice::Rotation && !st.counting {
+        "Waiting for more players"
     } else if l.choice != Choice::Host {
         "The game starts by itself soon"
     } else {
@@ -202,7 +254,7 @@ pub(super) fn after<T: PartialEq + Copy>(all: &[T], now: T) -> T {
 }
 
 fn next_preset(g: &Game) -> Game {
-    let all = presets();
+    let all = RULES.presets();
     let i = all.iter().position(|p| p.game.session == g.session && p.game.modes == g.modes).map_or(0, |i| i + 1);
     let p = &all[i % all.len()].game;
     Game { session: p.session, modes: p.modes, ..g.clone() }
@@ -210,12 +262,20 @@ fn next_preset(g: &Game) -> Game {
 
 /// The lines for a game. Only what matters for its session type.
 fn knobs(g: &Game) -> Vec<Knob> {
-    let mut k = vec![Knob::Preset, Knob::Session];
-    k.extend(Modes::NAMES.map(Knob::Mode));
+    let mut k = vec![Knob::Session];
+    if RULES.mods {
+        k.insert(0, Knob::Preset);
+        k.extend(Modes::CHOICES.map(Knob::Mode));
+    }
     if !g.modes.is_empty() {
         k.push(Knob::Options);
     }
-    k.push(if g.session == Mode::TimeAttack { Knob::Minutes } else { Knob::Laps });
+    // A football match has its own clock (`Pitch`).
+    match g.session {
+        Mode::TimeAttack if g.modes.football => {}
+        Mode::TimeAttack => k.push(Knob::Minutes),
+        _ => k.push(Knob::Laps),
+    }
     if g.pick != Pick::Listed && matches!(g.session, Mode::Cup | Mode::Coop) {
         k.push(Knob::Races);
     }
@@ -231,7 +291,10 @@ fn playable(g: &Game) -> Modes {
 fn turn_knob(g: &mut Game, k: Knob) {
     match k {
         Knob::Preset => *g = next_preset(g),
-        Knob::Session => g.session = after(&[Mode::TimeAttack, Mode::Rounds, Mode::Cup, Mode::Coop], g.session),
+        Knob::Session => {
+            let ours: Vec<Mode> = [Mode::TimeAttack, Mode::Rounds, Mode::Cup, Mode::Coop].into_iter().filter(|m| RULES.session(*m)).collect();
+            g.session = after(&ours, g.session);
+        }
         Knob::Mode(n) if clash(g.session.into(), n).is_some() => {}
         Knob::Mode(n) => {
             let one = Modes::named([n]).unwrap_or_default();
@@ -314,10 +377,11 @@ impl MenuFront {
                         Mode::Rounds => screens::Limit::Points(shown("EntryRoundPoints")),
                         Mode::Cup | Mode::Coop => screens::Limit::None,
                     },
-                    models: self.net.model.and_then(|i| self.net.models.get(i)).map_or_else(|| self.translate("none"), |e| e.name.clone()),
+                    models: RULES.mods.then(|| self.net.model.and_then(|i| self.net.models.get(i)).map_or_else(|| self.translate("none"), |e| e.name.clone())),
                     players: shown("EntryMaxPlayers"),
                     password: shown("EntryPassword"),
                     port: shown("EntryNetPort"),
+                    public: self.net_may_list().then(|| self.translate(if self.net.setup.public { "Yes" } else { "No" })),
                 };
                 let mut s = screens::network_create(set, &v)?;
                 if self.net_home() == ONLINE {
@@ -334,14 +398,8 @@ impl MenuFront {
     }
 
     /// A note of ours, or what the server refuses, in the player's language.
-    fn said(&self, note: &str) -> String {
-        let word = |m: &str| match m {
-            "items" => self.translate("Kart Items"),
-            "collision" => self.translate("Collisions"),
-            "portal" => self.translate("Portals"),
-            "coop" => self.translate("Co-op"),
-            m => self.translate(m),
-        };
+    pub(crate) fn said(&self, note: &str) -> String {
+        let word = |m: &str| self.translate(tmf_modes::catalog::info(m).map_or(m, |i| i.title));
         refusal::say(note, &word)
     }
 
@@ -375,12 +433,25 @@ impl MenuFront {
         if st.lobby.choice == Choice::Vote && !st.running && !st.lobby.proposals.is_empty() {
             notes.push(self.translate("Proposals, click to vote:"));
             for p in &st.lobby.proposals {
-                votes.push(notes.len());
+                if RULES.game(&p.game) {
+                    votes.push(notes.len());
+                }
                 notes.push(format!("{} ({})", self.translate(&game_title(p.game.session, p.game.modes)), p.votes.len()));
             }
         }
         if let Some(port) = st.port {
             rows.push(("Port :", format!("UDP {port}")));
+            let listed = match st.listed {
+                Standing::Off => None,
+                Standing::Checking => Some("being checked"),
+                Standing::Listed => Some("shown there"),
+                Standing::Unreachable => Some("not shown: UDP port %1 is closed"),
+                Standing::Refused => Some("not accepted there"),
+                Standing::Silent => Some("it does not answer"),
+            };
+            if let Some(l) = listed {
+                rows.push(("Public list:", self.translate(l).replace("%1", &port.to_string())));
+            }
             if let Some(a) = self.net.own.get(self.net.own_at) {
                 if self.net.own.len() > 1 {
                     clickable.push(rows.len());
@@ -519,18 +590,44 @@ impl MenuFront {
         let s = match &self.net.dialog {
             Some(Dialog::Join(s, keep)) => {
                 let i = s.info().cloned().unwrap_or_default();
+                let inside = &self.net.inside;
+                let pages = |n: usize, per: usize, at: usize| (at as u32 + 1, n.div_ceil(per).max(1) as u32);
+                let line = |t: &TrackLine| screens::JoinTrack {
+                    name: t.title.clone(),
+                    gold: t.gold_ms.map(screens::race_clock).unwrap_or_default(),
+                    banner: t.environment.and_then(|e| self.banner_tex.get(details::ENVIRONMENTS.get(usize::from(e))?).copied().flatten()),
+                };
                 let v = screens::JoinValues {
-                    name: tmf_ui::colorcode::strip(&s.name),
-                    game: self.translate(session_title(i.mode)),
+                    name: s.name.clone(),
+                    comment: inside.comment.clone(),
+                    game: self.translate(&s.modes.map_or_else(|| session_title(i.mode).to_string(), |m| game_title(i.mode, m))),
+                    limit: match inside.limit {
+                        details::Limit::None => screens::Limit::None,
+                        details::Limit::Minutes(m) => screens::Limit::Time(format!("{:02}:{:02}:00", m / 60, m % 60)),
+                        details::Limit::Points(p) => screens::Limit::Points(p.to_string()),
+                    },
                     players: (usize::from(i.players), usize::from(i.max_players)),
-                    ping_ms: s.said.as_ref().map(|s| s.ping_ms),
-                    track: tmf_ui::colorcode::strip(&i.title),
+                    names: inside.names.as_ref().map(|(n, names)| (names.clone(), pages(*n, details::PLAYERS, inside.at.0))),
+                    said: s.said.is_some(),
+                    ping_ms: s.said.as_ref().and_then(|s| s.ping_ms),
+                    tracks: match &inside.tracks {
+                        Some((_, t)) => t.iter().map(line).collect(),
+                        None if i.title.is_empty() => Vec::new(),
+                        None => vec![screens::JoinTrack { name: i.title.clone(), ..Default::default() }],
+                    },
+                    tracks_total: inside.tracks.as_ref().map(|(n, _)| (*n, pages(*n, details::TRACKS, inside.at.1))),
                     favourite: keep.then_some(s.favourite),
                 };
                 screens::network_join(base, set, &v)
             }
+            Some(Dialog::Key) => screens::network_key(base, set),
+            Some(Dialog::OtherKey { text, wrong }) => screens::network_other_key(base, set, text.chars().count(), *wrong),
             Some(Dialog::Search(text)) => screens::network_search(base, set, &format!("{text}_")),
             Some(Dialog::Unfavour(_)) => ask(base, set, "Are you sure you want to remove\nthis server from your favorites?"),
+            Some(Dialog::Public) => {
+                let text = "Show this game to everybody in the list of servers?\nYour internet address will be visible to all,\nand UDP port %1 has to be open in your router.";
+                ask(base, set, &self.translate(text).replace("%1", &self.net.setup.port.to_string()))
+            }
             Some(Dialog::Address(text)) => screens::network_address(base, set, &format!("{text}_")),
             Some(Dialog::Password { text, again, .. }) => screens::network_password(base, set, text.chars().count(), *again),
             Some(Dialog::Connecting) => screens::network_connecting(base, set),
@@ -630,7 +727,7 @@ impl MenuFront {
                 let i = card.split_once('#').and_then(|(_, i)| i.parse::<usize>().ok());
                 match i.and_then(|i| self.net.online.at(&self.net.found, i)) {
                     Some(s) if cross => self.net_dialog(Dialog::Unfavour(s.address), catalog),
-                    Some(s) if !s.foreign() => self.net_dialog(Dialog::Join(s, true), catalog),
+                    Some(s) if !s.foreign() => self.net_look(s, true, catalog),
                     _ => {}
                 }
             }
@@ -643,21 +740,22 @@ impl MenuFront {
                     let nickname = if self.anonymous { String::new() } else { tmf_ui::colorcode::strip(&self.profile.nickname) };
                     self.net.setup.name = tmf_mp::name::clean(&nickname).unwrap_or_else(|| "OpenTMF".into());
                 }
-                self.net.models = tmf_paths::tracks3d_dir().map(|d| library::list(&d)).unwrap_or_default().into_iter().filter(|e| e.finished).collect();
+                self.net.models = tmf_paths::tracks3d_dir().filter(|_| RULES.mods).map(|d| library::list(&d)).unwrap_or_default().into_iter().filter(|e| e.finished).collect();
                 self.net.model = None;
                 self.nav.stack.push(CREATE.into());
                 self.build(catalog);
             }
             (LAN | ONLINE, screens::ADDRESS_CARD) => self.net_dialog(Dialog::Address(String::new()), catalog),
+            (ONLINE, screens::KEY_CARD) => self.net_dialog(Dialog::Key, catalog),
             (LAN, screens::CLEAR_CARD) => {
                 self.net.addresses.clear();
                 self.build(catalog);
                 return Some(vec![Request::Net(NetRequest::Forget)]);
             }
             (LAN, "GridServers") => {
-                let picked = index.and_then(|i| self.net.found.get(self.net.page * screens::SERVER_PAGE + i)).filter(|f| f.info.is_some()).cloned();
-                if let Some(f) = picked {
-                    self.net_dialog(Dialog::Join(Server::from(&f), false), catalog);
+                let picked = index.and_then(|i| self.net.found.get(self.net.page * screens::SERVER_PAGE + i)).map(Server::from).filter(|s| !s.foreign());
+                if let Some(s) = picked {
+                    self.net_look(s, false, catalog);
                 }
             }
             (LAN, "GridPlayers") => {
@@ -678,6 +776,11 @@ impl MenuFront {
                 self.net.model = (next < self.net.models.len()).then_some(next);
                 self.build(catalog);
             }
+            (CREATE, "EntryNetPublic") if self.net.setup.public => {
+                self.net.setup.public = false;
+                self.build(catalog);
+            }
+            (CREATE, "EntryNetPublic") => self.net_dialog(Dialog::Public, catalog),
             (CREATE, b) if b.starts_with("Entry") => {
                 self.net.typing = Some((b.to_string(), value(&self.net.setup, b), true));
                 self.paint_net_dialog();
@@ -811,14 +914,54 @@ impl MenuFront {
                     return Some(self.net_connect(s.address, String::new(), catalog));
                 }
             }
-            (Dialog::Join(mut s, true), "ButtonSpectator") => {
+            (Dialog::Join(..), b) if b.ends_with("PagePlayers") || b.ends_with("PageChallenges") => {
+                let inside = &mut self.net.inside;
+                let pages = |list: Option<usize>, per: usize| list.unwrap_or(0).div_ceil(per).max(1);
+                if let Some(b) = b.strip_suffix("Players") {
+                    inside.at.0 = turn(inside.at.0, pages(inside.names.as_ref().map(|n| n.0), details::PLAYERS), b);
+                    inside.ask(Page::Players((inside.at.0 * details::PLAYERS) as u16));
+                } else {
+                    inside.at.1 = turn(inside.at.1, pages(inside.tracks.as_ref().map(|t| t.0), details::TRACKS), b.trim_end_matches("Challenges"));
+                    inside.ask(Page::Tracks((inside.at.1 * details::TRACKS) as u16));
+                }
+            }
+            (Dialog::Key, "ButtonNo") => self.net_dialog(Dialog::OtherKey { text: String::new(), wrong: false }, catalog),
+            (Dialog::Key, "ButtonYes") => {
+                let copied = net_play::copy_own_key(self.anonymous || self.scripted);
+                self.build(catalog);
+                match copied {
+                    Ok(()) => self.show_note("Your key is copied.\nPaste it on the other computer under \"My key\".", catalog),
+                    Err(e) => {
+                        eprintln!("Network: {e}");
+                        self.show_note("The key could not be read.", catalog);
+                    }
+                }
+            }
+            (Dialog::OtherKey { .. }, "ButtonCancel") => self.net_dialog(Dialog::Key, catalog),
+            (Dialog::OtherKey { text, .. }, "ButtonOk") => match tmf_mp::key_text::parse(&text) {
+                Some(key) => match net_play::take_key(&key, self.anonymous || self.scripted) {
+                    Ok(()) => {
+                        self.build(catalog);
+                        self.show_note("This is your key now. The old one is kept beside it.", catalog);
+                    }
+                    Err(e) => {
+                        eprintln!("Network: {e}");
+                        self.show_note("The key could not be saved.", catalog);
+                    }
+                },
+                None => {
+                    self.net.dialog = Some(Dialog::OtherKey { text, wrong: true });
+                    self.paint_net_dialog();
+                }
+            },
+            (Dialog::Join(mut s, true), screens::FAVOURITE_BUTTON) => {
                 s.favourite = !s.favourite;
                 if self.net_favour(&s, catalog) {
                     self.net_dialog(Dialog::Join(s, true), catalog);
                 }
             }
             (Dialog::Unfavour(address), "ButtonYes") => {
-                let s = Server { address, name: String::new(), said: None, favourite: false };
+                let s = Server { address, name: String::new(), said: None, modes: None, favourite: false };
                 if self.net_favour(&s, catalog) {
                     self.build(catalog);
                 }
@@ -850,6 +993,10 @@ impl MenuFront {
                 self.build(catalog);
                 return Some(vec![Request::Net(NetRequest::Share(true))]);
             }
+            (Dialog::Public, "ButtonYes") => {
+                self.net.setup.public = true;
+                self.build(catalog);
+            }
             (Dialog::Leave, "ButtonYes") => {
                 self.net_closed(None, catalog);
                 return Some(vec![Request::Net(NetRequest::Leave)]);
@@ -864,7 +1011,7 @@ impl MenuFront {
     /// Keeps a server or lets go of it; `false`: that failed, a message says so.
     fn net_favour(&mut self, s: &Server, catalog: &Catalog) -> bool {
         // Automated runs leave the player's list alone.
-        let Some(dir) = tmf_paths::data_dir().filter(|_| !self.anonymous && !self.scripted) else { return true };
+        let Some(dir) = tmf_paths::shared_dir().filter(|_| !self.anonymous && !self.scripted) else { return true };
         let list = if s.favourite { favourites::add(&dir, favourites::Favourite { name: s.name.clone(), address: s.address.clone() }) } else { favourites::remove(&dir, &s.address) };
         match list {
             Ok(l) => self.net.online.set_favourites(l),
@@ -885,22 +1032,78 @@ impl MenuFront {
     }
 
     fn net_connect(&mut self, address: String, password: String, catalog: &Catalog) -> Vec<Request> {
-        self.net_dialog(Dialog::Connecting, catalog);
-        vec![Request::Net(NetRequest::Join { address, password, trust: false })]
+        self.net_go(NetRequest::Join { address, password, trust: false }, catalog)
+    }
+
+    /// Joins or opens a game.
+    fn net_go(&mut self, r: NetRequest, catalog: &Catalog) -> Vec<Request> {
+        if matches!(r, NetRequest::Join { .. }) {
+            self.net_dialog(Dialog::Connecting, catalog);
+        }
+        vec![Request::Net(r)]
+    }
+
+    /// Opens the window of a server and asks it for what the window shows.
+    fn net_look(&mut self, s: Server, keep: bool, catalog: &Catalog) {
+        // Automated runs never ask the network.
+        let quiet = self.anonymous || self.scripted;
+        let to = Invite::parse(&s.address).ok().filter(|to| !quiet || to.host == HERE);
+        let look = to.and_then(|to| Look::start(to).inspect_err(|e| eprintln!("Network: {e}")).ok());
+        self.net.inside = Inside { look, ..Default::default() };
+        self.net.inside.ask(Page::Players(0));
+        self.net.inside.ask(Page::Tracks(0));
+        self.net_dialog(Dialog::Join(s, keep), catalog);
+    }
+
+    fn net_look_poll(&mut self) {
+        if !matches!(self.net.dialog, Some(Dialog::Join(..))) {
+            self.net.inside = Inside::default();
+            return;
+        }
+        let new: Vec<_> = self.net.inside.look.iter().flat_map(|l| std::iter::from_fn(|| l.poll())).collect();
+        let mut news = false;
+        for (page, d) in new {
+            if let Details::Tracks { tracks, .. } = &d {
+                let of = tracks.iter().filter_map(|t| details::ENVIRONMENTS.get(usize::from(t.environment?)).copied()).collect::<Vec<_>>();
+                of.into_iter().for_each(|c| {
+                    self.banner_texture(Some(c));
+                });
+            }
+            news |= self.net.inside.learn(page, d);
+        }
+        if news {
+            let focus = self.state.focused().map(|t| t.id.clone());
+            self.paint_net_dialog();
+            if let Some(f) = focus {
+                self.state.focus_id(&f);
+            }
+        }
     }
 
     /// The tracks for a game were chosen (`start_series`).
     pub(super) fn net_host(&mut self, tracks: Vec<PathBuf>, catalog: &Catalog) -> Vec<Request> {
         self.back_to_frame(CREATE, catalog);
-        vec![Request::Net(NetRequest::Host(HostSetup { tracks, ..self.net.setup.clone() }))]
+        // The way there led over the pages of the track choice, not away from the servers.
+        let public = self.net.setup.public && self.net_may_list();
+        self.net_go(NetRequest::Host(HostSetup { tracks, public, ..self.net.setup.clone() }), catalog)
     }
 
-    pub(super) fn net_typing_open(&self) -> bool {
-        self.net.typing.is_some() || matches!(self.net.dialog, Some(Dialog::Address(_) | Dialog::Search(_) | Dialog::Password { .. }))
+    /// Only a game opened from the page of the servers can be put on the public list.
+    fn net_may_list(&self) -> bool {
+        self.net.list.is_some() && self.net_home() == ONLINE
+    }
+
+    /// The list from the settings.
+    pub(super) fn net_list(&mut self, setting: Option<&str>) {
+        self.net.list = public_list(setting);
+    }
+
+    pub(crate) fn net_typing_open(&self) -> bool {
+        self.net.typing.is_some() || matches!(self.net.dialog, Some(Dialog::Address(_) | Dialog::Search(_) | Dialog::Password { .. } | Dialog::OtherKey { .. }))
     }
 
     /// `false`: nothing of ours takes text.
-    pub(super) fn net_type(&mut self, typed: &str) -> bool {
+    pub(crate) fn net_type(&mut self, typed: &str) -> bool {
         if let Some((field, text, fresh)) = self.net.typing.as_mut() {
             if std::mem::take(fresh) {
                 text.clear();
@@ -912,6 +1115,10 @@ impl MenuFront {
                 Some(Dialog::Address(text)) => append(text, typed, |c| c.is_ascii_graphic(), MAX_ADDRESS),
                 Some(Dialog::Search(text)) => append(text, typed, |c| !c.is_control(), tmf_mp::name::MAX_NAME_CHARS),
                 Some(Dialog::Password { text, .. }) => append(text, typed, |c| !c.is_control(), MAX_PASSWORD),
+                Some(Dialog::OtherKey { text, wrong }) => {
+                    *wrong = false;
+                    append(text, typed, |c| c.is_ascii_graphic(), MAX_KEY);
+                }
                 _ => return false,
             }
         }
@@ -926,6 +1133,10 @@ impl MenuFront {
         } else {
             match self.net.dialog.as_mut() {
                 Some(Dialog::Address(text) | Dialog::Search(text) | Dialog::Password { text, .. }) => {
+                    text.pop();
+                }
+                Some(Dialog::OtherKey { text, wrong }) => {
+                    *wrong = false;
                     text.pop();
                 }
                 _ => return false,
@@ -955,20 +1166,24 @@ impl MenuFront {
         let started = if quiet { Search::here() } else { Search::network() };
         self.net.search = started.inspect_err(|e| eprintln!("Network: no search ({e})")).ok();
         if self.nav.current() == ONLINE {
-            let dir = tmf_paths::data_dir().filter(|_| !quiet);
+            let dir = tmf_paths::shared_dir().filter(|_| !quiet);
             self.net.online.ask(dir.map(|d| favourites::load(&d)).unwrap_or_default());
+            // Asked only now that the player looks at the servers.
+            self.net.online.ask_list(self.net.list.clone().filter(|l| !quiet || l.host == HERE));
         }
     }
 
     /// Once per frame: games found since the last one.
     pub(super) fn net_poll(&mut self, catalog: &Catalog) {
+        self.net_look_poll();
         let mut news = self.net.online.poll();
         if let Some(search) = &self.net.search {
             let before = self.net.found.len();
-            self.net.found.extend(std::iter::from_fn(|| search.poll()));
+            let ours = |f: &Found| Server::from(f).is_ours();
+            self.net.found.extend(std::iter::from_fn(|| search.poll()).filter(ours));
             if !search.running() {
                 // It may have found something between the two calls.
-                self.net.found.extend(std::iter::from_fn(|| search.poll()));
+                self.net.found.extend(std::iter::from_fn(|| search.poll()).filter(ours));
                 self.net.search = None;
                 // The page says "searching" until then.
                 news |= self.net.found.is_empty();
@@ -1046,6 +1261,9 @@ impl MenuFront {
 /// Header of the pages reached from "Play Online".
 const ONLINE_HEADER: (&str, &str) = ("Play Online", "Multiplayer");
 
+/// The only list automated runs ask.
+const HERE: &str = "127.0.0.1";
+
 /// 3D models named in the question before tracks are passed on.
 const MAX_CREDITS: usize = 6;
 
@@ -1054,13 +1272,8 @@ fn ask(mut base: Screen, set: &tmf_menu::set::MenuSet, text: &str) -> Option<Scr
     Some(base)
 }
 
-fn mode_label(name: &str) -> &'static str {
-    match name {
-        "items" => "Kart Items",
-        "collision" => "Collisions",
-        "portal" => "Portals",
-        _ => "Co-op",
-    }
+pub(super) fn mode_label(name: &str) -> &'static str {
+    tmf_modes::catalog::info(name).map_or("", |i| i.title)
 }
 
 /// How others reach the port; the usual one may be left out.
@@ -1069,7 +1282,8 @@ fn join_text(ip: Ipv4Addr, port: u16) -> String {
 }
 
 fn row(f: &Found) -> screens::ServerRow {
-    match &f.info {
+    let s = Server::from(f);
+    match s.info() {
         Some(i) => screens::ServerRow {
             name: i.server.clone(),
             players: usize::from(i.players),
@@ -1077,7 +1291,7 @@ fn row(f: &Found) -> screens::ServerRow {
             mode: mode_icon(i.mode),
             foreign: false,
         },
-        None => screens::ServerRow { name: f.address.ip().to_string(), foreign: true, ..Default::default() },
+        None => screens::ServerRow { name: s.name, foreign: true, ..Default::default() },
     }
 }
 
@@ -1117,7 +1331,8 @@ mod tests {
         assert_eq!(waits_for(&st(Choice::Host, None, 0)), "Waiting for the host to start");
         assert_eq!(waits_for(&st(Choice::Host, None, 2)), "Starts when %1 players are ready");
         assert_eq!(waits_for(&st(Choice::Vote, None, 0)), "The game starts by itself soon");
-        assert_eq!(waits_for(&st(Choice::Rotation, None, 0)), "The game starts by itself soon");
+        assert_eq!(waits_for(&st(Choice::Rotation, None, 0)), "Waiting for more players");
+        assert_eq!(waits_for(&Status { counting: true, ..st(Choice::Rotation, None, 0) }), "The game starts by itself soon");
         assert_eq!(waits_for(&st(Choice::Vote, Some(5), 0)), "The vote decides what is played");
         assert_eq!(waits_for(&Status::default()), "The server has no track yet.");
     }
@@ -1128,7 +1343,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "mods"))]
+    fn only_the_games_of_the_original_are_put_together() {
+        let mut g = Game::default();
+        assert_eq!(knobs(&g), [Knob::Session, Knob::Minutes, Knob::Tracks]);
+        turn_knob(&mut g, Knob::Session);
+        assert_eq!((g.session, knobs(&g)), (Mode::Rounds, vec![Knob::Session, Knob::Laps, Knob::Tracks]));
+        turn_knob(&mut g, Knob::Session);
+        assert_eq!(g, Game::default());
+        assert_eq!((next_preset(&g).session, next_preset(&next_preset(&g))), (Mode::Rounds, g));
+    }
+
+    #[test]
+    #[cfg(feature = "mods")]
     fn a_game_is_put_together_line_by_line() {
+        use tmf_mp::game::presets;
         let mut g = Game::default();
         for _ in 0..presets().len() {
             turn_knob(&mut g, Knob::Preset);
@@ -1136,6 +1365,8 @@ mod tests {
         }
         let mut g = Game { session: Mode::Cup, ..Game::default() };
         assert!(knobs(&g).contains(&Knob::Races) && !knobs(&g).contains(&Knob::Minutes));
+        let timed = |football| knobs(&Game { session: Mode::TimeAttack, modes: Modes { football, ..Default::default() }, ..Default::default() }).contains(&Knob::Minutes);
+        assert_eq!([false, true].map(timed), [true, false], "a football match ends by its own clock");
         for session in [Mode::TimeAttack, Mode::Rounds, Mode::Cup, Mode::Coop] {
             (g.session, g.modes) = (session, Modes::default());
             for name in Modes::NAMES {
@@ -1160,6 +1391,7 @@ mod tests {
 
     /// Clicks through "Play Online" with the menus of the installed game; nothing leaves this computer.
     #[test]
+    #[cfg(feature = "mods")]
     #[ignore = "needs the game's packs"]
     fn the_page_of_the_servers_leads_everywhere() {
         use std::time::{Duration, Instant};
@@ -1191,13 +1423,13 @@ mod tests {
         let found = |n: u8, name: &str, password| Found {
             address: format!("10.0.0.{n}:23600").parse().unwrap(),
             server: tmf_mp::secure::Id([n; 32]),
-            info: Some(GameInfo { players: n, max_players: 8, mode: Mode::Cup, password, server: name.into(), title: String::new() }),
+            info: Some(GameInfo { players: n, max_players: 8, mode: Mode::Cup, password, server: name.into(), title: String::new(), physics: crate::net_play::physics() }),
             ping_ms: 5,
         };
         (m.net.search, m.net.found) = (None, vec![found(2, "Eins", false), found(1, "Zwei", true)]);
         m.build(&catalog);
 
-        run(&mut m, "go:CardsGrid#0,go:ButtonSpectator");
+        run(&mut m, &format!("go:CardsGrid#0,go:{}", screens::FAVOURITE_BUTTON));
         assert!(matches!(&m.net.dialog, Some(Dialog::Join(s, true)) if s.name == "Eins" && s.favourite), "{:?}", m.net.dialog);
         run(&mut m, "back");
         assert!(m.net.dialog.is_none() && m.nav.current() == ONLINE);
@@ -1208,6 +1440,34 @@ mod tests {
         assert_eq!(joined(run(&mut m, "go:CardsGrid#1,go:ButtonJoin,type:secret,confirm")).1, "secret");
         m.net_closed(None, &catalog);
 
+        let window = |m: &MenuFront, id: &str| m.screen.as_ref().and_then(|s| s.runtime.texts.get(id).cloned());
+        run(&mut m, "go:CardsGrid#0");
+        let players = Details::Players { comment: "Hallo".into(), limit: details::Limit::Minutes(8), named: 9, names: vec!["Ada".into(); 8] };
+        assert!(m.net.inside.learn(Page::Players(0), players.clone()));
+        assert!(m.net.inside.learn(Page::Tracks(0), Details::Tracks { total: 1, tracks: vec![TrackLine { title: "A & B".into(), gold_ms: Some(25_000), environment: Some(0) }] }));
+        m.paint_net_dialog();
+        for (id, text) in [("/EntryComment", "Hallo"), ("/EntryTimeLimit", "00:08:00"), ("/LabelPageCounterPlayers", "1 / 2"), ("GridChallenges#0/EntryName", "A & B"), ("GridChallenges#0/EntryGoldTime", "0:25.00")] {
+            assert_eq!(window(&m, id).as_deref(), Some(text), "{id}");
+        }
+        run(&mut m, "go:ButtonNextPagePlayers");
+        assert!(m.net.inside.at == (1, 0) && !m.net.inside.learn(Page::Players(0), players), "an answer for the page before");
+        run(&mut m, "back");
+        m.net_look_poll();
+        assert!(m.net.inside.comment.is_empty());
+
+        // The own key: copied without being shown, or another one in its place.
+        assert!(run(&mut m, &format!("go:{}", screens::KEY_CARD)).is_empty());
+        assert!(matches!(m.net.dialog, Some(Dialog::Key)));
+        assert!(run(&mut m, "go:ButtonNo,type:opentmf-secret-abc,confirm").is_empty());
+        assert!(matches!(&m.net.dialog, Some(Dialog::OtherKey { wrong: true, text }) if text == "opentmf-secret-abc"), "nothing typed is lost");
+        run(&mut m, "back,go:ButtonNo");
+        assert!(m.net_type(&tmf_mp::key_text::of(&tmf_mp::secure::Identity::new())));
+        assert!(run(&mut m, "confirm").is_empty());
+        run(&mut m, "back");
+        assert!(run(&mut m, &format!("go:{},go:ButtonYes", screens::KEY_CARD)).is_empty() && m.net.dialog.is_none());
+
+        // The message that it is copied.
+        run(&mut m, "go:ButtonOk");
         run(&mut m, "go:ButtonSearch,type:zwei,confirm");
         assert_eq!(m.net.online.shown(&m.net.found).len(), 1);
         run(&mut m, "go:ButtonUp,go:ButtonFilterGameMode");

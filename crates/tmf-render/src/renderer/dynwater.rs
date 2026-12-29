@@ -89,6 +89,46 @@ impl SceneRenderer {
             }
         }
     }
+
+    /// Cars, opponents and moving parts that reach below the water level, into the refraction target: the water surface
+    /// is opaque, so what is missing here is invisible from above.
+    pub(super) fn encode_dyn_refraction(&self, pass: &mut wgpu::RenderPass<'_>, bind0: &wgpu::BindGroup, st: &mut FrameStats) {
+        let Some(level) = self.water_level else { return };
+        let mut set = false;
+        for blended in [false, true] {
+            for (d, &(mesh, first, class, glass, _)) in self.dyn_draws.iter().enumerate() {
+                let pipe = match class {
+                    MaterialClass::Opaque | MaterialClass::Underwater | MaterialClass::AlphaTest if !blended => 0,
+                    MaterialClass::AlphaBlend if blended => 1 + usize::from(glass),
+                    _ => continue,
+                };
+                let end = self.dyn_draws.get(d + 1).map_or(self.dyn_scratch.len() as u32, |n| n.1);
+                let dm = &self.dyn_meshes[mesh as usize];
+                let r = dm.range;
+                for i in first..end {
+                    let t = &self.dyn_scratch[i as usize].rows;
+                    let up = Vec4::from_array(t[1]);
+                    let scale = [0, 1, 2].map(|c| Vec3::new(t[0][c], t[1][c], t[2][c]).length()).into_iter().fold(0.0, f32::max);
+                    if self.dyn_roles[i as usize] == ROLE_MAP || up.dot(r.center.extend(1.0)) - r.radius * scale >= level {
+                        continue;
+                    }
+                    if !set {
+                        pass.set_bind_group(0, bind0, &[]);
+                        pass.set_vertex_buffer(0, self.dyn_vbuf.slice(..));
+                        pass.set_vertex_buffer(1, self.dyn_inst_buf.slice(..));
+                        pass.set_vertex_buffer(2, self.dyn_mask_buf.slice(..));
+                        pass.set_index_buffer(self.dyn_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        set = true;
+                    }
+                    pass.set_pipeline(&self.pipes.refract_moving[pipe]);
+                    pass.set_bind_group(1, self.mat_bind(Some((self.scene_material_count + dm.material as usize) as u32)), &[]);
+                    pass.draw_indexed(r.first_index..r.first_index + r.index_count, r.base_vertex, i..i + 1);
+                    st.draw_calls += 1;
+                    st.triangles += u64::from(r.index_count / 3);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,5 +246,60 @@ mod tests {
         // `encode_dynamic` counts no triangles: the pool's six of the main pass are missing, mirror and floor are the same.
         assert_eq!(loaded.2, painted.2 + 6);
         assert!(off * 200 < loaded.3.len(), "{off}");
+    }
+
+    fn picture(device: &wgpu::Device, queue: &wgpu::Queue, r: &mut SceneRenderer, camera: &Camera, objects: &[DynamicObject]) -> Vec<u8> {
+        let t = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 320, height: 200, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.render(&mut enc, &t.create_view(&Default::default()), camera, objects);
+        read_back(device, queue, enc, &t, wgpu::TextureFormat::Rgba8Unorm).unwrap()
+    }
+
+    /// A car, a blended opponent and a moving part below the water show through the surface; above it they change
+    /// nothing in the refraction. Needs a GPU adapter, skips without one.
+    #[test]
+    fn what_moves_shows_through_the_water() {
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: crate::wanted_features(&adapter),
+            required_limits: crate::wanted_limits(&adapter),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let mut r = SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, Settings::default(), Some(&adapter));
+        r.resize(320, 200);
+        r.load_scene(&scene(&pool()), Arc::new(crate::texture::NoTextures));
+        // Straight down: nothing but water in the middle of the picture.
+        let camera = Camera::look_at(Vec3::new(0.0, 30.0, -1.0), Vec3::new(0.0, 0.0, 0.0), 0.8, 1.6, 0.3, 5000.0);
+        let id = r.add_dynamic_mesh(&flat(0.0, 4.0), DynamicMaterial { class: MaterialClass::Opaque, color: [1.0, 0.0, 0.0, 1.0], texture: None });
+        let at = |y: f32, alpha: f32| [DynamicObject { mesh: id, transform: Mat4::from_translation(Vec3::new(0.0, y, 0.0)), tint: [1.0, 1.0, 1.0, alpha] }];
+        let middle = (100 * 320 + 160) * 4;
+        picture(&device, &queue, &mut r, &camera, &[]);
+        let empty = picture(&device, &queue, &mut r, &camera, &[]);
+        let red = |p: &[u8]| i32::from(p[middle]) - i32::from(p[middle + 1]);
+        for (name, roles) in [("car", ShadowRoles { cars: 0..1, map: 0..0 }), ("moving part", ShadowRoles::default())] {
+            r.set_shadow_roles(Some(roles));
+            let solid = picture(&device, &queue, &mut r, &camera, &at(2.0, 1.0));
+            let ghost = picture(&device, &queue, &mut r, &camera, &at(2.0, 0.5));
+            println!("{name}: red over green {} without, {} solid, {} blended", red(&empty), red(&solid), red(&ghost));
+            assert!(red(&solid) > red(&empty) + 30, "{name}");
+            assert!(red(&ghost) > red(&empty) + 10 && red(&ghost) < red(&solid), "{name}");
+            // Above the level it is no part of what lies below: the water beside it stays as it was.
+            let above = picture(&device, &queue, &mut r, &camera, &at(9.0, 1.0));
+            let corner = (4 * 320 + 4) * 4;
+            assert_eq!(above[corner..corner + 3], empty[corner..corner + 3], "{name}");
+        }
     }
 }

@@ -1,0 +1,17 @@
+# OpenTMF server as a container, x86_64 and ARM64 (docs/SERVER.md). From the top folder of the source code:
+#   podman build -f scripts/server/Containerfile -t opentmf-server .        (docker works the same way)
+FROM docker.io/library/rust:1-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p opentmf-server
+
+FROM docker.io/library/debian:bookworm-slim
+RUN useradd --system --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin opentmf \
+ && install -d -o opentmf -g opentmf -m 0700 /data /data/tracks
+COPY --from=build /src/target/release/opentmf-server /usr/local/bin/opentmf-server
+COPY --chown=opentmf:opentmf scripts/server/container.toml /data/server.toml
+USER 10001
+VOLUME /data
+EXPOSE 23600/udp
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/opentmf-server", "/data/server.toml"]

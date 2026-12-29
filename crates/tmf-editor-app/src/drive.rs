@@ -5,7 +5,9 @@ use std::time::Instant;
 
 use glam::{Quat, Vec3};
 use tmf_render::{Camera, CarHandle, DynamicObject};
-use tmf_scene::{CameraPose, Input, InputAction, RaceCamera, SimSnapshot, Simulation, TICK_MS, WheelState};
+use tmf_modes::objects::Spot;
+use tmf_track3d::grid::{Placed, dropped};
+use tmf_scene::{CameraPose, CarMotion, Input, InputAction, RaceCamera, SimSnapshot, Simulation, TICK_MS, WheelState};
 use winit::keyboard::KeyCode;
 
 /// tmf-client's camera 1 ("Behind") is `RaceCamera::Close` in tmf-scene's older naming.
@@ -26,6 +28,8 @@ pub struct Drive {
     finishes: Vec<u32>,
     /// Set while the race menu is open: the clock stands still.
     paused_at: Option<Instant>,
+    /// It starts somewhere else than the track does, so its simulation is of no use afterwards.
+    placed: bool,
 }
 
 fn action(code: KeyCode) -> Option<InputAction> {
@@ -44,7 +48,20 @@ impl Drive {
         let snap = sim.restart().map_err(|e| e.to_string())?;
         let pose = sim.race_camera(BEHIND);
         let wheels = sim.wheel_states();
-        Ok(Drive { sim, started: Instant::now(), ticks: 0, snap, pose, wheels, best: None, last_finish: None, finishes: Vec::new(), paused_at: None })
+        Ok(Drive { sim, started: Instant::now(), ticks: 0, snap, pose, wheels, best: None, last_finish: None, finishes: Vec::new(), paused_at: None, placed: false })
+    }
+
+    /// From the ground under `spot`; without a way to put the car there, from the start of the track.
+    pub fn from_spot(mut sim: Box<dyn Simulation>, spot: &Spot) -> Result<Drive, String> {
+        let car = sim.restart().map_err(|e| e.to_string())?.car;
+        let start = CarMotion { position: car.position, rotation: car.rotation, ..Default::default() };
+        let scene = sim.render_scene().map_err(|e| e.to_string())?;
+        let Some(place) = dropped(&scene, &start, spot) else { return Drive::new(sim) };
+        let (sim, error) = Placed::put(sim, place);
+        if let Some(e) = error {
+            eprintln!("test drive: the car stays at the start: {e}");
+        }
+        Ok(Drive { placed: true, ..Drive::new(sim)? })
     }
 
     pub fn key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
@@ -172,7 +189,7 @@ impl Drive {
 
     /// Best finish time and the simulation (back at the start) for the next test drive.
     pub fn finish(mut self) -> (Option<u32>, Option<Box<dyn Simulation>>) {
-        let sim = self.sim.restart().ok().map(|_| self.sim);
+        let sim = self.sim.restart().ok().filter(|_| !self.placed).map(|_| self.sim);
         (self.best, sim)
     }
 

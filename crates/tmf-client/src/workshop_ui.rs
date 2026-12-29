@@ -87,6 +87,7 @@ enum Do {
     Leave,
     Save,
     Trial,
+    Say(&'static str),
 }
 
 pub fn frame(w: &mut Workshop) {
@@ -123,6 +124,7 @@ pub fn frame(w: &mut Workshop) {
             Do::Quit => w.quit(),
             Do::Library => w.to_library(),
             Do::Leave => w.leave(),
+            Do::Say(text) => w.say(text),
             Do::Save => w.save(),
             Do::Trial => w.trial(),
         }
@@ -268,7 +270,7 @@ fn ask(question: &mut Option<Question>, page: &mut Page, kit: &mut Kit, ui: &mut
 }
 
 /// `None`: the surface tool, which is not the placer's.
-const TOOLS: [Option<Tool>; 12] = [
+const TOOLS: [Option<Tool>; 20] = [
     Some(Tool::Select),
     None,
     Some(Tool::Start),
@@ -280,7 +282,15 @@ const TOOLS: [Option<Tool>; 12] = [
     Some(Tool::Plate),
     Some(Tool::Gate),
     Some(Tool::Join),
+    Some(Tool::Switch),
+    Some(Tool::Lift),
+    Some(Tool::Jump),
+    Some(Tool::Cube),
+    Some(Tool::Tower),
+    Some(Tool::Gravity),
     Some(Tool::Portal),
+    Some(Tool::Surface),
+    Some(Tool::Pitch),
 ];
 
 fn edit(e: &mut Edit, kit: &mut Kit, question: &mut Option<Question>, ui: &mut Ui, todo: &mut Vec<Do>) {
@@ -331,21 +341,19 @@ fn edit(e: &mut Edit, kit: &mut Kit, question: &mut Option<Question>, ui: &mut U
     match kit.row(ui, &["|Track3d|Turn 15", "|Track3d|Turn 90", "|Track3d|Tip over"], |_| false) {
         Some(0) => e.resize(15.0, 1.0),
         Some(1) => e.resize(90.0, 1.0),
-        Some(_) => e.tilt(90.0),
+        Some(_) if e.placer.plan.items().is_empty() => e.tilt(90.0),
+        Some(_) => todo.push(Do::Say("Tip over works only before anything is placed.")),
         None => {}
     }
-    if !e.placer.plan.items().is_empty() {
-        kit.hint(ui, "Tip over works only before anything is placed.");
-    }
 
-    kit.title(ui, "|Track3d|Tools");
+    ui.add_space(6.0);
     kit.hint(ui, "Camera: the right mouse button turns, Alt and the left one drag the track, the wheel zooms. Esc goes back.");
-    for three in TOOLS.chunks(3) {
-        let names: Vec<Text> = three.iter().map(|t| t.map_or(Text::new("|Track3d|Surface"), Tool::name)).collect();
+    for some in TOOLS.chunks(4) {
+        let names: Vec<Text> = some.iter().map(|t| t.map_or(Text::new("|Track3d|Surface"), Tool::name)).collect();
         let names: Vec<&str> = names.iter().map(Text::id).collect();
-        let now = |i: usize| three[i].map_or(e.surfaces, |t| !e.surfaces && e.placer.tool() == t);
+        let now = |i: usize| some[i].map_or(e.surfaces, |t| !e.surfaces && e.placer.tool() == t);
         if let Some(i) = kit.row(ui, &names, now) {
-            e.use_tool(three[i]);
+            e.use_tool(some[i]);
         }
     }
     if e.surfaces {
@@ -359,6 +367,10 @@ fn edit(e: &mut Edit, kit: &mut Kit, question: &mut Option<Question>, ui: &mut U
                 Err(text) => e.problems = Some(vec![Problem { text, item: None, stops: false }]),
             }
         }
+    }
+    if e.placer.edited && !ui.input(|i| i.pointer.any_down()) {
+        e.placer.edited = false;
+        changed = true;
     }
     if panel::has_boxes(&e.placer)
         && let Some(set) = kit.items(ui, e.settings.modes.items_allowed())

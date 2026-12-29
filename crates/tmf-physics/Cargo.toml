@@ -10,3 +10,6 @@ description = "ForeverValidator physics behind the trait tmf_scene::Simulation"
 tmf-scene = { path = "../tmf-scene" }
 tmf-paths = { path = "../tmf-paths" }
 tmf-physics-sys = { path = "../tmf-physics-sys" }
+
+[dev-dependencies]
+glam = "0.34"

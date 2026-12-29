@@ -18,6 +18,7 @@ mod bink;
 pub mod blocklight;
 pub mod car;
 pub mod clouds;
+pub mod crowd;
 pub mod env;
 #[cfg(feature = "lightmap")]
 pub mod lightmap;
@@ -50,12 +51,13 @@ mod sprites;
 mod sunocc;
 mod tie;
 mod tween;
-pub use tie::block_order;
+pub use tie::{backdrop_marks, block_order};
 pub mod scene;
 pub mod synth;
 pub mod texture;
 #[cfg(feature = "video")]
 pub mod video;
+pub mod water;
 #[cfg(all(feature = "video", feature = "fv"))]
 pub mod video_audio;
 
@@ -64,6 +66,9 @@ pub use particles::{
     Particle, ParticleBatch, ParticleBlend, ParticleTextureId, RibbonBatch, RibbonVertex,
 };
 pub use env::Environment;
+/// The feature `mods`; the tests need no switch.
+const MODS: bool = cfg!(any(test, feature = "mods"));
+
 pub use improved::{
     IMPROVED_ALL, IMPROVED_AO, IMPROVED_DEPTH_ORDER, IMPROVED_GLOW, IMPROVED_GRADE, IMPROVED_NIGHT_SKY,
     IMPROVED_SHADOWS, IMPROVED_SHAFTS, IMPROVED_SPOT_SHADOWS, IMPROVED_WATER, ImprovedStrength,
@@ -78,9 +83,9 @@ pub use photo_dof::PlainPhoto;
 pub use renderer::{
     Camera, Caps, DEPTH_FORMAT, DebugView, DrawMode, DynamicMaterial, DynamicMeshId, DynamicObject,
     BackdropSwitch, CarLamp, FrameStats, FreeLight, GpuTimings, Headlight, LightmapData, LightmapEncoding, LightmapMaker, PhotoView, QualityLevel, ReadyLightmap, RenderQuality, SceneExtras, SceneRenderer, Settings, ShadowRoles, StartLights, Viewport, material_setup, read_back,
-    wanted_features, wanted_limits,
+    OFFSCREEN_FORMAT, surface_format, wanted_features, wanted_limits,
 };
-pub use renderer::portal::{PORTAL_LIT_SLOTS, PORTAL_SLOTS, PortalCamera, PortalLook, PortalQuad, PortalRim, portal_share};
+pub use renderer::portal::{PORTAL_INNER_SLOTS, PORTAL_LIT_SLOTS, PORTAL_SLOTS, PortalCamera, PortalLook, PortalQuad, PortalRim, PortalWindow, portal_share};
 pub use texture::{
     NoTextures, TexFormat, TextureError, TextureImage, TextureQuality, TextureSource, TweenTrack,
 };

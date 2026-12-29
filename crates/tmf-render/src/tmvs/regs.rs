@@ -115,11 +115,15 @@ pub(crate) fn own_clouds(s: &TmvsValues) -> bool {
     (s.get("SkyMode") >= 1.0 || s.get("VolumetricClouds") > 0.0) && s.get("GameSkyClouds") <= 0.5
 }
 
-/// The look has volumetric clouds in fair weather (of TMVS's own looks: Vibrant and Realistic): they are the realistic ones.
-/// A deliberate deviation from TMVS, whose `PS_Clouds` stays for rain, storm and snow. 0 is off, whoever sets it: the look,
-/// the player or TMVS's automatic quality.
-pub(crate) fn real_clouds(s: &TmvsValues) -> bool {
+/// The look has volumetric clouds in fair weather (of TMVS's own looks: Vibrant and Realistic); `PS_Clouds` stays for rain,
+/// storm and snow. 0 is off, whoever sets it: the look, the player or TMVS's automatic quality (`realclouds.h`).
+fn fair_weather(s: &TmvsValues) -> bool {
     s.get("SkyMode") < 1.0 && s.get("VolumetricClouds") > 0.0 && ["Rain", "Snow", "SnowCover", "Lightning"].iter().all(|k| s.get(k) <= 0.0)
+}
+
+/// They are the realistic ones; with `RealisticClouds` off the plain layer, for slower graphics cards.
+pub(crate) fn real_clouds(s: &TmvsValues) -> bool {
+    s.get("RealisticClouds") > 0.5 && fair_weather(s)
 }
 
 /// Strength of the realistic clouds: solid from the middle of the slider on, TMVS's 0.2 to 0.5 would leave a pale veil.
@@ -324,7 +328,7 @@ pub(crate) fn frame_regs(s: &TmvsValues, inp: &FrameIn, st: &mut RegState, ao_st
     c[25] = [s.get("GrassDetail"), s.get("MowingStripes"), s.get("Wind"), s.get("Reflections")];
     let ch = s.get("CloudHeight");
     c[26] = [s.get("VolumetricClouds"), s.get("CloudCoverage"), ch, (ch * 0.6).clamp(400.0, 1500.0)];
-    if real_clouds(s) && inp.painted_sky {
+    if fair_weather(s) && inp.painted_sky {
         c[26][0] = 0.0;
     } else if real_clouds(s) {
         let (l, wind) = cloud_layer(s, game_sun, inp.time);
@@ -444,6 +448,8 @@ mod tests {
         assert!(!real(&[("SkyMode", 0.0), ("VolumetricClouds", 0.0)]));
         assert!(!hidden(&[("SkyMode", 0.0), ("VolumetricClouds", 0.0)]), "without own clouds the game's stay");
         assert!(!real(&[("SkyMode", 2.0), ("VolumetricClouds", 0.35)]));
+        let plain = [("SkyMode", 0.0), ("VolumetricClouds", 0.35), ("RealisticClouds", 0.0)];
+        assert!(!real(&plain) && hidden(&plain), "the plain layer instead");
         assert!(!real(&[("SkyMode", 0.0), ("VolumetricClouds", 0.35), ("Rain", 0.5)]));
     }
 

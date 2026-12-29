@@ -1,14 +1,17 @@
 //! Input: default key bindings as data, keyboard state, gamepad (gilrs) and translation into
 //! `tmf_scene::Input` events (changes only, so the channel to the sim thread stays quiet).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use gilrs::{Axis, Button, EventType, Gilrs};
 use tmf_scene::{Input, InputAction};
+pub use tmf_ui::player_keys::parse_key;
+use tmf_ui::player_keys::{PadId, PlayerAction, Seat};
 use tmf_ui::settings::{BindDevice, Controls as UiControls, GameAction, GpButton};
 use winit::keyboard::KeyCode;
 
 use crate::camera::FreeMove;
+use crate::modes::Job;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Controls {
@@ -64,6 +67,7 @@ pub enum Action {
     FreeCamera,
     ToggleVsync,
     ToggleMouseGrab,
+    TogglePanels,
 }
 
 use Action::*;
@@ -130,6 +134,7 @@ pub const EXTRA_KEYS: &[(Action, &[KeyCode])] = &[
     (FreeCamera, &[KeyF]),
     (ToggleVsync, &[KeyV]),
     (ToggleMouseGrab, &[KeyM]),
+    (TogglePanels, &[KeyP]),
     // H is the head-tracking key of the original table, which the client has no feature for; the horn gets it as an extra.
     // A rebinding of the horn in the settings drops this key.
     (Horn, &[KeyH]),
@@ -236,25 +241,28 @@ fn name_of(a: Action) -> Option<&'static str> {
     ACTION_NAMES.iter().find(|(x, _)| *x == a).map(|(_, n)| *n)
 }
 
-/// Keys the settings can name (`tmf_ui::settings::key_name` is the `Debug` name of the `KeyCode`).
-const BINDABLE_KEYS: &[KeyCode] = &[
-    Backquote, Backslash, BracketLeft, BracketRight, Comma, Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7,
-    Digit8, Digit9, Equal, IntlBackslash, KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN,
-    KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ, Minus, Period, Quote, Semicolon, Slash, AltLeft,
-    AltRight, Backspace, CapsLock, ControlLeft, ControlRight, Enter, ShiftLeft, ShiftRight, Space, Tab, Delete, End, Home,
-    Insert, PageDown, PageUp, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, NumLock, Numpad0, Numpad1, Numpad2, Numpad3, Numpad4,
-    Numpad5, Numpad6, Numpad7, Numpad8, Numpad9, NumpadAdd, NumpadComma, NumpadDecimal, NumpadDivide, NumpadEnter,
-    NumpadEqual, NumpadMultiply, NumpadSubtract, Escape, Pause, PrintScreen, ScrollLock, F1, F2, F3, F4, F5, F6, F7, F8, F9,
-    F10, F11, F12,
-];
+/// Keys of the players at this keyboard, each action's in the order of the settings.
+#[derive(Clone, Debug, Default)]
+struct PlayerKeys {
+    left: Vec<(PlayerAction, KeyCode)>,
+    right: Vec<(PlayerAction, KeyCode)>,
+    /// The keys of the added modes on the whole keyboard; its other keys are in [`KeyMap::entries`].
+    modes: Vec<(PlayerAction, KeyCode)>,
+}
 
-pub fn parse_key(name: &str) -> Option<KeyCode> {
-    BINDABLE_KEYS.iter().copied().find(|k| format!("{k:?}") == name)
+impl PlayerKeys {
+    fn from_settings(c: &UiControls) -> PlayerKeys {
+        let of = |seat: Seat, all: &[PlayerAction]| -> Vec<(PlayerAction, KeyCode)> {
+            all.iter().flat_map(|a| c.player_inputs(&seat, *a).into_iter().filter_map(|k| Some((*a, parse_key(&k)?)))).collect()
+        };
+        PlayerKeys { left: of(Seat::Left, &PlayerAction::ALL), right: of(Seat::Right, &PlayerAction::ALL), modes: of(Seat::Keyboard, &PlayerAction::MODES) }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct KeyMap {
     entries: Vec<(KeyCode, Action)>,
+    players: PlayerKeys,
 }
 
 impl KeyMap {
@@ -269,7 +277,26 @@ impl KeyMap {
             entries.extend(extras);
             entries.extend(FREE_CAM_EXTRAS.iter().map(|(a, k)| (*k, *a)));
         }
-        KeyMap { entries }
+        KeyMap { entries, players: PlayerKeys::from_settings(&UiControls::default()) }
+    }
+
+    /// Keys of `a` on a half of the keyboard, for [`Seat::Keyboard`] only those of the added modes.
+    pub fn player_keys(&self, seat: &Seat, a: PlayerAction) -> impl Iterator<Item = KeyCode> + '_ {
+        self.of_seat(seat).iter().filter(move |(x, _)| *x == a).map(|(_, k)| *k)
+    }
+
+    /// What `code` does there.
+    pub fn player_actions(&self, seat: &Seat, code: KeyCode) -> impl Iterator<Item = PlayerAction> + '_ {
+        self.of_seat(seat).iter().filter(move |(_, k)| *k == code).map(|(a, _)| *a)
+    }
+
+    fn of_seat(&self, seat: &Seat) -> &[(PlayerAction, KeyCode)] {
+        match seat {
+            Seat::Left => &self.players.left,
+            Seat::Right => &self.players.right,
+            Seat::Keyboard => &self.players.modes,
+            Seat::Pads | Seat::Pad(_) => &[],
+        }
     }
 
     /// The settings' binding list (the original's inputs page) with the extras on top. An action whose keys are still
@@ -320,7 +347,9 @@ impl KeyMap {
             entries.retain(|(k, a)| *a != CameraNext && !keys.contains(k));
             entries.extend(keys.into_iter().map(|k| (k, CameraNext)));
         }
-        KeyMap { entries }
+        let modes: Vec<KeyCode> = c.players.keyboard.values().flatten().filter_map(|n| parse_key(n)).collect();
+        entries.retain(|(k, _)| !modes.contains(k));
+        KeyMap { entries, players: PlayerKeys::from_settings(&c) }
     }
 
     pub fn actions(&self, code: KeyCode) -> impl Iterator<Item = Action> + '_ {
@@ -494,6 +523,8 @@ pub struct PadState {
     pub right: bool,
     /// Raw right stick (x right, y up) unless it is bound to steering; experiments `firstperson` and `portal`.
     pub look: [f32; 2],
+    /// Left stick pulled back (1) or pushed forward (-1), for a car in the air.
+    pub tilt: f32,
 }
 
 /// Menu navigation from the pad (original menus): d-pad or left stick, A accepts, B goes back.
@@ -562,47 +593,54 @@ fn settings_button(b: Button) -> Option<GpButton> {
     GpButton::ALL.into_iter().find(|g| gilrs_button(*g) == b)
 }
 
-/// Pad buttons per driving action, from `controls.gamepad`, and the steering axes of the binding list. Menu
-/// navigation (d-pad, left stick, A accepts, B back) is fixed.
+/// The buttons of one controller and the steering axes of the binding list. Menu navigation (d-pad, left stick, A
+/// accepts, B back) is fixed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PadBindings {
-    gas: Vec<Button>,
-    brake: Vec<Button>,
-    left: Vec<Button>,
-    right: Vec<Button>,
-    respawn: Vec<Button>,
-    give_up: Vec<Button>,
-    camera: Vec<Button>,
+struct PadKeys {
+    does: Vec<(PlayerAction, Button)>,
     horn: Vec<Button>,
-    /// The item button (`modes`): the first shoulder button without another job, else Back.
-    item: Option<Button>,
     /// Axes of "Steer (analog)" in the binding list (default the left stick X).
     steer: Vec<Axis>,
 }
 
-impl PadBindings {
-    pub fn from_settings(c: &UiControls) -> PadBindings {
-        let of = |a: GameAction| c.buttons(a).iter().map(|b| gilrs_button(*b)).collect::<Vec<_>>();
-        let used: Vec<Button> = GameAction::ALL.iter().flat_map(|a| of(*a)).collect();
-        PadBindings {
-            item: [Button::LeftTrigger, Button::RightTrigger, Button::Select].into_iter().find(|b| !used.contains(b)),
-            gas: of(GameAction::Accelerate),
-            brake: of(GameAction::Brake),
-            left: of(GameAction::SteerLeft),
-            right: of(GameAction::SteerRight),
-            respawn: of(GameAction::Respawn),
-            give_up: of(GameAction::Restart),
-            camera: of(GameAction::CameraNext),
-            horn: of(GameAction::Horn),
+impl PadKeys {
+    fn new(c: &UiControls, seat: &Seat) -> PadKeys {
+        let button = |n: String| GpButton::from_name(&n).map(gilrs_button);
+        PadKeys {
+            does: PlayerAction::ALL.into_iter().flat_map(|a| c.player_inputs(seat, a).into_iter().filter_map(button).map(move |b| (a, b))).collect(),
+            horn: c.player_horn(seat).into_iter().map(gilrs_button).collect(),
             steer: c.inputs("Steer (analog)", BindDevice::Pad).iter().filter_map(|n| gilrs_axis(n)).collect(),
         }
     }
 
-    /// Portal the shoulder button `b` places (experiment `portal`); none if the player gave it another job.
-    fn portal(&self, b: Button) -> Option<usize> {
-        let i = [Button::LeftTrigger, Button::RightTrigger].iter().position(|p| *p == b)?;
-        let used = [&self.gas, &self.brake, &self.left, &self.right, &self.respawn, &self.give_up, &self.camera, &self.horn];
-        (!used.iter().any(|v| v.contains(&b))).then_some(i)
+    fn actions(&self, b: Button) -> impl Iterator<Item = PlayerAction> + '_ {
+        self.does.iter().filter(move |(_, x)| *x == b).map(|(a, _)| *a)
+    }
+
+    fn buttons(&self, a: PlayerAction) -> impl Iterator<Item = Button> + '_ {
+        self.does.iter().filter(move |(x, _)| *x == a).map(|(_, b)| *b)
+    }
+}
+
+/// [`PadKeys`] of every controller, from the settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PadBindings {
+    all: PadKeys,
+    /// Controllers with keys of their own, by [`PadId::id`].
+    own: BTreeMap<String, PadKeys>,
+}
+
+impl PadBindings {
+    pub fn from_settings(c: &UiControls) -> PadBindings {
+        let own = c.players.controllers.iter().map(|(id, p)| {
+            let seat = Seat::Pad(PadId { id: id.clone(), name: p.name.clone() });
+            (id.clone(), PadKeys::new(c, &seat))
+        });
+        PadBindings { all: PadKeys::new(c, &Seat::Pads), own: own.collect() }
+    }
+
+    fn of(&self, id: Option<&str>) -> &PadKeys {
+        id.and_then(|id| self.own.get(id)).unwrap_or(&self.all)
     }
 }
 
@@ -620,11 +658,11 @@ pub struct Pad {
     pub dead_zone: f32,
     pub sensitivity: f32,
     bindings: PadBindings,
-    held: HashSet<Button>,
-    give_up: bool,
+    /// By gilrs id, because every pad can have its own keys; `None` where the system does not tell them apart.
+    held: HashSet<(Option<usize>, Button)>,
+    /// Actions pressed since they were last asked for.
+    edges: HashSet<PlayerAction>,
     horn: bool,
-    camera: bool,
-    portal: [bool; 2],
     /// Any button went down since the last [`Pad::take_any_press`] (the loading screen's "press any key").
     any_press: bool,
     nav: Vec<PadNav>,
@@ -634,12 +672,22 @@ pub struct Pad {
     retry_at: Option<std::time::Instant>,
     /// Pads reported as connected since the start (hot-plug included).
     connects: u32,
-    /// Raw presses for the binding prompt of the inputs page: button names, and axis names when an axis passes
-    /// 0.75 (the threshold of the original's binding prompt).
-    raw: Vec<(String, bool)>,
+    /// Raw presses for the binding prompt of the inputs page.
+    raw: Vec<RawPress>,
     axis_held: HashSet<Axis>,
     /// Each pad on its own (split screen), keyed by gilrs id in the order they were first seen.
     devices: Vec<(usize, DevicePad)>,
+    /// What the settings call the pads seen since the start, also those that are gone: a pad plugged in again is the same.
+    names: Vec<(usize, PadId)>,
+}
+
+/// A press for the binding prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawPress {
+    pub pad: Option<usize>,
+    /// Button name, or axis name when an axis passes 0.75 (the threshold of the original's binding prompt).
+    pub input: String,
+    pub axis: bool,
 }
 
 /// One pad's driving state and edge presses, apart from the merged [`Pad::state`] (split screen: one pad per player).
@@ -647,22 +695,25 @@ pub struct Pad {
 pub struct DevicePad {
     pub state: PadState,
     held: HashSet<Button>,
-    give_up: bool,
-    camera: bool,
-    item: bool,
-    portal: [bool; 2],
+    edges: HashSet<PlayerAction>,
     any: bool,
 }
 
+/// The camera whose own button was pressed.
+fn take_view(edges: &mut HashSet<PlayerAction>) -> Option<u8> {
+    [(PlayerAction::Camera1, 1), (PlayerAction::Camera2, 2), (PlayerAction::Camera3, 3)].into_iter().fold(None, |v, (a, n)| if edges.remove(&a) { Some(n) } else { v })
+}
+
 impl DevicePad {
-    pub fn take_give_up(&mut self) -> bool {
-        std::mem::take(&mut self.give_up)
+    pub fn take(&mut self, a: PlayerAction) -> bool {
+        self.edges.remove(&a)
     }
-    pub fn take_camera(&mut self) -> bool {
-        std::mem::take(&mut self.camera)
+    pub fn take_view(&mut self) -> Option<u8> {
+        take_view(&mut self.edges)
     }
-    pub fn take_item(&mut self) -> bool {
-        std::mem::take(&mut self.item)
+    /// Item and jump button since the last call.
+    pub fn take_mode(&mut self) -> (bool, bool) {
+        (self.take(PlayerAction::Item), self.take(PlayerAction::Jump))
     }
     /// Any button since the last call (joining a split-screen slot).
     pub fn take_any(&mut self) -> bool {
@@ -686,6 +737,11 @@ impl Pad {
         Pad::with_gilrs(gilrs)
     }
 
+    #[cfg(test)]
+    pub fn without_devices() -> Pad {
+        Pad::with_gilrs(None)
+    }
+
     fn with_gilrs(gilrs: Option<Gilrs>) -> Pad {
         Pad {
             gilrs,
@@ -694,10 +750,8 @@ impl Pad {
             sensitivity: DEFAULT_SENSITIVITY,
             bindings: PadBindings::from_settings(&UiControls::default()),
             held: HashSet::new(),
-            give_up: false,
+            edges: HashSet::new(),
             horn: false,
-            camera: false,
-            portal: [false; 2],
             any_press: false,
             nav: Vec::new(),
             stick: [0; 2],
@@ -706,11 +760,13 @@ impl Pad {
             raw: Vec::new(),
             axis_held: HashSet::new(),
             devices: Vec::new(),
+            names: Vec::new(),
         }
     }
 
     /// Connected pads (gilrs ids) in the order they were seen; also those that sent nothing yet.
     pub fn device_ids(&mut self) -> Vec<usize> {
+        self.name_devices();
         #[cfg(not(target_os = "android"))]
         if let Some(g) = self.gilrs.as_ref() {
             for (id, gp) in g.gamepads() {
@@ -721,6 +777,29 @@ impl Pad {
             }
         }
         self.devices.iter().map(|(id, _)| *id).collect()
+    }
+
+    fn name_devices(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        if let Some(g) = self.gilrs.as_ref() {
+            let new: Vec<_> = g.gamepads().filter(|(id, _)| self.pad_id(usize::from(*id)).is_none()).map(|(id, p)| (usize::from(id), p.uuid(), p.name().to_string())).collect();
+            new.into_iter().for_each(|(id, uuid, name)| self.name_device(id, uuid, &name));
+        }
+    }
+
+    pub(crate) fn name_device(&mut self, id: usize, uuid: [u8; 16], name: &str) {
+        let known: Vec<&str> = self.names.iter().map(|(_, p)| p.id.as_str()).collect();
+        let pad = PadId::new(uuid, name, &known);
+        self.names.push((id, pad));
+    }
+
+    /// What the settings call the pad `id`.
+    pub fn pad_id(&self, id: usize) -> Option<&PadId> {
+        self.names.iter().find(|(i, _)| *i == id).map(|(_, p)| p)
+    }
+
+    fn keys_of(&self, id: Option<usize>) -> &PadKeys {
+        self.bindings.of(id.and_then(|id| self.pad_id(id)).map(|p| p.id.as_str()))
     }
 
     /// The pad `id` on its own; `None` if it never connected.
@@ -743,19 +822,14 @@ impl Pad {
             return;
         }
         let (dead_zone, sensitivity) = (self.dead_zone, self.sensitivity);
-        let b = self.bindings.clone();
+        let b = self.keys_of(Some(id)).clone();
         let d = self.device_entry(id);
         let set = |d: &mut DevicePad, btn: Button, down: bool| {
             if !down {
                 d.held.remove(&btn);
             } else if d.held.insert(btn) {
                 d.any = true;
-                d.give_up |= b.give_up.contains(&btn);
-                d.camera |= b.camera.contains(&btn);
-                d.item |= b.item == Some(btn);
-                if let Some(i) = b.portal(btn) {
-                    d.portal[i] = true;
-                }
+                d.edges.extend(b.actions(btn));
             }
         };
         match ev {
@@ -763,6 +837,7 @@ impl Pad {
                 let v = steer_curve(v.clamp(-1.0, 1.0), dead_zone, sensitivity);
                 d.state.steer = (v != 0.0).then_some(v);
             }
+            PadEv::Axis(Axis::LeftStickY, v) => d.state.tilt = steer_curve(-v.clamp(-1.0, 1.0), dead_zone, 1.0),
             PadEv::Axis(a, v) => {
                 if let Some(i) = look_axis(a) {
                     d.state.look[i] = v;
@@ -775,12 +850,12 @@ impl Pad {
             PadEv::Connected => *d = DevicePad::default(),
             _ => {}
         }
-        let any = |v: &[Button]| v.iter().any(|x| d.held.contains(x));
-        d.state.gas = any(&b.gas);
-        d.state.brake = any(&b.brake);
-        d.state.respawn = any(&b.respawn);
-        d.state.left = any(&b.left);
-        d.state.right = any(&b.right);
+        let any = |a| b.buttons(a).any(|x| d.held.contains(&x));
+        d.state.gas = any(PlayerAction::Accelerate);
+        d.state.brake = any(PlayerAction::Brake);
+        d.state.respawn = any(PlayerAction::Respawn);
+        d.state.left = any(PlayerAction::SteerLeft);
+        d.state.right = any(PlayerAction::SteerRight);
     }
 
     /// Number of `Connected` events seen (start-up devices and pads plugged in later).
@@ -821,6 +896,9 @@ impl Pad {
         while let Some(ev) = g.next_event() {
             events.push((usize::from(ev.id), ev.event));
         }
+        if events.iter().any(|(id, _)| self.pad_id(*id).is_none()) {
+            self.name_devices();
+        }
         for (id, e) in events {
             let ev = match e {
                 EventType::ButtonPressed(b, _) => PadEv::Pressed(b),
@@ -832,36 +910,33 @@ impl Pad {
                 _ => continue,
             };
             self.handle_device(id, ev);
-            self.handle(ev);
+            self.handle_from(Some(id), ev);
         }
         self.refresh();
     }
 
     /// Edge flags fire when a bound button goes down; a button held before a rebinding does not fire.
-    fn set_button(&mut self, b: Button, down: bool) {
+    fn set_button(&mut self, pad: Option<usize>, b: Button, down: bool) {
         if !down {
-            self.held.remove(&b);
-        } else if self.held.insert(b) {
+            self.held.remove(&(pad, b));
+        } else if self.held.insert((pad, b)) {
             self.any_press = true;
             if let Some(g) = settings_button(b) {
-                self.raw.push((format!("{g:?}"), false));
+                self.raw.push(RawPress { pad, input: format!("{g:?}"), axis: false });
             }
-            if self.bindings.give_up.contains(&b) {
-                self.give_up = true;
-            }
-            if self.bindings.horn.contains(&b) {
-                self.horn = true;
-            }
-            if self.bindings.camera.contains(&b) {
-                self.camera = true;
-            }
-            if let Some(i) = self.bindings.portal(b) {
-                self.portal[i] = true;
-            }
+            let keys = self.keys_of(pad);
+            let (does, horn): (Vec<PlayerAction>, bool) = (keys.actions(b).collect(), keys.horn.contains(&b));
+            self.edges.extend(does);
+            self.horn |= horn;
         }
     }
 
+    #[cfg(any(test, target_os = "android"))]
     fn handle(&mut self, ev: PadEv) {
+        self.handle_from(None, ev);
+    }
+
+    fn handle_from(&mut self, pad: Option<usize>, ev: PadEv) {
         // Nobody may read the raw presses for a while (no menu): keep only the latest.
         if self.raw.len() > 16 {
             self.raw.drain(..8);
@@ -870,9 +945,9 @@ impl Pad {
             if v.abs() < BIND_AXIS_THRESHOLD {
                 self.axis_held.remove(&a);
             } else if self.axis_held.insert(a) {
-                self.raw.push((format!("{a:?}"), true));
+                self.raw.push(RawPress { pad, input: format!("{a:?}"), axis: true });
             }
-            if self.bindings.steer.contains(&a) {
+            if self.bindings.all.steer.contains(&a) {
                 let v = steer_curve(v.clamp(-1.0, 1.0), self.dead_zone, self.sensitivity);
                 self.state.steer = (v != 0.0).then_some(v);
             } else if let Some(i) = look_axis(a) {
@@ -887,7 +962,7 @@ impl Pad {
                 stick_edge(&mut self.stick[1], v, [PadNav::Down, PadNav::Up], &mut self.nav);
             }
             // Triggers are analog: only the value events count (the threshold events of gilrs would release too early).
-            PadEv::Value(b @ (Button::RightTrigger2 | Button::LeftTrigger2), v) => self.set_button(b, v > 0.1),
+            PadEv::Value(b @ (Button::RightTrigger2 | Button::LeftTrigger2), v) => self.set_button(pad, b, v > 0.1),
             PadEv::Pressed(Button::RightTrigger2 | Button::LeftTrigger2) | PadEv::Released(Button::RightTrigger2 | Button::LeftTrigger2) => {}
             PadEv::Pressed(b) => {
                 match b {
@@ -899,9 +974,9 @@ impl Pad {
                     Button::East => self.nav.push(PadNav::Back),
                     _ => {}
                 }
-                self.set_button(b, true);
+                self.set_button(pad, b, true);
             }
-            PadEv::Released(b) => self.set_button(b, false),
+            PadEv::Released(b) => self.set_button(pad, b, false),
             PadEv::Connected => {
                 self.connects += 1;
                 self.held.clear();
@@ -918,12 +993,12 @@ impl Pad {
     }
 
     fn refresh(&mut self) {
-        let any = |v: &[Button]| v.iter().any(|b| self.held.contains(b));
-        self.state.gas = any(&self.bindings.gas);
-        self.state.brake = any(&self.bindings.brake);
-        self.state.respawn = any(&self.bindings.respawn);
-        self.state.left = any(&self.bindings.left);
-        self.state.right = any(&self.bindings.right);
+        let does: HashSet<PlayerAction> = self.held.iter().flat_map(|(pad, b)| self.keys_of(*pad).actions(*b)).collect();
+        self.state.gas = does.contains(&PlayerAction::Accelerate);
+        self.state.brake = does.contains(&PlayerAction::Brake);
+        self.state.respawn = does.contains(&PlayerAction::Respawn);
+        self.state.left = does.contains(&PlayerAction::SteerLeft);
+        self.state.right = does.contains(&PlayerAction::SteerRight);
     }
 
     /// Stick curve of the settings; out-of-range values are clamped like the original.
@@ -943,7 +1018,7 @@ impl Pad {
         }
         self.nav.clear();
         self.any_press = false;
-        self.portal = [false; 2];
+        PORTALS.iter().for_each(|a| _ = self.edges.remove(a));
     }
 
     /// Menu presses since the last call (dropped by the caller outside the original menus).
@@ -956,6 +1031,11 @@ impl Pad {
         std::mem::take(&mut self.any_press)
     }
 
+    /// Somebody holds a button or the stick.
+    pub fn any_down(&self) -> bool {
+        !self.held.is_empty() || self.state.steer.is_some_and(|s| s.abs() > STICK_PRESS)
+    }
+
     /// True once per press of the horn button.
     pub fn take_horn(&mut self) -> bool {
         std::mem::take(&mut self.horn)
@@ -963,7 +1043,12 @@ impl Pad {
 
     /// True once per press of the camera button.
     pub fn take_camera(&mut self) -> bool {
-        std::mem::take(&mut self.camera)
+        self.edges.remove(&PlayerAction::CameraNext)
+    }
+
+    /// Camera 1, 2 or 3 if its own button was pressed.
+    pub fn take_view(&mut self) -> Option<u8> {
+        take_view(&mut self.edges)
     }
 
     /// Right stick of pad `id`, or of all pads together.
@@ -976,30 +1061,41 @@ impl Pad {
 
     /// Portal buttons pressed since the last call on pad `id`, or on any pad.
     pub fn take_portal(&mut self, id: Option<usize>) -> [bool; 2] {
-        match id {
-            Some(id) => self.device(id).map(|d| std::mem::take(&mut d.portal)).unwrap_or_default(),
-            None => std::mem::take(&mut self.portal),
+        let edges = match id {
+            Some(id) => self.device(id).map(|d| &mut d.edges),
+            None => Some(&mut self.edges),
+        };
+        edges.map(|e| PORTALS.map(|a| e.remove(&a))).unwrap_or_default()
+    }
+
+    /// What the buttons of pad `id`, or of the first pad, are called.
+    pub fn button_labels(&self, a: PlayerAction, id: Option<usize>) -> Vec<&'static str> {
+        let Some((id, _)) = self.devices.iter().find(|(i, _)| id.is_none_or(|id| id == *i)) else { return Vec::new() };
+        self.keys_of(Some(*id)).buttons(a).filter_map(settings_button).map(GpButton::label).collect()
+    }
+
+    /// Item and jump button pressed since the last call on any pad.
+    pub fn take_mode(&mut self) -> (bool, bool) {
+        self.devices.iter_mut().map(|(_, p)| p.take_mode()).fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1))
+    }
+
+    /// Item and jump button held on pad `id` or any pad, and [`PadState::tilt`].
+    pub fn mode_held(&self, id: Option<usize>) -> (bool, bool, f32) {
+        let mut out = (false, false, 0.0);
+        for (i, d) in self.devices.iter().filter(|(i, _)| id.is_none_or(|id| id == *i)) {
+            let held = |a| self.keys_of(Some(*i)).buttons(a).any(|b| d.held.contains(&b));
+            out = (out.0 || held(PlayerAction::Item), out.1 || held(PlayerAction::Jump), if d.state.tilt != 0.0 { d.state.tilt } else { out.2 });
         }
-    }
-
-    /// What the item button of pad `id`, or of any pad, is called.
-    pub fn item_label(&self, id: Option<usize>) -> Option<&'static str> {
-        id.map_or(!self.devices.is_empty(), |id| self.devices.iter().any(|(i, _)| *i == id)).then_some(())?;
-        GpButton::ALL.into_iter().find(|b| Some(gilrs_button(*b)) == self.bindings.item).map(GpButton::label)
-    }
-
-    /// Item button pressed since the last call on any pad.
-    pub fn take_item(&mut self) -> bool {
-        self.devices.iter_mut().fold(false, |any, (_, p)| p.take_item() || any)
+        out
     }
 
     /// True once per press of the give-up button.
     pub fn take_give_up(&mut self) -> bool {
-        std::mem::take(&mut self.give_up)
+        self.edges.remove(&PlayerAction::Restart)
     }
 
-    /// Presses since the last call for the binding prompt: (input name, is an axis).
-    pub fn take_raw(&mut self) -> Vec<(String, bool)> {
+    /// Presses since the last call for the binding prompt.
+    pub fn take_raw(&mut self) -> Vec<RawPress> {
         std::mem::take(&mut self.raw)
     }
 
@@ -1011,6 +1107,8 @@ impl Pad {
         self.gilrs.as_ref().is_some_and(|g| g.gamepads().next().is_some())
     }
 }
+
+const PORTALS: [PlayerAction; 2] = [PlayerAction::Portal1, PlayerAction::Portal2];
 
 /// Axis deflection that binds an axis on the inputs page (0.75 in the original).
 const BIND_AXIS_THRESHOLD: f32 = 0.75;
@@ -1301,6 +1399,50 @@ mod tests {
         }
     }
 
+    /// The list of keys the player reads says what the keys do, also after changes.
+    #[test]
+    fn the_key_list_shows_the_keys_in_use() {
+        let mut changed = vec![UiControls::default()];
+        for (action, key) in [("Accelerate", "KeyQ"), ("Give up", "KeyS"), ("Horn", "KeyW"), ("Camera Key 8", "KeyI"), ("Save replay", "KeyF"), ("Camera Key 7", "KeyL"), ("Respawn", "KeyA")] {
+            let mut c = UiControls::default();
+            c.assign(action, BindDevice::Keyboard, key);
+            changed.push(c.clone());
+            c.assign("Steer left", BindDevice::Keyboard, "KeyJ");
+            changed.push(c.clone());
+            c.set_player_inputs(&Seat::Keyboard, PlayerAction::Jump, vec!["KeyS".into()]);
+            c.set_player_inputs(&Seat::Keyboard, PlayerAction::Camera1, vec!["KeyD".into()]);
+            changed.push(c);
+        }
+        for c in &changed {
+            let map = KeyMap::with_settings(Layout::WithExtras, c);
+            for (action, name) in ACTION_NAMES {
+                let does = |a: Action| a == action || action == Camera(7) && a == FreeCamera;
+                let mut used: Vec<String> = tmf_ui::player_keys::BINDABLE_KEYS.iter().filter(|k| map.actions(**k).any(does)).map(|k| format!("{k:?}")).collect();
+                let mut listed = tmf_ui::key_list::keys_of(c, name);
+                used.sort();
+                listed.sort();
+                listed.dedup();
+                assert_eq!(listed, used, "{name}");
+            }
+            // Extras without a name in the settings are rows of their own.
+            for (action, section, label) in [(ToggleVsync, "race", "V-Sync on or off"), (ToggleMouseGrab, "race", "Mouse free or held in the window"), (TogglePanels, "server", "Show or hide the server's panels")] {
+                let row = tmf_ui::key_list::SECTIONS.iter().find(|s| s.id == section).and_then(|s| s.rows.iter().find(|r| r.label == label)).expect(label);
+                let used: Vec<String> = KeyMap::with_settings(Layout::WithExtras, &UiControls::default()).keys(action).map(|k| format!("{k:?}")).collect();
+                assert!(matches!(row.keys, tmf_ui::key_list::Keys::Fixed(k) if k == used), "{label}: {used:?}");
+            }
+            for section in tmf_ui::key_list::SECTIONS {
+                for row in section.rows {
+                    if let tmf_ui::key_list::Keys::Fixed(keys) = row.keys {
+                        for k in keys.iter().filter(|k| !k.starts_with('#')).flat_map(|k| k.split('+')) {
+                            let known = ["Ctrl", "Shift", "Alt", "Mouse", "MouseLeft", "MouseRight", "MouseMiddle", "Wheel", "Insert", "Tab", "Escape"].contains(&k);
+                            assert!(known || parse_key(k).is_some(), "{}: {k}", row.label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn unchanged_settings_keep_original_table_and_extras() {
         let map = KeyMap::with_settings(Layout::WithExtras, &UiControls::default());
@@ -1544,5 +1686,63 @@ mod tests {
         assert!(keys.controls(false, &p.state).left, "the pad's d-pad steers");
         feed(&mut p, &[PadEv::Disconnected]);
         assert!(!p.state.gas && !p.state.left);
+    }
+
+    #[test]
+    fn every_pad_has_its_own_keys_and_keeps_them_when_plugged_in_again() {
+        let mut c = UiControls::default();
+        let mut p = Pad::with_gilrs(None);
+        for id in [4, 9] {
+            p.name_device(id, [7; 16], "Pad");
+        }
+        let second = p.pad_id(9).unwrap().clone();
+        assert!(second.id.ends_with("#2"));
+        let seat = Seat::Pad(second);
+        c.set_player_inputs(&seat, PlayerAction::Accelerate, vec!["DPadUp".into()]);
+        c.set_player_inputs(&seat, PlayerAction::Jump, vec!["South".into()]);
+        c.set_player_inputs(&seat, PlayerAction::Camera2, vec!["Select".into()]);
+        p.set_bindings(PadBindings::from_settings(&c));
+        let press = |p: &mut Pad, b: Button| {
+            for id in [4, 9] {
+                p.handle_device(id, PadEv::Pressed(b));
+                p.handle_from(Some(id), PadEv::Pressed(b));
+            }
+            p.refresh();
+        };
+        for _ in 0..2 {
+            press(&mut p, Button::South);
+            assert_eq!([4, 9].map(|id| p.device(id).unwrap().state.gas), [true, false]);
+            assert_eq!([4, 9].map(|id| p.device(id).unwrap().take_mode()), [(false, false), (false, true)]);
+            press(&mut p, Button::DPadUp);
+            assert!(p.device(9).unwrap().state.gas && p.state.gas);
+            press(&mut p, Button::Select);
+            assert_eq!([4, 9].map(|id| p.device(id).unwrap().take_view()), [None, Some(2)]);
+            assert_eq!(p.take_view(), Some(2), "alone every pad drives the same car");
+            assert_eq!((p.button_labels(PlayerAction::Jump, Some(4)), p.button_labels(PlayerAction::Jump, Some(9))), (vec!["RB"], vec!["A"]));
+            for ev in [PadEv::Disconnected, PadEv::Connected] {
+                p.handle_device(9, ev);
+                p.handle_from(Some(9), ev);
+            }
+            p.release_all();
+        }
+    }
+
+    #[test]
+    fn a_shoulder_button_is_free_for_portals_once_items_have_another() {
+        let mut p = pad_with(|c| c.set_player_inputs(&Seat::Pads, PlayerAction::Item, vec!["DPadUp".into()]));
+        p.handle_device(0, PadEv::Pressed(Button::LeftTrigger));
+        assert_eq!(p.device(0).unwrap().take_mode(), (false, false));
+        assert_eq!(p.take_portal(Some(0)), [true, false]);
+        let mut p = pad_with(|_| {});
+        p.handle_device(0, PadEv::Pressed(Button::LeftTrigger));
+        assert_eq!((p.device(0).unwrap().take_mode(), p.take_portal(Some(0))), ((true, false), [true, false]), "as it was without a choice");
+    }
+
+    #[test]
+    fn a_chosen_key_of_the_modes_does_nothing_else() {
+        let c = settings_with(|c| c.set_player_inputs(&Seat::Keyboard, PlayerAction::Portal1, vec!["KeyV".into(), "KeyW".into()]));
+        let map = KeyMap::with_settings(Layout::WithExtras, &c);
+        assert_eq!((map.actions(KeyV).count(), map.actions(KeyW).count()), (0, 0));
+        assert_eq!(map.player_keys(&Seat::Keyboard, PlayerAction::Portal1).collect::<Vec<_>>(), [KeyV, KeyW]);
     }
 }

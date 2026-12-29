@@ -84,16 +84,17 @@ impl Colliding {
     fn meet(&mut self) {
         let tick = clock::take();
         let Some(motion) = self.inner.motion().filter(|_| !self.refused) else { return };
-        let (grounded, solid) = (self.grounded, self.blocks.solid(self.seat));
-        let met = self.arena.as_ref().filter(|_| !self.out).and_then(|a| a.meet(self.seat, tick, Entry { motion, grounded, solid }));
+        let (grounded, solid, moving) = (self.grounded, self.blocks.solid(self.seat), self.blocks.moving(self.seat));
+        let met = self.arena.as_ref().filter(|_| !self.out).and_then(|a| a.meet(self.seat, tick, Entry { motion, grounded, solid, moving: moving.clone() }));
         let pushed = match met {
             Some(m) => m,
-            None if solid == 0 => return,
+            None if solid == 0 && moving.is_empty() && !self.blocks.has_walls() => return,
             // Nobody to meet, or too late for it: the blocks are there all the same.
             None => {
-                let walls: Vec<_> = self.blocks.bits(solid).map(|b| (0, b)).collect();
+                let list: Vec<_> = self.blocks.bits(solid).map(|b| self.blocks.list()[b]).chain(moving).collect();
+                let walls: Vec<_> = (0..list.len()).map(|b| (0, b)).collect();
                 let car = Car { shape: &self.shape, motion, grounded };
-                solve_with_blocks(&[car], &[], self.blocks.list(), &walls, TICK_MS as f32 / 1000.0, &self.tuning)[0]
+                solve_with_blocks(&[car], &[], &list, &walls, TICK_MS as f32 / 1000.0, &self.tuning)[0]
             }
         };
         if pushed != motion
@@ -168,6 +169,15 @@ impl Simulation for Colliding {
     }
     fn motion(&self) -> Option<CarMotion> {
         self.inner.motion()
+    }
+    fn set_portals(&mut self, portals: &[tmf_scene::PortalHole]) -> bool {
+        self.inner.set_portals(portals)
+    }
+    fn set_lifts(&mut self, lifts: &[tmf_scene::LiftBox]) -> bool {
+        self.inner.set_lifts(lifts)
+    }
+    fn portal_inside(&self) -> Option<usize> {
+        self.inner.portal_inside()
     }
     fn car_body(&self) -> Option<CarBody> {
         self.inner.car_body()
@@ -295,7 +305,7 @@ mod tests {
     }
 
     fn wall(x: f32) -> Arc<Blocks> {
-        Arc::new(Blocks::new(vec![Block { center: [x, 0.0, 0.0], forward: [1.0, 0.0, 0.0], half: [8.0, 4.0, 0.5] }], 2))
+        Arc::new(Blocks::new(vec![Block { center: [x, 0.0, 0.0], forward: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], half: [8.0, 4.0, 0.5] }], 2))
     }
 
     #[test]
@@ -310,6 +320,24 @@ mod tests {
             blocks.set(0, 0);
             let sims = run(sims, 32, 45);
             assert!(at(1, &sims) > if cars { 5.0 } else { 25.0 }, "never solid for the other: {}", at(1, &sims));
+        }
+    }
+
+    #[test]
+    fn a_moving_block_stops_where_it_is_now() {
+        for cars in [false, true] {
+            let blocks = wall(-500.0);
+            let at = |x: f32| Block { center: [x, 0.0, 0.0], ..blocks.list()[0] };
+            blocks.set_moving(0, vec![at(20.0)]);
+            let sims = share_with(vec![Sled::boxed(0.0, 70.0), Sled::boxed(-9.0, 0.0)], blocks.clone(), Tuning::default(), |s, b| patient(s, b).filter(|_| cars));
+            let mut sims = run(run(sims, 1, 1), 2, 30);
+            let x = sims[0].motion().unwrap().position[0];
+            assert!((17.0..18.6).contains(&x), "stopped at {x}");
+            blocks.set_moving(0, vec![at(60.0)]);
+            let on = CarMotion { velocity: [70.0, 0.0, 0.0], ..sims[0].motion().unwrap() };
+            sims[0].set_motion(&on).unwrap();
+            let x = run(sims, 32, 40)[0].motion().unwrap().position[0];
+            assert!((40.0..48.0).contains(&x), "gone on to {x}");
         }
     }
 

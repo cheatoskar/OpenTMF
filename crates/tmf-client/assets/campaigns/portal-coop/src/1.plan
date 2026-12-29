@@ -1,0 +1,93 @@
+car 1
+to 480 190 speed 10 within 4
+to 464 208 speed 8 within 3
+stop
+say plate
+await behind for 60
+to 480 232 speed 9 within 4
+to 496 256 speed 12 within 4
+to 490 300 speed 12 within 4
+say through
+to 486 322 speed 9 within 3
+to 496 350 speed 9 within 3
+to 497 410 speed 15
+to 530 440 speed 12 within 4
+to 560 464 speed 9 within 3
+stop
+say window
+await shot for 60
+to 540 450 speed 9 within 4
+through 400 432 speed 12
+to 502 640 speed 10 within 3
+to 530 634 speed 10 within 3
+to 560 650 speed 10 within 3
+to 610 658 speed 12
+to 616 700 speed 10 within 3
+to 624 718 speed 8 within 3
+stop
+say plate2
+await window2 for 60
+to 650 700 speed 9 within 3
+to 680 660 speed 8 within 3
+stop
+aim 2 896 44 656
+shoot 1 656 44 608
+say shot2
+to 674 634 speed 8 within 3
+to 642 628 speed 8 within 3
+to 632 660 speed 9 within 3
+to 638 692 speed 9 within 3
+to 650 712 speed 8 within 3
+to 659 704 speed 7 within 3
+through 656 590 speed 12
+to 842 656 speed 10 within 3
+stop
+say cube
+await free for 60
+to 830 640 speed 8 within 3
+to 860 626 speed 12 within 4
+to 1050 624
+car 2
+await plate for 60
+to 496 230 speed 14 within 4
+to 500 285 speed 14 within 4
+to 526 302 speed 8 within 3
+stop
+say behind
+await through for 60
+to 510 330 speed 9 within 3
+to 497 352 speed 9 within 3
+to 496 410 speed 14
+to 500 440 speed 10 within 4
+shoot 1 416 44 432
+await window for 60
+stop
+aim 2 496 44 672
+say shot
+to 480 440 speed 9 within 4
+through 400 432 speed 12
+to 502 640 speed 10 within 3
+to 530 634 speed 10 within 3
+to 560 650 speed 10 within 3
+to 610 658 speed 12
+to 660 690 speed 10
+stop
+await plate2 for 60
+to 688 720 speed 10 within 4
+to 690 745 speed 9 within 3
+to 706 752 speed 9 within 3
+to 785 752 speed 16
+to 808 746 speed 9 within 3
+to 815 730 speed 9 within 3
+to 846 721 speed 8 within 3
+stop
+say window2
+await cube for 60
+to 838 690 speed 8 within 3
+to 834 666 speed 6 within 2
+stop
+wait 0.5
+say free
+to 832 646 speed 8 within 3
+to 860 626 speed 12 within 4
+to 1050 624

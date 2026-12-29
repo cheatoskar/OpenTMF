@@ -8,9 +8,11 @@
 pub mod addons;
 pub mod colorcode;
 pub mod input;
+pub mod key_list;
 pub mod lang;
 pub mod mock;
 pub mod model;
+pub mod player_keys;
 pub mod settings;
 
 mod painter;

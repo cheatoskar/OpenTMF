@@ -15,6 +15,7 @@ pub use tmf_gbx::mediatracker;
 
 pub mod edit;
 pub mod files;
+pub mod from_replay;
 pub mod overview;
 pub mod session;
 
@@ -688,6 +689,17 @@ pub fn shake_offset(t: f32, intensity: f32, speed: f32) -> ([f32; 3], [f32; 3]) 
     let offset = [amp * n(1.0, 2.3, 0.1), amp * n(1.3, 2.9, 1.7), amp * n(0.9, 3.1, 2.9)];
     let rot = intensity * 0.01;
     (offset, [rot * n(1.1, 2.7, 0.7), rot * n(0.7, 1.9, 2.3), rot * n(1.7, 3.7, 1.1)])
+}
+
+/// Block cell of an environment pack in metres; the values measured from FV instance positions against the map blocks
+/// of all stock campaigns.
+pub fn cell_size(environment: Option<&str>) -> [f32; 3] {
+    match environment {
+        Some("Island") => [64.0, 8.0, 64.0],
+        Some("Coast") => [16.0, 4.0, 16.0],
+        Some("Alpine" | "Speed") => [32.0, 16.0, 32.0],
+        _ => [32.0, 8.0, 32.0],
+    }
 }
 
 /// Block cell of a world position for a grid of `cell` metres (Stadium 32 x 8 x 32, see the environment's

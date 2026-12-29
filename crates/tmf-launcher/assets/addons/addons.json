@@ -48,6 +48,21 @@
       "picture": "addons/coop.jpg"
     },
     {
+      "id": "machines",
+      "name": {
+        "en": "Moving Parts",
+        "de": "Bewegliche Teile"
+      },
+      "text": {
+        "en": "Gates that slide, platforms that carry the car, jump plates and switches. On tracks that have them, alone, in split screen and online.",
+        "de": "Schiebetore, Plattformen, die den Wagen tragen, Sprungplatten und Schalter. Auf Strecken, die sie haben, allein, im Splitscreen und online."
+      },
+      "modes": [
+        "machines"
+      ],
+      "picture": "addons/machines.jpg"
+    },
+    {
       "id": "firstperson",
       "name": {
         "en": "First Person",
@@ -91,6 +106,21 @@
         "collision"
       ],
       "picture": "addons/collision.jpg"
+    },
+    {
+      "id": "football",
+      "name": {
+        "en": "Car Football",
+        "de": "Autofußball"
+      },
+      "text": {
+        "en": "Two teams, one big ball, two goals. On tracks with a pitch, alone for practice, in split screen and online.",
+        "de": "Zwei Mannschaften, ein großer Ball, zwei Tore. Auf Strecken mit Spielfeld, allein zum Üben, im Splitscreen und online."
+      },
+      "modes": [
+        "football"
+      ],
+      "picture": "addons/football.jpg"
     }
   ]
 }

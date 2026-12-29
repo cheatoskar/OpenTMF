@@ -1,0 +1,45 @@
+# A public server nobody has to look after: kart races with items, cups of four races, one cup after the other.
+# For scripts/server/install.sh; the guide is docs/PUBLIC-SERVER.md. All settings: opentmf-server --example
+name = "OpenTMF Kart Cup"
+comment = "Kart races with items, cups of 4 races. Starts with 1 player."
+port = 23600
+max_players = 12
+# A household counts as one address.
+max_players_per_address = 4
+tracks_folder = "tracks"
+# The list on the same machine: 127.0.0.1 and the key that `install.sh list-key` prints. For any other list its "name#key".
+list = ""
+
+# Shown to everybody, with the internet address of this machine.
+public = true
+visible_in_lan = false
+player_names = "nobody"
+
+# Tracks of the game: every player has them already, they are not passed on.
+share_tracks = false
+track3d = false
+
+# Always the game below, on the next tracks of the folder.
+choice = "rotation"
+# 15 seconds after the first player has come. Whoever comes during a cup drives from its next race on.
+start_after_seconds = 15
+start_min_players = 1
+# With nobody in charge a player who has gone away must not hold up the others.
+longest_race_minutes = 8
+idle_minutes = 3
+max_ping_ms = 400
+# Nobody is there to look after what is written, and the tracks simply go round.
+chat = false
+ballots = false
+
+[game]
+session = "cup"
+pick = "in_turn"
+races = 4
+
+[game.modes]
+items = true
+
+# Nothing listens for a browser. The launcher manages the server over the port of the game.
+[web]
+enabled = false

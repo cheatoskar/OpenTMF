@@ -14,7 +14,7 @@ const MAX_HOPS: usize = 5;
 const MAX_JSON: u64 = 2 << 20;
 
 fn agent(user_agent: &str, https_only: bool, global: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .user_agent(user_agent)
         .https_only(https_only)
         .max_redirects(0)
@@ -24,8 +24,8 @@ fn agent(user_agent: &str, https_only: bool, global: Option<Duration>) -> ureq::
         .timeout_recv_response(Some(Duration::from_secs(20)))
         .timeout_per_read(Some(Duration::from_secs(30)))
         .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build())
-        .build()
-        .into()
+        .build();
+    tmf_net::agent(config)
 }
 
 fn describe(e: ureq::Error) -> String {

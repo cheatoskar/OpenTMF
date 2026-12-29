@@ -132,6 +132,8 @@ pub struct LoadRequest {
     pub fx_quality: Option<tmf_fx::Quality>,
     /// Split screen: this many more simulations of the same track (players 2..N).
     pub extra_players: usize,
+    /// Whose attempts are kept, the main player first; empty: nobody's (or as the track request says).
+    pub attempts: Vec<sim_factory::Attempts>,
     /// Split screen and hot seat: the car choice of the profiles of players 2..N (`skin::player_cars`); empty: the track's ghost skins.
     #[cfg_attr(not(feature = "fv"), allow(dead_code))]
     pub split_cars: Vec<crate::split::ProfileCar>,
@@ -257,6 +259,32 @@ fn load_ghost_and_sound(
     (ghost, bank, warnings)
 }
 
+/// The images of a track's own ground and blocks before those of the game.
+fn with_own(textures: Arc<dyn TextureSource>, game_track: Option<&std::path::Path>, scene: &RenderScene) -> Arc<dyn TextureSource> {
+    let textures = tmf_editor_app::lay_ground(textures, ground_of(game_track));
+    if crate::course::shows_own_blocks(scene) { Arc::new(tmf_editor_app::PieceTextures(textures)) } else { textures }
+}
+
+/// The images for a track of the game without a mod pack.
+#[cfg(feature = "fv")]
+pub(crate) fn dressed(textures: Arc<dyn TextureSource>, track: &std::path::Path, scene: &RenderScene) -> Arc<dyn TextureSource> {
+    with_own(crate::track3d::wrap(textures, Some(track)), Some(track), scene)
+}
+
+/// The track as a race shows it: without what a mode takes away, with what it puts there.
+pub(crate) fn scene_of(sim: &dyn Simulation) -> Result<RenderScene, String> {
+    let mut scene = sim.render_scene().map_err(|e| format!("Track: {e}"))?;
+    #[cfg(feature = "mods")]
+    if let Some(p) = crate::modes::football::start::pitch() {
+        crate::modes::football::start::hide_gates(&p, &mut scene, &sim.instance_block_names().ok().flatten().unwrap_or_default());
+    }
+    #[cfg(feature = "mods")]
+    if crate::modes::portal::on() {
+        crate::modes::portal::panel::lay(&mut scene, &tmf_modes::portals::surfaces(crate::course::current().portals()));
+    }
+    Ok(scene)
+}
+
 fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
     let t0 = Instant::now();
     let mut steps = Vec::new();
@@ -309,19 +337,19 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         crate::lightmap::start_read(track, &tmf_paths::game_dir_of(packs), req.bake)
     });
     let t_phys0 = Instant::now();
-    let created = sim_factory::create_with(&req.track, req.physics_file.as_deref()).map_err(|e| e.to_string())?;
+    let created = sim_factory::create_with(&req.track, req.physics_file.as_deref(), req.attempts.first()).map_err(|e| e.to_string())?;
     let t_phys = t_phys0.elapsed();
     step("Physics");
     let mut warnings = created.warnings;
     let sim = created.sim;
     let mut extra_sims = Vec::new();
-    for _ in 0..req.extra_players {
+    for k in 1..=req.extra_players {
         let r = TrackRequest { record: false, ..req.track.clone() };
-        extra_sims.push(sim_factory::create_with(&r, req.physics_file.as_deref()).map_err(|e| e.to_string())?.sim);
+        extra_sims.push(sim_factory::create_with(&r, req.physics_file.as_deref(), req.attempts.get(k)).map_err(|e| e.to_string())?.sim);
     }
     let mode = sim.mode();
     let t_scene0 = Instant::now();
-    let scene = sim.render_scene().map_err(|e| format!("Track: {e}"))?;
+    let scene = scene_of(&*sim)?;
     let t_scene = t_scene0.elapsed();
     step("Scene");
     let t_extras0 = Instant::now();
@@ -483,6 +511,7 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         None => textures,
     };
     let textures = crate::track3d::wrap(textures, req.track.path.as_deref());
+    let textures = with_own(textures, game_track.map(|t| t.0), &scene);
     let t_modpack = t_modpack0.elapsed();
     #[cfg(feature = "fv")]
     let (textures, ghost_cars) = match ghost_cars {
@@ -543,6 +572,17 @@ fn load(req: LoadRequest, progress: &AtomicU32) -> Result<Loaded, String> {
         load_time,
         steps,
     })
+}
+
+/// What the track, or the track of the replay, lies on.
+#[cfg(feature = "mods")]
+fn ground_of(file: Option<&std::path::Path>) -> tmf_scene::Ground {
+    file.and_then(|f| std::fs::read(f).ok()).and_then(|b| tmf_editor::mode_chunk::ground(&b).ok()).unwrap_or_default()
+}
+
+#[cfg(not(feature = "mods"))]
+fn ground_of(_: Option<&std::path::Path>) -> tmf_scene::Ground {
+    Default::default()
 }
 
 /// Which render instances show which block skin file. `None` when the map has no
@@ -692,7 +732,7 @@ fn garage_skin(
     let mut roots: Vec<PathBuf> = vec![tmf_paths::child_ci(game_dir, "GameData")];
     roots.extend(user_dirs.iter().cloned());
     // Our painter's skins (`tmf_skin::own_skins_root`) sit below the data folder.
-    roots.extend(tmf_paths::data_dir());
+    roots.extend(tmf_paths::shared_dir());
     roots.into_iter().find_map(|r| {
         let p = ["Skins", "Vehicles"].into_iter().chain(rel.iter().map(String::as_str)).fold(r, |p, c| tmf_paths::child_ci(&p, c));
         p.is_file().then(|| (p, "Garage".to_string()))
@@ -724,6 +764,7 @@ mod tests {
             bake: false,
             fx_quality: None,
             extra_players: 0,
+            attempts: Vec::new(),
             split_cars: Vec::new(),
         });
         let t0 = Instant::now();

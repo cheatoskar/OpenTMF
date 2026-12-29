@@ -2,11 +2,14 @@
 //! for a track that is not saved yet, in a file of its own next to the settings, named by the track's uid.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tmf_modes::objects::{self, Course};
 
 static CURRENT: Mutex<Option<Arc<Course>>> = Mutex::new(None);
+/// The scene of the current race has own blocks, whatever the text says.
+static OWN_BLOCKS: AtomicBool = AtomicBool::new(false);
 
 fn lock() -> MutexGuard<'static, Option<Arc<Course>>> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner())
@@ -44,6 +47,28 @@ pub fn is_for_two(track: &Path) -> bool {
     matches!(read(track, tmf_paths::modes_dir().as_deref()), Ok(Some(c)) if c.modes().any(|m| m == "coop"))
 }
 
+/// Whether the scene shows own blocks (`tmf_track3d::pieces`).
+pub fn shows_own_blocks(scene: &tmf_scene::RenderScene) -> bool {
+    scene.materials.iter().any(|m| m.source_path.starts_with(tmf_track3d::pieces::build::PREFIX))
+}
+
+/// Notes what the loaded track shows; see [`counts`].
+pub fn loaded(scene: &tmf_scene::RenderScene) {
+    OWN_BLOCKS.store(shows_own_blocks(scene), Ordering::Release);
+}
+
+/// Whether races here may become records and medals: the original game knows neither the modes nor own blocks.
+pub fn counts() -> bool {
+    !crate::experiment::any() && !current().own_blocks && !OWN_BLOCKS.load(Ordering::Acquire)
+}
+
+/// The same for a track that is raced in the puzzle editor, where the last race says nothing: by its file alone.
+pub fn file_counts(track: &Path) -> bool {
+    let own = std::fs::read(track).map(|f| tmf_editor::pieces_chunk::read(&f));
+    let course = read(track, tmf_paths::modes_dir().as_deref()).unwrap_or_default().unwrap_or_default();
+    matches!(own, Ok(Ok(None))) && !course.own_blocks && course.modes().next().is_none()
+}
+
 /// The course of the current race; empty for an ordinary track.
 pub fn current() -> Arc<Course> {
     lock().clone().unwrap_or_default()
@@ -69,6 +94,15 @@ mod tests {
     use super::*;
 
     const UID: &str = "CourseTestTrack01";
+
+    #[test]
+    fn own_blocks_show_in_the_scene() {
+        let mut s = tmf_scene::RenderScene::default();
+        s.materials.push(tmf_scene::Material { source_path: "Stadium/Road".into(), ..Default::default() });
+        assert!(!shows_own_blocks(&s));
+        s.materials.push(tmf_scene::Material { source_path: tmf_track3d::pieces::build::PREFIX.into(), ..Default::default() });
+        assert!(shows_own_blocks(&s));
+    }
 
     fn track(text: Option<&str>) -> Vec<u8> {
         let mut c = tmf_editor::Map::new("Stadium", "Day", "Course", "tmnf-rust").challenge;
@@ -96,6 +130,13 @@ mod tests {
         std::fs::write(&file, track(Some("opentmf-mode 7\n"))).unwrap();
         assert!(read(&file, Some(&dir)).unwrap_err().contains("newer version"));
         assert_eq!(modes(read(&dir.join("missing"), Some(&dir))), None);
+
+        // Whatever was raced before.
+        for (text, counts) in [(None, true), (Some("opentmf-mode 1\nground open\n"), true), (Some("opentmf-mode 1\nneeds coop\n"), false), (Some("opentmf-mode 1\nblocks own\n"), false)] {
+            std::fs::write(&file, track(text)).unwrap();
+            assert_eq!(file_counts(&file), counts, "{text:?}");
+        }
+        assert!(!file_counts(&dir.join("missing")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -31,6 +31,8 @@ const EMPTY_END: f32 = 20.0;
 // Chunk 0x07022000 colours: ticks (0.7529 grey), track lines, cursor.
 const TICK: Color32 = Color32::from_rgb(192, 192, 192);
 const TRACK_LINE: Color32 = Color32::from_rgb(122, 99, 5);
+/// Ground of the rows (reference 16).
+const ROWS_BG: Color32 = Color32::from_rgb(53, 53, 53);
 const CURSOR: Color32 = Color32::from_rgb(255, 0, 0);
 // The frame stores no material for keys and ruler (null noderefs); colours measured on the reference.
 const KEY_COLOR: Color32 = Color32::from_rgb(240, 189, 15);
@@ -75,7 +77,7 @@ pub struct View {
     start: f32,
     end: f32,
     fitted: bool,
-    /// First track shown (the track list's page).
+    /// First track shown (the track list's page). A new track does not turn the page (reference 12: page 1 of 4).
     pub first: usize,
     /// Selected key (track, block, key): `SelectItem` with a key; a click on a block clears it.
     pub key: Option<(usize, usize, usize)>,
@@ -177,9 +179,6 @@ impl View {
     pub fn ui(&mut self, ui: &mut egui::Ui, rm: &mut ReplayMode, r: Rect, active: bool) {
         if !self.fitted {
             self.show_full(rm);
-        }
-        if rm.track_sel < self.first || rm.track_sel >= self.first + ROWS {
-            self.first = rm.track_sel / ROWS * ROWS;
         }
         if active {
             self.input(ui, rm, r);
@@ -298,6 +297,7 @@ impl View {
         let g = self.geo(r);
         let painter = ui.painter_at(r);
         let ruler = g.ruler();
+        painter.rect_filled(r, 0.0, ROWS_BG);
         painter.rect_filled(ruler, 0.0, RULER_BG);
         // Major ticks every power of ten of the shown span in ms, minor ticks a tenth of it, at half height.
         let major = 10f32.powf((g.span * 1000.0).log10().floor()) / 1000.0;
@@ -313,8 +313,13 @@ impl View {
         for i in 0..ROWS {
             let row = g.row(i);
             if let Some(track) = rm.clip.tracks.get(self.first + i) {
-                for b in &track.blocks {
-                    painter.rect_filled(g.block(row, b), 0.0, block_color(b));
+                for (bi, b) in track.blocks.iter().enumerate() {
+                    let block = g.block(row, b);
+                    // Reference 02: the chosen block has a white bar of the row's height behind it.
+                    if rm.selected == Some((self.first + i, bi)) {
+                        painter.rect_filled(Rect::from_x_y_ranges(block.x_range(), row.y_range()), 0.0, Color32::WHITE);
+                    }
+                    painter.rect_filled(block, 0.0, block_color(b));
                     for k in g.keys(row, b) {
                         painter.rect_filled(k, 0.0, KEY_COLOR);
                     }

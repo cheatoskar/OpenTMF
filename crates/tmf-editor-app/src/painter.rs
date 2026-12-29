@@ -173,12 +173,13 @@ pub(crate) fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
     [(r * 255.0 + 0.5) as u8, (g * 255.0 + 0.5) as u8, (b * 255.0 + 0.5) as u8]
 }
 
+/// Greys get the hue 0.5 (analysis of the original executable).
 pub(crate) fn to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
     let (r, g, b) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
     let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
     let d = mx - mn;
     let h = if d == 0.0 {
-        0.0
+        0.5
     } else if mx == r {
         ((g - b) / d).rem_euclid(6.0) / 6.0
     } else if mx == g {
@@ -191,26 +192,43 @@ pub(crate) fn to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
 
 /// Hue bar and saturation/value field of a `CControlColorChooser2`; `unit` is the size of one menu unit.
 pub(crate) fn draw_chooser(p: &egui::Painter, hue: Rect, sv: Rect, unit: Vec2, (h0, s0, v0): (f32, f32, f32)) {
-    let n = 24;
-    for i in 0..n {
-        let t = i as f32 / n as f32;
-        let c = hsv(t, 1.0, 1.0);
-        let x0 = hue.left() + hue.width() * t;
-        p.rect_filled(Rect::from_min_max(Pos2::new(x0, hue.top()), Pos2::new(x0 + hue.width() / n as f32 + 1.0, hue.bottom())), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
-    }
+    let column = |mesh: &mut egui::epaint::Mesh, x: f32, y: [f32; 2], c: [Color32; 2]| {
+        let n = mesh.vertices.len() as u32;
+        for (y, color) in y.into_iter().zip(c) {
+            mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(x, y), uv: egui::epaint::WHITE_UV, color });
+        }
+        if n >= 2 {
+            mesh.indices.extend_from_slice(&[n - 2, n - 1, n, n - 1, n + 1, n]);
+        }
+    };
+    let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+    // The bar is a small texture, filtered between its texel centres.
     let mut mesh = egui::epaint::Mesh::default();
-    let h = hsv(h0, 1.0, 1.0);
-    let corners = [
-        (sv.left_top(), Color32::WHITE),
-        (sv.right_top(), Color32::from_rgb(h[0], h[1], h[2])),
-        (sv.right_bottom(), Color32::BLACK),
-        (sv.left_bottom(), Color32::BLACK),
-    ];
-    for (pos, color) in corners {
-        mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color });
+    let own: Vec<[u8; 3]> = (0..24).map(|i| hsv((i as f32 + 0.5) / 24.0, 1.0, 1.0)).collect();
+    let texels = crate::orig::HUES.get().filter(|t| !t.is_empty()).unwrap_or(&own);
+    let y = [hue.top(), hue.bottom()];
+    let at = |i: usize| hue.left() + hue.width() * (i as f32 + 0.5) / texels.len() as f32;
+    column(&mut mesh, hue.left(), y, [rgb(texels[0]); 2]);
+    for (i, t) in texels.iter().enumerate() {
+        column(&mut mesh, at(i), y, [rgb(*t); 2]);
     }
-    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    column(&mut mesh, hue.right(), y, [rgb(texels[texels.len() - 1]); 2]);
     p.add(egui::Shape::mesh(mesh));
+    // White to the hue, times black upwards; both ramps end half a texel of an 8x8 texture before the edges (measured on
+    // `mediatracker/19`: flat for 1/16 of the field on each side).
+    let h = hsv(h0, 1.0, 1.0);
+    const STEPS: usize = 16;
+    let ramp = |i: usize| ((i as f32 * 8.0 / STEPS as f32 - 0.5) / 7.0).clamp(0.0, 1.0);
+    for row in 0..STEPS {
+        let mut mesh = egui::epaint::Mesh::default();
+        let y = [row, row + 1].map(|r| sv.top() + sv.height() * r as f32 / STEPS as f32);
+        for i in 0..=STEPS {
+            let s = ramp(i);
+            let c = [row, row + 1].map(|r| rgb(h.map(|c| ((255.0 + (f32::from(c) - 255.0) * s) * (1.0 - ramp(r)) + 0.5) as u8)));
+            column(&mut mesh, sv.left() + sv.width() * i as f32 / STEPS as f32, y, c);
+        }
+        p.add(egui::Shape::mesh(mesh));
+    }
     // Markers as in the reference: a square filled with the hue (black frame) on the bar, a square filled with the
     // current colour (light frame) on the field; sizes measured there.
     let c = hsv(h0, s0, v0);

@@ -144,6 +144,15 @@ impl PakTextureSource {
         (s.iter().all(|v| v.is_finite() && *v != 0.0)).then_some(s)
     }
 
+    /// `(MaterialDesc::lod_bias, MaterialDesc::tex_address)` of a bitmap.
+    fn texture_sampling(&self, path: &str) -> Option<(f32, u32)> {
+        let a = self.read(path)?;
+        let root = a.root()?;
+        let Value::Bytes { preview, .. } = root.field("params")? else { return None };
+        let v = f32::from_le_bytes(preview.get(12..16)?.try_into().ok()?);
+        Some((if v.is_finite() { v } else { 0.0 }, root.field("flags")?.as_u32()? >> 25 & 15))
+    }
+
     /// Shader path of a base material (cached).
     fn model_shader(&self, path: &str) -> Option<String> {
         let key = (path.to_string(), self.night);
@@ -770,6 +779,7 @@ impl TextureSource for PakTextureSource {
         if let Some(f) = own_flags {
             d.shader_flags = f;
         }
+        (d.lod_bias, d.tex_address) = d.diffuse().and_then(|p| self.texture_sampling(p)).unwrap_or_default();
         Some(d)
     }
 }
@@ -792,6 +802,57 @@ mod tests {
             .map(std::path::PathBuf::from)
             .or_else(|| tmf_paths::find_packs(None))?;
         PakTextureSource::open(&dir).ok()
+    }
+
+    /// The small mips of the Bay grid are solid, so it closes a level too early without its bias. Crowns of the Coast trees
+    /// reach over the edge of their atlas.
+    #[test]
+    #[ignore = "needs the game packs"]
+    fn bitmaps_bring_their_mip_bias_and_edges() {
+        let s = source().expect("packs");
+        let bias = |m: &str| s.describe_material(m).expect("material").lod_bias;
+        assert_eq!(bias(r"Bay\Media\Material\BayPlatformFloor.Material.Gbx"), -1.0);
+        assert_eq!(bias(r"Bay\Media\Material\BayConcrete.Material.Gbx"), 0.0);
+        let address = |m: &str| s.describe_material(m).expect("material").tex_address;
+        assert_eq!(address(r"Coast\Media\Material\CoastVegetation.Material.Gbx"), 0b1010);
+        assert_eq!(address(r"Bay\Media\Material\BayPlatformFloor.Material.Gbx"), 0);
+    }
+
+    /// Every backdrop solid that casts no shadow is in the packs under its packed name.
+    #[test]
+    #[ignore = "needs game data"]
+    fn backdrop_solids_exist() {
+        let s = source().expect("packs");
+        for p in crate::tie::BACKDROPS {
+            let r = s.inner.packs.resolve(p).unwrap_or_else(|| panic!("{p}"));
+            assert_eq!(tmf_pak::paths::hash_pack_path(p).as_deref(), Some(s.inner.packs.desc(r).path.as_str()));
+        }
+    }
+
+    /// The saved flag words of the materials agree with the rule that makes them: blended unless the base texture is `Alpha01`.
+    #[test]
+    #[ignore = "needs game data"]
+    fn cut_outs_have_alpha01_textures() {
+        use crate::material::{SHADER_ALPHA, SHADER_ALPHA_BLENDED};
+        let s = source().expect("packs");
+        let (mut cut, mut blended, mut odd) = (0, 0, 0);
+        for e in s.inner.packs.find_by_class(0x0907_9000) {
+            let path = s.inner.loader.catalog().plain_path(e.file_ref).unwrap_or(e.path).to_string();
+            let Some(d) = s.describe_material(&path) else { continue };
+            if d.blend != 0xa4 || d.shader_flags & SHADER_ALPHA == 0 {
+                continue;
+            }
+            let Some(b) = d.diffuse().and_then(|b| s.read(b)) else { continue };
+            let Some(flags) = b.root().and_then(|r| r.field("flags")).and_then(Value::as_u32) else { continue };
+            let alpha01 = flags & 0x20_0000 != 0;
+            if alpha01 { cut += 1 } else { blended += 1 }
+            if alpha01 != (d.shader_flags & SHADER_ALPHA_BLENDED == 0) {
+                odd += 1;
+                println!("ODD {path} {} flags {:08x} texture {:?} {flags:08x}", d.shader, d.shader_flags, d.diffuse());
+            }
+        }
+        println!("{cut} cut out, {blended} blended");
+        assert!(odd == 0 && cut > 20 && blended > 20);
     }
 
     #[test]
@@ -901,9 +962,52 @@ mod tests {
         let road = r"Stadium\Media\Material\StadiumRoad.Material.Gbx";
         let d = night.describe_material(road).expect("road");
         assert!(d.shader.ends_with(r"TDiff_Spec_Nrm TLight CSpecSoft PC3.Shader.Gbx"), "{}", d.shader);
+        let glass = r"Stadium\Media\Material\StadiumWarpGlass.Material.Gbx";
+        let (d, day) = (night.describe_material(glass).expect("glass"), s.describe_material(glass).expect("glass"));
+        assert!(d.no_ambient() && !day.no_ambient(), "{} / {}", d.shader, day.shader);
         // the day source keeps its own cache entries
         let d = s.describe_material(road).expect("road");
         assert!(d.shader.ends_with(r"TDiff_Spec_Nrm TOcc CSpecSoft PC3.Shader.Gbx"), "{}", d.shader);
+    }
+
+    /// No cut-out that casts brings its own alpha reference (`CPlugMaterialCustom` 0x0903a00d, `CPlugShaderApply` 0x09026008), so
+    /// `CASTER_ALPHA` in shader.wgsl holds for all of them. The grass strips have one but cast nothing.
+    #[test]
+    #[ignore = "needs game data"]
+    fn cut_outs_cast_with_the_common_alpha_reference() {
+        use crate::material::{MaterialClass, classify_desc};
+        let s = source().expect("packs");
+        let mut paths: Vec<String> = s
+            .inner
+            .packs
+            .find_by_class(0x0907_9000)
+            .into_iter()
+            .map(|e| s.inner.loader.catalog().plain_path(e.file_ref).unwrap_or(e.path).to_string())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        let (mut cuts, mut own) = (0, Vec::new());
+        for p in &paths {
+            let Some(d) = s.describe_material(p) else { continue };
+            let m = tmf_scene::Material { source_path: p.clone(), ..Default::default() };
+            let cut = d.cut_out() || classify_desc(&m, &d, tmf_scene::RenderLayer::World) == Some(MaterialClass::AlphaTest);
+            if !cut || d.fence() || d.shader.starts_with("Menu") {
+                continue;
+            }
+            cuts += 1;
+            if let Some(f) = s.read(p).as_ref().and_then(|a| inline_node(a, a.root()?.field("custom_material"))?.chunk(0x0903_a00d)?.field("flags")?.as_u32())
+                && f & 0x100 != 0
+            {
+                own.push(format!("{p}: {f:08x}"));
+            }
+            if let Some(f) = s.read(&d.shader).as_ref().and_then(|a| a.root()?.field("apply_field_a")?.as_u32())
+                && f >> 24 & 7 != 6
+            {
+                own.push(format!("{}: {f:08x}", d.shader));
+            }
+        }
+        assert!(cuts > 40, "{cuts}");
+        assert!(own.is_empty(), "{own:#?}");
     }
 
     #[test]

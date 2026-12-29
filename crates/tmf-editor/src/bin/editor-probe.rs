@@ -14,7 +14,7 @@ use tmf_physics::ForeverSimulation;
 use tmf_scene::{Input, InputAction, Mode, Simulation};
 
 fn out_dir() -> PathBuf {
-    let d = tmf_paths::data_dir().unwrap_or_else(|| std::env::temp_dir().join(tmf_paths::APP_DIR)).join("editor");
+    let d = tmf_paths::shared_dir().unwrap_or_else(|| std::env::temp_dir().join(tmf_paths::APP_DIR)).join("editor");
     std::fs::create_dir_all(&d).expect("output folder");
     d
 }

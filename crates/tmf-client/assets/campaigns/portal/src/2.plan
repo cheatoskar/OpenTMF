@@ -1,0 +1,21 @@
+to 208 115 speed 14
+to 208 136 speed 9 within 3
+shoot 1 313 28 416
+shoot 2 192 27 144
+through 192 144 speed 14
+to 296 392 speed 11 within 5
+shoot 1 408 28 128
+to 294 378 speed 7 within 4
+shoot 2 320 27 362
+through 320 362 speed 9
+to 392 152 speed 11 within 5
+shoot 1 504 28 480
+to 390 166 speed 7 within 4
+shoot 2 416 27 182
+through 416 182 speed 9
+to 488 456 speed 11 within 5
+shoot 1 592 28 192
+to 486 442 speed 7 within 4
+shoot 2 512 27 426
+through 512 426 speed 9
+to 592 270

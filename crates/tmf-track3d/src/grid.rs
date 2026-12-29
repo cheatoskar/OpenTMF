@@ -128,6 +128,24 @@ pub fn listed(around: &Surroundings, start: &CarMotion, spots: &[Spot], count: u
     Some(spots[..count].iter().map(place).collect())
 }
 
+/// A start on the ground under `spot`, as high over it as the common one; without ground there it hangs at `spot`.
+pub fn dropped(scene: &RenderScene, start: &CarMotion, spot: &Spot) -> Option<CarMotion> {
+    const DOWN: f32 = 40.0;
+    let q = Quat::from_array(start.rotation);
+    if !q.is_finite() || q.length_squared() < 0.5 {
+        return None;
+    }
+    let height = stance(&Surroundings::of_scene(scene, start.position), Vec3::from_array(start.position), q.normalize() * Vec3::Y)?.0;
+    let from = Vec3::from_array(spot.ground);
+    let hit = Surroundings::of_scene(scene, spot.ground).first(from, from - Vec3::Y * DOWN);
+    let (ground, up) = match hit.filter(|h| h.normal.y.abs() > 0.3) {
+        Some(h) => (from - Vec3::Y * (DOWN * h.way), h.normal * h.normal.y.signum()),
+        None => (from, Vec3::Y),
+    };
+    let turn = Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(spot.heading.to_radians());
+    Some(CarMotion { position: (ground + up * height).to_array(), rotation: turn.normalize().to_array(), ..Default::default() })
+}
+
 /// `count` start places around the start pose of the simulation, the best one first; standing, on the ground.
 pub fn places(around: &Surroundings, start: &CarMotion, count: usize) -> Option<Vec<CarMotion>> {
     let q = Quat::from_array(start.rotation);
@@ -201,12 +219,16 @@ impl Placed {
         (Box::new(Placed { inner, common, own: Arc::new(Mutex::new(Some(own))), respawns: s.respawn_count }), None)
     }
 
-    /// The place is only known later, and may change from race to race.
-    pub fn later(inner: Box<dyn Simulation>, own: Place) -> Result<Placed, (Box<dyn Simulation>, SimError)> {
+    /// The place may change from race to race, and may not be known yet.
+    pub fn later(mut inner: Box<dyn Simulation>, own: Place) -> Result<Placed, (Box<dyn Simulation>, SimError)> {
         let s = match inner.snapshot() {
             Ok(s) => s,
             Err(e) => return Err((inner, e)),
         };
+        let first = *own.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Err(e)) = first.map(|m| put(&mut *inner, &m)) {
+            return Err((inner, e));
+        }
         Ok(Placed { inner, common: Vec3::from_array(s.car.position), own, respawns: s.respawn_count })
     }
 
@@ -290,6 +312,15 @@ impl Simulation for Placed {
     }
     fn set_motion(&mut self, motion: &CarMotion) -> SimResult<()> {
         self.inner.set_motion(motion)
+    }
+    fn set_portals(&mut self, portals: &[tmf_scene::PortalHole]) -> bool {
+        self.inner.set_portals(portals)
+    }
+    fn set_lifts(&mut self, lifts: &[tmf_scene::LiftBox]) -> bool {
+        self.inner.set_lifts(lifts)
+    }
+    fn portal_inside(&self) -> Option<usize> {
+        self.inner.portal_inside()
     }
     fn car_body(&self) -> Option<CarBody> {
         self.inner.car_body()
@@ -379,6 +410,29 @@ mod tests {
         near((Quat::from_array(p[1].rotation) * Vec3::Z).to_array(), Vec3::new(0.0, 1.0, 4.0).normalize().to_array());
         near(p[1].position, (Vec3::new(0.0, 2.5, 30.0) + Vec3::new(0.0, 4.0, -1.0).normalize() * 0.5).to_array());
         near(p[2].position, [500.0, 7.5, 0.0]);
+    }
+
+    #[test]
+    fn a_car_is_dropped_onto_what_lies_under_the_place() {
+        let mesh = Mesh {
+            vertices: [[-16.0, -16.0], [-16.0, 16.0], [16.0, 16.0], [16.0, -16.0]].map(|[x, z]| Vertex { position: [x, 0.0, z], ..Default::default() }).to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        };
+        let at = |x: f32, y: f32| {
+            let transform = glam::Mat4::from_translation(Vec3::new(x, y, 0.0)).to_cols_array_2d();
+            Instance { mesh: 0, material: 0, transform, layer: RenderLayer::World, visible: true, lod_level: 0, lod_far_distance: 0.0 }
+        };
+        // Beyond the reach of what is looked at around the start.
+        let scene = RenderScene { map_name: String::new(), meshes: vec![mesh], materials: vec![Material::default()], instances: vec![at(0.0, 0.0), at(300.0, 24.0), at(300.0, 8.0)] };
+        let start = CarMotion { position: [0.0, 0.5, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
+        let to = |x: f32, y: f32| dropped(&scene, &start, &Spot { ground: [x, y, 1.0], heading: 270.0 }).unwrap();
+        let near = |m: CarMotion, y: f32| assert!((m.position[1] - y).abs() < 1e-3, "{:?}, not {y}", m.position);
+        near(to(300.0, 26.0), 24.5);
+        near(to(300.0, 18.0), 8.5);
+        near(to(600.0, 26.0), 26.5);
+        let ahead = Quat::from_array(to(300.0, 18.0).rotation) * Vec3::Z;
+        assert!(ahead.distance(Vec3::NEG_X) < 1e-3, "{ahead}");
     }
 
     #[test]

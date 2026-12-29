@@ -5,6 +5,7 @@
 //! neighbours after each edit, so a single command would not restore them exactly.
 
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tmf_editor::catalog::{BlockCatalog, BlockInfo, BlockKind, WaypointType};
@@ -13,6 +14,7 @@ use tmf_editor::ids::{Ident, collection_name};
 use tmf_editor::map::{BASE_GROUND_Y, Convention, Issue, Map, placed_units};
 use tmf_editor::terrain::Terrain;
 use tmf_editor::puzzle::Puzzle;
+use tmf_scene::Ground;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
@@ -254,6 +256,50 @@ pub struct Clipboard {
     pub size: [i32; 3],
     /// Low corner of the box (the blocks keep their map positions).
     pub origin: [i32; 3],
+    /// What stood among the blocks.
+    pub(crate) carried: crate::carried::Carried,
+}
+
+/// What stands where, for checking many blocks in a row.
+pub(crate) struct Site {
+    occ: HashMap<[i32; 3], Vec<usize>>,
+    heights: HashMap<(i32, i32), i32>,
+    /// Last block with its low corner here, of any kind.
+    at: HashMap<[i32; 3], usize>,
+}
+
+impl Site {
+    pub fn taken(&self, c: &[i32; 3]) -> bool {
+        self.occ.contains_key(c)
+    }
+
+    /// The blocks in these cells, each once.
+    pub fn blocks_at(&self, cells: &[[i32; 3]]) -> Vec<usize> {
+        let mut all: Vec<usize> = cells.iter().filter_map(|c| self.occ.get(c)).flatten().copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// Block `i` with these cells goes away.
+    pub fn lift(&mut self, i: usize, cells: &[[i32; 3]]) {
+        for c in cells {
+            if let Some(v) = self.occ.get_mut(c) {
+                v.retain(|k| *k != i);
+                if v.is_empty() {
+                    self.occ.remove(c);
+                }
+            }
+        }
+    }
+
+    pub fn set_down(&mut self, i: usize, cells: &[[i32; 3]]) {
+        cells.iter().for_each(|c| self.occ.entry(*c).or_default().push(i));
+    }
+
+    fn block(&self, c: &[i32; 3]) -> Option<usize> {
+        self.occ.get(c).and_then(|v| v.last()).or_else(|| self.at.get(c)).copied()
+    }
 }
 
 pub struct EditorState {
@@ -270,8 +316,15 @@ pub struct EditorState {
     pub skin_rules: Option<std::sync::Arc<crate::skinrules::SkinRules>>,
     undo: Vec<Vec<Block>>,
     redo: Vec<Vec<Block>>,
+    /// Counts the undo steps made so far ([`crate::undo::Order`]).
+    pub steps: u64,
     /// Increases with every change of the blocks (scene reloads key on it).
     pub revision: u64,
+    /// Blocks that are not drawn: their previews with an opening stand there (`cutting.rs`).
+    pub hidden: Vec<usize>,
+    /// The blocks of an opened track. While they are the same, its end pieces are saved as they came: some of the game's
+    /// own tracks lack a few that the rule asks for.
+    as_opened: Option<Vec<Block>>,
     /// When `revision` last changed (edit-to-frame latency).
     pub changed_at: Option<std::time::Instant>,
     pub path: Option<PathBuf>,
@@ -288,6 +341,9 @@ pub struct EditorState {
     /// The simple editor (`CTrackManiaEditorSimple`): the nine blocks of its strip, in the order of
     /// the track's stock (`collector_list`). `None` in the advanced editor.
     pub simple: Option<Vec<String>>,
+    /// Blocks may go into each other and stand where the terrain or the missing ground forbids it. An own addition,
+    /// only in the editor "OpenTMF"; the track file needs no mark for it.
+    pub free_build: bool,
     /// The puzzle editor (`CTrackManiaEditorPuzzle`, mode 3): opened for a track with play mode Puzzle; the strip
     /// shows the track's stock with its counters.
     pub puzzle: Option<Puzzle>,
@@ -376,6 +432,14 @@ impl EditorState {
         Self::with_map(cat, Map::from_challenge(c), None)
     }
 
+    /// Turns a new track into one on open ground, `cells` per side and still empty.
+    pub fn start_on_open_ground(&mut self, cells: u32, ground: Ground) {
+        self.map.challenge.blocks.clear();
+        self.map.set_open_ground(cells, ground);
+        let s = self.size();
+        self.cursor.cell = [s[0] / 2, self.ground_y, s[2] / 2];
+    }
+
     pub fn with_map(cat: Arc<BlockCatalog>, map: Map, path: Option<PathBuf>) -> EditorState {
         let size = map.grid.size.map(|v| v as i32);
         let toolbar = Toolbar::from_catalog(&cat);
@@ -392,8 +456,11 @@ impl EditorState {
             skin_rules: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            steps: 0,
             changed_at: None,
             revision: 0,
+            hidden: Vec::new(),
+            as_opened: None,
             validated,
             ground_y,
             path,
@@ -402,6 +469,7 @@ impl EditorState {
             clipboard: None,
             area: None,
             simple: None,
+            free_build: false,
             puzzle: None,
         }
     }
@@ -610,6 +678,10 @@ impl EditorState {
         let challenge = Challenge::parse(&raw).map_err(|e| e.to_string())?;
         let mut s = Self::with_map(cat, Map::from_challenge(challenge), Some(path.to_path_buf()));
         s.enable_puzzle();
+        // Tracks of old editors without any end piece get theirs when they are saved.
+        if s.map.blocks().iter().any(|b| s.cat.get(&b.name).is_some_and(|i| i.is_clip())) {
+            s.as_opened = Some(s.map.blocks().to_vec());
+        }
         s.status = format!("opened \"{}\"", display_name(&s.map.challenge.name));
         Ok(s)
     }
@@ -647,9 +719,17 @@ impl EditorState {
     }
 
     fn candidate_at(&self, c: [i32; 3]) -> Option<Block> {
+        self.candidate_on(c, self.terrain_at(c[0], c[2]))
+    }
+
+    pub(crate) fn candidate_in(&self, site: &Site, c: [i32; 3]) -> Option<Block> {
+        self.candidate_on(c, site.heights.get(&(c[0], c[2])).copied().unwrap_or(self.ground_y))
+    }
+
+    fn candidate_on(&self, c: [i32; 3], terrain: i32) -> Option<Block> {
         let name = self.toolbar.selected()?;
         let info = self.cat.get(name)?;
-        let on_ground = c[1] == self.terrain_at(c[0], c[2]);
+        let on_ground = c[1] == terrain;
         let ground = info.has_ground() && (on_ground || !info.has_air());
         let pos = c.map(|v| v.clamp(0, 255) as u8);
         Some(Block::new(name, pos, self.cursor.dir, if ground { flags::GROUND } else { 0 }))
@@ -665,7 +745,25 @@ impl EditorState {
         self.cat.get(name).is_some_and(|i| matches!(i.waypoint, WaypointType::Start | WaypointType::StartFinish))
     }
 
+    pub(crate) fn site(&self) -> Site {
+        let at = self.map.blocks().iter().enumerate().map(|(i, b)| (b.pos.map(i32::from), i)).collect();
+        Site { occ: self.map.occupancy(&self.cat), heights: self.map.terrain_heights(&self.cat), at }
+    }
+
+    /// Adds a checked block to the map and to `site`; no undo step.
+    pub(crate) fn put_on(&mut self, site: &mut Site, b: Block) {
+        let cells = self.footprint(&b);
+        let at = b.pos.map(i32::from);
+        let i = self.map.put(b);
+        site.at.insert(at, i);
+        site.set_down(i, &cells);
+    }
+
     fn placement_problem(&self, b: &Block) -> Option<String> {
+        self.problem_on(&self.site(), b)
+    }
+
+    pub(crate) fn problem_on(&self, site: &Site, b: &Block) -> Option<String> {
         if self.out_of_stock(b) {
             return Some("out of stock".into());
         }
@@ -673,7 +771,17 @@ impl EditorState {
             return Some("the track already has a start".into());
         }
         let other_ground = self.ground_y != BASE_GROUND_Y;
-        let issues = self.map.check_block(&self.cat, b, None);
+        let issues = self.map.check_block_in(&self.cat, b, None, &site.occ, &site.heights);
+        if self.free_build {
+            if let Some(i) = issues.iter().find(|i| i.blocks_placement() && !matches!(i, Issue::Overlap { .. })) {
+                return Some(issue_text(i));
+            }
+            // The same block twice in one place would only flicker. Roads get their direction from their neighbours.
+            let road = self.cat.get(&b.name).is_some_and(|i| i.kind == BlockKind::Road);
+            let same = |o: &Block| o.pos == b.pos && o.name == b.name && o.is_ground() == b.is_ground() && (road || o.dir == b.dir);
+            let there = self.footprint(b).first().and_then(|c| site.occ.get(c));
+            return there.is_some_and(|v| v.iter().any(|&i| same(&self.map.blocks()[i]))).then(|| "the same block is there already".into());
+        }
         // tmf-editor knows Stadium's ground only; elsewhere the ground check is done here.
         if let Some(i) = issues.iter().find(|i| blocks_editor(i) && !(other_ground && matches!(i, Issue::GroundNotOnTerrain { .. }))) {
             return Some(issue_text(i));
@@ -683,14 +791,14 @@ impl EditorState {
         // reference 164836: a road on PuzzleA1's pool). Which zones refuse which blocks is not read from the data;
         // frontier blocks stand for them (assumption).
         if b.flags & flags::GROUND != 0
-            && self.footprint(b).iter().any(|c| self.block_at([c[0], c[1] - 1, c[2]]).is_some_and(|i| self.cat.get(&self.map.blocks()[i].name).is_some_and(|i| i.kind == BlockKind::Frontier)))
+            && self.footprint(b).iter().any(|c| site.block(&[c[0], c[1] - 1, c[2]]).is_some_and(|i| self.cat.get(&self.map.blocks()[i].name).is_some_and(|i| i.kind == BlockKind::Frontier)))
         {
             return Some("not on this terrain".into());
         }
         if other_ground && b.flags & flags::GROUND != 0 {
             let units = self.footprint(b);
             let low = units.iter().map(|c| c[1]).min()?;
-            let terrain = units.iter().map(|c| self.terrain_at(c[0], c[2])).max()?;
+            let terrain = units.iter().map(|c| site.heights.get(&(c[0], c[2])).copied().unwrap_or(self.ground_y)).max()?;
             if low != terrain {
                 return Some("this block needs the ground".into());
             }
@@ -698,9 +806,10 @@ impl EditorState {
         None
     }
 
-    /// Index of the block covering `cell` (track blocks first, then clips/terrain by position).
+    /// Index of the block covering `cell` (track blocks first, then clips/terrain by position); of several the one
+    /// placed last, as in the game's field.
     pub fn block_at(&self, cell: [i32; 3]) -> Option<usize> {
-        if let Some(i) = self.map.occupancy(&self.cat).get(&cell).and_then(|v| v.first()) {
+        if let Some(i) = self.map.occupancy(&self.cat).get(&cell).and_then(|v| v.last()) {
             return Some(*i);
         }
         self.map.blocks().iter().rposition(|b| b.pos.map(i32::from) == cell)
@@ -723,15 +832,20 @@ impl EditorState {
         }
     }
 
-    fn checkpoint(&mut self) {
-        self.undo.push(self.map.challenge.blocks.clone());
+    pub(crate) fn checkpoint(&mut self) {
+        self.push_undo(self.map.challenge.blocks.clone());
+    }
+
+    pub(crate) fn push_undo(&mut self, before: Vec<Block>) {
+        self.steps += 1;
+        self.undo.push(before);
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
         self.redo.clear();
     }
 
-    fn changed(&mut self) {
+    pub(crate) fn changed(&mut self) {
         self.map.shape_roads(&self.cat);
         self.revision += 1;
         self.changed_at = Some(std::time::Instant::now());
@@ -744,16 +858,19 @@ impl EditorState {
             return Err(r);
         }
         let before = self.map.challenge.blocks.clone();
-        let i = self.map.place(&self.cat, b).map_err(|e| e.iter().map(issue_text).collect::<Vec<_>>().join(", "))?;
-        self.undo.push(before);
-        if self.undo.len() > UNDO_LIMIT {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+        let i = self.put(b)?;
+        self.push_undo(before);
         self.changed();
         self.recount_puzzle();
         self.status = format!("placed {}", self.map.blocks()[i].name);
         Ok(i)
+    }
+
+    fn put(&mut self, b: Block) -> Result<usize, String> {
+        if self.free_build {
+            return Ok(self.map.put(b));
+        }
+        self.map.place(&self.cat, b).map_err(|e| e.iter().map(issue_text).collect::<Vec<_>>().join(", "))
     }
 
     pub fn remove_at_cursor(&mut self) -> Result<Block, String> {
@@ -895,9 +1012,9 @@ impl EditorState {
         self.checkpoint();
         let n = blocks.len();
         for b in blocks {
-            if let Err(e) = self.map.place(&self.cat, b) {
+            if let Err(e) = self.put(b) {
                 self.changed();
-                return Err(e.iter().map(issue_text).collect::<Vec<_>>().join(", "));
+                return Err(e);
             }
         }
         self.changed();
@@ -976,7 +1093,7 @@ impl EditorState {
     }
 
     /// Paints `cells` as one undo step; their borders and those of the neighbours follow.
-    fn paint_cells(&mut self, cells: &[[i32; 2]], name: &str) -> Result<usize, String> {
+    pub(crate) fn paint_cells(&mut self, cells: &[[i32; 2]], name: &str) -> Result<usize, String> {
         let mut map = self.map.clone();
         let painted = self.terrain().ok_or("this environment has no terrain zones")?.paint(&mut map, cells, name);
         let n = painted.map_err(|e| {
@@ -1045,19 +1162,23 @@ impl EditorState {
         let lo = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
         let hi = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
         let inside = |c: &[i32; 3]| (0..3).all(|k| c[k] >= lo[k] && c[k] <= hi[k]);
-        let blocks: Vec<(Block, Vec<[i32; 3]>)> = self
-            .map
-            .blocks()
-            .iter()
-            .filter_map(|blk| {
-                let fp = self.footprint(blk);
-                (!fp.is_empty() && fp.iter().all(inside)).then(|| (blk.clone(), fp.iter().map(|c| [c[0] - lo[0], c[1] - lo[1], c[2] - lo[2]]).collect()))
-            })
-            .collect();
-        let n = blocks.len();
-        self.status = format!("copied {n} blocks");
-        self.clipboard = Some(Clipboard { blocks, size: [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1], origin: lo });
-        n
+        let within = |b: &Block| {
+            let fp = self.footprint(b);
+            !fp.is_empty() && fp.iter().all(inside)
+        };
+        let all: Vec<usize> = (0..self.map.blocks().len()).filter(|&i| within(&self.map.blocks()[i])).collect();
+        self.copy_blocks(&all, lo, [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1]);
+        all.len()
+    }
+
+    /// `lo`, `size`: the box the blocks lie in.
+    pub(crate) fn copy_blocks(&mut self, all: &[usize], lo: [i32; 3], size: [i32; 3]) {
+        let blocks = all.iter().map(|&i| {
+            let b = &self.map.blocks()[i];
+            (b.clone(), self.footprint(b).iter().map(|c| [c[0] - lo[0], c[1] - lo[1], c[2] - lo[2]]).collect())
+        });
+        self.clipboard = Some(Clipboard { blocks: blocks.collect(), size, origin: lo, carried: Default::default() });
+        self.status = format!("copied {} blocks", all.len());
     }
 
     /// Copy tool: the first call marks a corner at the cursor, the second copies the box.
@@ -1073,7 +1194,7 @@ impl EditorState {
     }
 
     /// Cells of the clipboard pasted at `at` turned by `dir` (for the cursor preview).
-    fn pasted(&self, at: [i32; 3], dir: Dir) -> Vec<(Block, Vec<[i32; 3]>)> {
+    pub(crate) fn pasted(&self, at: [i32; 3], dir: Dir) -> Vec<(Block, Vec<[i32; 3]>)> {
         let Some(clip) = &self.clipboard else { return Vec::new() };
         let conv = Convention::GAME;
         let turn = |c: &[i32; 3]| {
@@ -1099,6 +1220,17 @@ impl EditorState {
             .collect()
     }
 
+    /// Whether one of the cells lies outside the building area. For pasted blocks: their `pos` is cut to a byte.
+    pub(crate) fn outside(&self, cells: &[[i32; 3]]) -> bool {
+        let size = self.map.grid.size;
+        cells.iter().any(|c| (0..3).any(|k| !(0..size[k] as i32).contains(&c[k])))
+    }
+
+    /// Whether a part of the clipboard would.
+    pub(crate) fn paste_outside(&self) -> bool {
+        self.pasted(self.cursor.cell, self.cursor.dir).iter().any(|(_, cells)| self.outside(cells))
+    }
+
     /// Pastes the clipboard with its low corner at the cursor, turned by the cursor direction
     /// (North = as copied); blocks that do not fit there are left out. One undo step.
     pub fn paste(&mut self) -> Result<usize, String> {
@@ -1106,29 +1238,23 @@ impl EditorState {
             return Err("no paste in the puzzle editor".into());
         }
         let total = self.clipboard.as_ref().ok_or("nothing copied")?.blocks.len();
-        let blocks = self.pasted(self.cursor.cell, self.cursor.dir);
+        let mut blocks = self.pasted(self.cursor.cell, self.cursor.dir);
+        blocks.retain(|(_, cells)| !self.outside(cells));
         let before = self.map.challenge.blocks.clone();
         let mut placed = 0;
+        let mut site = self.site();
         for (b, _) in blocks {
-            if self.placement_problem(&b).is_none() && self.map.place(&self.cat, b).is_ok() {
+            if self.problem_on(&site, &b).is_none() {
+                self.put_on(&mut site, b);
                 placed += 1;
             }
         }
         if placed > 0 {
-            self.undo.push(before);
-            if self.undo.len() > UNDO_LIMIT {
-                self.undo.remove(0);
-            }
-            self.redo.clear();
+            self.push_undo(before);
             self.changed();
         }
         self.status = format!("pasted {placed} of {total} blocks");
         Ok(placed)
-    }
-
-    /// Footprint cells the paste would fill at the cursor.
-    pub fn paste_preview(&self) -> Vec<[i32; 3]> {
-        self.pasted(self.cursor.cell, self.cursor.dir).into_iter().flat_map(|(_, c)| c).collect()
     }
 
     /// The puzzle editor never offers undo (analysis of the original executable keeps the buttons off in puzzle and simple
@@ -1168,7 +1294,8 @@ impl EditorState {
     pub fn file_bytes(&self) -> Result<Vec<u8>, String> {
         let mut m = self.map.clone();
         write_validation(&mut m.challenge, self.is_validated());
-        map_bytes(m, &self.cat, self.ground_y, None)
+        let same = self.as_opened.as_deref() == Some(self.map.blocks());
+        map_bytes(m, &self.cat, self.ground_y, None, same)
     }
 
     /// Gives the current blocks another revision number (a replaced map continues the app's
@@ -1186,9 +1313,27 @@ impl EditorState {
         if ch.mode_text().is_ok_and(|old| old == text) {
             return Ok(());
         }
+        let ground = ch.ground();
         ch.set_mode_text(text).map_err(|e| e.to_string())?;
         self.validated = None;
+        if self.map.challenge.ground() != ground {
+            // The physics has to load the track again.
+            self.changed();
+        }
         Ok(())
+    }
+
+    /// The own blocks of the track as bytes. Others are another track: the simulation is loaded anew and the validation ends.
+    pub fn set_pieces(&mut self, data: Option<Vec<u8>>) -> Result<(), String> {
+        self.map.challenge.set_pieces(data).map_err(|e| e.to_string())?;
+        self.changed();
+        Ok(())
+    }
+
+    /// What can be set without a new revision and is in the file.
+    pub(crate) fn details(&self) -> Details {
+        let c = &self.map.challenge;
+        (c.comments.clone(), c.parameters.clone(), c.lap_race, c.laps, c.custom_music.clone())
     }
 
     /// The author time belongs to the blocks as they are now.
@@ -1228,19 +1373,19 @@ impl EditorState {
             let under: Vec<[i32; 3]> = cells.iter().map(|c| [c[0], c[1] - 1, c[2]]).collect();
             cells.extend(under);
         }
-        Ok((map_bytes(self.map.clone(), &self.cat, self.ground_y, Some(free))?, cells))
+        Ok((map_bytes(self.map.clone(), &self.cat, self.ground_y, Some(free), false)?, cells))
     }
 
     pub fn file_name(&self) -> String {
-        let clean: String = self
-            .map
-            .challenge
-            .name
-            .chars()
-            .map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' })
-            .collect();
-        let clean = clean.trim();
-        format!("{}.Challenge.Gbx", if clean.is_empty() { "Unnamed" } else { clean })
+        file_name_of(&self.map.challenge.name)
+    }
+
+    /// The file of another track in `dir` that this one would replace if it was saved as `name`.
+    pub fn would_replace(&self, dir: &Path, name: &str) -> Option<String> {
+        let file = file_name_of(name);
+        let there = std::fs::canonicalize(dir.join(&file)).ok()?;
+        let own = self.path.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
+        (own != Some(there)).then_some(file)
     }
 
     /// Writes into `dir` (our data folder; never the game's user folder).
@@ -1251,7 +1396,7 @@ impl EditorState {
         let bytes = self.file_bytes()?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", log_path(dir)))?;
         let path = dir.join(self.file_name());
-        std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", log_path(&path)))?;
+        write_whole(&path, &bytes).map_err(|e| format!("{}: {e}", log_path(&path)))?;
         self.map.prepare_save(&self.cat);
         self.path = Some(path.clone());
         self.status = format!("saved \"{}\"", display_name(&self.map.challenge.name));
@@ -1285,11 +1430,32 @@ impl EditorState {
     }
 }
 
+/// Comments, times and limits, laps, music.
+pub(crate) type Details = (String, tmf_editor::challenge::Parameters, bool, u32, Option<tmf_editor::ids::FileRef>);
+
+fn file_name_of(name: &str) -> String {
+    let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+    let clean = clean.trim();
+    format!("{}.Challenge.Gbx", if clean.is_empty() { "Unnamed" } else { clean })
+}
+
+/// An interruption leaves the old file or the new one, never a part of it.
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let part = path.with_extension("part");
+    let mut f = std::fs::File::create(&part)?;
+    let done = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    done.and_then(|()| std::fs::rename(&part, path)).inspect_err(|_| _ = std::fs::remove_file(&part))
+}
+
 /// `helper` is a block for ForeverValidator only; it gets no end pieces.
-fn map_bytes(mut m: Map, cat: &BlockCatalog, ground_y: i32, helper: Option<Block>) -> Result<Vec<u8>, String> {
+fn map_bytes(mut m: Map, cat: &BlockCatalog, ground_y: i32, helper: Option<Block>, same: bool) -> Result<Vec<u8>, String> {
     // The game's files hold the clip blocks that close open sides; without them a race shows the sides open.
     let mut stored = m.clone();
-    tmf_editor::clips::sync(&mut m, cat, ground_y - 1);
+    if !same {
+        tmf_editor::clips::sync(&mut m, cat, ground_y - 1);
+    }
     stored.challenge.blocks.extend(helper.clone());
     m.challenge.blocks.extend(helper);
     m.prepare_save(cat);
@@ -1315,7 +1481,7 @@ pub fn is_game_user_dir(p: &Path) -> bool {
 
 /// `<data dir>/editor/Tracks`.
 pub fn tracks_dir() -> Option<PathBuf> {
-    Some(tmf_paths::data_dir()?.join("editor").join("Tracks"))
+    Some(tmf_paths::shared_dir()?.join("editor").join("Tracks"))
 }
 
 /// Ground level (cell y) of columns without terrain blocks: y of the ground blocks standing in
@@ -1467,7 +1633,7 @@ pub(crate) mod tests {
         Arc::new(BlockCatalog { blocks: list.into_iter().map(|b| (b.name.clone(), b)).collect(), zones, ..Default::default() })
     }
 
-    fn state() -> EditorState {
+    pub(crate) fn state() -> EditorState {
         EditorState::new(catalog(), "Stadium", "Test Track")
     }
 
@@ -1862,6 +2028,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn free_building_stacks_blocks_and_undoes_them_one_by_one() {
+        let mut s = state();
+        let put = |s: &mut EditorState, name: &str, c: [i32; 3]| {
+            s.toolbar.select_name(name);
+            s.set_cursor(c);
+            s.place()
+        };
+        put(&mut s, "TFinish", [5, 1, 5]).unwrap();
+        assert!(!s.free_build && put(&mut s, "TCheckpoint", [5, 1, 5]).is_err(), "off by default");
+        s.free_build = true;
+        put(&mut s, "TCheckpoint", [5, 1, 5]).unwrap();
+        put(&mut s, "TLong", [5, 1, 4]).unwrap();
+        assert!(put(&mut s, "TCheckpoint", [5, 1, 5]).is_err(), "the same block twice");
+        put(&mut s, "TGroundOnly", [9, 4, 9]).unwrap();
+        assert!(s.map.blocks()[3].is_ground(), "it has no other model");
+        assert!(put(&mut s, "TLong", [0, 1, 31]).is_err(), "the border stays");
+        put(&mut s, "TStart", [5, 1, 5]).unwrap();
+        assert!(put(&mut s, "TStart", [7, 1, 7]).is_err(), "one start");
+
+        // What was placed last goes first.
+        let all = s.map.blocks().to_vec();
+        s.set_cursor([5, 1, 5]);
+        let gone: Vec<String> = (0..4).map(|_| s.remove_at_cursor().unwrap().name).collect();
+        assert_eq!(gone, ["TStart", "TLong", "TCheckpoint", "TFinish"]);
+        for _ in 0..4 {
+            assert!(s.undo());
+        }
+        assert_eq!(s.map.blocks(), all);
+
+        // Such a track is an ordinary file, also with the bans on again.
+        s.free_build = false;
+        let raw = tmf_editor::challenge::challenge_bytes(&s.file_bytes().unwrap()).unwrap();
+        assert_eq!(Challenge::parse(&raw).unwrap().blocks, all);
+        for n in (0..5).rev() {
+            assert!(s.undo());
+            assert_eq!(s.map.blocks(), &all[..n]);
+        }
+    }
+
+    #[test]
+    fn a_drag_and_a_copy_go_into_other_blocks_when_building_freely() {
+        let mut s = state();
+        s.toolbar.select_name("TCheckpoint");
+        s.set_cursor([4, 1, 4]);
+        s.place().unwrap();
+        s.free_build = true;
+        s.toolbar.select_name("TRoad");
+        s.set_cursor([4, 1, 2]);
+        s.begin_area().unwrap();
+        s.drag_area_to([4, 1, 6]);
+        assert_eq!(s.finish_area(), Ok(5));
+        assert_eq!(s.copy_box([4, 1, 2], [4, 1, 6]), 6);
+        s.set_cursor([4, 1, 4]);
+        assert_eq!(s.paste(), Ok(3), "three of the roads are there already");
+        assert!(s.undo() && s.undo());
+        assert_eq!(s.map.blocks().len(), 1);
+    }
+
+    #[test]
     fn erase_and_undo_redo() {
         let mut s = state();
         s.toolbar.select_name("TRoad");
@@ -1911,7 +2136,48 @@ pub(crate) mod tests {
         assert_eq!(back.map.challenge.parameters.gold, 8000);
         assert_eq!(back.map.challenge.checkpoints, vec![[16, 1, 6]]);
         assert!(back.map.is_complete(&back.cat));
+        // Saving again puts a new file in the place of the old one instead of writing over it.
+        let (old, link) = (std::fs::read(&path).unwrap(), dir.join("link"));
+        std::fs::hard_link(&path, &link).unwrap();
+        // A better time makes no new revision, but it is something to save.
+        let (revision, details) = (s.revision, s.details());
+        s.set_author_time(7000);
+        assert!(s.revision == revision && s.details() != details);
+        s.save(&dir).unwrap();
+        assert!(std::fs::read(&link).unwrap() == old && std::fs::read(&path).unwrap() != old);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing is left over");
+        // Another track of that name is not replaced without a question, its own file is.
+        assert_eq!((s.would_replace(&dir, "Test Track"), s.would_replace(&dir, "Test/Track")), (None, None));
+        let new = state();
+        assert_eq!(new.would_replace(&dir, "Test Track").as_deref(), Some("Test Track.Challenge.Gbx"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_track_on_open_ground_round_trips_up_to_its_corner() {
+        for n in [32, 64, 128] {
+            let mut s = EditorState::new_track(catalog(), "Stadium", &format!("Field {n}"), "tmnf-rust", None, Some("Night"));
+            s.start_on_open_ground(n, Ground::Grass);
+            let m = n as i32;
+            assert_eq!((s.size(), s.cursor.cell, s.start_view().cell), ([m, 32, m], [m / 2, 1, m / 2], [m / 2, 1, m / 2]));
+            s.toolbar.select_name("TRoad");
+            for at in [[m - 1, 1, m - 1], [m / 2, 1, m / 2], [0, 5, m - 1]] {
+                s.set_cursor(at);
+                s.place().unwrap();
+            }
+            s.set_cursor([500, 1, 500]);
+            assert_eq!(s.cursor.cell, [m - 1, 1, m - 1], "the border is that of the track");
+            let dir = std::env::temp_dir().join(format!("tmf-editor-app-field-{n}-{}", std::process::id()));
+            let path = s.save(&dir).unwrap();
+            let back = EditorState::open(catalog(), &path).unwrap();
+            assert!(back.map.challenge.open_ground() && back.map.challenge.xml.contains(&format!("<opentmf ground=\"open\" size=\"{n}x{n}\"/>")));
+            assert_eq!((back.size(), back.map.blocks(), back.map.challenge.mood()), (s.size(), s.map.blocks(), "Night"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let mut plain = state();
+        assert!(!plain.map.challenge.open_ground());
+        plain.map.prepare_save(&catalog());
+        assert!(!plain.map.challenge.xml.contains("opentmf"));
     }
 
     #[test]
@@ -2329,7 +2595,11 @@ mod campaign_maps {
             let back = s.file_bytes().map_err(|e| e.to_string()).and_then(|b| Challenge::parse(&b).map_err(|e| e.to_string()));
             match back {
                 Ok(c) if c.blocks == s.map.challenge.blocks && complete && unknown == 0 => {}
-                Ok(_) => failed.push(format!("{name} ({env}): complete {complete}, {unknown} unknown blocks")),
+                Ok(c) => {
+                    let ours = &s.map.challenge.blocks;
+                    let first = c.blocks.iter().zip(ours).position(|(a, b)| a != b).map(|i| format!("{i}: {:?} / {:?}", c.blocks[i], ours[i]));
+                    failed.push(format!("{name} ({env}): complete {complete}, {unknown} unknown blocks, {} of {} read back, {first:?}", c.blocks.len(), ours.len()));
+                }
                 Err(e) => failed.push(format!("{name}: save: {e}")),
             }
         }

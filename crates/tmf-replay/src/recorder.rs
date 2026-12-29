@@ -13,6 +13,7 @@ use crate::gbx::{Container, Ident, Reader, normalize_class};
 use crate::records::{RecordStore, RecordUpdate, RunRecord, now_unix_ms};
 use crate::ghost::{GhostSource, GhostTick, GhostTrack, SplitRecorder, vehicle_inputs};
 use crate::samples::{SAMPLE_LAG_MS, VehicleBytes};
+use crate::tries::{self, Try};
 use crate::writer::{
     Player, RunData, SAMPLE_PERIOD_MS, WriteOptions, default_vehicle,
     write_replay_with_checkpoint_stunts,
@@ -58,7 +59,12 @@ impl From<std::io::Error> for RecorderError {
 #[derive(Clone, Debug)]
 pub struct ReplayStore {
     root: PathBuf,
+    /// The autosaves have a folder for each track; else they lie side by side.
+    by_track: bool,
 }
+
+/// Of [`ReplayStore::open_default`]: the player's choice (`tmf_library::autosaves` moves the files between the two).
+pub static BY_TRACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 impl ReplayStore {
     /// `%LOCALAPPDATA%\tmnf-rust\replays` (`tmf_paths::own_replays_dir`).
@@ -68,12 +74,12 @@ impl ReplayStore {
 
     pub fn open_default() -> Result<ReplayStore, RecorderError> {
         Self::default_root()
-            .map(ReplayStore::new)
+            .map(|root| ReplayStore { root, by_track: BY_TRACK.load(std::sync::atomic::Ordering::Acquire) })
             .ok_or_else(|| RecorderError("no data folder (LOCALAPPDATA or HOME not set)".into()))
     }
 
     pub fn new(root: PathBuf) -> ReplayStore {
-        ReplayStore { root }
+        ReplayStore { root, by_track: true }
     }
 
     pub fn root(&self) -> &Path {
@@ -84,9 +90,32 @@ impl ReplayStore {
         self.root.join("Autosaves")
     }
 
-    /// One autosave per track: `<map name>_<uid>.Replay.Gbx`.
+    /// One autosave per track, the best run: `<map name>_<uid>.Replay.Gbx`, in a folder with that name or without.
     pub fn autosave_path(&self, map: &MapInfo) -> PathBuf {
-        self.autosave_dir().join(format!("{}_{}.Replay.Gbx", file_safe(&strip_codes(&map.name)), file_safe(map.uid())))
+        let (dir, name) = (self.autosave_dir(), track_name(map));
+        let file = format!("{name}.Replay.Gbx");
+        if self.by_track { dir.join(name).join(file) } else { dir.join(file) }
+    }
+
+    /// Folder of the attempts on a track, and what their names begin with there.
+    pub(crate) fn tries(&self, map: &MapInfo) -> (PathBuf, String) {
+        let (dir, name) = (self.autosave_dir(), track_name(map));
+        if self.by_track { (dir.join(name).join(tries::FOLDER), String::new()) } else { (dir, format!("{name} ")) }
+    }
+
+    pub(crate) fn tries_in_both(&self, map: &MapInfo) -> [(PathBuf, String); 2] {
+        [true, false].map(|by_track| ReplayStore { by_track, ..self.clone() }.tries(map))
+    }
+
+    /// Puts the autosave of `map` where it belongs, from the other order or from before 0.5 (names were not cut).
+    pub fn sort_autosave(&self, map: &MapInfo) {
+        let (dir, new) = (self.autosave_dir(), self.autosave_path(map));
+        let old = [old_track_name(map), track_name(map)].map(|n| dir.join(format!("{n}.Replay.Gbx")));
+        let other = ReplayStore { by_track: !self.by_track, ..self.clone() }.autosave_path(map);
+        let Some(old) = old.into_iter().chain([other]).find(|p| *p != new && p.is_file()).filter(|_| !new.exists()) else { return };
+        if let Err(e) = std::fs::create_dir_all(new.parent().unwrap_or(&dir)).and_then(|()| std::fs::rename(&old, &new)) {
+            eprintln!("Autosave not moved: {e}");
+        }
     }
 
     /// Finish time stored in the header of the current autosave for `map`.
@@ -123,10 +152,22 @@ fn header_time(path: &Path) -> Option<u32> {
     r.u32().ok().filter(|&t| t != 0 && t != u32::MAX)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
+}
+
+fn old_track_name(map: &MapInfo) -> String {
+    format!("{}_{}", file_safe(&strip_codes(&map.name)), file_safe(map.uid()))
+}
+
+/// Used twice in a path, which Windows limits to 260 characters.
+const NAME_LENGTH: usize = 40;
+
+fn track_name(map: &MapInfo) -> String {
+    let short: String = strip_codes(&map.name).chars().take(NAME_LENGTH).collect();
+    format!("{}_{}", file_safe(&short), file_safe(map.uid()))
 }
 
 fn file_safe(s: &str) -> String {
@@ -200,6 +241,8 @@ pub struct RunRecorder {
     last: Option<SimSnapshot>,
     finished: Option<FinishedRun>,
     autosave: bool,
+    /// Set by [`RunRecorder::set_attempts_only`]: what the files say about the seat.
+    attempts_only: Option<String>,
     options: WriteOptions,
     /// Run data at the finish, kept to rewrite the file with the post-finish samples.
     finished_data: Option<RunData>,
@@ -221,6 +264,7 @@ impl RunRecorder {
         let bytes = std::fs::read(scenario).map_err(|e| RecorderError(format!("{}: {e}", scenario.display())))?;
         let challenge = challenge_bytes(&bytes)?;
         let map = MapInfo::from_challenge(&challenge)?;
+        store.sort_autosave(&map);
         let vehicle = ReplayFile::parse(&bytes)
             .ok()
             .and_then(|r| r.ghost.vehicle)
@@ -242,6 +286,7 @@ impl RunRecorder {
             last: None,
             finished: None,
             autosave: true,
+            attempts_only: None,
             options,
             finished_data: None,
             finished_cp_stunts: Vec::new(),
@@ -284,6 +329,12 @@ impl RunRecorder {
     /// Autosave on/off (default on).
     pub fn set_autosave(&mut self, on: bool) {
         self.autosave = on;
+    }
+
+    /// A race with others: no autosave, only [`Self::take_try`]. `seat` in split screen, from 0.
+    pub fn set_attempts_only(&mut self, seat: Option<usize>) {
+        self.autosave = false;
+        self.attempts_only = Some(tries::seat_mark(seat));
     }
 
     pub fn map(&self) -> &MapInfo {
@@ -504,7 +555,7 @@ impl RunRecorder {
         let mut autosaved = None;
         if self.autosave && previous_best_ms.is_none_or(|best| finish_ms < best) {
             let path = self.store.autosave_path(&self.map);
-            std::fs::create_dir_all(self.store.autosave_dir())?;
+            std::fs::create_dir_all(self.store.autosave_path(&self.map).parent().unwrap_or(self.store.root()))?;
             write_atomic(&path, &replay)?;
             autosaved = Some(path);
         }
@@ -525,6 +576,26 @@ impl RunRecorder {
         let run = FinishedRun { finish_ms, replay, previous_best_ms, autosaved, ghost: self.ghost(), record };
         self.finished = Some(run.clone());
         Ok(Some(run))
+    }
+
+    /// The attempt as a file of its own, taken when it is over: before the restart or on leaving the track. `None`: too
+    /// short, or autosaves are off.
+    pub fn take_try(&mut self, sim: &ForeverSimulation) -> Result<Option<Try>, RecorderError> {
+        let Some(last) = self.last.as_ref().filter(|l| (self.autosave || self.attempts_only.is_some()) && l.race_time_ms >= u64::from(tries::SHORTEST_MS)) else { return Ok(None) };
+        let end_ms = last.race_time_ms as u32;
+        self.finish_tail()?;
+        let content = match &self.finished {
+            Some(f) => tries::Content::Written(f.replay.clone()),
+            None => tries::Content::Data {
+                data: Box::new(self.run_data(sim)?),
+                checkpoint_stunts: self.checkpoint_stunts.clone(),
+                options: self.options.clone(),
+            },
+        };
+        let mut label = tries::label(self.finished.as_ref().map(|f| f.finish_ms), end_ms, self.splits.times.len());
+        label.push_str(self.attempts_only.as_deref().unwrap_or_default());
+        let (dir, prefix) = self.store.tries(&self.map);
+        Ok(Some(Try { dir, prefix, label, content }))
     }
 
     /// Saves the current attempt (finished or not) under `replays\<name>.Replay.Gbx`.

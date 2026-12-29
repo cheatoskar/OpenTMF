@@ -22,6 +22,8 @@ pub struct SaveDialog {
     page: usize,
     pub name: String,
     edit: Option<EditBox>,
+    /// The question before another track is replaced.
+    question: Option<Panel>,
 }
 
 /// What the dialog asks for.
@@ -30,6 +32,8 @@ pub enum Outcome {
     Open,
     Cancel,
     Save(String),
+    /// The same, and the player knows of the file there.
+    Replace(String),
 }
 
 /// Track names (file names without `.Challenge.Gbx`) in `dir`, sorted.
@@ -54,7 +58,7 @@ impl SaveDialog {
         rt.modal = Some(FRAME.to_string());
         rt.set("ButtonSave/EntryStrInt1", "Save");
         rt.set("ButtonCancel/EntryStrInt1", "Cancel");
-        Some(SaveDialog { panel: Panel::new(root, rt), files, page: 0, name: name.to_string(), edit: None })
+        Some(SaveDialog { panel: Panel::new(root, rt), files, page: 0, name: name.to_string(), edit: None, question: None })
     }
 
     /// Above the bar, like the objectives dialog.
@@ -64,7 +68,31 @@ impl SaveDialog {
     }
 
     pub fn center_of(&self, screen: Rect, id: &str) -> Option<Pos2> {
-        self.panel.rect_of(&Self::map(screen), id).map(|r| r.center())
+        self.question.as_ref().unwrap_or(&self.panel).rect_of(&Self::map(screen), id).map(|r| r.center())
+    }
+
+    /// Asks before the track in `file` is replaced; `false`: the game's data has no such question.
+    pub fn ask(&mut self, orig: &OrigUi, file: &str) -> bool {
+        let text = orig.set.assets.catalog.tr("The file '$<%1$>'\nalready exists. Overwrite it ?").replace("$<%1$>", file);
+        self.question = tmf_menu::screens::ask_yes_no(&orig.set, &text).map(|s| Panel::new(s.root, s.runtime));
+        self.question.is_some()
+    }
+
+    fn question_ui(&mut self, orig: &mut OrigUi, ui: &egui::Ui) -> Outcome {
+        let (screen, Some(panel)) = (ui.max_rect(), self.question.as_mut()) else { return Outcome::Open };
+        let map = Self::map(screen);
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("save-question")));
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+        panel.paint(orig, &painter, &map);
+        let (pos, down, up) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed(), i.pointer.primary_released()));
+        match pos.and_then(|p| panel.pointer(&map, p, down, up)).as_deref() {
+            Some("ButtonYes") => Outcome::Replace(self.name.trim().to_string()),
+            Some("ButtonNo") => {
+                self.question = None;
+                Outcome::Open
+            }
+            _ => Outcome::Open,
+        }
     }
 
     fn pages(&self) -> usize {
@@ -75,6 +103,9 @@ impl SaveDialog {
         let screen = ui.max_rect();
         let map = Self::map(screen);
         panels.push(screen);
+        if self.question.is_some() {
+            return self.question_ui(orig, ui);
+        }
         let counter = format!("{}/{}", self.page + 1, self.pages());
         let rt = &mut self.panel.runtime;
         rt.set_literal("/EntryFileName", &self.name);

@@ -15,6 +15,8 @@ pub const PART: usize = 1000;
 const AHEAD: usize = 32;
 /// Things waiting to be sent.
 const MAX_WAITING: usize = 32;
+/// Of these, what nobody asked for: the rest is kept for answers.
+const MAX_NEWS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -67,6 +69,17 @@ impl Stream {
             self.waiting.push_back((kind, bytes));
         }
         ok
+    }
+
+    /// Everything has arrived. What is sent whole with every change waits for this, so that only the newest is under way.
+    pub fn is_idle(&self) -> bool {
+        self.waiting.is_empty() && self.channel.is_empty()
+    }
+
+    /// Like [`Stream::send`] for what goes to everybody; `false` also means: later, enough is on the way.
+    #[must_use]
+    pub fn send_news(&mut self, kind: Kind, bytes: Arc<[u8]>) -> bool {
+        self.waiting.len() < MAX_NEWS && self.send(kind, bytes)
     }
 
     /// Takes back what is still waiting or under way of this kind.
@@ -243,6 +256,14 @@ mod tests {
             assert!(b.receive(1, part, |_| 100).is_err(), "{why}");
         }
         assert!(Stream::default().receive(0, &[MORE, 1], |_| 100).is_err());
+    }
+
+    #[test]
+    fn news_leave_room_for_answers() {
+        let mut s = Stream::default();
+        let one: Arc<[u8]> = Arc::from(&b"x"[..]);
+        assert_eq!((0..100).filter(|_| s.send_news(Kind::Reply, one.clone())).count(), MAX_NEWS);
+        assert_eq!((0..100).filter(|_| s.send(Kind::Reply, one.clone())).count(), MAX_WAITING - MAX_NEWS);
     }
 
     #[test]

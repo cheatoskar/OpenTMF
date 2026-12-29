@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use tmf_modes::catalog;
 use tmf_modes::options::{Options, RaceModes};
 use tmf_mp::game::{Play, clash};
 use tmf_ui::addons::{self, Addons};
@@ -110,7 +111,7 @@ pub fn options() -> Options {
 /// What changes the run of the current race: all its modes, whoever asked for them, and their options. Goes into a
 /// recording; [`begin_race`] with the same names as `track` and the same options brings it back.
 pub fn running() -> RaceModes {
-    let modes = all_modes().filter(|(m, view)| !view && on(m)).map(|(m, _)| m.to_string()).collect();
+    let modes = all_modes().filter(|(m, view)| !view && named(m)).map(|(m, _)| m.to_string()).collect();
     RaceModes { modes, options: options() }
 }
 
@@ -122,7 +123,15 @@ pub fn of_track(track: Option<&std::path::Path>) -> (Vec<&'static str>, Vec<Stri
 }
 
 /// Modes a player can switch on for a race, each on its own; the first ones of their add-ons.
-pub const CHOICES: [&str; 4] = ["items", "portal", "coop", "collision"];
+pub const CHOICES: [&str; catalog::MODES.len()] = {
+    let mut names = [""; catalog::MODES.len()];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = catalog::MODES[i].name;
+        i += 1;
+    }
+    names
+};
 
 /// The checklist with these add-ons. Not everything in it goes with every race, see [`clash`].
 pub fn choices(added: &Addons) -> Vec<&'static str> {
@@ -166,9 +175,13 @@ pub fn choice_title(modes: &[&'static str]) -> Option<String> {
 }
 
 pub fn on(name: &str) -> bool {
-    NAMES.iter().any(|n| n == name) || NOW.on(name)
+    named(name) || name == "collision" && named("football")
 }
 
+/// Without what another mode brings along (`tmf_mp::game::Modes::with_brought`).
+fn named(name: &str) -> bool {
+    NAMES.iter().any(|n| n == name) || NOW.on(name)
+}
 
 /// A mode runs that changes the run: such runs never count as records, and only `mod_tape` records them.
 pub fn any() -> bool {
@@ -182,7 +195,7 @@ mod tests {
     const NONE: [&str; 0] = [];
 
     fn added(ids: &[&str]) -> Addons {
-        Addons { added: ids.iter().map(|s| s.to_string()).collect() }
+        Addons { added: ids.iter().map(|s| s.to_string()).collect(), ..Default::default() }
     }
 
     #[test]
@@ -241,6 +254,10 @@ mod tests {
         let b = race_bits(&added(&[]), &["portal", "unknown"], &[]);
         assert_eq!(b, bit("portal"));
         assert_ne!(b & run_bits(), 0);
+        for ids in [&[][..], &["coop"], &["machines"]] {
+            assert_eq!(race_bits(&added(ids), &["machines"], &[]), bit("machines"), "{ids:?}");
+        }
+        assert_eq!(names(&["coop", "firewater", "machines"]), ["Co-op", "Moving Parts"]);
     }
 
     fn chosen(modes: &[&str]) -> RaceModes {
@@ -249,10 +266,10 @@ mod tests {
 
     #[test]
     fn every_combination_can_be_ticked() {
-        let all = added(&["kart", "portal", "coop", "collision", "firstperson", "track3d"]);
+        let all = added(&["kart", "portal", "coop", "collision", "football", "firstperson", "track3d"]);
         assert_eq!(choices(&all), CHOICES);
-        for bits in 0..16 {
-            let some: Vec<&str> = (0..4).filter(|i| bits >> i & 1 == 1).map(|i| CHOICES[i]).collect();
+        for bits in 0..1 << CHOICES.len() {
+            let some: Vec<&str> = (0..CHOICES.len()).filter(|i| bits >> i & 1 == 1).map(|i| CHOICES[i]).collect();
             assert_eq!(picked(&all, &chosen(&some), Play::Race), some);
             let b = race_bits(&all, &[], &some);
             assert!(some.iter().all(|m| b & bit(m) != 0) && (b & run_bits()).count_ones() as usize == some.len());

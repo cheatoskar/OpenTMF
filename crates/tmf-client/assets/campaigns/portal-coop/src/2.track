@@ -1,0 +1,70 @@
+# The way over the water needs more speed than one car can gather: the pad for the jump cannot be seen from the hall, only
+# from the bridge beside it and from the far side. So one drives round and round, and the other lets the car fly.
+name Portals Co-op 2 - Launch
+uid OpenTMF_Portals_Coop_2
+mood Sunrise
+players 2
+reach 400
+medals 331000 254000 211000 162500
+view 566 100 545 430 92 440
+text needs portal coop machines
+text portal area 368 48 256 0 32 1 8 panel
+text portal area 368 48 384 0 32 1 8 panel
+text portal area 448 96 464 0 1 32 8 panel
+text portal area 880 56 320 0 32 1 8 panel
+text portal area 880 56 512 0 32 1 8 panel
+water 5 3 31 21
+
+# the hall without side walls, and the bridge from which everything is in sight
+block StadiumRoadMainStartLine 8 6 9 W
+block StadiumPlatformToRoadMain 9 5 9 E
+block StadiumPlatformRoad 10 5 8 N to 12 5 11
+block StadiumCircuitBase 10 6 7 N to 12 6 7
+block StadiumCircuitBase 10 6 12 N to 12 6 12
+block StadiumPlatformRoad 10 7 7 N to 12 7 7
+block StadiumPlatformRoad 10 7 12 N to 12 7 12
+block StadiumPlatformRoad 13 5 8 N to 14 5 8
+block StadiumPlatformRoad 15 5 8 N to 15 5 12
+block StadiumPlatformRoad 16 5 10 N to 16 5 12
+
+# the pad for the jump, high up and turned away from the hall
+block StadiumPlatformRoad 13 4 14 N to 13 11 14
+block StadiumCircuitBase 13 12 14 N
+block StadiumPlatformRoad 13 13 14 N
+
+# the far side
+block StadiumPlatformRoad 18 6 10 N to 21 6 15
+block StadiumPlatformRoad 22 6 10 N to 22 6 15
+block StadiumCircuitBase 23 7 10 N to 23 7 12
+block StadiumPlatformRoad 23 8 10 N to 23 9 12
+block StadiumCircuitBase 23 7 14 N to 23 7 15
+block StadiumPlatformRoad 23 8 14 N to 23 9 15
+text join 720 56 432 90 60 90 1
+block StadiumPlatformCheckpoint 23 6 13 W
+block StadiumPlatformRoad 24 6 13 N
+text gate 772 56 432 90 32 16 1 slide in square 0 0
+block StadiumCircuitBase 24 7 12 N
+block StadiumPlatformRoad 24 8 12 N to 24 9 12
+block StadiumCircuitBase 24 7 14 N
+block StadiumPlatformRoad 24 8 14 N to 24 9 14
+
+# the last hall: its door opens for two at once, both fast
+block StadiumPlatformRoad 25 6 13 N
+block StadiumPlatformRoad 26 6 10 N to 27 6 15
+block StadiumCircuitBase 25 7 9 N to 28 7 9
+block StadiumPlatformRoad 25 8 9 N to 28 9 9
+block StadiumCircuitBase 25 7 16 N to 28 7 16
+block StadiumPlatformRoad 25 8 16 N to 28 9 16
+block StadiumCircuitBase 28 7 10 N
+block StadiumPlatformRoad 28 8 10 N to 28 9 10
+block StadiumCircuitBase 28 7 12 N to 28 7 15
+block StadiumPlatformRoad 28 8 12 N to 28 9 15
+block StadiumCircuitBase 25 7 10 N to 25 7 12
+block StadiumPlatformRoad 25 8 10 N to 25 9 12
+block StadiumCircuitBase 25 7 14 N to 25 7 15
+block StadiumPlatformRoad 25 8 14 N to 25 9 15
+text switch 880 56 416 0 32 128 2 all latch cars 2 2 not speed 0 249
+block StadiumPlatformRoad 28 6 11 N
+text gate 908 56 368 90 32 16 2 iris in square 0 0
+block StadiumPlatformToRoadMain 29 6 11 W
+block StadiumRoadMainFinishLine 30 7 11 W

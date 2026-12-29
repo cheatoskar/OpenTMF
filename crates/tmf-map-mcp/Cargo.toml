@@ -1,0 +1,23 @@
+[package]
+name = "tmf-map-mcp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "MCP server over stdin/stdout: agents search blocks, build, check, drive and view tracks"
+
+[[bin]]
+name = "opentmf-map-mcp"
+path = "src/main.rs"
+
+[dependencies]
+tmf-editor = { path = "../tmf-editor" }
+tmf-modes = { path = "../tmf-modes" }
+tmf-pak = { path = "../tmf-pak" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-physics = { path = "../tmf-physics" }
+tmf-scene = { path = "../tmf-scene" }
+tmf-track3d = { path = "../tmf-track3d", features = ["fv"] }
+glam = "0.34"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = "1"

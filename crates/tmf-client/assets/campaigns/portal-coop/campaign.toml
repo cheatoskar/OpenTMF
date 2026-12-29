@@ -1,0 +1,16 @@
+name = "Portals Co-op"
+names = { de = "Portale Koop" }
+players = 2
+
+[play]
+modes = ["portal", "coop", "machines"]
+[play.options.coop]
+help_after = 0
+
+[[track]]
+file = "1.Challenge.Gbx"
+difficulty = "green"
+
+[[track]]
+file = "2.Challenge.Gbx"
+difficulty = "blue"

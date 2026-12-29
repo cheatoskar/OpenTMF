@@ -5,6 +5,7 @@ use crate::model::*;
 use crate::text::{find_tag, strip_format_codes, url_decode};
 use std::fs::File;
 use std::io::Read;
+use std::path::Path;
 
 /// Initial read size. The header chunks (without thumbnail) are usually under 1 KB;
 /// if the window is not enough, more is read.
@@ -191,6 +192,7 @@ fn extract_map(file: FileMeta, layout: &HeaderLayout, buf: &[u8]) -> Result<MapE
         gold_ms: get("gold"),
         author_ms: time("authortime"),
         author_score: get("authorscore"),
+        own_blocks: xml.as_deref().and_then(|x| find_tag(x, "opentmf")).is_some_and(|t| t.get("blocks") == Some("own")),
         file,
     })
 }
@@ -234,6 +236,8 @@ struct ReplayBinary {
     env: Option<Environment>,
     author: String,
     time: Option<u32>,
+    /// The chunk says that there is no finish; `best` of the XML is then how long the run went.
+    unfinished: bool,
     nickname: String,
     login: String,
 }
@@ -249,10 +253,11 @@ fn replay_binary(layout: &HeaderLayout, buf: &[u8]) -> Option<ReplayBinary> {
     let uid = c.lookback()?.as_str()?.to_string();
     let env = collection_env(&c.lookback()?);
     let author = c.lookback()?.as_str().unwrap_or("").to_string();
-    let time = c.u32().filter(|&t| t != 0 && t != u32::MAX);
+    let raw_time = c.u32();
+    let time = raw_time.filter(|&t| t != 0 && t != u32::MAX);
     let nickname = c.string().unwrap_or_default();
     let login = if version >= 6 { c.string().unwrap_or_default() } else { String::new() };
-    Some(ReplayBinary { uid, env, author, time, nickname, login })
+    Some(ReplayBinary { uid, env, author, time, unfinished: raw_time == Some(u32::MAX), nickname, login })
 }
 
 fn extract_replay(file: FileMeta, layout: &HeaderLayout, buf: &[u8]) -> Result<ReplayEntry, String> {
@@ -281,7 +286,7 @@ fn extract_replay(file: FileMeta, layout: &HeaderLayout, buf: &[u8]) -> Result<R
         .as_ref()
         .and_then(|b| b.time)
         .or_else(|| times.as_ref().and_then(|t| t.get_u32("best")).filter(|&v| v != 0 && v != u32::MAX))
-        .filter(|_| mods.is_none());
+        .filter(|_| mods.is_none() && !bin.as_ref().is_some_and(|b| b.unfinished));
     let environment = bin
         .as_ref()
         .and_then(|b| b.env)
@@ -302,6 +307,12 @@ fn extract_replay(file: FileMeta, layout: &HeaderLayout, buf: &[u8]) -> Result<R
 
 const MAX_MODES_TEXT: usize = 128;
 
+/// One of the many attempts kept beside a track's autosave (`tmf_replay::tries`)?
+pub fn is_try(path: &Path) -> bool {
+    let named = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| crate::autosaves::attempt(n).is_some());
+    named && is_autosave(&path.to_string_lossy())
+}
+
 /// Is the file in a folder named `Autosaves` (case-insensitive)?
 pub fn is_autosave(path: &str) -> bool {
     let mut parts = path.rsplit(['\\', '/']);
@@ -321,9 +332,14 @@ pub fn file_stem(name: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gbx::testutil::*;
+
+    /// A replay that says which track it belongs to.
+    pub(crate) fn sample_replay(uid: &str) -> Vec<u8> {
+        build_gbx(0x0309_3000, &[(gbx::CHUNK_REPLAY_INFO, false, replay_info_chunk(uid, "Stadium", "a", 48_690, "n", "l"))])
+    }
 
     fn meta(path: &str) -> FileMeta {
         FileMeta { path: path.into(), size: 0, mtime_ns: 0 }
@@ -382,6 +398,18 @@ mod tests {
         assert_eq!(t.len, 7);
         assert_eq!(&f[t.offset as usize..][..2], &[0xFF, 0xD8]);
         assert_eq!(&f[t.offset as usize + 5..][..2], &[0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn own_blocks_are_told_by_the_header() {
+        let own = |tag: &str| {
+            let xml = MAP_XML.replace("<deps>", &format!("{tag}<deps>"));
+            let f = build_gbx(0x0304_3000, &[(gbx::CHUNK_MAP_XML, true, xml_chunk_bytes(&xml))]);
+            let Record::Map(m) = record_from_window(meta("C:/x/S.Challenge.Gbx"), &f) else { panic!() };
+            m.own_blocks
+        };
+        assert!(own(r#"<opentmf blocks="own"/>"#) && own(r#"<opentmf ground="open" size="64x64" blocks="own"/>"#));
+        assert!(!own("") && !own(r#"<opentmf ground="open" size="64x64"/>"#));
     }
 
     #[test]
@@ -520,7 +548,10 @@ mod tests {
     fn replay_dnf_time_sentinel() {
         let f = build_gbx(
             0x0309_3000,
-            &[(gbx::CHUNK_REPLAY_INFO, false, replay_info_chunk("U", "Stadium", "a", u32::MAX, "n", "l"))],
+            &[
+                (gbx::CHUNK_REPLAY_INFO, false, replay_info_chunk("U", "Stadium", "a", u32::MAX, "n", "l")),
+                (gbx::CHUNK_REPLAY_XML, true, xml_chunk_bytes(r#"<header type="replay"><challenge uid="U"/><times best="5000"/></header>"#)),
+            ],
         );
         let Record::Replay(r) = record_from_window(meta("x"), &f) else { panic!() };
         assert_eq!(r.time_ms, None);
@@ -551,6 +582,9 @@ mod tests {
         assert!(is_autosave("C:\\T\\Replays\\Autosaves\\a.Replay.Gbx"));
         assert!(is_autosave("C:/T/Replays/autosaves/before Upload/a.Replay.Gbx"));
         assert!(!is_autosave("C:/T/Replays/a.Replay.Gbx"));
+        let sorted = |f: &str| is_try(Path::new(&format!("T/Autosaves/A01_x/Tries/{f}.Replay.Gbx")));
+        assert_eq!((sorted("00001 open 0-05-00 cp0"), sorted("a"), is_try(Path::new("Tries/00001 open 0-05-00.Replay.Gbx"))), (true, false, false));
+        assert!(is_try(Path::new("T/Autosaves/A01_x 00001 finish 0-48-69.Replay.Gbx")), "and side by side");
         assert!(!is_autosave("C:/T/Autosaves.Replay.Gbx"));
     }
 

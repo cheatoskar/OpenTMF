@@ -1,0 +1,78 @@
+# Halls with walls and a ceiling. A cube has to stay on the plate, and nobody gets behind it but through a portal; the
+# second door only opens for a car that went round and round before it.
+name Portals 12 - Lock
+uid OpenTMF_Portals_12
+mood Day
+reach 300
+view 822 52 258 790 38 400
+medals 81240 61830 50330 37530
+text needs portal machines
+text portal area 320 56 240 0 1 32 8 panel
+text portal area 336 56 384 0 32 1 8 panel
+text portal area 496 56 256 0 32 1 8 panel
+text portal area 496 56 384 0 32 1 8 panel
+text portal area 448 56 272 0 1 32 8 dark
+text portal area 768 40 304 0 1 32 8 panel
+text portal area 800 40 448 0 64 1 8 panel
+water 5 3 30 18
+
+block StadiumRoadMainStartLine 10 7 3 N
+block StadiumPlatformToRoadMain 10 6 4 S
+
+# first hall: water in the middle, the cube beyond
+block StadiumPlatformRoad 10 6 5 N
+block StadiumPlatformRoad 10 6 6 N to 11 6 7
+block StadiumPlatformRoad 10 6 9 N to 11 6 11
+block StadiumCircuitBase 9 7 5 N to 9 8 12
+block StadiumCircuitBase 11 7 5 N to 12 8 5
+block StadiumCircuitBase 10 7 12 N to 12 8 12
+block StadiumCircuitBase 12 7 6 N to 12 8 8
+block StadiumCircuitBase 12 7 10 N to 12 8 11
+block StadiumCircuitBase 9 9 5 N to 12 9 12
+text cube 336 56 339 0 10 82 3
+text plate 336 56 302 0 10 8 1 hold
+block StadiumPlatformRoad 12 6 9 N
+text gate 400 56 304 90 32 16 1 slide in square 0 0
+
+# second hall
+block StadiumPlatformCheckpoint 13 6 9 W
+block StadiumCircuitBase 13 7 7 N to 13 8 8
+block StadiumCircuitBase 13 7 10 N to 13 8 12
+block StadiumPlatformRoad 14 6 8 N to 14 6 10
+block StadiumPlatformRoad 15 6 8 N to 15 6 11
+block StadiumCircuitBase 14 7 7 N to 23 8 7
+block StadiumCircuitBase 14 7 12 N to 16 8 12
+block StadiumCircuitBase 16 7 9 N to 16 8 11
+
+# the way out of it, and down
+block StadiumPlatformRoad 16 6 8 N to 17 6 8
+text gate 544 56 272 90 32 16 0 roll in square 0 0 opens 32 95 20 all 2 speed 320 1000
+block StadiumCircuitBase 17 7 9 N to 23 8 9
+block StadiumCircuitBase 18 5 7 N to 28 6 7
+block StadiumCircuitBase 18 5 9 N to 23 6 9
+block StadiumCircuitBase 13 9 7 N to 24 9 9
+block StadiumCircuitBase 13 9 10 N to 16 9 12
+block StadiumPlatformRoad 21 4 8 N to 22 4 8
+block StadiumPlatformCheckpoint 23 4 8 W
+
+# third hall: the door wants the cube on its plate and a car on the pad across the water a moment ago
+block StadiumPlatformRoad 24 4 8 N to 27 4 9
+block StadiumPlatformRoad 24 4 11 N to 25 4 13
+block StadiumPlatformRoad 26 4 12 N
+block StadiumPlatformToRoadMain 27 4 12 W
+block StadiumRoadMainFinishLine 28 5 12 W
+block StadiumCircuitBase 28 5 8 N to 28 6 10
+block StadiumCircuitBase 26 5 10 N to 27 6 10
+block StadiumCircuitBase 23 5 10 N to 23 6 14
+block StadiumCircuitBase 24 5 14 N to 26 6 14
+block StadiumCircuitBase 26 5 11 N to 26 6 11
+block StadiumCircuitBase 26 5 13 N to 26 6 13
+block StadiumCircuitBase 24 7 7 N to 28 7 10
+block StadiumCircuitBase 24 8 7 N to 24 8 9
+block StadiumCircuitBase 23 7 10 N
+block StadiumCircuitBase 23 7 11 N to 26 7 14
+text cube 784 40 399 0 10 82 3
+text plate 784 40 362 0 10 8 2 hold
+text switch 800 40 304 0 12 14 3 all 5 cars 1 16
+text switch 800 40 304 0 12 14 4 all hold on 2 on 3
+text gate 832 40 400 90 32 16 4 slide in square 0 0

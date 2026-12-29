@@ -4,38 +4,57 @@
 use glam::{Quat, Vec3};
 use tmf_scene::{Mode, Simulation};
 
+use std::sync::Mutex;
+use tmf_modes::items::{BoxSpot, Item, Walls};
+use tmf_modes::PlayerTick;
+
+use super::items::Items;
 use super::tests::Still;
 use super::*;
 use crate::interp::{InterpolatedCar, interpolate};
 use crate::sim_thread::Frame;
 
-const SIZE: (u32, u32) = (1600, 900);
+/// `TMF_SHOT_SIZE=2560x1440`; 1600x900 without it.
+fn size() -> (u32, u32) {
+    let asked = std::env::var("TMF_SHOT_SIZE").ok();
+    let asked = asked.as_deref().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    asked.unwrap_or((1600, 900))
+}
+
 /// Metres from the start to the place of the pictures.
 const AHEAD: f32 = 26.0;
 
-fn folder() -> std::path::PathBuf {
+pub(super) fn folder() -> std::path::PathBuf {
     std::env::var_os("TMF_SHOTS").expect("TMF_SHOTS is not set").into()
 }
 
 /// A track in the renderer of the game.
-struct Stage {
-    scene: SceneRenderer,
-    gpu: crate::gfx::TrackGpu,
+pub(super) struct Stage {
+    pub scene: SceneRenderer,
+    pub gpu: crate::gfx::TrackGpu,
     track: RenderScene,
     sim: tmf_physics::ForeverSimulation,
+    course: Course,
 }
 
 impl Stage {
-    fn new(file: &Path) -> Stage {
+    pub fn new(file: &Path) -> Stage {
         let packs = tmf_paths::find_packs(None).expect("installed game");
+        tmf_track3d::pieces::physics::install();
         let set = tmf_pak::PackSet::open(&packs).unwrap();
         let mood = tmf_mood::read::read_mood_for_file(&set, &std::fs::read(file).unwrap()).map(|m| m.1).ok();
         let sim = tmf_physics::ForeverSimulation::open(&packs, file, Mode::Live).unwrap();
-        let (track, extras, model) = (sim.render_scene().unwrap(), sim.render_scene_extras().unwrap(), sim.car_model().unwrap());
+        let (mut track, extras, model) = (sim.render_scene().unwrap(), sim.render_scene_extras().unwrap(), sim.car_model().unwrap());
+        let text = tmf_editor::mode_chunk::read(&std::fs::read(file).unwrap()).ok().flatten();
+        let course = text.and_then(|t| tmf_modes::objects::Course::parse(&t).ok()).unwrap_or_default();
+        super::portal::panel::lay(&mut track, &tmf_modes::portals::surfaces(course.portals()));
+        if let Some(p) = tmf_modes::football::Pitch::of(&course.objects) {
+            super::football::start::hide_gates(&p, &mut track, &sim.instance_block_names().unwrap().unwrap());
+        }
         let cell = crate::session::start_textures(Some(packs));
         let textures = loop {
             match cell.get() {
-                Some(t) => break t.clone(),
+                Some(t) => break crate::track3d::with_panels(t.clone()),
                 None => std::thread::sleep(Duration::from_millis(20)),
             }
         };
@@ -43,14 +62,47 @@ impl Stage {
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
         let wanted = wgpu::DeviceDescriptor { required_features: tmf_render::wanted_features(&adapter), required_limits: tmf_render::wanted_limits(&adapter), ..Default::default() };
         let (device, queue) = pollster::block_on(adapter.request_device(&wanted)).unwrap();
-        let mut scene = SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, Default::default(), Some(&adapter));
-        scene.resize(SIZE.0, SIZE.1);
+        let mut scene = SceneRenderer::new(&device, &queue, tmf_render::OFFSCREEN_FORMAT, Default::default(), Some(&adapter));
+        scene.resize(size().0, size().1);
         scene.set_time(Some(100.0));
         let gpu = crate::gfx::load_into(&mut scene, &track, extras.as_ref(), None, mood.as_ref(), textures, model.as_ref(), None).0;
-        Stage { scene, gpu, track, sim }
+        Stage { scene, gpu, track, sim, course }
     }
 
-    fn picture(&mut self, camera: &tmf_render::Camera, objects: &[DynamicObject]) -> Vec<u8> {
+    /// The gates, lifts, plates, switches, cubes and towers of the track: `pose` as for [`Machines::show`], or as they are at first.
+    /// `on`: with every channel switched on.
+    pub fn machines(&mut self, pose: Option<&[f32]>, on: bool) -> Vec<DynamicObject> {
+        let mut machines = super::machines::Machines::new(&self.course, true, true);
+        let mut signs = super::coop::Signs::new(&self.course, None);
+        machines.load(&mut self.scene);
+        signs.load(&mut self.scene);
+        let mut devices = super::devices::shown(&self.course, Some(Faces::of(&self.track)), 0, on);
+        devices.load(&mut self.scene);
+        pose.iter().for_each(|p| machines.show(p));
+        let plates = self.course.objects.iter().filter(|o| matches!(o, tmf_modes::objects::Object::Plate { .. })).count();
+        let view = tmf_modes::View { on: if on { !0 } else { 0 }, lifts: if on { !0 } else { 0 }, plates: vec![on; plates], cars: vec![tmf_modes::CarView { closed: if on { 0 } else { !0 }, ..Default::default() }], ..Default::default() };
+        let mut out = [Vec::new()];
+        machines.draw(&view, 0, 0.0, &[], &mut out, |_| {});
+        let car = CarState::default();
+        let cars = [&car];
+        let mut moment = Moment { now: std::time::Instant::now(), time: 0.0, view: &view, was: &view, alpha: 0.0, flight: 0.0, cars: &[], first: 0, seats: 1, columns: &[0.0; crate::split::MAX_PLAYERS] };
+        signs.draw(&moment, &mut out);
+        moment.cars = &cars;
+        devices.draw(&moment, &mut out, &mut Out { noises: Vec::new(), notes: vec![None] });
+        let [out] = out;
+        out
+    }
+
+    /// The car as it stands at the start, and the faces of the track.
+    pub fn start_car(&mut self) -> (InterpolatedCar, Arc<Faces>) {
+        let snap = self.sim.step(30).unwrap();
+        let frame = Frame::capture(&mut self.sim, snap);
+        let mut car = InterpolatedCar::default();
+        interpolate(&frame, &frame, 1.0, &mut car);
+        (car, Faces::of(&self.track))
+    }
+
+    pub fn picture(&mut self, camera: &tmf_render::Camera, objects: &[DynamicObject]) -> Vec<u8> {
         let mut rgba = Vec::new();
         // The first rounds ask for textures and wake the sun, the shadows and the reflections.
         for _ in 0..12 {
@@ -60,16 +112,25 @@ impl Stage {
         rgba
     }
 
-    fn save(&mut self, name: &str, camera: &tmf_render::Camera, objects: &[DynamicObject], puffs: Option<&Puffs>) {
+    /// A square picture as track files carry it: 256 pixels, upside down.
+    pub fn preview(&mut self, file: &Path, camera: &tmf_render::Camera, objects: &[DynamicObject]) {
+        let ((w, h), rgba) = (size(), self.picture(camera, objects));
+        let whole = image::RgbaImage::from_raw(w, h, rgba).unwrap();
+        let square = image::imageops::crop_imm(&whole, (w - h) / 2, 0, h, h).to_image();
+        let small = image::imageops::resize(&square, 256, 256, image::imageops::FilterType::Triangle);
+        image::DynamicImage::ImageRgba8(image::imageops::flip_vertical(&small)).to_rgb8().save(file).unwrap();
+    }
+
+    pub fn save(&mut self, name: &str, camera: &tmf_render::Camera, objects: &[DynamicObject], puffs: Option<&Puffs>) {
         crate::fx::ClientFx::draw_all(&mut [], &mut self.scene, camera, puffs);
         let rgba = self.picture(camera, objects);
-        crate::screenshot::save(&folder().join(format!("{name}.png")), &crate::gfx::Screenshot { width: SIZE.0, height: SIZE.1, rgba }).unwrap();
+        crate::screenshot::save(&folder().join(format!("{name}.png")), &crate::gfx::Screenshot { width: size().0, height: size().1, rgba }).unwrap();
         println!("SHOT {name}: {} objects", objects.len());
     }
 }
 
 /// `TMF_SHOT_ONLY=stern,explosion`: only pictures whose name begins like that.
-fn wanted(name: &str) -> bool {
+pub(super) fn wanted(name: &str) -> bool {
     std::env::var("TMF_SHOT_ONLY").map_or(true, |w| w.split(',').any(|w| name.starts_with(w)))
 }
 
@@ -78,7 +139,7 @@ fn wanted(name: &str) -> bool {
 fn pictures_of_the_items() {
     let mut stage = Stage::new(Path::new(&std::env::var_os("TMF_SHOT_TRACK").expect("TMF_SHOT_TRACK is not set")));
     if wanted("wolken") {
-        let mut p = crate::item_fx::picture();
+        let mut p = crate::modes::items::fx::picture();
         p.mips[0].chunks_exact_mut(4).for_each(|c| {
             let a = u32::from(c[3]);
             (0..3).for_each(|i| c[i] = ((u32::from(c[i]) * a + 90 * (255 - a)) / 255) as u8);
@@ -125,25 +186,27 @@ fn pictures_of_the_items() {
         ("treffer", with(tmf_modes::CarView { spinning: true, ..own }), false, place(-4.0, 2.4, -6.5), place(0.0, 0.4, 0.0)),
         ("explosion", with(own), true, place(0.0, 3.2, -9.0), place(0.0, 0.6, 8.0)),
     ];
-    let kind = Kind { fire_water: false, coop: false, items: true };
     let hub = Arc::new(Still(Mutex::new(View::default())));
-    let mut modes = Modes { faces: Some(faces.clone()), rows: boxes.to_vec(), ..Modes::new(kind, hub.clone(), 0, 1, Arc::new(Course::default()), false) };
+    let mut face = Items::new(Some(faces.clone()), 1);
+    face.rows = boxes.to_vec();
+    let mut modes = Modes::new(vec![(&items::MODE, Box::new(face))], hub.clone(), 0, 1, &Arc::default(), false);
     modes.load_shapes(&mut stage.scene);
     for (name, view, blast, from, to) in shots.into_iter().filter(|s| wanted(s.0)) {
         *hub.0.lock().unwrap() = view;
         let now = Instant::now();
         modes.frame(now, 1.0, &[&car.car], &mut [Vec::new()]);
-        modes.blasts.clear();
-        modes.knocks = if name == "treffer" { vec![(0, now.checked_sub(Duration::from_millis(90)).unwrap())] } else { Vec::new() };
+        let face = modes.face::<Items>();
+        face.blasts.clear();
+        face.knocks = if name == "treffer" { vec![(0, now.checked_sub(Duration::from_millis(90)).unwrap())] } else { Vec::new() };
         if blast {
-            modes.blasts = vec![(Vec3::from_array(low(0.0, 9.0)), now.checked_sub(Duration::from_millis(230)).unwrap())];
+            face.blasts = vec![(Vec3::from_array(low(0.0, 9.0)), now.checked_sub(Duration::from_millis(230)).unwrap())];
         }
         let mut out = vec![Vec::new()];
         crate::split::push_car(stage.gpu.car.as_ref(), &car, false, &mut out[0]);
         let before = out[0].len();
         modes.frame(now, 1.0, &[&car.car], &mut out);
         assert!(out[0].len() > before || modes.puffs().is_some_and(|p| !p.is_empty()), "{name}");
-        let camera = tmf_render::Camera::look_at(from, to, 1.1, SIZE.0 as f32 / SIZE.1 as f32, 0.1, 5000.0);
+        let camera = tmf_render::Camera::look_at(from, to, 1.1, size().0 as f32 / size().1 as f32, 0.1, 5000.0);
         stage.save(name, &camera, &out[0], modes.puffs());
     }
 }
@@ -199,9 +262,8 @@ fn pictures_of_a_ride() {
         let mut stage = Stage::new(&file);
         let d = rides::drive(&file);
         for r in RIDES.iter().filter(|r| r.track == track && wanted(r.name)) {
-            let kind = Kind { fire_water: false, coop: false, items: true };
             let hub = Arc::new(Still(Mutex::new(View::default())));
-            let mut modes = Modes { faces: Some(d.faces.clone()), ..Modes::new(kind, hub.clone(), 0, 2, Arc::new(Course::default()), false) };
+            let mut modes = Modes::new(vec![(&items::MODE, Box::new(Items::new(Some(d.faces.clone()), 2)))], hub.clone(), 0, 2, &Arc::default(), false);
             modes.load_shapes(&mut stage.scene);
             let mut game = Game::new(2, 1).with_items(Vec::new(), Some(d.faces.clone()));
             let start = Instant::now();
@@ -228,11 +290,11 @@ fn pictures_of_a_ride() {
                 }
                 let camera = if r.back {
                     let (p, q) = (Vec3::from_array(cars[1].car.position), Quat::from_array(cars[1].car.rotation));
-                    tmf_render::Camera::look_at(p + q * Vec3::new(1.2, 2.2, 7.0), p + q * Vec3::new(0.0, 0.0, -8.0), 1.1, SIZE.0 as f32 / SIZE.1 as f32, 0.1, 5000.0)
+                    tmf_render::Camera::look_at(p + q * Vec3::new(1.2, 2.2, 7.0), p + q * Vec3::new(0.0, 0.0, -8.0), 1.1, size().0 as f32 / size().1 as f32, 0.1, 5000.0)
                 } else {
                     let c = cars[0].cams[0].expect("race camera");
                     let from = Vec3::from_array(c.position);
-                    let mut camera = tmf_render::Camera::look_at(from, from + Vec3::from_array(c.forward), 1.1, SIZE.0 as f32 / SIZE.1 as f32, 0.1, 5000.0);
+                    let mut camera = tmf_render::Camera::look_at(from, from + Vec3::from_array(c.forward), 1.1, size().0 as f32 / size().1 as f32, 0.1, 5000.0);
                     camera.view = glam::camera::rh::view::look_at_mat4(from, from + Vec3::from_array(c.forward), Vec3::from_array(c.up));
                     camera
                 };
@@ -253,7 +315,7 @@ fn without_items_no_pixel_differs() {
     let mut car = InterpolatedCar::default();
     interpolate(&frame, &frame, 1.0, &mut car);
     let (p, q) = (Vec3::from_array(car.car.position), Quat::from_array(car.car.rotation));
-    let camera = tmf_render::Camera::look_at(p + q * Vec3::new(-4.0, 2.4, -6.5), p, 1.1, SIZE.0 as f32 / SIZE.1 as f32, 0.1, 5000.0);
+    let camera = tmf_render::Camera::look_at(p + q * Vec3::new(-4.0, 2.4, -6.5), p, 1.1, size().0 as f32 / size().1 as f32, 0.1, 5000.0);
     let mut objects = Vec::new();
     crate::split::push_car(stage.gpu.car.as_ref(), &car, false, &mut objects);
     let bare = stage.picture(&camera, &objects);
@@ -261,21 +323,20 @@ fn without_items_no_pixel_differs() {
     assert!(bare.chunks(4).any(|c| c != &bare[..4]), "something is to be seen");
 
     // Nothing is switched on: the simulation comes back as it was, and there is no `Modes` that a frame could ask.
-    assert_eq!(kind(), None);
+    assert!(registry::running().next().is_none());
     let fake = || super::tests::fake();
     let (first, others, modes) = attach(fake(), vec![fake()], &Arc::default(), Players::Several, None, &stage.track, &[], false);
     assert!(modes.is_none() && others.len() == 1 && first.mode() == Mode::Live);
     crate::fx::ClientFx::draw_all(&mut [], &mut stage.scene, &camera, modes.as_ref().and_then(Modes::puffs));
     assert!(bare == stage.picture(&camera, &objects), "items off");
 
-    let items = Kind { fire_water: false, coop: false, items: true };
     let hub = Arc::new(Still(Mutex::new(View { cars: vec![Default::default()], ..Default::default() })));
-    let mut modes = Modes { faces: Some(Faces::of(&stage.track)), ..Modes::new(items, hub, 0, 1, Arc::default(), false) };
+    let mut modes = Modes::new(vec![(&items::MODE, Box::new(Items::new(Some(Faces::of(&stage.track)), 1)))], hub, 0, 1, &Arc::default(), false);
     modes.load_shapes(&mut stage.scene);
     let mut out = [objects.clone()];
     modes.frame(Instant::now(), 1.0, &[&car.car], &mut out);
     assert_eq!(out[0].len(), objects.len());
     crate::fx::ClientFx::draw_all(&mut [], &mut stage.scene, &camera, modes.puffs());
     assert!(bare == stage.picture(&camera, &out[0]), "items on, nothing there");
-    println!("three pictures of {} x {} without a different byte", SIZE.0, SIZE.1);
+    println!("three pictures of {} x {} without a different byte", size().0, size().1);
 }

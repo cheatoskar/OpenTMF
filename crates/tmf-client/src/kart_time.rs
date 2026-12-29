@@ -11,7 +11,7 @@ use tmf_track3d::{Settings, Track};
 
 use crate::ghost::Ghost;
 use crate::net_sim::{lock, pass_on};
-use crate::{experiment, track3d};
+use crate::track3d;
 
 const MAGIC: &[u8; 9] = b"OTM3DRUN\x01";
 const PERIOD_MS: u32 = 50;
@@ -174,7 +174,7 @@ pub struct Keeper {
 /// `alone`: driven live by the only player here. `dir`: folder of the profile's records.
 pub fn watch(sim: Box<dyn Simulation>, alone: bool, dir: Option<&Path>) -> (Box<dyn Simulation>, Option<Keeper>) {
     let Some(track) = track3d::saved().filter(|_| alone && sim.mode() == Mode::Live) else { return (sim, None) };
-    let portals = experiment::on("portal");
+    let portals = crate::modes::portal::on();
     let file = dir.map(|d| d.join("3d").join(format!("{}.run", key(&track, portals))));
     let best = file.as_deref().and_then(read);
     if let Some(b) = &best {

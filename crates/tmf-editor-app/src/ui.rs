@@ -78,6 +78,14 @@ pub enum UiAction {
     AbortShadows,
     /// The panel of the added objects.
     Objects(crate::placing::Act),
+    /// The panel and the tiles of the own blocks.
+    Own(crate::pieces::Act),
+    /// A box of cells.
+    Region(crate::region_run::Act),
+    /// A group of the added tools.
+    Tab(crate::toolbox::Tab),
+    /// The next click takes the block under the pointer into the hand.
+    Take,
 }
 
 /// UI-only switches.
@@ -108,10 +116,13 @@ pub struct HudInfo<'a> {
     pub drive: Option<crate::racehud::DriveHud>,
     /// Helper geometry (the ground grid) is shown.
     pub helpers: bool,
-    /// Undo and redo of the added objects while they are placed; the blocks' own otherwise.
+    /// Undo and redo of blocks and added things together; the blocks' own otherwise.
     pub undo: Option<[bool; 2]>,
     /// Names over the added objects, in window pixels.
     pub labels: Vec<([f32; 2], tmf_place::Text)>,
+    pub region: Option<crate::region_run::Shown>,
+    /// `Some` in the editor with our additions.
+    pub own: Option<crate::toolbox::Shown>,
 }
 
 pub struct Overlay {
@@ -135,7 +146,7 @@ pub struct Overlay {
     layout: Option<BarLayout>,
     pub view: ViewFlags,
     /// The game's own MediaTracker interface; loaded when the replay editor first draws.
-    orig: Option<Box<crate::orig::OrigUi>>,
+    pub(crate) orig: Option<Box<crate::orig::OrigUi>>,
     mt: Option<Box<crate::mt::MtScreen>>,
     objectives: Option<Box<crate::objectives::Objectives>>,
     paint_ui: Option<Box<crate::painter::PainterUi>>,
@@ -157,6 +168,8 @@ fn egui_key(code: KeyCode) -> Option<egui::Key> {
         KeyCode::Delete => K::Delete,
         KeyCode::ArrowLeft => K::ArrowLeft,
         KeyCode::ArrowRight => K::ArrowRight,
+        KeyCode::ArrowUp => K::ArrowUp,
+        KeyCode::ArrowDown => K::ArrowDown,
         KeyCode::Home => K::Home,
         KeyCode::End => K::End,
         KeyCode::Enter | KeyCode::NumpadEnter => K::Enter,
@@ -186,7 +199,7 @@ pub(crate) fn original_reason(reason: &str) -> Option<&'static str> {
     })
 }
 
-fn short(name: &str) -> &str {
+pub(crate) fn short(name: &str) -> &str {
     name.strip_prefix("Stadium").filter(|s| !s.is_empty()).unwrap_or(name)
 }
 
@@ -227,7 +240,7 @@ impl Overlay {
 
     pub fn resize(&mut self, w: u32, h: u32) {
         self.size_px = [w.max(1), h.max(1)];
-        self.ppp = (h as f32 / 1080.0).clamp(0.8, 2.0);
+        self.ppp = points(h);
     }
 
     fn mods(&self) -> egui::Modifiers {
@@ -337,12 +350,13 @@ impl Overlay {
     }
 
     /// Scene viewport inside the window as `(aspect, [centre x, centre y, half width, half height])` in clip
-    /// space, when the replay editor shows the scene inside the MediaTracker frame.
+    /// space, when the replay editor shows the scene inside the MediaTracker frame. The aspect is the one in the menus' 4:3
+    /// space: the original stretches this view over the window with the frame (references 01, 10, 11: 1.337 at 16:9).
     pub fn scene_view(&self) -> Option<(f32, [f32; 4])> {
         let v = self.mt_view?;
         let s = Rect::from_min_size(Pos2::ZERO, egui::vec2(self.size_px[0] as f32 / self.ppp, self.size_px[1] as f32 / self.ppp));
         let (c, w, h) = (v.center(), s.width(), s.height());
-        (v.width() > 8.0 && v.height() > 8.0).then(|| (v.width() / v.height(), [c.x / w * 2.0 - 1.0, 1.0 - c.y / h * 2.0, v.width() / w, v.height() / h]))
+        (v.width() > 8.0 && v.height() > 8.0).then(|| (v.width() / w / (v.height() / h) * (4.0 / 3.0), [c.x / w * 2.0 - 1.0, 1.0 - c.y / h * 2.0, v.width() / w, v.height() / h]))
     }
 
     /// Text of the open ask-string dialog (scripts); `false` when none is open.
@@ -412,6 +426,11 @@ impl Overlay {
         Some([(r.left() + r.width() * f[0]) * self.ppp, (r.top() + r.height() * f[1]) * self.ppp])
     }
 
+    /// The replay editor can put a question to the player.
+    pub(crate) fn mt_asks(&self) -> bool {
+        self.mt.is_some() && self.orig.is_some()
+    }
+
     /// Scripts: types `text` into the focused text box (replacing its content) and presses Enter.
     pub fn type_text(&mut self, text: &str) {
         let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
@@ -425,6 +444,11 @@ impl Overlay {
 
     /// Scripts: sets an entry of the MediaTracker inspector like typing it.
     pub fn mt_set(&mut self, rm: &mut crate::replay::ReplayMode, id: &str, text: &str) -> bool {
+        if id == "EntryFileName"
+            && let (Some(m), Some(o)) = (self.mt.as_mut(), self.orig.as_ref())
+        {
+            return m.name_file(o, text);
+        }
         match self.mt.as_mut() {
             Some(m) => {
                 m.commit(rm, id, text);
@@ -444,6 +468,10 @@ impl Overlay {
         self.layout = layout;
     }
 
+    pub fn has_icon(&self, name: &str) -> bool {
+        self.icons.contains_key(name)
+    }
+
     pub fn set_icons(&mut self, icons: Vec<(String, crate::icons::Icon)>) {
         for (name, i) in icons {
             let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
@@ -459,6 +487,7 @@ impl Overlay {
         replay: Option<&mut crate::replay::ReplayMode>,
         mut paint: Option<&mut crate::painter::PainterMode>,
         mut placing: Option<&mut crate::placing::Placing>,
+        mut pieces: Option<&mut crate::pieces::OwnBlocks>,
     ) -> Vec<UiAction> {
         let ppp = self.ppp;
         self.ctx.set_pixels_per_point(ppp);
@@ -480,8 +509,9 @@ impl Overlay {
         let mut name = std::mem::take(&mut self.name_edit);
         let mut replay = replay;
         let labels: Vec<_> = hud.labels.iter().map(|([x, y], t)| (Pos2::new(x / ppp, y / ppp), t.clone())).collect();
-        let mut acts = Vec::new();
-        let full = self.ctx.run_ui(raw, |ui| {
+        // Of the added panels and notices.
+        let mut mine = Vec::new();
+        let mut full = self.ctx.run_ui(raw, |ui| {
             if let Some(pm) = paint.as_deref_mut() {
                 if self.paint_ui.is_none()
                     && let Some(orig) = self.orig.as_mut()
@@ -511,6 +541,12 @@ impl Overlay {
                     }
                 }
                 match (self.mt.as_mut(), self.orig.as_mut()) {
+                    (m, orig) if rm.filming.is_some() => {
+                        ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::BLACK);
+                        if let (Some(m), Some(orig)) = (m, orig) {
+                            m.wait_ui(orig, ui, rm, &mut panels);
+                        }
+                    }
                     // Preview: the scene fills the window, no interface.
                     _ if rm.fullscreen => {
                         self.mt_view = None;
@@ -522,9 +558,9 @@ impl Overlay {
             } else if let Some(d) = hud.drive.as_ref() {
                 if let Some(p) = placing.as_deref() {
                     // Egui may lay out twice; only the last pass counts.
-                    acts.clear();
-                    let mut kit = crate::panel::Kit { orig: self.orig.as_deref_mut(), tr: &self.tr };
-                    crate::placing_ui::notice(ui, p, &mut kit, &mut acts, &mut panels);
+                    mine.clear();
+                    let mut kit = crate::panel::Kit { orig: None, tr: &self.tr };
+                    notices(ui, Some(p), None, &mut kit, &mut mine, &mut panels);
                 }
                 if let Some(orig) = self.orig.as_mut() {
                     match self.race.ui(orig, ui, d, &mut panels) {
@@ -541,12 +577,14 @@ impl Overlay {
                 if dialog {
                     self.view.objectives = false;
                 }
-                editor_ui(ui, st, hud, &mut self.view, &self.icons, self.layout.as_ref(), &self.tr, &mut name, &mut actions, &mut panels, self.orig.as_deref_mut(), placing.as_deref());
-                if let Some(p) = placing.as_deref_mut() {
-                    acts.clear();
-                    let mut kit = crate::panel::Kit { orig: self.orig.as_deref_mut(), tr: &self.tr };
-                    crate::placing_ui::ui(ui, p, &mut kit, pill_rect(ui.max_rect()), &labels, &mut acts, &mut panels);
+                editor_ui(ui, st, hud, &mut self.view, &self.icons, self.layout.as_ref(), &self.tr, &mut name, &mut actions, &mut panels, self.orig.as_deref_mut(), placing.as_deref(), pieces.as_deref());
+                mine.clear();
+                let mut kit = crate::panel::Kit { orig: None, tr: &self.tr };
+                if let Some(own) = &hud.own {
+                    let pill = pill_rect(ui.max_rect());
+                    crate::toolbox::ui(ui, st, hud, own, &mut self.view, placing.as_deref_mut(), pieces.as_deref_mut(), &mut kit, pill, &labels, &mut mine, &mut panels);
                 }
+                notices(ui, placing.as_deref(), pieces.as_deref(), &mut kit, &mut mine, &mut panels);
                 if !self.view.save_as {
                     self.save = None;
                 } else if let Some(orig) = self.orig.as_mut() {
@@ -554,9 +592,12 @@ impl Overlay {
                         let files = crate::savedlg::track_files(crate::state::tracks_dir().as_deref());
                         self.save = crate::savedlg::SaveDialog::open(orig, &crate::state::display_name(&st.map.challenge.name), files).map(Box::new);
                     }
+                    let other = |n: &str| st.would_replace(&crate::state::tracks_dir()?, n);
                     match self.save.as_mut().map(|d| d.ui(orig, ui, &mut panels)) {
                         Some(crate::savedlg::Outcome::Open) => {}
-                        Some(crate::savedlg::Outcome::Save(n)) => {
+                        Some(crate::savedlg::Outcome::Save(n))
+                            if other(&n).is_some_and(|file| self.save.as_mut().is_some_and(|d| d.ask(orig, &file))) => {}
+                        Some(crate::savedlg::Outcome::Save(n) | crate::savedlg::Outcome::Replace(n)) => {
                             actions.push(UiAction::SaveNamed(n));
                             self.view.save_as = false;
                         }
@@ -609,7 +650,13 @@ impl Overlay {
                                 self.dialog = None;
                             }
                             Outcome::KeepAndQuit => {
-                                actions.push(UiAction::QuitKeep);
+                                // Another track of that name is there: the save dialog asks for a new one.
+                                let other = crate::state::tracks_dir().and_then(|d| st.would_replace(&d, &st.map.challenge.name));
+                                if other.is_some() {
+                                    self.view.save_as = true;
+                                } else {
+                                    actions.push(UiAction::QuitKeep);
+                                }
                                 self.view.dialog = None;
                             }
                             Outcome::DiscardAndQuit => {
@@ -638,33 +685,70 @@ impl Overlay {
                 }
             }
         });
-        actions.extend(acts.into_iter().map(UiAction::Objects));
+        actions.extend(mine);
         self.name_edit = name;
-        self.wants_keys = self.ctx.egui_wants_keyboard_input();
+        self.wants_keys = self.ctx.egui_wants_keyboard_input() || replay.is_some_and(|r| r.takes_keys);
         self.panels = panels;
         self.painter.apply_textures(&full.textures_delta);
+        // Debug builds of egui ask for it.
+        full.textures_delta.clear();
         self.jobs = self.ctx.tessellate(full.shapes, full.pixels_per_point);
         actions
     }
 
     pub fn render(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
         self.painter.prepare(&self.jobs, self.size_px, self.ppp);
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("editor-ui"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        self.painter.render(&mut pass);
+        draw_over(&self.painter, enc, view);
     }
 }
+
+/// Pixels per point in a picture of this height.
+pub(crate) fn points(height: u32) -> f32 {
+    (height as f32 / 1080.0).clamp(0.8, 2.0)
+}
+
+/// What `painter` has prepared, over the picture.
+pub(crate) fn draw_over(painter: &Painter, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("editor-ui"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    painter.render(&mut pass);
+}
+
+/// What the player is told about objects and own blocks, one below the other.
+fn notices(
+    ui: &mut egui::Ui,
+    placing: Option<&crate::placing::Placing>,
+    pieces: Option<&crate::pieces::OwnBlocks>,
+    kit: &mut crate::panel::Kit,
+    out: &mut Vec<UiAction>,
+    panels: &mut Vec<Rect>,
+) {
+    let (mut objects, mut own) = (Vec::new(), Vec::new());
+    let before = panels.len();
+    if let Some(p) = placing {
+        crate::placing_ui::notice(ui, p, kit, &mut objects, panels);
+    }
+    let above = panels.get(before).copied();
+    if let Some(o) = pieces {
+        crate::pieces_ui::notice(ui, o, kit, above, &mut own, panels);
+    }
+    out.extend(objects.into_iter().map(UiAction::Objects));
+    out.extend(own.into_iter().map(UiAction::Own));
+}
+
+/// Picture on the folder of the own blocks.
+pub(crate) const OWN_FOLDER: &str = "own:folder";
 
 type Icons = std::collections::HashMap<String, egui::TextureHandle>;
 
@@ -905,10 +989,11 @@ fn info_box(ui: &mut egui::Ui, map: &BgMap, lay: Lay, st: &EditorState, icons: &
 struct Slot {
     rect: Rect,
     number: Rect,
+    shared: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn folder_tile(ui: &mut egui::Ui, s: &Slot, lay: Lay, n: usize, icons: &Icons, icon: Option<&egui::TextureHandle>, label: &str) -> egui::Response {
+fn folder_tile(ui: &mut egui::Ui, s: &Slot, lay: Lay, n: usize, icons: &Icons, icon: Option<&egui::TextureHandle>, label: &str, named: bool) -> egui::Response {
     let r = ui.interact(s.rect, egui::Id::unique(("slot", n)), egui::Sense::click());
     let size = s.rect.size();
     if !paint_quad(ui, icons, lay, "Bloc1Directory", s.rect, if r.hovered() { ":hover" } else { "" }) {
@@ -920,17 +1005,30 @@ fn folder_tile(ui: &mut egui::Ui, s: &Slot, lay: Lay, n: usize, icons: &Icons, i
     }
     // The folder drawing fills the cell from about 4 % to 98 % across and 18 % to 98 % down.
     let body = Rect::from_min_max(s.rect.min + egui::vec2(size.x * 0.06, size.y * 0.2), s.rect.max - egui::vec2(size.x * 0.04, size.y * 0.04));
+    let line = if named { body.height() * 0.24 } else { 0.0 };
+    let above = body.with_max_y(body.bottom() - line);
     if let Some(t) = icon {
-        let side = body.height().min(body.width()) * 0.95;
-        let ir = Rect::from_center_size(body.center(), egui::vec2(side, side));
+        let side = above.height().min(above.width()) * 0.95;
+        let ir = Rect::from_center_size(above.center(), egui::vec2(side, side));
         egui::Image::new((t.id(), ir.size())).paint_at(ui, ir);
+    }
+    if named {
+        let at = |size: f32| ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(size), INK);
+        let full = line * 0.95;
+        let shown = at(full * ((body.width() - 4.0) / at(full).size().x).min(1.0));
+        ui.painter().galley(egui::pos2(body.center().x - shown.size().x * 0.5, body.bottom() - (line + shown.size().y) * 0.5), shown, INK);
     }
     number_label(ui, s, n);
     r.on_hover_text(label)
 }
 
 fn number_label(ui: &egui::Ui, s: &Slot, n: usize) {
-    ui.painter().text(s.number.left_top(), egui::Align2::LEFT_TOP, (n % 9 + 1).to_string(), egui::FontId::proportional(s.rect.height() * 0.24), INK);
+    // Tiles that share the nine slots: no key picks the ones past the tenth.
+    if n > 9 && s.shared {
+        return;
+    }
+    let key = if n == 9 && s.shared { 0 } else { n % 9 + 1 };
+    ui.painter().text(s.number.left_top(), egui::Align2::LEFT_TOP, key.to_string(), egui::FontId::proportional(s.rect.height() * 0.24), INK);
 }
 
 fn block_tile(ui: &mut egui::Ui, s: &Slot, n: usize, icons: &Icons, icon: Option<&egui::TextureHandle>, label: &str, selected: bool) -> egui::Response {
@@ -967,7 +1065,13 @@ fn block_tile(ui: &mut egui::Ui, s: &Slot, n: usize, icons: &Icons, icon: Option
 ///
 /// Added to the original's pages: the objects of the add-ons as one more folder at the end, opened like the others.
 #[allow(clippy::too_many_arguments)]
-fn strip(ui: &mut egui::Ui, map: &BgMap, lay: Lay, st: &EditorState, icons: &Icons, out: &mut Vec<UiAction>, tr: &Catalog, objects: Option<&crate::placing::Placing>) {
+/// The game's own picture for a block of the game.
+fn own_icon<'a>(icons: &'a Icons, e: &crate::pieces::Entry) -> Option<&'a egui::TextureHandle> {
+    let game = e.ready.file.block().and_then(|b| icons.get(&b.name));
+    game.or_else(|| icons.get(&e.key()))
+}
+
+fn strip(ui: &mut egui::Ui, map: &BgMap, lay: Lay, st: &EditorState, icons: &Icons, out: &mut Vec<UiAction>, tr: &Catalog, objects: Option<&crate::placing::Placing>, models: Option<&crate::pieces::OwnBlocks>) {
     let row = |n: &str| lay.px(n).map(|p| map.rect(p));
     let (Some(d1), Some(d2), Some(d9), Some(sc)) = (row("Bloc1Directory"), row("Bloc2Directory"), row("Bloc9Directory"), row("Bloc1ShortCut")) else {
         return;
@@ -975,31 +1079,77 @@ fn strip(ui: &mut egui::Ui, map: &BgMap, lay: Lay, st: &EditorState, icons: &Ico
     if !icons.contains_key("ed:bg") && let Some(tips) = row("OverlayToolTips") {
         ui.painter().rect_filled(Rect::from_min_max(d1.min, egui::pos2(d9.right(), d1.bottom())).expand(4.0).union(tips.shrink(30.0)), 6.0, INSET);
     }
-    let step = d2.left() - d1.left();
     let t = &st.toolbar;
     let inside = objects.filter(|p| p.open);
-    let tools = inside.map_or(Vec::new(), |p| p.tools.objects());
-    let entries = if inside.is_some() { Vec::new() } else { t.entries() };
-    let folder = objects.filter(|p| !p.open && t.depth == 0);
-    let tiles = entries.len() + tools.len() + usize::from(folder.is_some());
+    let tools = inside.map_or(Vec::new(), crate::placing::Placing::bar);
+    let own = models.filter(|o| o.open && o.listed);
+    let entries = if inside.is_some() || own.is_some() { Vec::new() } else { t.entries() };
+    let folder = objects.filter(|p| !p.open && t.depth == 0 && own.is_none());
+    let more = models.filter(|_| own.is_none() && t.depth == 0 && inside.is_none());
+    let tiles = entries.len() + tools.len() + own.map_or(0, |o| o.tiles()) + usize::from(folder.is_some()) + usize::from(more.is_some());
+    // Our folders are in sight at once: more than nine share the nine slots.
+    let small = if folder.is_some() || more.is_some() || inside.is_some() { 9.0 / tiles.max(9) as f32 } else { 1.0 };
+    let step = (d2.left() - d1.left()) * small;
     let area = Rect::from_min_max(d1.min, egui::pos2(d9.right(), d1.bottom() + 2.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
         egui::ScrollArea::horizontal().id_salt("strip").auto_shrink([false, false]).show(ui, |ui| {
             let (content, _) = ui.allocate_exact_size(egui::vec2(step * tiles.max(9) as f32, d1.height()), egui::Sense::hover());
             let slot = |n: usize| {
-                let rect = Rect::from_min_size(content.min + egui::vec2(step * n as f32, 0.0), d1.size());
-                Slot { rect, number: Rect::from_min_size(rect.min + (sc.min - d1.min), sc.size()) }
+                let rect = Rect::from_min_size(content.min + egui::vec2(step * n as f32, d1.height() * (1.0 - small) * 0.5), d1.size() * small);
+                Slot { rect, number: Rect::from_min_size(rect.min + (sc.min - d1.min), sc.size()), shared: small < 1.0 }
             };
             if let Some(p) = folder {
-                let first = p.tools.objects().first().and_then(|o| icons.get(&crate::object_icons::key(*o)));
-                if folder_tile(ui, &slot(entries.len()), lay, entries.len(), icons, first, tr.tr("|Place|Objects")).clicked() {
+                let first = p.tools.tiles().first().and_then(|o| icons.get(&crate::object_icons::key(*o)));
+                if folder_tile(ui, &slot(entries.len()), lay, entries.len(), icons, first, tr.tr("|Place|Objects"), true).clicked() {
                     out.push(UiAction::Objects(crate::placing::Act::Open(true)));
+                }
+            }
+            if more.is_some() {
+                let (n, first) = (entries.len() + usize::from(folder.is_some()), icons.get(OWN_FOLDER));
+                if folder_tile(ui, &slot(n), lay, n, icons, first, tr.tr("|Model|Own models"), true).clicked() {
+                    out.push(UiAction::Own(crate::pieces::Act::List(true)));
+                }
+            }
+            if let Some(o) = own.filter(|o| o.cubes.open) {
+                for (n, (i, c)) in o.cubes.shown().enumerate() {
+                    if block_tile(ui, &slot(n), n, icons, icons.get(&c.key), &c.name, o.held == Some(c.id(o.cubes.half))).clicked() {
+                        out.push(UiAction::Own(crate::pieces::Act::Cube(i)));
+                    }
+                }
+            } else if let Some(o) = own {
+                use crate::pieces::{Act, OwnTile};
+                for (n, tile) in o.bar().into_iter().enumerate() {
+                    let (r, act) = match tile {
+                        OwnTile::Cubes => (folder_tile(ui, &slot(n), lay, n, icons, icons.get(crate::cubes::FOLDER_ICON), tr.tr("|Cube|Minecraft blocks"), true), Act::Cubes(true)),
+                        OwnTile::Folder(dir) => {
+                            let first = o.first_in(&dir).and_then(|e| own_icon(icons, e));
+                            (folder_tile(ui, &slot(n), lay, n, icons, first, &dir, true), Act::Enter(n))
+                        }
+                        OwnTile::Model(i) => {
+                            let e = &o.entries[i];
+                            (block_tile(ui, &slot(n), n, icons, own_icon(icons, e), &e.name[o.inside.len()..], o.held == Some(e.id())), Act::Pick(e.id()))
+                        }
+                    };
+                    if r.clicked() {
+                        out.push(UiAction::Own(act));
+                    }
                 }
             }
             if let Some(p) = inside {
                 for (n, o) in tools.into_iter().enumerate() {
-                    let name = o.name().show(&|id| tr.tr(id).to_string());
-                    if block_tile(ui, &slot(n), n, icons, icons.get(&crate::object_icons::key(o)), &name, p.placer.tool() == o).clicked() {
+                    let show = |t: tmf_place::Text| t.show(&|id| tr.tr(id).to_string());
+                    let o = match o {
+                        crate::placing::BarTile::Tile(o) => o,
+                        crate::placing::BarTile::Folder(g) => {
+                            let first = p.tools.tiles_of(g).first().and_then(|o| icons.get(&crate::object_icons::key(*o)));
+                            if folder_tile(ui, &slot(n), lay, n, icons, first, tr.tr(g.name()), true).clicked() {
+                                out.push(UiAction::Objects(crate::placing::Act::Group(g)));
+                            }
+                            continue;
+                        }
+                    };
+                    let (name, hint) = (show(o.name()), show(o.tool.hint()));
+                    if block_tile(ui, &slot(n), n, icons, icons.get(&crate::object_icons::key(o)), &name, p.tile() == o).on_hover_text(hint).clicked() {
                         out.push(UiAction::Objects(p.pick(o)));
                     }
                 }
@@ -1010,11 +1160,11 @@ fn strip(ui: &mut egui::Ui, map: &BgMap, lay: Lay, st: &EditorState, icons: &Ico
                     crate::state::Entry::Category(i) => {
                         let c = &t.categories[i];
                         let first = c.folders.iter().find_map(|f| f.blocks.first());
-                        folder_tile(ui, &s, lay, n, icons, first.and_then(|b| icons.get(b)), &c.name)
+                        folder_tile(ui, &s, lay, n, icons, first.and_then(|b| icons.get(b)), &c.name, false)
                     }
                     crate::state::Entry::Folder(i) => {
                         let f = &t.categories[t.category].folders[i];
-                        folder_tile(ui, &s, lay, n, icons, f.blocks.first().and_then(|b| icons.get(b)), f.path.trim_end_matches('/'))
+                        folder_tile(ui, &s, lay, n, icons, f.blocks.first().and_then(|b| icons.get(b)), f.path.trim_end_matches('/'), false)
                     }
                     crate::state::Entry::Block(f, b) => {
                         let name = &t.categories[t.category].folders[f].blocks[b];
@@ -1042,7 +1192,7 @@ fn puzzle_strip(ui: &mut egui::Ui, map: &BgMap, lay: Lay, st: &EditorState, icon
     let mut orig = orig;
     for (n, (name, left, total)) in st.puzzle_slots().into_iter().enumerate().take(9) {
         let rect = Rect::from_min_size(d1.min + egui::vec2(step * n as f32, 0.0), d1.size());
-        let s = Slot { rect, number: Rect::from_min_size(rect.min + (sc.min - d1.min), sc.size()) };
+        let s = Slot { rect, number: Rect::from_min_size(rect.min + (sc.min - d1.min), sc.size()), shared: false };
         if block_tile(ui, &s, n, icons, icons.get(&name), &name, !st.erase && selected == Some(n)).clicked() {
             out.push(UiAction::PuzzleSlot(n));
         }
@@ -1115,6 +1265,7 @@ fn editor_ui(
     panels: &mut Vec<Rect>,
     mut orig: Option<&mut crate::orig::OrigUi>,
     objects: Option<&crate::placing::Placing>,
+    models: Option<&crate::pieces::OwnBlocks>,
 ) {
     if st.simple.is_some() {
         crate::simple::ui(ui, st, hud, view, icons, tr, name, out, panels, orig);
@@ -1122,6 +1273,8 @@ fn editor_ui(
     }
     let only_shown = objects.and_then(crate::placing::Placing::only_shown);
     let objects = objects.filter(|p| p.offered());
+    let models = models.filter(|o| o.can_edit());
+    let own = models.filter(|o| o.open);
     let screen = ui.max_rect();
     // msgids are the game's English texts, so a missing catalogue still shows readable hints.
     let t = |msgid: &str| tr.tr(msgid).replace('\n', " ");
@@ -1219,10 +1372,10 @@ fn editor_ui(
             out.push(UiAction::ToggleSkin);
         }
 
-        let inside = objects.filter(|p| p.open).map(|p| p.placer.tool());
+        let inside = objects.filter(|p| p.open).map(crate::placing::Placing::tile);
         // Always shown: grey at the root (reference shot 59), yellow inside a folder (reference shot).
         // What the yellow back step does in the puzzle editor is not known; it does nothing here.
-        if quad_tool(ui, &bar, lay, icons, tool("ButtonBackStep", "^", t("Back step in block hierarchy"), puzzle || inside.is_some() || st.toolbar.depth > 0, false)).clicked() && !puzzle {
+        if quad_tool(ui, &bar, lay, icons, tool("ButtonBackStep", "^", t("Back step in block hierarchy"), puzzle || inside.is_some() || own.is_some() || st.toolbar.depth > 0, false)).clicked() && !puzzle {
             out.push(UiAction::FolderUp);
         }
         if puzzle {
@@ -1239,11 +1392,16 @@ fn editor_ui(
             }
             puzzle_strip(ui, &bar, lay, st, icons, out, orig.as_deref_mut());
         } else {
-            strip(ui, &bar, lay, st, icons, out, tr, objects);
+            strip(ui, &bar, lay, st, icons, out, tr, objects, models);
         }
 
-        let reason = if inside.is_some() { None } else { st.cursor_check().reason };
-        let mut line = if let Some(o) = inside {
+        // An area says itself what fits; the one block is not what a click sets then.
+        let area = hud.region.as_ref().is_some_and(|r| r.pasting || r.mark != crate::region_run::Mark::Off);
+        let reason = if inside.is_some() || own.is_some() || area { None } else { st.cursor_check().reason };
+        let held = own.map(|o| o.held.and_then(|h| o.entry(h)));
+        let mut line = if let Some(e) = held {
+            e.map_or_else(|| "-".to_string(), |e| e.name.clone())
+        } else if let Some(o) = inside {
             o.name().show(&|id| tr.tr(id).to_string())
         } else if st.erase { "eraser".to_string() } else { st.toolbar.selected().map_or("-".to_string(), |s| short(s).to_string()) };
         if let Some(r) = reason.as_deref().and_then(original_reason) {
@@ -1262,7 +1420,9 @@ fn editor_ui(
         }
 
         // Preview box: the selected block, large.
-        let sel = if let Some(o) = inside {
+        let sel = if let Some(e) = held {
+            e.and_then(|e| own_icon(icons, e))
+        } else if let Some(o) = inside {
             icons.get(&crate::object_icons::key(o))
         } else if st.erase { icons.get("ed:Bulldozer").or_else(|| icons.get("ui:Erase")) } else { st.toolbar.selected().and_then(|b| icons.get(b)) };
         if let Some(tex) = sel {

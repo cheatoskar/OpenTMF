@@ -16,7 +16,7 @@ pub struct Addon {
     pub view_only: bool,
 }
 
-pub static ALL: [Addon; 6] = [
+pub static ALL: [Addon; 8] = [
     Addon {
         id: "kart",
         name: "Kart Items",
@@ -36,6 +36,13 @@ pub static ALL: [Addon; 6] = [
         name: "Co-op",
         text: "Tracks for two: some ways only open when both players do their part.",
         modes: &["coop", "firewater"],
+        view_only: false,
+    },
+    Addon {
+        id: "machines",
+        name: "Moving Parts",
+        text: "Gates that slide, platforms that carry the car, jump plates and switches. On tracks that have them, alone, in split screen and online.",
+        modes: &["machines"],
         view_only: false,
     },
     Addon {
@@ -59,6 +66,13 @@ pub static ALL: [Addon; 6] = [
         modes: &["collision"],
         view_only: false,
     },
+    Addon {
+        id: "football",
+        name: "Car Football",
+        text: "Two teams, one big ball, two goals. On tracks with a pitch, alone for practice, in split screen and online.",
+        modes: &["football"],
+        view_only: false,
+    },
 ];
 
 pub fn find(id: &str) -> Option<&'static Addon> {
@@ -75,6 +89,8 @@ pub fn of_mode(mode: &str) -> Option<&'static Addon> {
 #[serde(default)]
 pub struct Addons {
     pub added: Vec<String>,
+    /// Were on at some time; the launcher shows only these on its first page.
+    pub used: Vec<String>,
 }
 
 impl Addons {
@@ -86,7 +102,15 @@ impl Addons {
         self.added.retain(|a| a != id);
         if on {
             self.added.push(id.to_string());
+            if !self.used.iter().any(|a| a == id) {
+                self.used.push(id.to_string());
+            }
         }
+    }
+
+    /// On now or at some time before.
+    pub fn was_used(&self, id: &str) -> bool {
+        self.has(id) || self.used.iter().any(|a| a == id)
     }
 
     /// [`Self::set`] that leaves the order alone when nothing changes.
@@ -153,8 +177,20 @@ mod tests {
         a.set("coop", true);
         assert_eq!(a.added, ["coop"]);
         assert!(a.unlocks("firewater") && a.unlocks("coop") && !a.unlocks("items") && !a.unlocks("unknown"));
+        assert!(!a.unlocks("machines"));
+        assert!(a.was_used("coop") && !a.was_used("kart"));
         a.set("coop", false);
-        assert_eq!(a, Addons::default());
+        assert!(a.added.is_empty() && a.used == ["coop"] && a.was_used("coop"));
+    }
+
+    #[test]
+    fn moving_parts_have_their_own_card_and_co_op_of_an_old_file_stays() {
+        let mut s: Settings = toml::from_str("[addons]\nadded = [\"coop\"]\n[race_modes.split]\nmodes = [\"coop\", \"firewater\"]\n").unwrap();
+        assert!(s.addons.unlocks("coop") && s.addons.unlocks("firewater") && s.race_modes.split.has("firewater"));
+        assert_eq!((of_mode("machines").unwrap().id, of_mode("firewater").unwrap().id), ("machines", "coop"));
+        s.addons.set("coop", false);
+        s.addons.set("machines", true);
+        assert!(s.addons.unlocks("machines") && !s.addons.unlocks("coop"));
     }
 
     #[test]
@@ -165,5 +201,6 @@ mod tests {
         assert!(new.addons.has("kart"));
         let again: Settings = toml::from_str(&toml::to_string(&new).unwrap()).unwrap();
         assert_eq!(again.addons.added, ["kart", "later"]);
+        assert!(again.addons.was_used("kart") && !again.addons.was_used("coop"), "a file from before knows only what is on");
     }
 }

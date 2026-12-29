@@ -38,7 +38,7 @@ pub fn plugin_data_dir(shot: bool) -> Option<PathBuf> {
     match std::env::var_os("TMF_PLUGIN_DATA") {
         Some(d) => Some(PathBuf::from(d)),
         None if shot => None,
-        None => tmf_paths::data_dir(),
+        None => tmf_paths::shared_dir(),
     }
 }
 
@@ -117,6 +117,8 @@ pub struct ModsState {
     shot: bool,
     plugins_dir: Option<PathBuf>,
     pub packages: Vec<Package>,
+    /// Installed updates the game uses from its next start: package id to version.
+    pub waiting: BTreeMap<String, String>,
     pub profile: Profile,
     pub profile_err: Option<String>,
     pub sources: Vec<String>,
@@ -176,6 +178,7 @@ impl ModsState {
             shot,
             plugins_dir: data.map(|d| d.join("plugins")),
             packages: Vec::new(),
+            waiting: BTreeMap::new(),
             profile: Profile::default(),
             profile_err: None,
             sources: Vec::new(),
@@ -249,6 +252,7 @@ impl ModsState {
     /// Reads the package folders and `profile.json` again.
     pub fn refresh(&mut self) {
         self.packages = self.plugins_dir.as_deref().map(package::scan).unwrap_or_default();
+        self.waiting = self.plugins_dir.as_deref().map(tmf_update::packages::waiting).unwrap_or_default();
         match self.profile_path().map(|p| Profile::load(&p)) {
             Some(Ok(p)) => {
                 self.profile = p;
@@ -275,22 +279,39 @@ impl ModsState {
             self.running = true;
         } else if due {
             self.running_checked = Some(Instant::now());
-            self.running = crate::app::LauncherState::client_path().parent().is_some_and(|dir| {
+            self.running = crate::app::LauncherState::client_path(crate::edition::Edition::Mods).parent().is_some_and(|dir| {
                 !crate::update::install::in_use(dir, &crate::update::install::BLOCKING).is_empty()
             });
+            self.install_waiting();
         }
         if !self.running {
             self.pending_restart.clear();
         }
     }
 
+    /// The game does it at its start too, for the player who opens it without the launcher.
+    fn install_waiting(&mut self) {
+        let Some(dir) = self.plugins_dir.as_deref().filter(|_| !self.running && self.job.is_none() && !self.waiting.is_empty()) else { return };
+        for (id, done) in tmf_update::packages::install_waiting(dir) {
+            if let Err(e) = done {
+                auto_log(&format!("{id}: the update keeps waiting: {e}"));
+            }
+        }
+        self.refresh();
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some() || self.index_state == IndexState::Loading
     }
 
-    /// Install, update and remove only with the game closed and no job running (spec 11.3).
+    /// Install and update, also while the game runs: it finds new packages, and updates wait for its next start.
+    pub fn can_install(&self) -> bool {
+        self.job.is_none() && self.plugins_dir.is_some()
+    }
+
+    /// Remove only with the game closed (spec 11.3).
     pub fn can_change_files(&self) -> bool {
-        !self.running && self.job.is_none() && self.plugins_dir.is_some()
+        !self.running && self.can_install()
     }
 
     pub fn is_enabled(&self, pkg: &Package) -> bool {
@@ -316,19 +337,23 @@ impl ModsState {
     pub fn update_for(&self, pkg: &Package) -> Option<&Offer> {
         let m = pkg.manifest.as_ref().ok()?;
         let have = Version::parse(&m.version)?;
-        self.offers.iter().find(|o| o.id == m.id && o.version > have)
+        self.offers.iter().find(|o| o.id == m.id && o.version > have && !self.has_waiting(o))
+    }
+
+    fn has_waiting(&self, o: &Offer) -> bool {
+        self.waiting.get(&o.id).and_then(|v| Version::parse(v)).is_some_and(|v| v >= o.version)
     }
 
     /// What "Update all" installs: newer versions that fit this OpenTMF and do not wait for an answer.
     pub fn updates(&self) -> Vec<Offer> {
         let mut due = auto::due(&self.packages, &self.offers, &host_version());
-        due.retain(|o| !self.asks.iter().any(|a| a.new.id == o.id));
+        due.retain(|o| !self.asks.iter().any(|a| a.new.id == o.id) && !self.has_waiting(o));
         due
     }
 
     /// Installs all of [`Self::updates`], one after the other, on the player's click. New rights are asked for as ever.
     pub fn update_all(&mut self) {
-        if self.shot || self.busy() || !self.can_change_files() {
+        if self.shot || self.busy() || !self.can_install() {
             return;
         }
         self.by_hand = true;
@@ -364,7 +389,9 @@ impl ModsState {
         };
         match self.edit_profile(|p| p.set_enabled(id, &version, on)) {
             Ok(()) => {
-                if self.running {
+                // One that is switched on goes on in the running game with its mod menu (`tmf_plugins::packages::look`).
+                self.pending_restart.remove(id);
+                if self.running && !on {
                     self.pending_restart.insert(id.to_string());
                 }
             }
@@ -566,14 +593,15 @@ impl ModsState {
     }
 
     fn install_offer_with(&mut self, offer: &Offer, accepted: Vec<String>) {
-        if self.shot || !self.can_change_files() || self.busy() {
+        if self.shot || !self.can_install() || self.busy() {
             return;
         }
+        let game_runs = self.running;
         let (Some(plugins), Some(profile)) = (self.plugins_dir.clone(), self.profile_path()) else { return };
         let offer = offer.clone();
         let origin = if self.offered_by_hub(&offer) { Origin::Hub } else { Origin::Index(offer.source.clone()) };
         self.start_job(offer.name.clone(), move |progress| {
-            install::install_offer(&plugins, &offer, &host_version(), &profile, &written_by(), &accepted, progress)
+            install::install_offer(&plugins, &offer, &host_version(), &profile, &written_by(), &accepted, game_runs, progress)
                 .map(|o| finished(o, origin, Some(&offer.name), || Again::Offer(Box::new(offer.clone()))))
         });
     }
@@ -582,7 +610,7 @@ impl ModsState {
     #[cfg(not(target_os = "android"))]
     pub fn install_zip(&mut self) {
         let path = PathBuf::from(self.zip_path.trim().trim_matches('"'));
-        if self.shot || !self.can_change_files() || self.busy() || !path.is_file() {
+        if self.shot || !self.can_install() || self.busy() || !path.is_file() {
             self.set_message(false, "The ZIP file was not found.");
             return;
         }
@@ -592,10 +620,11 @@ impl ModsState {
     #[cfg(not(target_os = "android"))]
     fn install_zip_with(&mut self, path: PathBuf, accepted: Vec<String>) {
         let (Some(plugins), Some(profile)) = (self.plugins_dir.clone(), self.profile_path()) else { return };
+        let game_runs = self.running;
         self.start_job(path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), move |_| {
             let sha = tmf_update::sums::sha256_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let origin = Origin::Zip(tmf_update::sums::hex(&sha));
-            install::install_zip(&plugins, &path, None, &host_version(), &profile, &written_by(), &accepted)
+            install::install_zip(&plugins, &path, None, &host_version(), &profile, &written_by(), &accepted, game_runs)
                 .map(|o| finished(o, origin, None, || Again::Zip(path.clone())))
         });
     }
@@ -609,7 +638,7 @@ impl ModsState {
             self.save_sources();
             return;
         }
-        if self.shot || !self.can_change_files() || self.busy() {
+        if self.shot || !self.can_install() || self.busy() {
             return;
         }
         let a = self.asks.remove(i);
@@ -654,7 +683,7 @@ impl ModsState {
             return;
         }
         let left = queue.len();
-        if left == 0 || !self.can_change_files() {
+        if left == 0 || self.running && !self.by_hand {
             if left > 0 {
                 auto_log("stopped, the game was started; next start");
             }
@@ -947,6 +976,7 @@ fn finished(o: install::Outcome, origin: Origin, name: Option<&str>, again: impl
 
 fn done_text(name: &str, d: &install::Installed) -> String {
     match &d.replaced {
+        Some(old) if d.waits => format!("{name} {} is installed. The running game keeps {old}; the new version is used from its next start.", d.version),
         Some(old) => format!("{name} was updated from {old} to {}.", d.version),
         None => format!("{name} {} was installed. It is off until you turn it on.", d.version),
     }
@@ -1110,11 +1140,15 @@ mod tests {
         assert!(!s.can_change_files());
         s.set_enabled("a", false);
         assert_eq!(s.status(s.installed("a").unwrap()), Status::NeedsRestart);
+        s.set_enabled("a", true);
+        assert_eq!(s.status(s.installed("a").unwrap()), Status::On, "the game takes it over");
+        s.set_enabled("a", false);
         s.uninstall("a", false);
         assert!(t.0.join("plugins/a").exists(), "no removal while the game runs");
         s.running = false;
+        // Checked just now: a game that happens to run on this computer does not count here.
+        s.running_checked = Some(Instant::now());
         s.tick(false);
-        s.pending_restart.clear();
         assert_eq!(s.status(s.installed("a").unwrap()), Status::Off);
         assert!(s.can_change_files());
     }
@@ -1332,11 +1366,13 @@ mod tests {
         assert_eq!(s.updates().iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["clock", "off"]);
         s.running = true;
         s.update_all();
-        assert_eq!(s.auto, AutoState::Done, "not while the game runs");
-        s.running = false;
-        s.update_all();
         wait_auto(&mut s);
-        assert_eq!((version_of(&t, "clock"), version_of(&t, "off")), ("0.5.0".into(), "0.5.0".into()));
+        assert_eq!((version_of(&t, "clock"), version_of(&t, "off")), ("0.4.0".into(), "0.4.0".into()), "not under a running game");
+        assert_eq!(s.waiting.values().collect::<Vec<_>>(), ["0.5.0", "0.5.0"]);
+        assert!(s.updates().is_empty() && s.update_for(s.installed("clock").unwrap()).is_none(), "not offered again");
+        s.running = false;
+        s.install_waiting();
+        assert_eq!((version_of(&t, "clock"), version_of(&t, "off"), s.waiting.len()), ("0.5.0".into(), "0.5.0".into(), 0));
         assert_eq!(s.status(s.installed("off").unwrap()), Status::Off);
         assert!(s.updates().is_empty());
         assert!(s.message.as_ref().is_some_and(|(ok, m)| *ok && m.starts_with(S_ALL_DONE)), "{:?}", s.message);

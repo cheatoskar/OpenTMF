@@ -122,7 +122,7 @@ pub struct Drive {
 }
 
 impl Drive {
-    /// [`Effect::Respawn`] ends everything; the respawn itself and [`Effect::Blocks`] are the caller's.
+    /// [`Effect::Respawn`] ends everything; the respawn itself, gates and lifts are the caller's.
     pub fn start(&mut self, e: Effect) {
         match e {
             Effect::Push { step, ticks, within } => self.pushes.push(Push { step, ticks, within }),
@@ -136,7 +136,8 @@ impl Drive {
                 self.spin = Some(SpinOut { lift, side, age: 0, up: [0.0; 3], ahead: [0.0; 3], goal: 0.0, turned: 0.0 });
             }
             Effect::Respawn => self.stop(),
-            Effect::Blocks(_) => {}
+            Effect::Place { .. } => self.stop(),
+            Effect::Blocks(_) | Effect::Lift { .. } | Effect::Fuel { .. } => {}
         }
     }
 

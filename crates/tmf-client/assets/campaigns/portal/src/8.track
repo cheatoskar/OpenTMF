@@ -1,0 +1,48 @@
+# The last one: a fall, an upswing and a door that does not wait.
+name Portals 8 - Summit
+uid OpenTMF_Portals_08
+mood Sunset
+medals 91140 63030 47270 36200
+text needs portal machines
+text portal on StadiumCircuit StadiumRoadTurbo
+water 3 0 21 23
+
+block StadiumRoadMainStartLine 6 15 2 N
+block StadiumPlatformToRoadMain 6 14 3 S
+block StadiumCircuitTurbo 6 9 6 N
+
+# out of the wall, along the long platform and round the corner
+block StadiumCircuitBase 16 10 9 N to 16 11 9
+block StadiumPlatformRoad 10 9 8 N to 13 9 10
+block StadiumPlatformRoad 8 9 9 N to 9 9 10
+block StadiumPlatformCheckpoint 9 9 11 N
+block StadiumPlatformRoad 9 9 12 N to 9 9 18
+block StadiumCircuitBase 9 10 19 N
+block StadiumCircuitTurboUp 9 11 19 N
+
+# up here the door shuts four seconds after the plate
+block StadiumPlatformRoad 8 15 14 N to 10 15 17
+block StadiumPlatformRoad 9 15 12 N to 9 15 13
+block StadiumPlatformCheckpoint 9 15 11 S
+block StadiumPlatformRoad 9 15 8 N to 9 15 10
+block StadiumCircuitBase 9 16 7 N
+text plate 304 128 280 180 14 6 1 hold
+text switch 304 128 280 180 14 6 2 any 4 on 1
+block StadiumCircuitBase 18 16 12 N to 18 17 12
+block StadiumPlatformRoad 14 15 12 N to 17 15 12
+text gate 480 128 400 270 30 8 2 roll
+block StadiumPlatformToRoadMain 13 15 12 E
+block StadiumRoadMainFinishLine 12 16 12 E
+
+# lights along the way
+block StadiumControlRoadPub 8 9 13 N to 8 10 13
+block StadiumControlRoadPub 10 9 13 N to 10 10 13
+block StadiumControlRoadPub 8 9 16 N to 8 10 16
+block StadiumControlRoadPub 10 9 16 N to 10 10 16
+block StadiumControlRoadPub 8 15 9 N to 8 16 9
+block StadiumControlRoadPub 10 15 9 N to 10 16 9
+block StadiumControlRoadPub 14 15 11 N to 14 16 11
+block StadiumControlRoadPub 14 15 13 N to 14 16 13
+block StadiumControlRoadPub 16 15 13 N to 16 16 13
+block StadiumControlRoadPub 12 9 7 N to 12 10 7
+block StadiumControlRoadPub 12 9 11 N to 12 10 11

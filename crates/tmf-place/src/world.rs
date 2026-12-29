@@ -171,6 +171,23 @@ impl World {
         found
     }
 
+    /// Every triangle that may reach into the box, without what is [`PASS`].
+    pub fn within(&self, lo: Vec3, hi: Vec3, mut each: impl FnMut([Vec3; 3])) {
+        let mut open = if self.nodes.is_empty() { Vec::new() } else { vec![0u32] };
+        while let Some(i) = open.pop() {
+            let n = &self.nodes[i as usize];
+            if !(n.lo.cmple(hi).all() && n.hi.cmpge(lo).all()) {
+                continue;
+            }
+            if n.count == 0 {
+                open.extend([n.first, n.first + 1]);
+                continue;
+            }
+            let leaf = &self.triangles[n.first as usize..(n.first + n.count) as usize];
+            leaf.iter().filter(|t| self.group(t.tag) != PASS).for_each(|t| each(t.corners));
+        }
+    }
+
     /// The first surface below a point `up` metres over `p`, down to `down` metres under it; `None` if that is a wall.
     pub fn ground(&self, p: Vec3, up: f32, down: f32) -> Option<Hit> {
         self.ray(p + Vec3::Y * up, Vec3::NEG_Y, up + down).filter(Hit::is_level)

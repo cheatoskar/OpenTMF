@@ -69,6 +69,8 @@ pub struct WheelTracker {
     steer: [f32; 4],
     /// Damper state of the last tick (shim ABI 4); `None` without the FV patch or on a read error.
     damper: Option<sys::FvWheelSuspension>,
+    /// Elapsed share of the running turbo (shim ABI 12, 0 with an older DLL).
+    pub turbo: f32,
 }
 
 impl WheelTracker {
@@ -76,11 +78,12 @@ impl WheelTracker {
         *self = WheelTracker::default();
     }
 
-    /// `state` is the state after the tick.
-    pub fn tick(&mut self, state: &FvStateView, setup: Option<&WheelSetup>) {
+    /// `state` is the state after the tick, `ground` the velocity of what the car stands on.
+    pub fn tick(&mut self, state: &FvStateView, ground: [f32; 3], setup: Option<&WheelSetup>) {
         // FvCarState::local_speed is never filled by FV (always 0).
         let [qx, qy, qz, qw] = state.car.rotation;
-        let v = crate::quat_rotate([-qx, -qy, -qz, qw], state.car.linear_speed)[2];
+        let over_ground = std::array::from_fn(|i| state.car.linear_speed[i] - ground[i]);
+        let v = crate::quat_rotate([-qx, -qy, -qz, qw], over_ground)[2];
         let target_steer = setup.map_or(0.0, |s| -state.steering * s.max_steer_deg(v.abs() * 3.6) * PI / 180.0);
         for i in 0..4 {
             self.rim_speed[i] =
@@ -271,7 +274,7 @@ mod tests {
         state.steering = -1.0; // left
         let mut t = WheelTracker::default();
         for _ in 0..100 {
-            t.tick(&state, Some(&s));
+            t.tick(&state, [0.0; 3], Some(&s));
         }
         let w = t.states(&s);
         // 1 m/s for 1 s at r = 0.5 m.

@@ -105,6 +105,8 @@ pub struct Filter {
     pub find: String,
     pub circuits: bool,
     pub models: bool,
+    /// No 3D tracks at all.
+    pub plain: bool,
     pub environment: Option<Environment>,
     pub length: Length,
 }
@@ -116,6 +118,7 @@ impl Filter {
         let fits = |t: &Track| {
             (!self.circuits || t.is_circuit())
                 && (!self.models || t.environment.is_none())
+                && (!self.plain || t.environment.is_some())
                 && (self.environment.is_none() || t.environment == self.environment)
                 && self.length.has(t.length_ms)
                 && words.iter().all(|w| t.words.contains(w))

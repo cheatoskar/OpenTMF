@@ -90,6 +90,42 @@ pub fn is_drawn_ghost(own: bool, opponent_no: usize, show_own: bool, opponents: 
     if own { show_own } else { is_drawn(opponent_no, show_own, opponents, max) }
 }
 
+/// The ghost whose checkpoint times the splits compare with: the first one, or with `prefer_own` the own best run.
+pub fn split_ghost<G>(ghosts: impl Iterator<Item = G>, prefer_own: bool, own: impl Fn(&G) -> bool) -> Option<G> {
+    let mut first = None;
+    for g in ghosts {
+        if !prefer_own || own(&g) {
+            return Some(g);
+        }
+        first = first.or(Some(g));
+    }
+    first
+}
+
+/// "Hide Too Close" (analysis of the original executable): a car is not drawn while its origin is nearer to that of the
+/// own car than a share of the own car's largest half extent. Once something is hidden the share is larger, so that
+/// nothing flickers at the border.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TooClose {
+    /// `None`: always visible.
+    reach: Option<f32>,
+    hidden: bool,
+}
+
+impl TooClose {
+    /// Before the cars of a picture; `half_extent`: of the own car, m. The original has a second pair of shares, 3 and 4, for a case that has not been read.
+    pub fn begin(&mut self, on: bool, half_extent: f32) {
+        let share = if std::mem::take(&mut self.hidden) { 0.7 } else { 0.5 };
+        self.reach = on.then_some(share * half_extent);
+    }
+
+    pub fn hides(&mut self, distance: f32) -> bool {
+        let hide = self.reach.is_some_and(|r| distance < r);
+        self.hidden |= hide;
+        hide
+    }
+}
+
 /// Which of the four medal ghosts (author, gold, silver, bronze) a campaign replay holds. A file that does not parse or
 /// does not hold exactly four ghosts offers its first ghost as the author's, as the single-ghost reader did.
 pub fn medal_ghosts(replay: &Path) -> [bool; 4] {
@@ -238,6 +274,18 @@ mod tests {
     use super::{GhostSource, is_drawn, medal_index, own_ghost_tint};
 
     #[test]
+    fn a_car_in_the_own_one_is_hidden_and_does_not_flicker_at_the_border() {
+        let mut c = super::TooClose::default();
+        let mut seen = |on: bool, far: f32| {
+            c.begin(on, 2.2);
+            !c.hides(far)
+        };
+        assert!(seen(true, 1.2) && !seen(true, 1.0) && !seen(true, 1.4), "once hidden it has to go further");
+        assert!(seen(true, 1.6) && seen(true, 1.4));
+        assert!(seen(false, 0.0), "always visible");
+    }
+
+    #[test]
     fn medal_ghost_index_follows_the_file_order_only_with_four_ghosts() {
         assert_eq!([0, 1, 2, 3].map(|m| medal_index([true; 4], m)), [0, 1, 2, 3]);
         assert_eq!(medal_index([true, false, false, false], 0), 0);
@@ -268,6 +316,13 @@ mod tests {
         assert!(super::is_drawn_ghost(true, 0, true, false, 0), "own run ignores the opponent options");
         assert!(!super::is_drawn_ghost(true, 0, false, true, 3));
         assert!(!super::is_drawn_ghost(false, 1, true, false, 3));
+    }
+
+    #[test]
+    fn splits_follow_the_first_ghost_or_the_own_run() {
+        let pick = |g: &[bool], prefer| super::split_ghost(g.iter().enumerate(), prefer, |(_, own)| **own).map(|(i, _)| i);
+        assert_eq!((pick(&[false, false, true], false), pick(&[false, false, true], true)), (Some(0), Some(2)));
+        assert_eq!((pick(&[false, false], true), pick(&[], true)), (Some(0), None), "without an own run the first one");
     }
 
     #[test]

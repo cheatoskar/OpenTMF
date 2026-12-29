@@ -6,21 +6,23 @@ use std::time::{Duration, Instant};
 
 use tmf_menu::screens::{CheckpointHud, PositionCard, RaceHudValues, ResultValues, race_clock, race_delta};
 use tmf_rules::{ChallengeRules, GameMode, Medal, Score};
+use tmf_scene::CarNotice;
 use tmf_ui::{FinishInfo, RaceHud, RacePhase};
 
 /// Time from the finish to the result dialog: the default finish clip (`camera::FINISH_CLIP_DURATION`) plays first.
 pub const RESULT_DELAY: Duration = Duration::from_millis(3000);
 
-/// How long a checkpoint time stays up (the egui HUD shows its split as long).
-const CHECKPOINT_SHOW: Duration = Duration::from_secs(3);
+/// How long a checkpoint time stays up while the race runs (analysis of the original executable).
+const CHECKPOINT_SHOW: Duration = Duration::from_secs(2);
 
 /// Per-race state of the HUD feed; a new one per track.
 #[derive(Default)]
 pub struct HudFeed {
     distance_m: f64,
     last_ms: Option<i32>,
-    /// (lap, checkpoints in lap) last seen.
-    cp_key: (u32, u32),
+    /// Splits and lap last seen.
+    splits: u32,
+    lap: u32,
     cp: Option<(Instant, CheckpointHud)>,
     split_seq: u32,
     /// Finish time of the newest finished run and its run id.
@@ -29,19 +31,24 @@ pub struct HudFeed {
     /// Fastest finish of this session; the box under the track name stays empty before the first finish
     /// (references 232735, 426: no box at the start although the player has a record).
     session_best: Option<u32>,
+    /// The last announcement about the car and since when it is up.
+    notice: Option<(CarNotice, Instant)>,
     /// Countdown quad shown and since when.
     countdown: Option<(u8, Instant)>,
     /// Start not yet released (intro clip or loading): no digit, so "3" starts fresh with the count
     /// (the original's countdown only runs after the intro clip).
     pub waiting: bool,
+    /// One player offline: the finish shows its time like a checkpoint, and it stays up until the next attempt.
+    pub solo: bool,
 }
 
 /// Tracker values the egui model does not carry.
 pub struct Tracker {
-    /// Time of the newest checkpoint.
+    /// Checkpoints, lap lines and finish passed, the time of the newest, and its lap time from the second lap on.
+    pub splits: u32,
     pub split_ms: u32,
+    pub split_lap_ms: Option<u32>,
     pub lap: u32,
-    pub checkpoints_in_lap: u32,
     pub run_id: u64,
     /// The ranking cards at the top left, already ordered (see [`ranking_cards`]).
     pub cards: Vec<PositionCard>,
@@ -103,15 +110,40 @@ pub fn ranking_cards(rules: &ChallengeRules, best: (Option<Score>, Medal), playe
     }
     // Stable: on equal scores the targets stay above the player.
     ranked.sort_by_key(|(_, v)| *v);
+    // `GridPositions` holds six cards; the original never has more. The player's own always stays in view.
+    if let Some(own) = ranked.iter().position(|(c, _)| c.active).filter(|i| *i >= POSITION_ROWS) {
+        ranked.swap(own, POSITION_ROWS - 1);
+    }
+    ranked.truncate(POSITION_ROWS);
     ranked.into_iter().map(|(c, _)| c).collect()
 }
+
+const POSITION_ROWS: usize = 6;
 
 /// Stunts rank by points, high first; times and respawn counts low first.
 fn rank_value(mode: GameMode, v: i64) -> i64 {
     if mode == GameMode::Stunts { -v } else { v }
 }
 
+/// How long an announcement stays up (analysis of the original executable).
+const NOTICE_SHOW: Duration = Duration::from_millis(3000);
+
 impl HudFeed {
+    /// The announcement on screen. As in the original only another one than the last starts anew: the same turbo twice
+    /// in a row is announced once.
+    pub fn notice(&mut self, notice: Option<CarNotice>, now: Instant, tr: impl Fn(&str) -> String) -> Option<String> {
+        if let Some(n) = notice
+            && self.notice.is_none_or(|(last, _)| last != n)
+        {
+            self.notice = Some((n, now));
+        }
+        let (n, _) = self.notice.filter(|(_, at)| now.duration_since(*at) < NOTICE_SHOW)?;
+        Some(match n {
+            CarNotice::Roulette { percent } => tr("Turbo %1 !").replace("%1", &format!("{percent}%")),
+            CarNotice::FreeWheeling => tr("Free wheeling !"),
+        })
+    }
+
     /// Values for this frame. `speed_mps` is the shown car speed, `name`/`author` the track's.
     pub fn values(&mut self, h: &RaceHud, t: &Tracker, speed_mps: f32, (name, author): (&str, &str), now: Instant) -> RaceHudValues {
         let time_ms = match h.phase {
@@ -162,6 +194,7 @@ impl HudFeed {
             _ => race_clock(time_ms),
         };
         let timed = matches!(h.mode, GameMode::Race | GameMode::Puzzle);
+        let stays = self.solo && matches!(h.phase, RacePhase::Finished(_));
         RaceHudValues {
             time,
             speed: format!("{}", (speed_mps * 3.6).max(0.0).round() as i32),
@@ -170,17 +203,20 @@ impl HudFeed {
             author: author.to_string(),
             countdown,
             countdown_age,
-            checkpoint: self.cp.as_ref().filter(|(at, _)| now.duration_since(*at) < CHECKPOINT_SHOW).map(|(_, c)| c.clone()),
+            checkpoint: self.cp.as_ref().filter(|(at, _)| stays || now.duration_since(*at) < CHECKPOINT_SHOW).map(|(_, c)| c.clone()),
             laps: h.show_laps.then_some((h.lap.min(h.laps_total), h.laps_total)),
             score,
             best: self.session_best.filter(|_| timed).map(race_clock),
             previous: self.previous.filter(|_| timed).map(race_clock),
+            tries: None,
+            message: None,
             positions: t.cards.clone(),
             hotseat: Vec::new(),
             time_left: None,
             net: None,
             crosshair: None,
             item: None,
+            football: None,
         }
     }
 
@@ -197,27 +233,29 @@ impl HudFeed {
     }
 
     fn track_checkpoint(&mut self, h: &RaceHud, t: &Tracker, now: Instant) {
-        let key = (t.lap, t.checkpoints_in_lap);
-        if key != self.cp_key {
+        let fresh = |delta| (now, CheckpointHud { time: race_clock(t.split_ms), delta, lap_time: t.split_lap_ms.map(race_clock) });
+        if t.splits != self.splits {
             // On 3D tracks checkpoints only keep the cars on the way; the laps are what is timed.
-            let shown = !crate::track3d::running() || key.0 > self.cp_key.0;
-            let new_cp = shown && key > self.cp_key && !matches!(h.phase, RacePhase::Countdown(_));
-            self.cp_key = key;
-            if new_cp {
-                self.cp = Some((now, CheckpointHud { time: race_clock(t.split_ms), delta: None, lap_time: None }));
-            } else {
-                self.cp = None;
-            }
+            let shown = !crate::track3d::running() || t.lap > self.lap;
+            let shown = shown && match h.phase {
+                RacePhase::Countdown(_) => false,
+                RacePhase::Finished(_) => self.solo,
+                _ => true,
+            };
+            self.cp = (shown && t.splits > self.splits).then(|| fresh(None));
         }
+        (self.splits, self.lap) = (t.splits, t.lap);
         if let Some(s) = h.split
             && s.seq != self.split_seq
         {
             self.split_seq = s.seq;
-            let delta = Some((race_delta(i64::from(s.diff_ms)), s.diff_ms <= 0));
+            // `DisplayCheckPointInfo` puts the plus only before a time that is behind.
+            let text = if s.diff_ms == 0 { race_clock(0) } else { race_delta(i64::from(s.diff_ms)) };
+            let delta = Some((text, s.diff_ms <= 0));
             match self.cp.as_mut() {
                 Some((at, c)) if now.duration_since(*at) < CHECKPOINT_SHOW => c.delta = delta,
                 _ if crate::track3d::running() => {}
-                _ => self.cp = Some((now, CheckpointHud { time: race_clock(t.split_ms), delta, lap_time: None })),
+                _ => self.cp = Some(fresh(delta)),
             }
         }
     }
@@ -266,11 +304,69 @@ mod tests {
         RaceHud { phase, time_ms: ms, ..Default::default() }
     }
 
+    fn tracker(split_ms: u32, splits: u32, run_id: u64) -> Tracker {
+        Tracker { splits, split_ms, split_lap_ms: None, lap: 1, run_id, cards: Vec::new() }
+    }
+
+    #[test]
+    fn checkpoint_time_goes_after_two_seconds_and_stays_after_the_finish() {
+        let ms = Duration::from_millis;
+        let split = |diff_ms, seq| Some(tmf_ui::Split { index: 0, diff_ms, seq });
+        let run = |solo: bool| {
+            let mut f = HudFeed { solo, ..Default::default() };
+            let t0 = Instant::now();
+            f.values(&hud(RacePhase::Running, 0), &tracker(0, 0, 0), 0.0, ("", ""), t0);
+            let h = RaceHud { split: split(0, 1), ..hud(RacePhase::Running, 10_000) };
+            let v = f.values(&h, &tracker(10_000, 1, 0), 0.0, ("", ""), t0);
+            assert_eq!(v.checkpoint.unwrap().delta, Some(("0:00.00".to_string(), true)), "level: no plus");
+            assert!(f.values(&h, &tracker(10_000, 1, 0), 0.0, ("", ""), t0 + ms(1_999)).checkpoint.is_some());
+            assert!(f.values(&h, &tracker(10_000, 1, 0), 0.0, ("", ""), t0 + ms(2_000)).checkpoint.is_none());
+            let done = RaceHud { split: split(0, 1), ..hud(RacePhase::Finished(FinishInfo::race(20_000, tmf_ui::Medal::None, false, None)), 20_000) };
+            let at = t0 + ms(10_000);
+            let first = f.values(&done, &tracker(20_000, 2, 0), 0.0, ("", ""), at).checkpoint;
+            let later = f.values(&done, &tracker(20_000, 2, 0), 0.0, ("", ""), at + ms(60_000)).checkpoint;
+            assert!(f.values(&hud(RacePhase::Countdown(3), 0), &tracker(0, 0, 1), 0.0, ("", ""), at + ms(61_000)).checkpoint.is_none());
+            (first.map(|c| c.time), later.map(|c| c.time))
+        };
+        let time = || Some("0:20.00".to_string());
+        assert_eq!(run(true), (time(), time()));
+        // Split screen and online: as before, no time at the finish.
+        assert_eq!(run(false), (None, None));
+    }
+
+    #[test]
+    fn a_car_state_is_announced_for_three_seconds_and_once() {
+        let mut f = HudFeed::default();
+        let t0 = Instant::now();
+        let mut at = |n, ms| f.notice(n, t0 + Duration::from_millis(ms), |t| t.trim_end_matches(" !").to_string());
+        let turbo = |percent| Some(CarNotice::Roulette { percent });
+        assert_eq!(at(None, 0), None);
+        assert_eq!(at(turbo(150), 0).as_deref(), Some("Turbo 150%"));
+        assert_eq!(at(None, 2_999).as_deref(), Some("Turbo 150%"));
+        assert_eq!(at(None, 3_000), None);
+        assert_eq!(at(turbo(150), 9_000), None, "the same text does not come back");
+        assert_eq!(at(turbo(200), 9_000).as_deref(), Some("Turbo 200%"));
+        assert_eq!(at(Some(CarNotice::FreeWheeling), 9_100).as_deref(), Some("Free wheeling"));
+        assert_eq!(at(turbo(150), 9_200).as_deref(), Some("Turbo 150%"));
+    }
+
+    #[test]
+    fn lap_time_from_the_second_lap_on() {
+        let mut f = HudFeed::default();
+        let t0 = Instant::now();
+        f.values(&hud(RacePhase::Running, 0), &tracker(0, 0, 0), 0.0, ("", ""), t0);
+        let v = f.values(&hud(RacePhase::Running, 30_000), &tracker(30_000, 3, 0), 0.0, ("", ""), t0);
+        assert_eq!(v.checkpoint.unwrap().lap_time, None);
+        let second = Tracker { split_lap_ms: Some(12_340), lap: 2, ..tracker(42_340, 4, 0) };
+        let v = f.values(&hud(RacePhase::Running, 42_340), &second, 0.0, ("", ""), t0);
+        assert_eq!(v.checkpoint.unwrap().lap_time.as_deref(), Some("0:12.34"));
+    }
+
     #[test]
     fn three_starts_fresh_after_the_intro() {
         let mut f = HudFeed { waiting: true, ..Default::default() };
         let t0 = Instant::now();
-        let tr = Tracker { split_ms: 0, lap: 1, checkpoints_in_lap: 0, run_id: 0, cards: Vec::new() };
+        let tr = tracker(0, 0, 0);
         let v = f.values(&hud(RacePhase::Countdown(3), 0), &tr, 0.0, ("", ""), t0);
         assert_eq!(v.countdown, None);
         f.waiting = false;
@@ -282,7 +378,7 @@ mod tests {
     fn clock_distance_checkpoint_and_previous_run() {
         let mut f = HudFeed::default();
         let t0 = Instant::now();
-        let tr = |ms, cps, run| Tracker { split_ms: ms, lap: 1, checkpoints_in_lap: cps, run_id: run, cards: Vec::new() };
+        let tr = |ms, splits, run| tracker(ms, splits, run);
         let v = f.values(&hud(RacePhase::Countdown(2), 0), &tr(0, 0, 0), 0.0, ("C15-Speed", "Nadeo"), t0);
         assert_eq!((v.time.as_str(), v.countdown, v.distance.as_deref()), ("0:00.00", Some(2), Some("0")));
         let v = f.values(&hud(RacePhase::Countdown(3), -1_680), &tr(0, 0, 0), 0.0, ("", ""), t0);
@@ -339,7 +435,7 @@ mod tests {
     fn platform_clock_counts_respawns_and_stunts_counts_down() {
         let mut f = HudFeed::default();
         let t0 = Instant::now();
-        let tr = Tracker { split_ms: 0, lap: 1, checkpoints_in_lap: 0, run_id: 0, cards: Vec::new() };
+        let tr = tracker(0, 0, 0);
         let h = RaceHud { mode: GameMode::Platform, time_ms: 12_280, respawns: 0, show_respawns: true, ..Default::default() };
         let v = f.values(&h, &tr, 0.0, ("", ""), t0);
         assert_eq!((v.time.as_str(), v.score), ("0", None), "reference abgleich/paare/43");
@@ -366,6 +462,11 @@ mod tests {
         let c = ranking_cards(&r, (rec, Medal::Gold), "P", &[ghost]);
         assert_eq!(names(&c), ["P", "Silver Medal"], "reference 232735: the faster player card on top");
         assert!(c[0].active && c[1].medal == Some(2));
+        let many: Vec<GhostCard> = (1..=8).map(|i| GhostCard { name: format!("G{i}"), time_ms: 20_000 + i * 100, medal: None }).collect();
+        let c = ranking_cards(&r, (Some(Score::Time { time_ms: 60_000 }), Medal::None), "P", &many);
+        assert_eq!(names(&c), ["G1", "G2", "G3", "G4", "G5", "P"], "the own card is not cut off");
+        let c = ranking_cards(&r, (Some(Score::Time { time_ms: 20_250 }), Medal::None), "P", &many);
+        assert_eq!(names(&c), ["G1", "G2", "P", "G3", "G4", "G5"]);
     }
 
     #[test]

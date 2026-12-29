@@ -232,7 +232,7 @@ fn tuning_is_read_from_a_list() {
 }
 
 /// Across the way of a car along +Z, front face at z = 100.
-const GATE: Block = Block { center: [0.0, 1.0, 100.5], forward: [0.0, 0.0, 1.0], half: [8.0, 2.0, 0.5] };
+const GATE: Block = Block { center: [0.0, 1.0, 100.5], forward: [0.0, 0.0, 1.0], up: [0.0, 1.0, 0.0], half: [8.0, 2.0, 0.5] };
 
 fn hit_gate(shape: &Shape, motions: &[CarMotion], gate: &Block, grounded: bool) -> Vec<CarMotion> {
     let cars: Vec<Car> = motions.iter().map(|m| Car { shape, motion: *m, grounded }).collect();

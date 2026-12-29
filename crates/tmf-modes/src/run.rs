@@ -5,11 +5,18 @@
 //! where the player started again. What a row means is the client's business; here it is a line of 32-bit words.
 
 use crate::firewater::Element;
+use crate::football::{BallView, PlayerView, Score};
 use crate::items::Item;
 use crate::portals::Change;
 use crate::{CarView, End, View};
 
 const VERSION: u32 = 1;
+/// Bits in the byte of the end of a race: these things follow behind it.
+const BALL: u8 = 0x80;
+const MACHINES: u8 = 0x40;
+/// In the byte of a tank, which holds percent or none.
+const BOOSTING: u8 = 0x80;
+const NO_TANK: u8 = 0x7f;
 pub const MAX_PLAYERS: usize = 4;
 /// Rows of all players together: an hour alone, a quarter of an hour with four.
 pub const MAX_ROWS: usize = 360_000;
@@ -236,8 +243,26 @@ impl Out {
         self.flags(&v.joins);
         self.u32(v.opened.len() as u32);
         v.opened.iter().for_each(|f| self.u32(*f as u32));
-        self.0.push(v.over.map_or(0, |e| 1 + u8::from(e == End::Abandoned)));
+        // Ball and machines stand behind the end of what version 1 knows; without them the bytes are those of before.
+        let machines = v.on != 0 || v.lifts != 0;
+        self.0.push(v.over.map_or(0, |e| 1 + u8::from(e == End::Abandoned)) | if v.ball.is_some() { BALL } else { 0 } | if machines { MACHINES } else { 0 });
         self.option(v.team_ms);
+        if let Some(b) = &v.ball {
+            [b.at, b.before, b.velocity].iter().for_each(|p| self.floats(p));
+            self.0.extend([b.goals[0], b.goals[1], u8::from(b.golden)]);
+            self.u32(b.clock_ms);
+            self.u32(b.kickoff_ms);
+            self.u32(b.pads);
+            for c in &v.cars {
+                let tank = c.play.tank.map_or(NO_TANK, |t| t.min(100));
+                self.0.extend([c.team.map_or(0, |t| 1 + t), tank | if c.play.boosting { BOOSTING } else { 0 }]);
+                self.0.extend(c.play.score.0);
+            }
+        }
+        if machines {
+            self.0.extend(v.on.to_le_bytes());
+            self.0.extend(v.lifts.to_le_bytes());
+        }
     }
 }
 
@@ -256,6 +281,10 @@ impl<'a> In<'a> {
 
     fn u32(&mut self) -> Option<u32> {
         self.take(4)?.try_into().ok().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8)?.try_into().ok().map(u64::from_le_bytes)
     }
 
     fn option(&mut self) -> Option<Option<u32>> {
@@ -324,14 +353,44 @@ impl<'a> In<'a> {
             surge: on(1),
             spinning: on(2),
             element: [None, Some(Element::Fire), Some(Element::Water), None][usize::from(bits >> 6)],
-            closed: u64::from_le_bytes(self.take(8)?.try_into().ok()?),
+            closed: self.u64()?,
             at_gate: on(3),
             waits: on(5).then_some((here, needed)),
+            ..CarView::default()
         })
     }
 
     fn view(&mut self) -> Option<View> {
-        Some(View {
+        let (mut v, behind) = self.first_view()?;
+        if behind & BALL != 0 {
+            let b = BallView {
+                at: self.floats()?,
+                before: self.floats()?,
+                velocity: self.floats()?,
+                goals: [self.u8()?, self.u8()?],
+                golden: self.u8()? != 0,
+                clock_ms: self.u32()?,
+                kickoff_ms: self.u32()?,
+                pads: self.u32()?,
+            };
+            for c in &mut v.cars {
+                c.team = self.u8()?.checked_sub(1).map(|t| t & 1);
+                let tank = self.u8()?;
+                let score = Score(self.take(4)?.try_into().ok()?);
+                c.play = PlayerView { tank: Some(tank & !BOOSTING).filter(|t| *t <= 100), boosting: tank & BOOSTING != 0, score };
+            }
+            v.ball = Some(b);
+        }
+        if behind & MACHINES != 0 {
+            (v.on, v.lifts) = (self.u64()?, self.u64()?);
+        }
+        Some(v)
+    }
+
+    /// What version 1 knows, and the bits of what follows.
+    fn first_view(&mut self) -> Option<(View, u8)> {
+        let mut behind = 0;
+        let v = View {
             cars: self.list(MAX_PLAYERS, 12, Self::car)?,
             boxes: self.flags()?,
             traps: self.list(MAX_LIST, 13, |r| Some((r.item()?, r.floats()?)))?,
@@ -341,13 +400,17 @@ impl<'a> In<'a> {
             plates: self.flags()?,
             joins: self.flags()?,
             opened: self.list(MAX_LIST, 4, |r| r.u32().map(|f| f as usize))?,
-            over: match self.u8()? {
+            over: match self.u8().inspect(|b| behind = *b)? & !(BALL | MACHINES) {
                 0 => None,
                 1 => Some(End::Finished),
                 _ => Some(End::Abandoned),
             },
             team_ms: self.option()?,
-        })
+            ball: None,
+            on: 0,
+            lifts: 0,
+        };
+        Some((v, behind))
     }
 
     fn player(&mut self, words: usize, left: &mut usize) -> Option<Player> {
@@ -407,6 +470,9 @@ mod tests {
             opened: vec![7],
             over: Some(End::Abandoned),
             team_ms: Some(61_230),
+            ball: None,
+            on: 1 << 63 | 5,
+            lifts: 1 << 31,
         }
     }
 

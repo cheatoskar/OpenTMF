@@ -2597,6 +2597,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "opentmf-list"
+version = "0.1.0"
+dependencies = [
+ "tmf-mp",
+ "tmf-scene",
+]
+
+[[package]]
 name = "opentmf-server"
 version = "0.1.0"
 dependencies = [
@@ -2609,6 +2617,7 @@ dependencies = [
  "tmf-physics",
  "tmf-rules",
  "tmf-scene",
+ "tmf-track3d",
  "toml",
  "toml_edit",
  "windows-sys 0.61.2",
@@ -3093,6 +3102,7 @@ dependencies = [
  "tmf-physics",
  "tmf-replay",
  "tmf-scene",
+ "tmf-track3d",
 ]
 
 [[package]]
@@ -3694,15 +3704,17 @@ dependencies = [
 
 [[package]]
 name = "tmf-android"
-version = "0.4.2"
+version = "0.5.0-beta.1"
 dependencies = [
  "bytemuck",
+ "egui",
  "gilrs",
  "glam",
  "image",
  "jni 0.21.1",
  "libc",
  "pollster",
+ "serde_json",
  "tmf-account",
  "tmf-audio",
  "tmf-bink",
@@ -3712,6 +3724,7 @@ dependencies = [
  "tmf-editor-app",
  "tmf-fx",
  "tmf-gbx",
+ "tmf-kart",
  "tmf-library",
  "tmf-lightmap",
  "tmf-media",
@@ -3735,6 +3748,7 @@ dependencies = [
  "tmf-ui",
  "tmf-update",
  "tmf-video",
+ "toml",
  "wgpu",
  "winit",
 ]
@@ -3769,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-client"
-version = "0.4.2"
+version = "0.5.0-beta.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -3779,6 +3793,54 @@ dependencies = [
  "image",
  "libc",
  "pollster",
+ "tmf-account",
+ "tmf-audio",
+ "tmf-bink",
+ "tmf-collide",
+ "tmf-devwin",
+ "tmf-editor",
+ "tmf-editor-app",
+ "tmf-fx",
+ "tmf-gbx",
+ "tmf-library",
+ "tmf-lightmap",
+ "tmf-media",
+ "tmf-menu",
+ "tmf-modes",
+ "tmf-mood",
+ "tmf-mp",
+ "tmf-pak",
+ "tmf-paths",
+ "tmf-physics",
+ "tmf-render",
+ "tmf-replay",
+ "tmf-rules",
+ "tmf-scene",
+ "tmf-shell",
+ "tmf-skin",
+ "tmf-tmx",
+ "tmf-track3d",
+ "tmf-ui",
+ "tmf-video",
+ "toml",
+ "wgpu",
+ "windows-sys 0.61.2",
+ "winit",
+]
+
+[[package]]
+name = "tmf-client-mods"
+version = "0.5.0-beta.1"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "embed-resource",
+ "gilrs",
+ "glam",
+ "image",
+ "libc",
+ "pollster",
+ "serde_json",
  "tmf-account",
  "tmf-audio",
  "tmf-bink",
@@ -3853,6 +3915,7 @@ dependencies = [
  "image",
  "libc",
  "pollster",
+ "tmf-audio",
  "tmf-devwin",
  "tmf-editor",
  "tmf-gbx",
@@ -3870,8 +3933,11 @@ dependencies = [
  "tmf-scene",
  "tmf-skin",
  "tmf-tmx",
+ "tmf-track3d",
  "tmf-ui",
+ "tmf-video",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
 ]
 
@@ -3910,7 +3976,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-launcher"
-version = "0.4.2"
+version = "0.5.0-beta.1"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -3924,6 +3990,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "skrifa",
+ "tmf-account",
  "tmf-admin",
  "tmf-audio",
  "tmf-devwin",
@@ -3933,7 +4000,9 @@ dependencies = [
  "tmf-mp",
  "tmf-net",
  "tmf-paths",
+ "tmf-rules",
  "tmf-shell",
+ "tmf-skin",
  "tmf-track3d",
  "tmf-ui",
  "tmf-update",
@@ -3950,7 +4019,9 @@ dependencies = [
  "postcard",
  "rayon",
  "serde",
+ "tmf-modes",
  "tmf-paths",
+ "tmf-rules",
  "toml",
 ]
 
@@ -3972,6 +4043,22 @@ dependencies = [
  "tmf-scene",
  "wgpu",
  "zip",
+]
+
+[[package]]
+name = "tmf-map-mcp"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "image",
+ "serde_json",
+ "tmf-editor",
+ "tmf-modes",
+ "tmf-pak",
+ "tmf-paths",
+ "tmf-physics",
+ "tmf-scene",
+ "tmf-track3d",
 ]
 
 [[package]]
@@ -4003,6 +4090,7 @@ name = "tmf-modes"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "tmf-scene",
 ]
 
@@ -4043,6 +4131,7 @@ name = "tmf-net"
 version = "0.1.0"
 dependencies = [
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4067,6 +4156,7 @@ version = "0.1.0"
 name = "tmf-physics"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "tmf-paths",
  "tmf-physics-sys",
  "tmf-scene",
@@ -4211,13 +4301,17 @@ dependencies = [
 name = "tmf-track3d"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "glam",
  "image",
  "serde_json",
+ "tmf-editor",
  "tmf-modes",
+ "tmf-pak",
  "tmf-paths",
  "tmf-physics",
  "tmf-place",
+ "tmf-replay",
  "tmf-scene",
  "zip",
 ]

@@ -268,6 +268,17 @@ fn unfinished_run_is_loadable() {
     let mut back = ForeverSimulation::open(&packs, &path, Mode::Replay).unwrap();
     back.step(300).unwrap();
     assert_eq!(back.raw_state().car, end.car);
+    // In the MediaTracker it has no time and its car goes when the run ends.
+    let g = tmf_replay::imported::Imported::read(&path).unwrap().remove(0);
+    assert_eq!(g.race_time_ms, None);
+    let ends = g.path.duration();
+    assert!((2.9..=3.2).contains(&ends), "{ends}");
+    let near = g.path.pose_at(2900.0).unwrap().position;
+    // A tenth of a second before the end.
+    assert!(near.iter().zip(end.car.position).all(|(a, b)| (a - b).abs() < 6.0), "{near:?} {:?}", end.car.position);
+    assert!(g.path.pose_at(f64::from(ends) * 1000.0 + 10.0).is_none());
+    let again = tmf_replay::imported::Imported::from_block(g.raw.clone()).unwrap();
+    assert_eq!((again.name, again.race_time_ms, again.path.duration()), (g.name, None, ends));
     let _ = std::fs::remove_dir_all(store.root());
 }
 
@@ -672,4 +683,43 @@ fn legacy_replay_simulates_to_its_time() {
     let ghost = GhostTrack::from_replay(&packs, &replay).unwrap();
     assert_eq!(ghost.finish_ms, Some(want));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The game stores both feedback springs and the progress of a turbo with every ghost sample. They are the check of what
+/// tilts the driver's head and the body, since nothing else of the run depends on them.
+#[test]
+#[ignore = "needs packs, the campaign replays and test replay"]
+fn recorded_springs_and_turbos_match_the_simulation() {
+    let (packs, replay) = data();
+    let stars = packs.parent().unwrap().join("GameData/Tracks/Campaigns/StarTrack");
+    let of = |env: &str| ["White/Star{}A1", "Green/Star{}B1", "Blue/Star{}C1", "Red/Star{}D1"].map(|t| stars.join(env).join(t.replace("{}", env) + ".Replay.gbx"));
+    let mut files = vec![replay];
+    files.extend(["Stadium", "Rally", "Snow", "Desert", "Island", "Bay", "Coast"].iter().flat_map(|e| of(e)));
+    let mut turbos = 0;
+    for path in files {
+        let file = ReplayFile::read_path(&path).unwrap();
+        let samples = file.ghost.samples.as_ref().unwrap();
+        let mut sim = ForeverSimulation::open(&packs, &path, Mode::Replay).unwrap();
+        let mut snap = sim.snapshot().unwrap();
+        let (mut n, mut worst, mut worst_turbo, mut largest) = (0, 0.0f32, 0.0f32, 0.0f32);
+        for i in 1..samples.count() {
+            while snap.tick < i as u64 * 10 - 1 && !snap.race_completed {
+                snap = sim.step(1).unwrap();
+            }
+            if snap.race_completed {
+                break;
+            }
+            let v = VehicleBytes(samples.sample(i)[SAMPLE_SIZE - 39..].try_into().unwrap());
+            let (t, game) = (sim.body_tilt().unwrap(), v.springs());
+            worst = worst.max((t.forward - game[0]).abs()).max((t.side - game[1]).abs());
+            worst_turbo = worst_turbo.max((t.turbo - v.turbo_progress()).abs());
+            largest = largest.max(t.side.abs()).max(t.forward.abs());
+            turbos += i32::from(t.turbo > 0.0);
+            n += 1;
+        }
+        eprintln!("{}: {n} samples, largest spring {largest:.3}, worst deviation {worst:.4}, turbo {worst_turbo:.4}", path.file_name().unwrap().display());
+        assert!(n > 50 && largest > 0.1);
+        assert!(worst < 0.008 && worst_turbo < 0.008, "one step of the recording is 0.0078 and 0.0039");
+    }
+    assert!(turbos > 100);
 }

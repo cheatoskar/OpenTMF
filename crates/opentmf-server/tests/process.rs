@@ -20,7 +20,7 @@ const WAIT: Duration = Duration::from_secs(40);
 /// A challenge file with a header and an empty body.
 fn challenge(uid: &str) -> Vec<u8> {
     let xml = format!(
-        r#"<header type="challenge"><ident uid="{uid}" name="{uid}" author="a"/><desc type="Race" nblaps="0"/><times bronze="3" silver="2" gold="1" authortime="6000" authorscore="0"/></header>"#
+        r#"<header type="challenge"><ident uid="{uid}" name="{uid}" author="a"/><desc type="Race" nblaps="0"/><times bronze="3" silver="2" gold="1" authortime="3000" authorscore="0"/></header>"#
     );
     let mut b = b"GBX\x06\x00BUUR".to_vec();
     b.extend(0x0304_3000u32.to_le_bytes());
@@ -122,7 +122,7 @@ fn two_players_race_on_a_server_of_its_own() {
     let (mut server, mut link) = start(port);
     let key = Id::parse(&server.line("key of the server: ")).unwrap();
     let join = |name: &str, password: &str| {
-        let cfg = ClientConfig { name: name.into(), password: Some(password.into()), me: Identity::new(), server: Some(key), desk: false };
+        let cfg = ClientConfig { name: name.into(), password: Some(password.into()), me: Identity::new(), server: Some(key), ..Default::default() };
         ClientHandle::connect(&format!("127.0.0.1:{port}"), cfg).unwrap()
     };
     let eve = join("Eve", "a wrong word");

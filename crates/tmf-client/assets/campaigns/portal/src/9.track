@@ -1,0 +1,24 @@
+# Two walls to gather speed between, one ramp beside them, and far off over the water the finish.
+name Portals 9 - Run-up
+uid OpenTMF_Portals_09
+mood Day
+reach 300
+medals 52410 36680 27080 19740
+text needs portal
+text portal area 368 40 832 0 32 1 8 panel
+text portal area 352 40 928 0 64 1 8 panel
+water 5 1 16 31
+
+# three cells between the walls; the far wall reaches over to the lane of the ramp
+block StadiumRoadMainStartLine 13 5 27 E
+block StadiumPlatformToRoadMain 12 4 27 W
+block StadiumPlatformRoad 11 4 26 N to 11 4 28
+block StadiumCircuitBase 11 5 25 N
+block StadiumCircuitBase 10 5 29 N to 11 5 29
+block StadiumPlatformRoad 10 4 27 N to 10 4 28
+block StadiumPlatformBiSlope2Start 10 4 26 S
+
+# far away and higher: four cells and the finish. Three rounds are too slow for it
+block StadiumPlatformRoad 10 7 16 N to 10 7 19
+block StadiumPlatformToRoadMain 10 7 15 S
+block StadiumRoadMainFinishLine 10 8 14 S

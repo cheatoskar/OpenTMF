@@ -44,6 +44,8 @@ pub struct AudioPlan<'a> {
     pub horn: Option<Vec<u8>>,
     pub volumes: Volumes,
     pub music: bool,
+    /// The MediaTracker clip that is shown: its sound blocks play, its volumes hold for the music and the game's sounds.
+    pub clip: Option<&'a tmf_gbx::mediatracker::Clip>,
     /// TMVS values of the video's shader pack: its weather sound goes in too (TMVS audio.cpp:479 `exportBegin`).
     pub weather: Option<tmf_shaderpack::TmvsValues>,
 }
@@ -128,6 +130,11 @@ pub fn mix(plan: &AudioPlan<'_>, start_s: f64, duration_s: f64) -> Result<AudioT
     if let Some(v) = &rain {
         engine.begin_weather(&mut weather, v)?;
     }
+    if plan.clip.is_some() {
+        let roots = tmf_media::files::roots(&tmf_paths::user_dirs_for(Some(plan.packs)), Some(&tmf_paths::game_dir_of(plan.packs)));
+        engine.set_media_reader(move |p| std::fs::read(tmf_media::files::locate(p, &roots)?).ok());
+    }
+    let clip_at = |t: f64| plan.clip.map(|c| tmf_media::evaluate(c, t as f32, &tmf_media::Context { player: None, follow_targets: false }));
     let horns = horn_presses(plan.replay);
     let silent_engine = Volumes { engine: 0.0, ..plan.volumes };
     let (mut last, mut prev_turbo, mut horn_ms, mut ended) = (None::<usize>, 0u8, i64::MIN, false);
@@ -135,6 +142,9 @@ pub fn mix(plan: &AudioPlan<'_>, start_s: f64, duration_s: f64) -> Result<AudioT
         // The renderer's clock is the video time too (`VideoSource`), so thunder follows the flashes in the picture.
         if let Some(v) = &rain {
             weather.update(c, Some(v), t as f32, STEP_S as f32, true);
+        }
+        if let Some(f) = clip_at(t) {
+            c.media_frame(&f);
         }
         let Some(end) = plan.ticks.len().checked_sub(1) else { return };
         // After the run's last state the car is gone: no engine droning on (finish and respawn tones still ring out).
@@ -178,7 +188,10 @@ pub fn mix(plan: &AudioPlan<'_>, start_s: f64, duration_s: f64) -> Result<AudioT
     drop(engine);
     if plan.music && plan.volumes.music > 0.0 {
         match race_music(&set, env, plan) {
-            Ok(Some(track)) => add_music(&mut out, &track, plan.volumes.master * plan.volumes.music),
+            Ok(Some(track)) => {
+                let own = plan.volumes.master * plan.volumes.music;
+                add_music(&mut out, &track, |t| own * clip_at(start_s + t).and_then(|f| f.volumes).map_or(1.0, |v| v.music));
+            }
             Ok(None) => println!("No race music found"),
             Err(e) => eprintln!("Music: {e}"),
         }
@@ -197,19 +210,24 @@ fn race_music(set: &tmf_pak::PackSet, env: &str, plan: &AudioPlan<'_>) -> Result
     MusicTrack::load(set, &src).map(|t| Some(Arc::new(t)))
 }
 
-/// Loops the track from the start with the client's one second fade-in and adds it to `out`.
-fn add_music(out: &mut [f32], track: &Arc<MusicTrack>, volume: f32) {
+/// Loops the track from the start with the client's one second fade-in and adds it to `out`; `volume` at a time in seconds
+/// from the start of `out`.
+fn add_music(out: &mut [f32], track: &Arc<MusicTrack>, volume: impl Fn(f64) -> f32) {
     let (mut control, mut deck) = music::deck(SAMPLE_RATE);
-    control.set_volume(volume);
+    control.set_volume(1.0);
     control.play(track.clone(), 1.0);
-    let mut block = vec![0.0f32; 2 * 4800];
-    for chunk in out.chunks_mut(block.len()) {
+    let mut block = vec![0.0f32; 2 * 480];
+    let mut from = volume(0.0);
+    for (k, chunk) in out.chunks_mut(block.len()).enumerate() {
         let part = &mut block[..chunk.len()];
         part.fill(0.0);
         deck.render_add(part, 2);
-        for (o, m) in chunk.iter_mut().zip(part.iter()) {
-            *o += *m;
+        let to = volume((k + 1) as f64 * 480.0 / f64::from(SAMPLE_RATE));
+        let n = part.len() as f32;
+        for (i, (o, m)) in chunk.iter_mut().zip(part.iter()).enumerate() {
+            *o += *m * (from + (to - from) * (i / 2 * 2) as f32 / n);
         }
+        from = to;
     }
 }
 
@@ -249,10 +267,11 @@ mod tests {
     fn music_is_added_looped_with_a_fade_in() {
         let track = Arc::new(MusicTrack { rate: SAMPLE_RATE, frames: vec![[16384, 16384]; 4800] });
         let mut out = vec![0.0f32; 2 * SAMPLE_RATE as usize * 3];
-        add_music(&mut out, &track, 1.0);
+        add_music(&mut out, &track, |t| if t < 2.7 { 1.0 } else { 0.5 });
         let at = |s: f64| out[2 * (s * f64::from(SAMPLE_RATE)) as usize];
         assert!(at(0.05) < 0.1, "{}", at(0.05));
         assert!((at(2.5) - 0.5).abs() < 0.02, "{}", at(2.5));
+        assert!((at(2.9) - 0.25).abs() < 0.01, "{}", at(2.9));
     }
 
     #[test]

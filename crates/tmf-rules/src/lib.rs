@@ -16,7 +16,7 @@ mod score;
 mod tracker;
 
 pub use campaign::{Campaign, CampaignGroup, CampaignProgress, GroupProgress, MedalCounts, campaign_progress};
-pub use challenge::{ChallengeRules, GameMode, RulesError, challenge_header_xml, header_name, header_uid};
+pub use challenge::{ChallengeRules, GameMode, RulesError, challenge_header_xml, challenge_picture, header_environment, header_name, header_uid};
 pub use medal::{Medal, MedalTargets};
 pub use result::{Improvement, PersonalBest, RunResult, Split};
 pub use score::Score;

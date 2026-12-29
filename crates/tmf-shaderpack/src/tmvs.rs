@@ -166,6 +166,9 @@ pub const TMVS_KEYS: &[TmvsKey] = &[
     k("VideoAspect", 0.0, 2.0, 0.0, 0.0),
     // Ours: TMVS always exports at its highest quality (plugin.cpp:6246).
     k("VideoExportBest", 0.0, 1.0, 1.0, 1.0),
+    // TMVS 2.3.1. The client's lightmap reads the second one while a track loads, no pass does.
+    k("RealisticClouds", 0.0, 1.0, 1.0, 1.0),
+    k("EvenBlockLight", 0.0, 1.0, 1.0, 1.0),
 ];
 
 pub const TMVS_COUNT: usize = TMVS_KEYS.len();

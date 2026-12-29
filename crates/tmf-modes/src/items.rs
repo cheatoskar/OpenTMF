@@ -16,6 +16,7 @@ use crate::options::ItemOptions;
 use crate::passage;
 use crate::portals::Gate;
 use crate::race::{Race, Seat};
+use crate::ruleset::ModeRules;
 use crate::{Effect, Event, Outcome, TICK_S, View, rng};
 use tmf_scene::CarMotion;
 
@@ -648,6 +649,27 @@ fn shares(place: usize, players: usize) -> [u32; Item::ALL.len()] {
         Item::Surge if 2 * behind <= last => 0,
         _ => LEADER[i] * (last - behind) + LAST[i] * behind,
     })
+}
+
+impl ModeRules for Items {
+    fn tick(&mut self, race: &Race, out: &mut Outcome) {
+        self.tick(race, out);
+    }
+    fn view(&self, _: &Race, v: &mut View) {
+        self.view(v);
+    }
+    fn restart(&mut self, k: usize) {
+        self.restart(k);
+    }
+    fn reset(&mut self, seed: u64) {
+        self.reset(seed);
+    }
+    fn turn(&self) -> u8 {
+        2
+    }
+    fn copy(&self) -> Box<dyn ModeRules> {
+        Box::new(self.clone())
+    }
 }
 
 impl Items {

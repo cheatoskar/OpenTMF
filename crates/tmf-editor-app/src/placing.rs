@@ -10,24 +10,46 @@ use std::sync::{Arc, mpsc};
 
 use glam::{Mat4, Vec3};
 use tmf_modes::items::ItemSet;
-use tmf_modes::objects::{Course, Spot};
-use tmf_place::{Boxes, History, Hit, Look, Placer, Plan, Problem, Text, Tool, Wants, World, stands};
-use tmf_scene::Mesh;
+use tmf_modes::objects::{Course, GateKind, MAX_GATES, Object, Spot};
+use tmf_place::{Boxes, History, Look, Placer, Plan, Problem, Text, Tool, Wants, World, stands};
+use tmf_scene::{Ground, Mesh};
 
-/// Tools by game mode.
+/// What the editor adds to the original's; nothing by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tools {
+    /// The editor "OpenTMF": areas, own blocks, open ground. The others are its tools by game mode.
+    pub own: bool,
     pub items: bool,
     pub coop: bool,
+    pub machines: bool,
     pub portals: bool,
     pub collision: bool,
+    pub football: bool,
 }
 
 impl Tools {
-    pub const ALL: Tools = Tools { items: true, coop: true, portals: true, collision: true };
+    pub const ALL: Tools = Tools { own: true, items: true, coop: true, machines: true, portals: true, collision: true, football: true };
+
+    /// The editor "OpenTMF" with the tools of the modes that `unlocked` names.
+    pub fn unlocked(unlocked: impl Fn(&str) -> bool) -> Tools {
+        Tools {
+            own: true,
+            items: unlocked("items"),
+            coop: unlocked("coop"),
+            machines: unlocked("machines"),
+            portals: unlocked("portal"),
+            collision: unlocked("collision"),
+            football: unlocked("football"),
+        }
+    }
 
     pub fn any(self) -> bool {
-        self.items || self.coop || self.portals || self.collision
+        self.own || self.places()
+    }
+
+    /// Whether there are objects to place.
+    pub fn places(self) -> bool {
+        self.items || self.coop || self.machines || self.portals || self.collision || self.football
     }
 
     pub fn list(self) -> Vec<Tool> {
@@ -38,28 +60,108 @@ impl Tools {
 
     /// The tiles of the bar, in their order.
     pub fn objects(self) -> Vec<Tool> {
-        let mut all = Vec::new();
-        let groups: [(bool, &[Tool]); 3] =
-            [(self.items, &[Tool::ItemBox, Tool::BoxRow]), (self.coop, &[Tool::Plate, Tool::Gate, Tool::Join]), (self.portals, &[Tool::Portal])];
-        for (_, tools) in groups.iter().filter(|g| g.0) {
-            all.extend_from_slice(tools);
+        let groups: [(bool, &[Tool]); 7] = [
+            (self.items, &[Tool::ItemBox, Tool::BoxRow]),
+            (self.coop || self.machines, &[Tool::Plate, Tool::Gate]),
+            (self.coop, &[Tool::Join]),
+            (self.machines, &[Tool::Switch, Tool::Lift, Tool::Jump, Tool::Cube, Tool::Tower, Tool::Gravity]),
+            (self.portals, &[Tool::Portal, Tool::Surface]),
+            (self.football, &[Tool::Pitch]),
+            (self.places(), &[Tool::Grid]),
+        ];
+        groups.iter().filter(|g| g.0).flat_map(|g| g.1).copied().collect()
+    }
+
+    /// Every kind of gate has its own.
+    pub fn tiles(self) -> Vec<Tile> {
+        let kinds = if self.machines { &GateKind::ALL[..] } else { &[GateKind::Bars] };
+        self.objects().into_iter().flat_map(|tool| {
+            let kinds: Vec<_> = if tool == Tool::Gate { kinds.iter().copied().map(Some).collect() } else { vec![None] };
+            kinds.into_iter().map(move |kind| Tile { tool, kind })
+        }).collect()
+    }
+
+    pub fn tiles_of(self, g: Group) -> Vec<Tile> {
+        self.tiles().into_iter().filter(|t| Group::of(t.tool) == Some(g)).collect()
+    }
+}
+
+/// Folders of the bar, by what the things do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Kart,
+    Gates,
+    Moving,
+    Portals,
+}
+
+impl Group {
+    pub const ALL: [Group; 4] = [Group::Kart, Group::Gates, Group::Moving, Group::Portals];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::Kart => "|Place|Kart",
+            Group::Gates => "|Place|Gates and switches",
+            Group::Moving => "|Place|Moving parts",
+            Group::Portals => "|Place|Portals",
         }
-        all.push(Tool::Grid);
-        all
+    }
+
+    /// `None`: straight on the bar.
+    fn of(tool: Tool) -> Option<Group> {
+        match tool {
+            Tool::ItemBox | Tool::BoxRow => Some(Group::Kart),
+            Tool::Plate | Tool::Gate | Tool::Join | Tool::Switch => Some(Group::Gates),
+            Tool::Lift | Tool::Jump | Tool::Cube | Tool::Tower | Tool::Gravity => Some(Group::Moving),
+            Tool::Portal | Tool::Surface => Some(Group::Portals),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarTile {
+    Folder(Group),
+    Tile(Tile),
+}
+
+/// One thing on the bar: a tool, and for gates which kind it places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub tool: Tool,
+    pub kind: Option<GateKind>,
+}
+
+impl Tile {
+    pub fn name(self) -> Text {
+        match self.kind {
+            Some(GateKind::Slide) => Text::new("|Place|Sliding gate"),
+            Some(GateKind::Roll) => Text::new("|Place|Rolling gate"),
+            Some(GateKind::Iris) => Text::new("|Place|Round gate"),
+            Some(GateKind::Bars) | None => self.tool.name(),
+        }
     }
 }
 
 /// A click in the panel, done after the frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     Open(bool),
-    Undo(bool),
+    /// Degrees, metres, the place in the order.
+    Turn(f32),
+    Widen(f32),
+    Order(bool),
+    Delete,
     Check,
     Tool(Tool),
+    Tile(Tile),
+    /// Opens a folder of the bar.
+    Group(Group),
     /// Start places behind the start.
     Grid,
     Allow(ItemSet),
     Collide(bool),
+    PortalsForAll(bool),
     Players(usize),
     Drive,
     /// Look at a thing.
@@ -67,6 +169,8 @@ pub enum Act {
     ShowLost,
     DeleteLost,
     CloseNotice,
+    /// What the open ground is made of.
+    Ground(Ground),
 }
 
 /// What the player is told, over the editor.
@@ -89,11 +193,20 @@ struct State {
     allowed: ItemSet,
     /// Modes the track asks for by name.
     needs: Vec<&'static str>,
+    /// Chosen with the new track, never changed here.
+    open_ground: bool,
+    ground: Ground,
+    /// Kept by `pieces.rs`; the text only says that there are any.
+    own_blocks: bool,
 }
 
 pub struct Placing {
     pub tools: Tools,
     pub open: bool,
+    /// The open folder of the bar.
+    pub inside: Option<Group>,
+    /// Somebody else needs the faces of the track.
+    pub watched: bool,
     /// The objects could not be read: nothing is changed and nothing written.
     pub locked: bool,
     pub placer: Placer,
@@ -102,6 +215,10 @@ pub struct Placing {
     pub players: usize,
     pub problems: Option<Vec<Problem>>,
     pub notice: Option<Notice>,
+    ground: Ground,
+    own_blocks: bool,
+    /// Gates in the openings of own blocks. Kept by `pieces.rs`, no part of the plan and without steps of their own.
+    doors: Vec<Object>,
     history: History<State>,
     saved: State,
     /// The track does not have the last change yet.
@@ -130,30 +247,44 @@ impl Placing {
         if !tools.any() && matches!(text, Ok(None)) {
             return None;
         }
+        let mut doors = Vec::new();
         let read = text.and_then(|t| {
-            let course = t.map(Course::parse).transpose()?.unwrap_or_default();
+            let mut course = t.map(Course::parse).transpose()?.unwrap_or_default();
+            for i in (0..course.objects.len()).rev() {
+                if matches!(course.objects.get(i), Some(Object::Gate { fit: Some(_), .. })) {
+                    doors.extend(course.objects.remove(i));
+                }
+            }
+            doors.reverse();
             let mut plan = Plan::default();
             plan.add_course(&course)?;
-            Ok(State { plan, allowed: course.items_allowed(), needs: tmf_place::named_modes(&course) })
+            Ok(State { plan, allowed: course.items_allowed(), needs: tmf_place::named_modes(&course), open_ground: course.open_ground, ground: course.ground, own_blocks: course.own_blocks })
         });
         let (state, locked) = match read {
             Ok(s) => (s, false),
             Err(e) => {
                 eprintln!("Objects of the track: {e}");
-                (State { plan: Plan::default(), allowed: ItemSet::ALL, needs: Vec::new() }, true)
+                (State { plan: Plan::default(), allowed: ItemSet::ALL, needs: Vec::new(), open_ground: false, ground: Ground::Grass, own_blocks: false }, true)
             }
         };
         let unreadable = "The objects of this track were written by another version and cannot be changed here. They stay in the track as they are.";
+        let mut placer = Placer::new(Arc::default(), state.plan.clone());
+        placer.moving_gates = tools.machines;
         Some(Placing {
             tools,
             open: false,
+            inside: None,
+            watched: false,
             locked,
-            placer: Placer::new(Arc::default(), state.plan.clone()),
+            placer,
             allowed: state.allowed,
             needs: state.needs.clone(),
             players: 1,
             problems: None,
             notice: (locked && tools.any()).then(|| Notice::Say(Text::new(unreadable))),
+            ground: state.ground,
+            own_blocks: state.own_blocks,
+            doors,
             history: History::new(state.clone()),
             saved: state,
             changed: false,
@@ -165,7 +296,7 @@ impl Placing {
     }
 
     fn state(&self) -> State {
-        State { plan: self.placer.plan.clone(), allowed: self.allowed, needs: self.needs.clone() }
+        State { plan: self.placer.plan.clone(), allowed: self.allowed, needs: self.needs.clone(), open_ground: self.saved.open_ground, ground: self.ground, own_blocks: self.own_blocks }
     }
 
     pub fn unsaved(&self) -> bool {
@@ -174,17 +305,54 @@ impl Placing {
 
     /// The bar offers the objects.
     pub fn offered(&self) -> bool {
-        self.tools.any() && !self.locked
+        self.tools.places() && !self.locked
     }
 
     /// Hint of the editors that only show the objects.
     pub fn only_shown(&self) -> Option<&'static str> {
-        (!self.tools.any() && (self.locked || !self.placer.plan.items().is_empty())).then_some("The objects of this track are edited in the \"OpenTMF\" editor.")
+        let why = if self.tools.any() {
+            "The objects of this track stay as they are. Add their add-on in the launcher to change them."
+        } else {
+            "The objects of this track are edited in the \"OpenTMF\" editor."
+        };
+        (!self.tools.places() && (self.locked || !self.placer.plan.items().is_empty())).then_some(why)
     }
 
     /// A click on the tile of `tool`: takes it, or lays it down again.
-    pub fn pick(&self, tool: Tool) -> Act {
-        Act::Tool(if self.placer.tool() == tool { Tool::Select } else { tool })
+    pub fn pick(&self, tile: Tile) -> Act {
+        if self.tile() == tile { Act::Tool(Tool::Select) } else { Act::Tile(tile) }
+    }
+
+    /// The one in the hand.
+    pub fn tile(&self) -> Tile {
+        let tool = self.placer.tool();
+        Tile { tool, kind: (tool == Tool::Gate).then_some(self.placer.sizes.kind) }
+    }
+
+    /// What fits into the nine slots needs no folders.
+    pub fn bar(&self) -> Vec<BarTile> {
+        let all = self.tools.tiles();
+        if let Some(g) = self.inside {
+            return self.tools.tiles_of(g).into_iter().map(BarTile::Tile).collect();
+        }
+        if all.len() <= 9 {
+            return all.into_iter().map(BarTile::Tile).collect();
+        }
+        let folders = Group::ALL.into_iter().filter(|g| !self.tools.tiles_of(*g).is_empty()).map(BarTile::Folder);
+        folders.chain(all.into_iter().filter(|t| Group::of(t.tool).is_none()).map(BarTile::Tile)).collect()
+    }
+
+    /// Out of the folder, then out of the tools.
+    pub fn leave(&mut self) {
+        self.placer.cancel();
+        self.open = self.inside.take().is_some();
+    }
+
+    pub fn take(&mut self, tile: Tile) {
+        self.placer.set_tool(tile.tool);
+        if let Some(kind) = tile.kind {
+            self.placer.sizes.kind = kind;
+        }
     }
 
     pub fn mark_saved(&mut self) {
@@ -210,6 +378,11 @@ impl Placing {
         [self.history.can_undo(), self.history.can_redo()]
     }
 
+    /// Counts the undo steps made so far.
+    pub fn steps(&self) -> u64 {
+        self.history.recorded()
+    }
+
     pub fn undo(&mut self, back: bool) {
         self.placer.cancel();
         let state = if back { self.history.undo() } else { self.history.redo() };
@@ -217,6 +390,7 @@ impl Placing {
         self.placer.set_plan(s.plan);
         self.allowed = s.allowed;
         self.needs = s.needs;
+        self.ground = s.ground;
         self.after_change();
     }
 
@@ -229,6 +403,12 @@ impl Placing {
         match self.placer.plan.finished().course(&self.needs) {
             Ok(mut c) => {
                 c.allow_items(self.allowed);
+                c.open_ground = self.saved.open_ground;
+                c.ground = self.ground;
+                c.own_blocks = self.own_blocks;
+                if let Err(why) = self.add_doors(&mut c) {
+                    self.say(why);
+                }
                 Some((c != Course::default()).then(|| c.to_string()))
             }
             Err(e) => {
@@ -238,14 +418,53 @@ impl Placing {
         }
     }
 
+    fn add_doors(&self, c: &mut Course) -> Result<(), Text> {
+        let all = self.doors.iter().filter(|d| c.objects.add(**d).is_err()).count() == 0;
+        if all { Ok(()) } else { Err(Text::new("Not every gate fits on the track: %1 are the most.").with(MAX_GATES)) }
+    }
+
+    /// The ground of a track on open ground, if it can be changed here.
+    pub fn ground(&self) -> Option<Ground> {
+        (self.tools.any() && !self.locked && self.saved.open_ground).then_some(self.ground)
+    }
+
+    pub fn set_ground(&mut self, ground: Ground) {
+        if self.ground().is_some_and(|g| g != ground) {
+            self.ground = ground;
+            self.commit();
+        }
+    }
+
+    /// The track has own blocks beside its objects now, or none any more.
+    pub fn set_own_blocks(&mut self, on: bool) {
+        self.changed |= std::mem::replace(&mut self.own_blocks, on) != on;
+    }
+
+    /// The gates that stand in the openings now.
+    pub fn set_doors(&mut self, doors: Vec<Object>) {
+        if self.doors != doors {
+            self.doors = doors;
+            self.changed = true;
+            self.problems = None;
+        }
+    }
+
+    pub fn objects(&self) -> impl Iterator<Item = Object> + '_ {
+        self.placer.plan.items().iter().filter_map(|i| if let tmf_place::Item::Object(o) = i { Some(*o) } else { None })
+    }
+
+    pub fn doors(&self) -> &[Object] {
+        &self.doors
+    }
+
     /// Why the objects cannot be saved.
     pub fn unfinished(&self) -> Option<Text> {
-        if self.locked { None } else { self.placer.plan.course(&self.needs).err() }
+        if self.locked { None } else { self.placer.plan.course(&self.needs).and_then(|mut c| self.add_doors(&mut c)).err() }
     }
 
     /// The track plays with added rules, so a test drive needs them.
     pub fn has_modes(&self) -> bool {
-        self.placer.plan.finished().course(&self.needs).is_ok_and(|c| c.modes().next().is_some())
+        !self.doors.is_empty() || self.placer.plan.finished().course(&self.needs).is_ok_and(|c| c.modes().next().is_some())
     }
 
     pub fn say(&mut self, text: impl Into<Text>) {
@@ -260,7 +479,7 @@ impl Placing {
 
     /// Whether anything needs the faces of the track.
     fn wants_world(&self) -> bool {
-        self.open || !self.placer.plan.items().is_empty()
+        self.open || self.watched || !self.placer.plan.items().is_empty()
     }
 
     /// Takes a finished world and starts the next one, on a thread: a large track takes a moment.
@@ -324,7 +543,11 @@ impl Placing {
     }
 
     pub fn check(&mut self) {
-        self.problems = self.ready.then(|| tmf_place::check(&self.placer.world, &self.placer.plan, Wants { lines: false, laps: 1, cars: 0 }));
+        self.problems = self.ready.then(|| {
+            let mut all = tmf_place::check(&self.placer.world, &self.placer.plan, Wants { lines: false, laps: 1, cars: 0 });
+            all.extend(tmf_place::check::doors(&self.placer.plan, &self.doors));
+            all
+        });
         if !self.ready {
             self.say("The track is still being prepared. Try again in a moment.");
         }
@@ -346,10 +569,16 @@ impl Placing {
         self.needs.contains(&"collision")
     }
 
-    pub fn set_collide(&mut self, on: bool) {
-        self.needs.retain(|n| *n != "collision");
+    /// Whether the drivers can place portals of their own: the track asks for it, or has portals or surfaces for them.
+    pub fn portals_for_all(&self) -> bool {
+        self.placer.plan.finished().course(&self.needs).is_ok_and(|c| c.needs("portal"))
+    }
+
+    /// A mode the track asks for by name.
+    pub fn set_need(&mut self, mode: &'static str, on: bool) {
+        self.needs.retain(|n| *n != mode);
         if on {
-            self.needs.push("collision");
+            self.needs.push(mode);
         }
         self.commit();
     }
@@ -357,8 +586,7 @@ impl Placing {
     /// What lies under the pointer, and the heading the viewer looks in.
     pub fn point(&mut self, ray: Option<(Vec3, Vec3)>, facing: f32) {
         self.placer.facing = facing;
-        let hit: Option<Hit> = ray.and_then(|(eye, d)| self.placer.world.ray(eye, d, 5000.0));
-        self.placer.point_at(hit);
+        self.placer.aim(ray);
     }
 
     pub fn release(&mut self) {
@@ -403,21 +631,82 @@ impl Placing {
         } else if self.placer.tool() != Tool::Select {
             self.placer.set_tool(Tool::Select);
         } else if self.placer.selected.take().is_none() {
-            self.open = false;
+            self.leave();
         }
     }
 
-    /// Everything on the track, and with the panel open what a click would place.
+    /// Number of the pair, place and look of the portals, with the panel open also of the one a click would place.
+    pub fn portals(&self) -> Vec<(u16, tmf_modes::portals::Gate, Look)> {
+        let gate = |i: &tmf_place::Item, look| if let tmf_place::Item::Portal(n, g) = i { Some((*n, *g, look)) } else { None };
+        let placed = self.placer.plan.items().iter().enumerate();
+        let mut all: Vec<_> = placed.filter_map(|(i, o)| gate(o, if self.open && self.placer.selected == Some(i) { Look::Selected } else { Look::Placed })).collect();
+        if self.open {
+            all.extend(self.placer.preview().iter().filter_map(|i| gate(i, Look::Coming)));
+        }
+        all
+    }
+
+    /// Everything on the track but its portals, and with the panel open what a click would place.
     pub fn picture(&self) -> (Boxes, Boxes) {
+        self.picture_without(false, |_, _| false)
+    }
+
+    /// Without the things which `drawn` puts into the picture itself; `surfaces`: those for portals are in it already.
+    pub fn picture_without(&self, surfaces: bool, mut drawn: impl FnMut(&Object, Look) -> bool) -> (Boxes, Boxes) {
         let (mut solid, mut glass) = (Boxes::new(), Boxes::new());
         for (i, item) in self.placer.plan.items().iter().enumerate() {
-            let look = if self.open && self.placer.selected == Some(i) { Look::Selected } else { Look::Placed };
-            tmf_place::shape(item, look, &mut solid, &mut glass);
+            let picked = self.open && self.placer.selected == Some(i);
+            let look = if picked { Look::Selected } else { Look::Placed };
+            if let tmf_place::Item::Object(o) = item
+                && drawn(o, look)
+            {
+                // Where a chosen one goes or throws is not to be seen on itself.
+                if picked && matches!(o, Object::Lift { .. } | Object::Jump { .. }) {
+                    let mut way = Boxes::new();
+                    tmf_place::shape(item, Look::Selected, &mut way, &mut glass);
+                    solid.extend(way.into_iter().skip(1));
+                }
+                continue;
+            }
+            match item {
+                tmf_place::Item::Portal(..) => {}
+                // The edges stay: they are all there is of one that reaches no surface.
+                tmf_place::Item::Area(_) if surfaces && !picked => tmf_place::shape(item, look, &mut solid, &mut Boxes::new()),
+                _ => tmf_place::shape(item, look, &mut solid, &mut glass),
+            }
         }
         if self.open {
-            self.placer.preview().iter().for_each(|i| tmf_place::shape(i, Look::Coming, &mut solid, &mut glass));
+            for i in self.placer.preview() {
+                let done = match &i {
+                    tmf_place::Item::Object(o) => drawn(o, Look::Coming),
+                    tmf_place::Item::Portal(..) => true,
+                    _ => false,
+                };
+                if !done {
+                    tmf_place::shape(&i, Look::Coming, &mut solid, &mut glass);
+                }
+            }
+            self.links().into_iter().for_each(|(a, b)| tmf_place::link(a, b, &mut solid));
+            if let Some((at, _)) = self.placer.refused() {
+                tmf_place::no_room(&at, &mut glass);
+            }
         }
         (solid, glass)
+    }
+
+    /// From the selected thing, or what a click would place, to all it works with.
+    fn links(&self) -> Vec<(Vec3, Vec3)> {
+        let items = self.placer.plan.items();
+        let (from, own) = match self.placer.selected.and_then(|i| Some((*items.get(i)?, i))) {
+            Some((item, i)) => (item, Some(i)),
+            None => match self.placer.preview().first() {
+                Some(item) => (*item, None),
+                None => return Vec::new(),
+            },
+        };
+        let over = |i: &tmf_place::Item| i.ground() + Vec3::Y;
+        let others = items.iter().enumerate().filter(|(i, o)| Some(*i) != own && from.works_with(o));
+        others.map(|(_, o)| (over(&from), over(o))).collect()
     }
 
     /// Names over the things: point in the world and text.
@@ -472,7 +761,81 @@ mod tests {
         assert!(Placing::begin(Tools::default(), Ok(None)).is_none());
         let p = Placing::begin(Tools::default(), Ok(Some("opentmf-mode 1\nitembox 1 2 3\n"))).unwrap();
         assert_eq!(p.placer.plan.items().len(), 1, "drawn and watched, although there is no button");
-        assert_eq!(Tools { portals: true, ..Default::default() }.list(), [Tool::Select, Tool::Portal, Tool::Grid]);
+        assert_eq!(Tools { portals: true, ..Default::default() }.list(), [Tool::Select, Tool::Portal, Tool::Surface, Tool::Grid]);
+        assert_eq!(Tools { machines: true, ..Default::default() }.objects(), [Tool::Plate, Tool::Gate, Tool::Switch, Tool::Lift, Tool::Jump, Tool::Cube, Tool::Tower, Tool::Gravity, Tool::Grid]);
+    }
+
+    #[test]
+    fn what_works_together_is_joined_by_lines() {
+        let text = "opentmf-mode 1\nplate 1 0 3 0 8 4 5 hold\ngate 9 0 3 0 8 4 5\ngate 20 0 3 0 8 4 6\nitembox 1 2 3\n";
+        let mut p = Placing::begin(ALL, Ok(Some(text))).unwrap();
+        p.open = true;
+        let find = |p: &Placing, x: f32| p.placer.plan.items().iter().position(|i| i.ground().x == x).unwrap();
+        p.placer.selected = Some(find(&p, 9.0));
+        assert_eq!(p.links(), [(Vec3::new(9.0, 1.0, 3.0), Vec3::new(1.0, 1.0, 3.0))]);
+        p.placer.selected = Some(find(&p, 20.0));
+        assert!(p.links().is_empty());
+        let before = p.picture().0.len();
+        p.placer.selected = Some(find(&p, 9.0));
+        assert_eq!(p.picture().0.len(), before + 1);
+    }
+
+    #[test]
+    fn every_kind_of_gate_has_its_tile() {
+        let mut p = Placing::begin(ALL, Ok(None)).unwrap();
+        let gates: Vec<Tile> = ALL.tiles().into_iter().filter(|t| t.tool == Tool::Gate).collect();
+        assert_eq!(gates.iter().map(|t| t.kind.unwrap()).collect::<Vec<_>>(), GateKind::ALL);
+        assert!(gates.iter().enumerate().all(|(i, a)| gates[..i].iter().all(|b| a.name() != b.name())));
+        for t in gates {
+            assert_eq!(p.pick(t), Act::Tile(t));
+            p.take(t);
+            assert_eq!((p.tile(), p.placer.sizes.kind), (t, t.kind.unwrap()));
+            assert_eq!(p.pick(t), Act::Tool(Tool::Select));
+        }
+        let bars = Tools { coop: true, ..Default::default() }.tiles();
+        assert_eq!(bars.iter().filter(|t| t.tool == Tool::Gate).count(), 1);
+    }
+
+    #[test]
+    fn every_tile_is_in_one_place_of_the_bar_and_has_a_key() {
+        let mut p = Placing::begin(ALL, Ok(None)).unwrap();
+        p.open = true;
+        let mut seen = Vec::new();
+        let root = p.bar();
+        assert!(root.len() <= 9, "{root:?}");
+        for t in root {
+            match t {
+                BarTile::Tile(t) => seen.push(t),
+                BarTile::Folder(g) => {
+                    p.inside = Some(g);
+                    let inner = p.bar();
+                    assert!(inner.len() <= 9);
+                    seen.extend(inner.into_iter().map(|t| if let BarTile::Tile(t) = t { t } else { panic!("a folder in {g:?}") }));
+                    p.leave();
+                    assert!(p.open && p.inside.is_none());
+                }
+            }
+        }
+        let all = ALL.tiles();
+        assert!(seen.len() == all.len() && all.iter().all(|t| seen.contains(t)), "{seen:?}");
+        p.leave();
+        assert!(!p.open);
+        let few = Placing::begin(Tools { items: true, ..Default::default() }, Ok(None)).unwrap();
+        assert!(few.bar().iter().all(|t| matches!(t, BarTile::Tile(_))));
+    }
+
+    /// Without the add-on its tools are away, and what the track has of it stays.
+    #[test]
+    fn an_addon_that_is_off_shows_no_tools_and_loses_nothing() {
+        assert_eq!(Tools::unlocked(|_| true), Tools::ALL);
+        let bare = Tools::unlocked(|_| false);
+        assert!(bare.any() && bare.objects().is_empty());
+        let text = "opentmf-mode 1\nneeds items\nitembox 1 2 3\n";
+        let mut p = Placing::begin(bare, Ok(Some(text))).unwrap();
+        assert!(!p.offered() && p.only_shown().is_some());
+        p.set_own_blocks(true);
+        let after = p.take_text().unwrap().unwrap();
+        assert!(after.contains("itembox 1 2 3") && after.contains("blocks own"), "{after}");
     }
 
     #[test]
@@ -511,6 +874,38 @@ mod tests {
     }
 
     #[test]
+    fn open_ground_survives_every_change_of_the_objects() {
+        let text = tmf_editor::map::OPEN_GROUND_TEXT;
+        let mut p = Placing::begin(ALL, Ok(Some(text))).unwrap();
+        p.open = true;
+        settle(&mut p, vec![block(0.0, 1.0)]);
+        assert!(!p.has_modes() && !p.unsaved() && p.take_text().is_none());
+        p.placer.set_tool(Tool::ItemBox);
+        click(&mut p, 8.0, 8.0);
+        let placed = p.take_text().unwrap().unwrap();
+        assert!(tmf_editor::mode_chunk::says_open_ground(&placed) && placed.contains("itembox"), "{placed}");
+        p.mark_saved();
+        p.undo(true);
+        assert_eq!(p.take_text().unwrap().as_deref(), Some(text));
+        p.set_ground(Ground::Moon);
+        assert_eq!((p.take_text().unwrap().as_deref(), p.unsaved()), (Some("opentmf-mode 1\nground open moon\n"), true));
+        p.undo(true);
+        assert_eq!((p.take_text().unwrap().as_deref(), p.ground()), (Some(text), Some(Ground::Grass)));
+        p.undo(false);
+        assert_eq!(p.ground(), Some(Ground::Moon));
+        let mut plain = Placing::begin(ALL, Ok(None)).unwrap();
+        plain.set_ground(Ground::Moon);
+        assert!(plain.ground().is_none() && plain.take_text().is_none(), "the stadium has its own ground");
+        // What cannot be read as a whole is no open ground for the modes either, except behind a line that can.
+        for (t, ground) in tmf_editor::mode_chunk::GROUND_LINES {
+            let t = format!("opentmf-mode 1\n{t}\n");
+            if let Ok(c) = Course::parse(&t) {
+                assert_eq!(c.open_ground.then_some(c.ground), *ground, "{t:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_portal_alone_is_not_saved_quietly() {
         let mut p = open();
         p.placer.set_tool(Tool::Portal);
@@ -518,6 +913,16 @@ mod tests {
         assert!(p.unfinished().is_some() && p.take_text() == Some(None));
         click(&mut p, 40.0, 6.0);
         assert!(p.unfinished().is_none() && p.take_text().unwrap().unwrap().contains("portal"));
+    }
+
+    #[test]
+    fn gates_beyond_the_limit_are_not_dropped_quietly() {
+        let mut p = open();
+        let gate = Object::parse_line("gate 1 2 3 0 16 4 1 bars").unwrap().unwrap();
+        p.set_doors(vec![gate; MAX_GATES]);
+        assert!(p.unfinished().is_none());
+        p.set_doors(vec![gate; MAX_GATES + 1]);
+        assert_eq!(p.unfinished(), Some(Text::new("Not every gate fits on the track: %1 are the most.").with(MAX_GATES)));
     }
 
     #[test]

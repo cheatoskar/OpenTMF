@@ -4,8 +4,12 @@
 //! * `CAR_FORWARD_LOCAL`: forward axis of the car in vehicle coordinates.
 //! * `Handedness`: the physics delivers a right-handed system (Y up, car forward +Z, so "right" = -X); default, toggle with H.
 
+use std::sync::Arc;
+
 use glam::{Mat4, Quat, Vec3};
 use tmf_scene::{CameraPose, RaceCamera};
+
+use crate::water::{Water, WaterCamera};
 
 #[path = "replay_camera.rs"]
 pub mod replay;
@@ -344,6 +348,9 @@ pub struct Camera {
     /// (`media::follow`).
     pub clip_view: Option<RaceCamera>,
     pub clip_shot: bool,
+    /// The water of the loaded track.
+    pub water: Arc<Water>,
+    water_cam: WaterCamera,
 }
 
 pub fn yaw_pitch_to_dir(yaw: f32, pitch: f32) -> Vec3 {
@@ -392,6 +399,8 @@ impl Camera {
             replay_ahead: None,
             clip_view: None,
             clip_shot: false,
+            water: Arc::default(),
+            water_cam: WaterCamera::default(),
         }
     }
 
@@ -577,6 +586,21 @@ impl Camera {
         // Keep yaw/pitch current for switching to the free camera.
         self.yaw = fwd.x.atan2(fwd.z);
         self.pitch = fwd.y.clamp(-1.0, 1.0).asin();
+    }
+
+    /// Near the water the water camera takes the place of "Behind" and "Close" (and of our chase camera); the internal,
+    /// free and replay cameras go below the surface.
+    pub fn keep_above_water(&mut self, car: Vec3, rot: Quat) {
+        let follows = match self.shown_mode() {
+            CamMode::Race(c) => c != CAM3_INTERNAL,
+            CamMode::Chase => self.replay_view.is_none(),
+            CamMode::Free => false,
+        };
+        if !follows || self.water.is_empty() {
+            self.water_cam.off();
+        } else if let Some(pose) = self.water_cam.pose(&self.water, self.pos, car, rot) {
+            self.set_race_pose(&pose);
+        }
     }
 
     /// Mouse look of the free camera: `dx`, `dy` in pixels, `height` the window height in pixels, `roll_mode` while a

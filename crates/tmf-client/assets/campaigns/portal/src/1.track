@@ -1,0 +1,27 @@
+# The first pair: the deck ends at a panel, and the panel to come out of stands beyond the canal, beside it.
+name Portals 1 - First Pair
+uid OpenTMF_Portals_01
+mood Day
+medals 26780 18490 14020 10200
+text needs portal
+text portal on StadiumCircuit StadiumRoadTurbo
+water 0 10 31 14
+
+block StadiumRoadMainStartLine 16 2 3 N
+block StadiumPlatformToRoadMain 16 1 4 S
+block StadiumPlatformRoad 16 1 5 N to 16 1 7
+block StadiumCircuitBase 16 1 8 N to 16 2 8
+
+# the far bank, back towards the water and round the corner
+block StadiumCircuitBase 19 1 19 N to 19 2 19
+block StadiumRoadMain 19 1 16 N to 19 1 18
+block StadiumRoadMain 20 1 16 W
+block StadiumRoadMainCheckpoint 21 1 16 W
+block StadiumRoadMain 22 1 16 W to 23 1 16
+block StadiumCircuitBase 24 1 16 N
+
+# the finish in the middle of the water
+block StadiumCircuitBase 30 2 12 N to 30 4 12
+block StadiumPlatformRoad 28 2 12 N to 29 2 12
+block StadiumPlatformToRoadMain 27 2 12 E
+block StadiumRoadMainFinishLine 26 3 12 E

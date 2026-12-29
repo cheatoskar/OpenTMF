@@ -3,6 +3,8 @@
 
 #include "fv_shim.h"
 #include "fv_shim_internal.h"
+#include "fv_shim_lift.h"
+#include "fv_shim_portal.h"
 
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/native.h>
@@ -416,10 +418,66 @@ FV_API int32_t fv_sandbox_read_wheels(const FvSandbox *sandbox, FvWheelSuspensio
     FV_GUARD_END
 }
 
+namespace {
+
+FvBodyMotion MotionOf(const FvStateView &s) {
+    FvBodyMotion m{};
+    std::memcpy(m.position, s.car.position, sizeof(m.position));
+    std::memcpy(m.rotation, s.car.rotation, sizeof(m.rotation));
+    std::memcpy(m.linear_speed, s.car.linear_speed, sizeof(m.linear_speed));
+    std::memcpy(m.angular_speed, s.car.angular_speed, sizeof(m.angular_speed));
+    return m;
+}
+
+// A tick as seen from the lift that carries the car, see fv_shim_lift.cpp.
+int32_t AdvanceWithLifts(FvSandbox *sandbox, uint32_t ticks, FvStateView *out) {
+    if (ticks != 1u || out == nullptr) return Fail(FV_ERR_INVALID_ARGUMENT, "with lifts one tick at a time");
+    float off[3] = {}, lift[3] = {};
+    const bool carried = fv_shim::CarriedBy(*sandbox->lifts, off, lift);
+    FvStateView before{};
+    if (carried) {
+        if (const int32_t code = fv_sandbox_read_state(sandbox, &before); code != FV_OK) return code;
+        FvBodyMotion m = MotionOf(before);
+        for (int i = 0; i < 3; ++i) m.linear_speed[i] -= off[i];
+        if (const int32_t code = fv_sandbox_set_motion(sandbox, &m); code != FV_OK) return code;
+    }
+    {
+        const fv_shim::PortalScope portals(sandbox->portals.get());
+        const fv_shim::LiftScope lifts(sandbox->lifts.get());
+        auto view = sandbox->sandbox.AdvanceTicks(1u);
+        if (!view) return FailSandbox("AdvanceTicks", view.Error());
+        FillState(view.Value(), out);
+    }
+    // A respawn has put the car somewhere else.
+    if (!carried || out->respawn_count != before.respawn_count) return FV_OK;
+    FvBodyMotion m = MotionOf(*out);
+    for (int i = 0; i < 3; ++i) {
+        m.linear_speed[i] += lift[i];
+        m.position[i] += lift[i] * 0.001f * static_cast<float>(sandbox->tickMs);
+    }
+    std::memcpy(out->car.position, m.position, sizeof(m.position));
+    std::memcpy(out->car.linear_speed, m.linear_speed, sizeof(m.linear_speed));
+    return fv_sandbox_set_motion(sandbox, &m);
+}
+
+}  // namespace
+
+FV_API int32_t fv_sandbox_turbo_progress(const FvSandbox *sandbox, float *out) {
+    FV_GUARD_BEGIN
+    if (sandbox == nullptr || out == nullptr) return Fail(FV_ERR_INVALID_ARGUMENT, "NULL-Argument");
+    auto view = sandbox->sandbox.ReadState();
+    if (!view) return FailSandbox("ReadState", view.Error());
+    *out = view.Value().car.turboProgress;
+    return FV_OK;
+    FV_GUARD_END
+}
+
 FV_API int32_t fv_sandbox_advance(FvSandbox *sandbox, uint32_t ticks, FvStateView *out) {
     FV_GUARD_BEGIN
     if (sandbox == nullptr) return Fail(FV_ERR_INVALID_ARGUMENT, "sandbox == NULL");
     if (ticks == 0u) return fv_sandbox_read_state(sandbox, out);
+    if (sandbox->lifts) return AdvanceWithLifts(sandbox, ticks, out);
+    const fv_shim::PortalScope portals(sandbox->portals.get());
     auto view = sandbox->sandbox.AdvanceTicks(ticks);
     if (!view) return FailSandbox("AdvanceTicks", view.Error());
     FillState(view.Value(), out);
@@ -463,6 +521,7 @@ FV_API int32_t fv_sandbox_restore(FvSandbox *sandbox, const FvSavedState *state,
     FV_GUARD_BEGIN
     if (sandbox == nullptr || state == nullptr) return Fail(FV_ERR_INVALID_ARGUMENT, "NULL-Argument");
     auto view = sandbox->sandbox.RestoreState(state->state);
+    if (sandbox->lifts) fv_shim::LeaveLift(*sandbox->lifts);
     if (!view) return FailSandbox("RestoreState", view.Error());
     FillState(view.Value(), out);
     return FV_OK;
@@ -552,6 +611,22 @@ FV_API int32_t fv_sandbox_car_ellipsoids(const FvSandbox *sandbox, FvEllipsoid *
 FV_API int32_t fv_sandbox_collision_triangle_count(const FvSandbox *sandbox, size_t *out_count) {
     if (sandbox == nullptr || out_count == nullptr) return Fail(FV_ERR_INVALID_ARGUMENT, "NULL-Argument");
     *out_count = sandbox->scene.collisionTriangles.size();
+    return FV_OK;
+}
+
+FV_API int32_t fv_sandbox_collision_triangles(const FvSandbox *sandbox, FvCollisionTriangle *buf, size_t cap,
+                                              size_t *out_len) {
+    if (sandbox == nullptr || out_len == nullptr || (buf == nullptr && cap != 0)) {
+        return Fail(FV_ERR_INVALID_ARGUMENT, "NULL-Argument");
+    }
+    const auto &all = sandbox->scene.collisionTriangles;
+    *out_len = all.size();
+    for (std::size_t i = 0; i < all.size() && i < cap; ++i) {
+        Copy3(buf[i].corners, all[i].a);
+        Copy3(buf[i].corners + 3, all[i].b);
+        Copy3(buf[i].corners + 6, all[i].c);
+        buf[i].surface = all[i].surface;
+    }
     return FV_OK;
 }
 

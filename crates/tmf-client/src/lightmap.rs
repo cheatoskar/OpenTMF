@@ -271,11 +271,22 @@ pub fn convert(
         cube: false,
     };
     let mut data = LightmapData { atlas, instance_rects: baked.instance_rects, encoding };
-    if !own {
+    if !own && even_light() {
         data.even_out(scene, &p.mesh_uv);
     }
     let lm = TrackLightmap { extras: SceneExtras { mesh_uv1: p.mesh_uv }, data };
     (Some(lm), line)
+}
+
+/// TMVS's switch "Even light on platforms", from the next track on; without the plugin the floors are always evened out.
+#[cfg(feature = "mods")]
+fn even_light() -> bool {
+    tmf_plugins::shader::tmvs_values().is_none_or(|v| v.get("EvenBlockLight") > 0.5)
+}
+
+#[cfg(not(feature = "mods"))]
+fn even_light() -> bool {
+    true
 }
 
 #[cfg(test)]

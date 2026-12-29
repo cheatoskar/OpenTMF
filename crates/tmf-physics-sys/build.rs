@@ -64,6 +64,7 @@ fn main() {
         );
     };
 
+    check_version(dist, layout.link_file);
     for name in &needed {
         println!("cargo:rerun-if-changed={}", dist.join(name).display());
     }
@@ -91,6 +92,32 @@ fn main() {
         for name in layout.runtime {
             copy_if_changed(&dist.join(name), &target.join(name));
         }
+    }
+}
+
+/// The header the scripts lay beside the library says which interface it was built with. An empty library is the
+/// placeholder of a `cargo check`, which does not link.
+fn check_version(dist: &Path, library: &str) {
+    if fs::metadata(dist.join(library)).is_ok_and(|m| m.len() == 0) {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", dist.join("fv_shim.h").display());
+    println!("cargo:rerun-if-changed=src/lib.rs");
+    let number = |file: PathBuf, before: &str| -> Option<u32> {
+        let text = fs::read_to_string(file).ok()?;
+        let rest = text.lines().find_map(|l| l.strip_prefix(before))?;
+        rest.trim_end_matches([';', 'u', ' ']).parse().ok()
+    };
+    let src = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let want = number(src, "pub const FV_SHIM_ABI_VERSION: u32 = ").expect("FV_SHIM_ABI_VERSION in src/lib.rs");
+    match number(dist.join("fv_shim.h"), "#define FV_SHIM_ABI_VERSION ") {
+        Some(got) if got == want => {}
+        got => panic!(
+            "\n\nThe ForeverValidator shim in {} has interface version {}, this source needs {want}.\n\
+             Build the C++ part again (scripts/build-fv*) or point TMF_FV_DIST to a folder that fits.\n\n",
+            dist.display(),
+            got.map_or("unknown (no fv_shim.h beside it)".to_string(), |v| v.to_string()),
+        ),
     }
 }
 

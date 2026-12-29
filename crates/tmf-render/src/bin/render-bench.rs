@@ -72,6 +72,7 @@ struct Args {
     particles: bool,
     shot_time: Option<f32>,
     car_time: Option<f32>,
+    car_pos: Option<Vec3>,
     ghost_time: Option<f32>,
     opponent_time: Option<f32>,
     car_spawn_rest: bool,
@@ -176,6 +177,7 @@ impl Default for Args {
             particles: false,
             shot_time: None,
             car_time: None,
+            car_pos: None,
             ghost_time: None,
             opponent_time: None,
             car_spawn_rest: false,
@@ -257,6 +259,7 @@ const HELP: &str = "render-bench [options]
   --particles           smoke and spark probe at the target point in the screenshot (particle API)
   --shot-time <s>       position along the drive in seconds instead of --shot-at
   --car-time <s>        car pose in the screenshot from this second of the drive (comparison with captures)
+  --car-pos x,y,z       the car at rest there in the screenshot, turned as at the start (water)
   --ghost-time <s>      also the car at this second of the drive as the player's own best-run ghost (glass look)
   --opponent-time <s>   also the car at this second of the drive as an opponent (solid)
   --letterbox T,B       scene only between the bars (fractions of the image height top/bottom), rest black
@@ -412,6 +415,10 @@ fn parse_args() -> Result<Args, String> {
             "--particles" => a.particles = true,
             "--shot-time" => a.shot_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
             "--car-time" => a.car_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
+            "--car-pos" => {
+                let v: Vec<f32> = val()?.split(',').map(|x| x.trim().parse::<f32>().map_err(|e| format!("--car-pos: {e}"))).collect::<Result<_, _>>()?;
+                a.car_pos = Some(Vec3::from_slice(v.get(..3).ok_or("--car-pos x,y,z")?));
+            }
             "--ghost-time" => a.ghost_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
             "--opponent-time" => a.opponent_time = Some(val()?.parse().map_err(|e| format!("{e}"))?),
             "--car-spawn-rest" => a.car_spawn_rest = true,
@@ -1623,7 +1630,7 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
     let format = if a.video_hdr {
         wgpu::TextureFormat::Rgba16Float
     } else {
-        wgpu::TextureFormat::Rgba8Unorm
+        tmf_render::OFFSCREEN_FORMAT
     };
     let t0 = Instant::now();
     let mut r = SceneRenderer::new(&device, &queue, format, settings(a), Some(&adapter));
@@ -1977,7 +1984,10 @@ fn run_offscreen(a: &Args, loaded: Loaded) -> Result<(), String> {
             Some(h) => println!("Headlight: texture {}, colour {:?}, night only {}", h.texture, h.color, h.night_only),
             None => println!("Headlight: none"),
         }
-        let rest = loaded.path.spawn_rest().filter(|_| a.car_spawn_rest);
+        let mut rest = loaded.path.spawn_rest().filter(|_| a.car_spawn_rest || a.car_pos.is_some());
+        if let (Some(pose), Some(at)) = (&mut rest, a.car_pos) {
+            pose.car.position = at.to_array();
+        }
         let mut dynamic = match &rest {
             _ if a.no_car => Vec::new(),
             Some(rest) => Path::pose_objects(rest, &dynset),
@@ -2234,6 +2244,7 @@ fn video_audio(a: &Args, s: &tmf_video::ExportSettings, loaded: &Loaded, weather
         horn,
         volumes: tmf_audio::Volumes { master, engine, effects, music },
         music: true,
+        clip: None,
         weather,
     };
     let t0 = Instant::now();
@@ -2314,12 +2325,7 @@ mod window {
             );
             let (device, queue) = device_for(&adapter)?;
             let caps = surface.get_capabilities(&adapter);
-            let format = caps
-                .formats
-                .iter()
-                .copied()
-                .find(|f| *f == f.remove_srgb_suffix())
-                .unwrap_or(caps.formats[0]);
+            let format = tmf_render::surface_format(&caps.formats).ok_or("Surface without a format")?;
             let size = window.inner_size();
             let mut config = surface
                 .get_default_config(&adapter, size.width.max(1), size.height.max(1))

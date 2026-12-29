@@ -14,6 +14,7 @@ use tmf_editor::catalog::Grid;
 use tmf_editor::clips::ClipCell;
 use tmf_render::{DynamicMaterial, DynamicMeshId, DynamicObject, SceneRenderer, TextureSource};
 use tmf_scene::{Material, Mesh, RenderScene};
+use tmf_track3d::pieces::dig::Mower;
 
 use crate::blockmesh::{self, BlockMeshes, Key, State};
 use crate::placing_run::Kept;
@@ -28,6 +29,76 @@ pub struct TerrainItem {
     key: (u32, [i32; 3]),
     /// Column it lies in, unless it reaches beyond it.
     cell: Option<[i32; 2]>,
+    /// The game shows it only near the camera (the blades of the lawn, 32 m).
+    detail: bool,
+}
+
+/// More cells per side than any environment of the game has: the ground is put together ([`Ground`]).
+const LARGE: u32 = 48;
+/// Cells per side of one piece of ground.
+const PIECE: i32 = 8;
+/// How far the blades of the lawn are drawn on a large ground (m).
+const BLADES: f32 = 160.0;
+
+/// The ground of a large map. One object per mesh and cell, as on the game's own sizes, would be 100000 at 128 x 128.
+#[derive(Default)]
+struct Ground {
+    /// The mesh of a whole piece by the parts it is made of.
+    pieces: HashMap<u64, Arc<Mesh>>,
+    /// Blades by the column their middle lies in.
+    blades: HashMap<[i32; 2], Vec<DynamicObject>>,
+}
+
+impl Ground {
+    /// Puts the parts of each piece into one mesh; every item keeps its look and its place.
+    fn join(&mut self, items: Vec<Item>, square: f32) -> Vec<Item> {
+        let mut by_piece: HashMap<([i32; 2], *const Material), Vec<Item>> = HashMap::new();
+        let mut order = Vec::new();
+        for i in items {
+            let c = center(&i.mesh, &i.transform).unwrap_or_default() / (square * PIECE as f32);
+            let key = ([c.x.floor() as i32, c.z.floor() as i32], Arc::as_ptr(&i.material));
+            by_piece.entry(key).or_insert_with(|| { order.push(key); Vec::new() }).push(i);
+        }
+        order.into_iter().map(|key| self.piece(key.0, &by_piece[&key], square)).collect()
+    }
+
+    fn piece(&mut self, at: [i32; 2], parts: &[Item], square: f32) -> Item {
+        use std::hash::{Hash, Hasher};
+        let origin = Vec3::new(at[0] as f32, 0.0, at[1] as f32) * (square * PIECE as f32);
+        let local = |i: &Item| Mat4::from_translation(-origin) * i.transform;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for i in parts {
+            (Arc::as_ptr(&i.mesh) as usize).hash(&mut h);
+            local(i).to_cols_array().map(f32::to_bits).hash(&mut h);
+        }
+        let mesh = self.pieces.entry(h.finish()).or_insert_with(|| {
+            let mut m = Mesh::default();
+            for i in parts {
+                let (t, first) = (local(i), m.vertices.len() as u32);
+                m.vertices.extend(i.mesh.vertices.iter().map(|v| tmf_scene::Vertex {
+                    position: t.transform_point3(Vec3::from_array(v.position)).to_array(),
+                    normal: t.transform_vector3(Vec3::from_array(v.normal)).normalize_or_zero().to_array(),
+                    ..*v
+                }));
+                m.indices.extend(i.mesh.indices.iter().map(|k| k + first));
+            }
+            Arc::new(m)
+        });
+        Item { mesh: mesh.clone(), material: parts[0].material.clone(), transform: Mat4::from_translation(origin), ground: true, detail: false }
+    }
+
+    /// The blades around `eye`, none from high above.
+    fn near(&self, eye: Vec3, square: f32, out: &mut Vec<DynamicObject>) {
+        if self.blades.is_empty() || eye.y > BLADES {
+            return;
+        }
+        let (n, c) = ((BLADES / square).ceil() as i32, [(eye.x / square).floor() as i32, (eye.z / square).floor() as i32]);
+        for x in c[0] - n..=c[0] + n {
+            for z in c[1] - n..=c[1] + n {
+                out.extend(self.blades.get(&[x, z]).into_iter().flatten().copied());
+            }
+        }
+    }
 }
 
 /// One thing the view shows.
@@ -38,6 +109,8 @@ struct Item {
     transform: Mat4,
     /// Plain ground, hidden in underground mode.
     ground: bool,
+    /// Ground that is only shown near the camera.
+    detail: bool,
 }
 
 /// What a map looks like with the models at hand: depends on nothing shown before.
@@ -68,8 +141,20 @@ fn arrange(ground: &[TerrainItem], kits: Kits<'_>, st: &EditorState, meshes: &Bl
     let clips = if kits.clips.is_some() { st.map.clip_cells(&st.cat, st.ground_y - 1) } else { Vec::new() };
     // What stands on the ground takes the terrain below away (`RemoveGroundBlockAt`).
     let mut built: HashSet<[i32; 3]> = clips.iter().filter(|c| c.ground).map(|c| c.cell).collect();
-    built.extend(st.map.occupancy(&st.cat).into_iter().filter(|(_, v)| v.iter().any(|&i| matches!(meshes.get(&Key::of(&st.map.blocks()[i])), State::Ready(_)))).map(|(c, _)| c));
-    for b in st.map.blocks() {
+    for (c, v) in st.map.occupancy(&st.cat) {
+        let mut ready = v.iter().map(|&i| &st.map.blocks()[i]).filter(|b| matches!(meshes.get(&Key::of(b)), State::Ready(_))).peekable();
+        if ready.peek().is_some() {
+            built.insert(c);
+        }
+        // A block in its air form was probed above the ground, so its model does not know the lawn it takes away.
+        if c[1] == st.ground_y && ready.any(|b| !b.is_ground()) {
+            covered.insert([c[0], c[2]]);
+        }
+    }
+    for (i, b) in st.map.blocks().iter().enumerate() {
+        if st.hidden.contains(&i) {
+            continue;
+        }
         let info = st.cat.get(&b.name);
         if info.is_some_and(|i| i.is_clip()) {
             continue;
@@ -83,7 +168,7 @@ fn arrange(ground: &[TerrainItem], kits: Kits<'_>, st: &EditorState, meshes: &Bl
         match meshes.get(&k) {
             State::Ready(m) => {
                 let Some(bt) = blockmesh::block_transform(&st.cat, b, &grid) else { continue };
-                a.items.extend(m.parts.iter().map(|p| Item { mesh: p.mesh.clone(), material: p.material.clone(), transform: bt * p.local, ground: false }));
+                a.items.extend(m.parts.iter().map(|p| Item { mesh: p.mesh.clone(), material: p.material.clone(), transform: bt * p.local, ground: false, detail: false }));
                 // Terrain replaces the plain ground of its column at any height; which ground its probe removed says
                 // nothing about that.
                 if terrain {
@@ -112,18 +197,18 @@ fn arrange(ground: &[TerrainItem], kits: Kits<'_>, st: &EditorState, meshes: &Bl
             if c.ground {
                 covered.insert([c.cell[0], c.cell[2]]);
             }
-            a.items.extend(kit.place(c, grid).map(|(p, transform)| Item { mesh: p.mesh.clone(), material: p.material.clone(), transform, ground: false }));
+            a.items.extend(kit.place(c, grid).map(|(p, transform)| Item { mesh: p.mesh.clone(), material: p.material.clone(), transform, ground: false, detail: false }));
         }
     }
     if let Some(kit) = kits.pylons {
         for py in pylon::place(st, kit.heights.len()) {
             a.pylons += 1;
             let parts = &kit.heights[py.cells as usize - 1];
-            a.items.extend(parts.iter().map(|p| Item { mesh: p.mesh.clone(), material: p.material.clone(), transform: py.transform * p.local, ground: false }));
+            a.items.extend(parts.iter().map(|p| Item { mesh: p.mesh.clone(), material: p.material.clone(), transform: py.transform * p.local, ground: false, detail: false }));
         }
     }
     let left = ground.iter().filter(|t| !removed.contains(&t.key) && t.cell.is_none_or(|c| !covered.contains(&c)));
-    a.items.extend(left.map(|t| Item { mesh: t.mesh.clone(), material: t.material.clone(), transform: t.transform, ground: true }));
+    a.items.extend(left.map(|t| Item { mesh: t.mesh.clone(), material: t.material.clone(), transform: t.transform, ground: true, detail: t.detail }));
     a
 }
 
@@ -167,7 +252,7 @@ pub fn split_decoration(scene: &RenderScene, grid: &Grid, start_cell: [i32; 3]) 
                 let mesh = meshes[i.mesh as usize].clone();
                 let key = blockmesh::removal_key(mesh.vertices.len() as u32, c);
                 let cell = column_of(&mesh, &t, grid);
-                terrain.push(TerrainItem { cell, mesh, material: materials.get(i.material as usize).cloned().unwrap_or_default(), transform: t, key });
+                terrain.push(TerrainItem { detail: i.lod_far_distance > 0.0, cell, mesh, material: materials.get(i.material as usize).cloned().unwrap_or_default(), transform: t, key });
             }
             _ => stat.instances.push(i.clone()),
         }
@@ -181,12 +266,38 @@ pub fn split_decoration(scene: &RenderScene, grid: &Grid, start_cell: [i32; 3]) 
         .map(|t| {
             let transform = Mat4::from_translation(shift) * t.transform;
             let c = center(&t.mesh, &transform).unwrap_or_default();
-            TerrainItem { mesh: t.mesh.clone(), material: t.material.clone(), transform, key: blockmesh::removal_key(t.mesh.vertices.len() as u32, c), cell: t.cell.map(|c| [c[0] + 1, c[1]]) }
+            TerrainItem { mesh: t.mesh.clone(), material: t.material.clone(), transform, key: blockmesh::removal_key(t.mesh.vertices.len() as u32, c), cell: t.cell.map(|c| [c[0] + 1, c[1]]), detail: t.detail }
         })
         .collect();
     terrain.extend(copies);
     share_terrain_meshes(&mut terrain);
     (stat, terrain)
+}
+
+/// Repeats the ground of the play area `from` over the larger area `to`: the empty map is loaded at the size of the
+/// environment only, and every cell of its open ground is the same.
+pub fn spread_ground(terrain: Vec<TerrainItem>, from: &Grid, to: &Grid) -> Vec<TerrainItem> {
+    let (n, m) = ([from.size[0] as i32, from.size[2] as i32], [to.size[0] as i32, to.size[2] as i32]);
+    if n == m {
+        return terrain;
+    }
+    let mut out = Vec::with_capacity(terrain.len() * (m[0] * m[1]) as usize / (n[0] * n[1]).max(1) as usize);
+    for t in &terrain {
+        let Some(c) = center(&t.mesh, &t.transform) else { continue };
+        let at = [(c.x / from.square_size).floor() as i32, (c.z / from.square_size).floor() as i32];
+        for x in (at[0]..m[0]).step_by(n[0].max(1) as usize) {
+            for z in (at[1]..m[1]).step_by(n[1].max(1) as usize) {
+                let shift = Vec3::new((x - at[0]) as f32, 0.0, (z - at[1]) as f32) * from.square_size;
+                out.push(TerrainItem {
+                    key: blockmesh::removal_key(t.mesh.vertices.len() as u32, c + shift),
+                    transform: Mat4::from_translation(shift) * t.transform,
+                    cell: t.cell.map(|_| [x, z]),
+                    ..t.clone()
+                });
+            }
+        }
+    }
+    out
 }
 
 /// FV bakes every terrain cell into its own mesh; moved to their centre (and their texture
@@ -234,7 +345,7 @@ fn mesh_hash(m: &Mesh) -> u64 {
     h.finish()
 }
 
-fn dynamic_material(src: &dyn TextureSource, m: &Material) -> Option<DynamicMaterial> {
+pub(crate) fn dynamic_material(src: &dyn TextureSource, m: &Material) -> Option<DynamicMaterial> {
     let (class, texture) = tmf_render::material_setup(src, m);
     let class = class?;
     let c = tmf_render::material::surface_color(m.surface_id, m.water);
@@ -263,9 +374,12 @@ pub struct EditorScene {
     ids: HashMap<(u64, String, u8, bool), Option<DynamicMeshId>>,
     hashes: HashMap<usize, (Arc<Mesh>, u64)>,
     terrain: Vec<TerrainItem>,
+    ground: Ground,
     pub objects: Vec<DynamicObject>,
     /// Footprint cells of blocks whose meshes are not there yet.
     pub pending_cells: Vec<[i32; 3]>,
+    /// Models are still on their way. Blocks without a model stay in `pending_cells`, but nobody has to wait for them.
+    pub loading: bool,
     /// Pylon meshes of the map's environment (see [`crate::pylon`]).
     pub pylons: Option<pylon::Kit>,
     pub pylon_count: usize,
@@ -273,7 +387,7 @@ pub struct EditorScene {
     pub clips: Option<clipkit::Kit>,
     /// End pieces at the cursor and what they were worked out for.
     cursor_clips: Option<(CursorKey, Vec<ClipCell>)>,
-    composed: Option<(u64, u64, u64)>,
+    composed: Option<(u64, u64, u64, Vec<usize>)>,
     /// Underground mode: the cells of the play area are drawn without their terrain.
     hide_terrain: bool,
     /// Milliseconds spent registering new meshes since the last compose.
@@ -282,6 +396,12 @@ pub struct EditorScene {
     scene_mats: HashMap<MatKey, u32>,
     /// A registered mesh uses a material the static scene lacks (a reload adds it).
     pub missing_materials: bool,
+    /// Materials of freely standing blocks of the game that no other list has.
+    wanted: Vec<Material>,
+    /// The tunnels of the track, and the grass without what grew in them, by its mesh and place.
+    tunnels: Vec<(tmf_track3d::pieces::tunnel::Way, tmf_track3d::pieces::Pose)>,
+    mower: Option<Mower>,
+    mown: HashMap<(usize, [u32; 16]), Option<Arc<Mesh>>>,
     pub stats: Stats,
     /// Faces for placing objects, only while that is possible.
     kept: Kept,
@@ -309,12 +429,42 @@ impl EditorScene {
                 scene.materials.push((*m).clone());
             }
         }
+        for m in &self.wanted {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.scene_mats.entry(mat_key(m)) {
+                e.insert(scene.materials.len() as u32);
+                scene.materials.push(m.clone());
+            }
+        }
         self.missing_materials = false;
+    }
+
+    /// A mesh of an own block. One of the game looks like the others of its kind and keeps their order of faces that lie
+    /// in each other; drawn plainly, those flicker.
+    pub(crate) fn add_piece_mesh(&mut self, scene: &mut SceneRenderer, src: &dyn TextureSource, mesh: &Mesh, m: &Material) -> Option<DynamicMeshId> {
+        let id = scene.add_dynamic_mesh(mesh, dynamic_material(src, m)?);
+        match self.scene_mats.get(&mat_key(m)) {
+            Some(&i) => _ = scene.use_scene_material(id, i),
+            None if tmf_track3d::pieces::build::material(&m.source_path).is_none() => {
+                self.wanted.push(m.clone());
+                self.missing_materials = true;
+            }
+            None => {}
+        }
+        Some(id)
     }
 
     pub fn set_hide_terrain(&mut self, hide: bool) {
         if self.hide_terrain != hide {
             self.hide_terrain = hide;
+            self.composed = None;
+        }
+    }
+
+    pub(crate) fn set_tunnels(&mut self, new: Vec<(tmf_track3d::pieces::tunnel::Way, tmf_track3d::pieces::Pose)>) {
+        if self.tunnels != new {
+            self.mower = Mower::new(&new);
+            self.tunnels = new;
+            self.mown.clear();
             self.composed = None;
         }
     }
@@ -350,11 +500,18 @@ impl EditorScene {
 
     pub fn set_terrain(&mut self, terrain: Vec<TerrainItem>) {
         self.terrain = terrain;
+        // Its pieces are known by the addresses of the parts that go now.
+        self.ground = Ground::default();
         self.composed = None;
     }
 
+    /// Parts of the ground that are only drawn near the camera; they cast no shadow.
+    pub fn near_ground(&self, eye: Vec3, grid: &Grid, out: &mut Vec<DynamicObject>) {
+        self.ground.near(eye, grid.square_size, out);
+    }
+
     pub fn is_current(&self, st: &EditorState, meshes: &BlockMeshes, loads: u64) -> bool {
-        self.composed == Some((st.revision, meshes.generation, loads))
+        self.composed.as_ref().is_some_and(|c| (c.0, c.1, c.2) == (st.revision, meshes.generation, loads) && c.3 == st.hidden)
     }
 
     fn register(&mut self, scene: &mut SceneRenderer, src: &dyn TextureSource, mesh: &Arc<Mesh>, mat: &Material) -> Option<DynamicMeshId> {
@@ -385,6 +542,25 @@ impl EditorScene {
         self.ids.insert(key, id);
         self.register_ms += t.elapsed().as_secs_f64() * 1e3;
         id
+    }
+
+    /// The models of `blocks` where they would stand, each in its tint; `false` while some are still loading.
+    pub fn ghosts<'a>(&mut self, st: &EditorState, blocks: impl Iterator<Item = (&'a tmf_editor::Block, [f32; 4])>, meshes: &mut BlockMeshes, scene: &mut SceneRenderer, src: &dyn TextureSource, out: &mut Vec<DynamicObject>) -> bool {
+        out.clear();
+        let mut whole = true;
+        for (b, tint) in blocks {
+            let State::Ready(m) = meshes.get(&Key::of(b)) else {
+                whole &= !matches!(meshes.get(&Key::of(b)), State::Pending);
+                continue;
+            };
+            let (m, Some(bt)) = (m.clone(), blockmesh::block_transform(&st.cat, b, &st.map.grid)) else { continue };
+            for p in &m.parts {
+                if let Some(id) = self.register(scene, src, &p.mesh, &p.material) {
+                    out.push(DynamicObject { mesh: id, transform: bt * p.local, tint });
+                }
+            }
+        }
+        whole
     }
 
     /// The selected block at the cursor (the game shows the block's own model there; the
@@ -437,8 +613,8 @@ impl EditorScene {
             self.loads = loads;
             self.composed = None;
         }
-        let key = (st.revision, meshes.generation, loads);
-        if self.composed == Some(key) {
+        let key = (st.revision, meshes.generation, loads, st.hidden.clone());
+        if self.composed.as_ref() == Some(&key) {
             return false;
         }
         // Only the models the map shows are handed to the renderer (each one also queues its textures); registering
@@ -452,8 +628,36 @@ impl EditorScene {
         self.pending_cells = shown.pending_cells;
         self.pylon_count = shown.pylons;
         let pending = shown.pending;
-        for i in &shown.items {
-            self.keep(src, &i.mesh, &i.material, i.transform);
+        self.loading = pending > 0;
+        let mut items = shown.items;
+        if let Some(mower) = &self.mower {
+            for i in items.iter_mut().filter(|i| i.detail) {
+                let key = (Arc::as_ptr(&i.mesh) as usize, i.transform.to_cols_array().map(f32::to_bits));
+                let left = self.mown.entry(key).or_insert_with(|| mower.mow(&i.material, &i.mesh, &i.transform).map(Arc::new));
+                if let Some(m) = left {
+                    i.mesh = m.clone();
+                }
+            }
+        }
+        self.ground.blades.clear();
+        let square = st.map.grid.square_size;
+        if st.map.grid.size[0].max(st.map.grid.size[2]) > LARGE {
+            let (ground, other): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|i| i.ground);
+            let (blades, plain): (Vec<Item>, Vec<Item>) = ground.into_iter().partition(|i| i.detail);
+            items = other;
+            items.extend(self.ground.join(plain, square));
+            let blades = if self.hide_terrain { Vec::new() } else { blades };
+            for i in &blades {
+                let (Some(c), Some(id)) = (center(&i.mesh, &i.transform), self.register(scene, src, &i.mesh, &i.material)) else { continue };
+                let cell = [(c.x / square).floor() as i32, (c.z / square).floor() as i32];
+                self.ground.blades.entry(cell).or_default().push(DynamicObject { mesh: id, transform: i.transform, tint: [1.0; 4] });
+            }
+        }
+        for i in &items {
+            // Between blades of grass there is no level spot for an object.
+            if !i.detail {
+                self.keep(src, &i.mesh, &i.material, i.transform);
+            }
             if i.ground && self.hide_terrain {
                 continue;
             }
@@ -493,10 +697,55 @@ mod tests {
                 let mesh = Arc::new(slab(x as f32 * 32.0, z as f32 * 32.0, 8.0));
                 let t = Mat4::IDENTITY;
                 let key = blockmesh::removal_key(4, center(&mesh, &t).unwrap());
-                out.push(TerrainItem { cell: column_of(&mesh, &t, grid), mesh, material: Arc::default(), transform: t, key });
+                out.push(TerrainItem { cell: column_of(&mesh, &t, grid), mesh, material: Arc::default(), transform: t, key, detail: false });
             }
         }
         out
+    }
+
+    /// The ground of the game's size repeated over a large one, then put together: every square is there once.
+    #[test]
+    fn large_ground_is_whole_and_cheap() {
+        let base = Grid::for_environment("Stadium");
+        let material: Arc<Material> = Arc::default();
+        let small: Vec<TerrainItem> = ground(&base).into_iter().map(|t| TerrainItem { material: material.clone(), ..t }).collect();
+        assert_eq!(spread_ground(small.clone(), &base, &base).len(), small.len());
+        for n in [64, 128, 100] {
+            let grid = Grid { size: [n, 32, n], ..base };
+            let mut all = spread_ground(small.clone(), &base, &grid);
+            let columns: HashSet<[i32; 2]> = all.iter().map(|t| t.cell.unwrap()).collect();
+            assert_eq!((all.len(), columns.len()), ((n * n) as usize, (n * n) as usize));
+            for t in &all {
+                let c = center(&t.mesh, &t.transform).unwrap();
+                assert_eq!([(c.x / 32.0) as i32, (c.z / 32.0) as i32], t.cell.unwrap());
+                assert_eq!(t.key, blockmesh::removal_key(4, c));
+            }
+            share_terrain_meshes(&mut all);
+            // A block took one square away.
+            all.retain(|t| t.cell != Some([50, 50]));
+            let items = all.iter().map(|t| Item { mesh: t.mesh.clone(), material: t.material.clone(), transform: t.transform, ground: true, detail: false }).collect();
+            let mut g = Ground::default();
+            let pieces = g.join(items, 32.0);
+            assert_eq!(pieces.len(), (n as usize).div_ceil(8).pow(2));
+            assert!(g.pieces.len() <= 5, "{} meshes", g.pieces.len());
+            let squares: HashSet<[i32; 2]> = pieces.iter().flat_map(|p| {
+                p.mesh.indices.chunks(6).map(|t| {
+                    let sum: Vec3 = t.iter().map(|&i| p.transform.transform_point3(Vec3::from_array(p.mesh.vertices[i as usize].position))).sum();
+                    assert_eq!(sum.y, 48.0);
+                    [(sum.x / 6.0 / 32.0) as i32, (sum.z / 6.0 / 32.0) as i32]
+                }).collect::<Vec<_>>()
+            }).collect();
+            assert!(squares.len() == (n * n) as usize - 1 && !squares.contains(&[50, 50]));
+        }
+    }
+
+    #[test]
+    fn blades_grow_around_the_eye_only() {
+        let mut g = Ground::default();
+        let o = DynamicObject { mesh: DynamicMeshId(0), transform: Mat4::IDENTITY, tint: [1.0; 4] };
+        (0..128).for_each(|x| (0..128).for_each(|z| _ = g.blades.insert([x, z], vec![o])));
+        let near = |eye: Vec3| { let mut out = Vec::new(); g.near(eye, 32.0, &mut out); out.len() };
+        assert_eq!((near(Vec3::new(2000.0, 20.0, 2000.0)), near(Vec3::new(5.0, 20.0, 5.0)), near(Vec3::new(2000.0, 300.0, 2000.0))), (121, 36, 0));
     }
 
     fn model(k: &Key) -> BlockModel {
@@ -615,6 +864,26 @@ mod tests {
         }
     }
 
+    /// The race has no lawn under any block that stands on it, so the view before "compute shadows" shows none either.
+    #[test]
+    fn an_air_block_on_the_lawn_takes_it_away() {
+        let mut st = EditorState::new(crate::state::tests::catalog(), "Stadium", "Air");
+        let g = ground(&st.map.grid);
+        let (mut meshes, answers) = BlockMeshes::manual();
+        let mut grass_with = |y: u8| {
+            st.map.challenge.blocks = vec![tmf_editor::Block::new("TRoad", [5, y, 7], Dir::North, 0)];
+            let k = Key::of(&st.map.blocks()[0]);
+            assert!(!k.ground);
+            meshes.request(vec![k.clone()]);
+            for k in answers.requested() {
+                answers.deliver(k.clone(), Some(model(&k)));
+            }
+            meshes.pump();
+            arrange(&g, Kits::default(), &st, &meshes).items.iter().filter(|i| i.ground).count()
+        };
+        assert_eq!((grass_with(1), grass_with(2)), (g.len() - 1, g.len()));
+    }
+
     #[cfg(feature = "fv")]
     type Counts = std::collections::BTreeMap<(u32, [i32; 3]), i32>;
 
@@ -696,7 +965,7 @@ mod tests {
             };
             let failed: std::collections::BTreeSet<_> = st.map.blocks().iter().map(Key::of).filter(|k| matches!(meshes.get(k), State::Failed)).collect();
             println!("{env}: failed {failed:?} {:?}", meshes.log.iter().filter(|l| failed.iter().any(|k| l.contains(&format!("\"{}\"", k.name)))).take(3).collect::<Vec<_>>());
-            let (fv, _) = blockmesh::probe_scene(&packs, env, st.map.blocks(), blockmesh::start_block(&cat).as_ref()).unwrap();
+            let (fv, _) = blockmesh::probe_scene(&packs, env, false, st.map.blocks(), blockmesh::start_block(&cat).as_ref()).unwrap();
             let mut diff = Counts::new();
             count_scene(&mut diff, &fv, 1);
             count_scene(&mut diff, &stat, -1);
@@ -762,6 +1031,102 @@ mod tests {
             // `EPlugSurfaceMaterialId` 6: dirt.
             assert!(if name == "StadiumDirt" { grounds.contains(&6) } else { low < 8.0 }, "{name}");
         }
+    }
+
+    /// Blocks in each other and ground blocks in the air: ForeverValidator loads the track, keeps every block and shows
+    /// what the editor shows, in either order.
+    #[cfg(feature = "fv")]
+    #[test]
+    #[ignore = "needs the game packs and the ForeverValidator DLL"]
+    fn stacked_blocks_match_fv() {
+        let packs = tmf_paths::find_packs(None).expect("packs");
+        let set = tmf_pak::PackSet::open(&packs).unwrap();
+        let cat = Arc::new(tmf_editor::BlockCatalog::load(&set, Some("Stadium")).unwrap());
+        let ground_only = cat.blocks.values().filter(|i| i.has_ground() && !i.has_air() && !i.is_terrain() && !i.is_clip()).min_by_key(|i| i.name.clone()).unwrap().name.clone();
+        println!("ground only: {ground_only}");
+        for flip in [false, true] {
+            let mut st = EditorState::new(cat.clone(), "Stadium", "Stacked");
+            st.free_build = true;
+            let mut blocks = vec![
+                ("StadiumRoadMain", [10, 1, 10]),
+                ("StadiumPlatformToRoadMain", [10, 1, 10]),
+                ("StadiumRoadMainCheckpoint", [14, 3, 10]),
+                ("StadiumCircuitBase", [14, 3, 10]),
+                (ground_only.as_str(), [18, 6, 18]),
+            ];
+            if flip {
+                blocks.reverse();
+            }
+            for (name, at) in [("StadiumRoadMainStartLine", [4, 1, 4]), ("StadiumRoadMainFinishLine", [4, 1, 8])].into_iter().chain(blocks) {
+                assert!(st.toolbar.select_name(name), "{name}");
+                st.set_cursor(at);
+                st.place().unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+            let mut meshes = BlockMeshes::start_uncached(cat.clone(), "Stadium", Some(packs.clone()));
+            meshes.request(st.map.blocks().iter().map(Key::of));
+            while meshes.pending() > 0 {
+                meshes.pump();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let fv = fv_scene(&packs, &st.map);
+            let mut all = Counts::new();
+            count_scene(&mut all, &fv, 1);
+            for b in st.map.blocks() {
+                let State::Ready(m) = meshes.get(&Key::of(b)) else { panic!("{} has no model", b.name) };
+                let bt = blockmesh::block_transform(&cat, b, &st.map.grid).unwrap();
+                assert!(!m.parts.is_empty(), "{}", b.name);
+                let missing = m.parts.iter().filter(|p| center(&p.mesh, &(bt * p.local)).is_some_and(|c| all.get(&blockmesh::removal_key(p.mesh.vertices.len() as u32, c)).is_none_or(|n| *n < 1))).count();
+                assert_eq!(missing, 0, "{} of {} parts missing: {} (flip {flip})", missing, m.parts.len(), b.name);
+            }
+        }
+    }
+
+    /// A slope in the cell of a flat road carries the car, whichever of the two is first in the file.
+    #[cfg(feature = "fv")]
+    #[test]
+    #[ignore = "needs the game packs and the ForeverValidator DLL"]
+    fn a_drive_over_stacked_blocks() {
+        use tmf_scene::Simulation;
+        let packs = tmf_paths::find_packs(None).expect("packs");
+        let set = tmf_pak::PackSet::open(&packs).unwrap();
+        let cat = Arc::new(tmf_editor::BlockCatalog::load(&set, Some("Stadium")).unwrap());
+        // Highest point and the way ahead after 6 s of full throttle.
+        let drive = |stack: &[(&str, u8)]| {
+            let mut st = EditorState::new(cat.clone(), "Stadium", "Stacked");
+            st.free_build = true;
+            let road = (16..24).map(|z| ("StadiumRoadMain", [15, 1, z], 0));
+            let all = [("StadiumRoadMainStartLine", [15, 1, 15], 0), ("StadiumRoadMainFinishLine", [25, 1, 15], 0)].into_iter().chain(road.filter(|r| r.1[2] != 19));
+            for (name, at, dir) in all.chain(stack.iter().map(|(n, d)| (*n, [15, 1, 19], *d))) {
+                assert!(st.toolbar.select_name(name), "{name}");
+                st.cursor.dir = tmf_editor::Dir::from_u8(dir);
+                st.set_cursor(at);
+                st.place().unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+            let f = std::env::temp_dir().join(format!("tmf-stack-{}.Challenge.Gbx", std::process::id()));
+            std::fs::write(&f, st.file_bytes().unwrap()).unwrap();
+            let mut sim = tmf_physics::ForeverSimulation::open(&packs, &f, tmf_scene::Mode::Live).unwrap();
+            let _ = std::fs::remove_file(&f);
+            sim.push_input(tmf_scene::Input::Switch { action: tmf_scene::InputAction::Accelerate, pressed: true }).unwrap();
+            let start = sim.step(1).unwrap().car.position;
+            let (mut high, mut far) = (f32::MIN, 0.0f32);
+            for _ in 0..80 {
+                let p = sim.step(10).unwrap().car.position;
+                (high, far) = (high.max(p[1] - start[1]), far.max((p[2] - start[2]).abs()));
+            }
+            println!("{stack:?}: {high:.2} m up, {far:.1} m ahead");
+            (high, far)
+        };
+        let (road_name, slope): (&str, &str) = ("StadiumRoadMain", "StadiumRoadMainSlopeStraight");
+        let flat = drive(&[(road_name, 0)]);
+        assert!(flat.0 < 1.0 && flat.1 > 170.0, "past the cell on the flat road");
+        let dir = (0..4).find(|&d| drive(&[(slope, d)]).0 > 2.0).expect("one direction leads up");
+        let alone = drive(&[(slope, dir)]);
+        for stack in [[(road_name, 0), (slope, dir)], [(slope, dir), (road_name, 0)]] {
+            let both = drive(&stack);
+            assert!((both.0 - alone.0).abs() < 1.0, "{both:?}, the slope alone {alone:?}");
+        }
+        // From the other side the slope is a wall over the road or a hole beside it; the road still holds the car.
+        drive(&[(road_name, 0), (slope, (dir + 2) % 4)]);
     }
 
     /// The end pieces of a campaign track per environment: what ForeverValidator adds and takes away for the track's
@@ -902,7 +1267,7 @@ mod tests {
             let _ = std::fs::remove_file(&f);
             let grid = st.map.grid;
             crate::hide_cells(&mut scene, &hidden, &grid);
-            let (base, _) = blockmesh::probe_scene(&packs, env, &[], blockmesh::start_block(&cat).as_ref()).unwrap();
+            let (base, _) = blockmesh::probe_scene(&packs, env, false, &[], blockmesh::start_block(&cat).as_ref()).unwrap();
             let mut diff = Counts::new();
             count_scene(&mut diff, &scene, 1);
             count_scene(&mut diff, &base, -1);

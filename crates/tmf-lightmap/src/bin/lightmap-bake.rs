@@ -155,7 +155,7 @@ fn run() -> Result<(), String> {
         p.sun_cone_deg = v;
     }
     p.progress = true;
-    p.want_features = a.compare || ["LM_BAKE_FIT", "LM_BAKE_ORDER"].iter().any(|k| std::env::var_os(k).is_some());
+    p.want_features = a.compare || ["LM_BAKE_FIT", "LM_BAKE_ORDER", "LM_BAKE_AT"].iter().any(|k| std::env::var_os(k).is_some());
     p.profile = std::env::var_os("LM_GPU_PROFILE").is_some();
     // Every lamp ray of every texel, to compare against.
     p.lamp_shortcuts = std::env::var_os("LM_LIGHT_FULL").is_none();
@@ -269,6 +269,9 @@ fn run() -> Result<(), String> {
     }
     if let Some(path) = std::env::var_os("LM_BAKE_INSTDIAG") {
         instance_diag(&scene, &extras, &out, Path::new(&path))?;
+    }
+    if let Ok(v) = std::env::var("LM_BAKE_AT") {
+        texels_at(&scene, &extras, &out, game.as_ref(), &v)?;
     }
     if let Some(dir) = std::env::var_os("LM_BAKE_DUMP") {
         // Per texel [sun, N.L, sky, 1] after smoothing, atlas order; 0 = no geometry.
@@ -549,6 +552,64 @@ fn owners(scene: &tmf_scene::RenderScene, extras: &tmf_scene::RenderSceneExtras,
         writeln!(f, "{}	{}	{all}	{black}", game.cache.decoration, m.source_path).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// `LM_BAKE_AT=<x0,x1,y0,y1,z0,z1,file>`: every surface that maps to a texel seen inside that box (metres), one line per
+/// texel and surface, with the point the bake took for the texel, its terms, our colour and the game's.
+fn texels_at(scene: &tmf_scene::RenderScene, extras: &tmf_scene::RenderSceneExtras, out: &BakeOutput, game: Option<&Lightmap>, arg: &str) -> Result<(), String> {
+    use std::fmt::Write;
+    let v: Vec<&str> = arg.splitn(7, ',').collect();
+    let b: Vec<f32> = v.iter().take(6).filter_map(|s| s.parse().ok()).collect();
+    let (6, Some(file)) = (b.len(), v.get(6)) else { return Err("LM_BAKE_AT=x0,x1,y0,y1,z0,z1,file".into()) };
+    let size = out.atlas.width as usize;
+    let rects = tmf_lightmap::instance_rects(&out.mapping, &out.table.instance_corpus);
+    let mut uv_of: std::collections::HashMap<u32, Vec<[f32; 2]>> = Default::default();
+    let mut hits: Vec<(usize, usize, usize, [f32; 3])> = Vec::new();
+    for (i, it) in scene.instances.iter().enumerate() {
+        let (Some(set), Some(r)) = (out.mesh_set[it.mesh as usize], rects.get(i).filter(|r| r[0] > 0.0 && it.lod_level == 0)) else { continue };
+        let mesh = &scene.meshes[it.mesh as usize];
+        let uv = uv_of.entry(it.mesh).or_insert_with(|| tmf_lightmap::prepare::uv_sets(scene, Some(extras), it.mesh as usize).swap_remove(set));
+        for (ti, t) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+            let px = t.map(|k| {
+                let q = uv[k as usize];
+                [(q[0] * r[0] + r[2]) * size as f32, (q[1] * r[1] + r[3]) * size as f32]
+            });
+            let m = &it.transform;
+            let w = t.map(|k| {
+                let p = mesh.vertices[k as usize].position;
+                [0, 1, 2].map(|c| m[0][c] * p[0] + m[1][c] * p[1] + m[2][c] * p[2] + m[3][c])
+            });
+            tmf_lightmap::bake::raster_tri(px, size, size, |x, y, l| {
+                hits.push((y * size + x, i, ti, [0, 1, 2].map(|c| w[0][c] * l[0] + w[1][c] * l[1] + w[2][c] * l[2])));
+            });
+        }
+    }
+    let inside = |p: &[f32; 3]| (0..3).all(|c| p[c] >= b[2 * c] && p[c] <= b[2 * c + 1]);
+    let wanted: std::collections::HashSet<usize> = hits.iter().filter(|h| inside(&h.3)).map(|h| h.0).collect();
+    hits.retain(|h| wanted.contains(&h.0));
+    hits.sort_by_key(|h| (h.0, h.1, h.2));
+    let gpx = game.map(|g| g.atlas.to_rgba8());
+    let f = &out.features;
+    let mut s = String::from("tx\tty\tinst\tmesh\ttri\tset\tmaterial\tx\ty\tz\tbaked_x\tbaked_y\tbaked_z\tnx\tny\tnz\tsun\tndl\tsky\tlamp\tr\tg\tb\tgr\tgg\tgb\tsolid\n");
+    for (t, i, ti, p) in hits {
+        let it = &scene.instances[i];
+        let k = f.index.get(t).copied().filter(|&k| k != u32::MAX).map(|k| k as usize);
+        let (q, n) = k.map_or(([f32::NAN; 3], [0.0; 3]), |k| f.points[k]);
+        let e = k.map_or([0.0; 3], |k| f.samples[k]);
+        let lamp = k.and_then(|k| f.lights.get(k)).map_or(0.0, |l| l[1]);
+        let c = &out.atlas.mips[0][t * 4..];
+        let g = gpx.as_ref().map_or([0; 3], |g| [g[t * 4], g[t * 4 + 1], g[t * 4 + 2]]);
+        let m = scene.materials[it.material as usize].source_path.rsplit(['\\', '/']).next().unwrap_or("");
+        let solid = extras.instance_corpus.get(i).copied().flatten().map_or("", |c| extras.corpora[c as usize].solid_path.as_str());
+        writeln!(
+            s,
+            "{}\t{}\t{i}\t{}\t{ti}\t{}\t{m}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.3}\t{:.3}\t{:.3}\t{lamp:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{solid}",
+            t % size, t / size, it.mesh, out.mesh_set[it.mesh as usize].unwrap_or(9),
+            p[0], p[1], p[2], q[0], q[1], q[2], n[0], n[1], n[2], e[0], e[1], e[2], c[0], c[1], c[2], g[0], g[1], g[2]
+        )
+        .unwrap();
+    }
+    std::fs::write(file, s).map_err(|e| e.to_string())
 }
 
 /// `LM_BAKE_ORDER=<dir>`: block table with our cells, our raw (undilated) terms and the game atlas,

@@ -1,0 +1,38 @@
+# Speed into height: out of a leaning surface up to platforms far above.
+name Portals 4 - Upswing
+uid OpenTMF_Portals_04
+mood Day
+medals 69270 48020 35820 26370
+text needs portal
+text portal on StadiumCircuit StadiumRoadTurbo
+dirt 6 1 26 26
+hill 7 3 12 9 1
+hill 8 4 11 8 2
+hill 21 2 25 11 1
+hill 7 15 11 25 1
+hill 20 17 25 25 1
+hill 21 18 24 23 2
+block StadiumInflatableCactus 13 1 7 N
+block StadiumInflatableCactus 19 1 12 E
+block StadiumInflatableCactus 13 1 17 S
+block StadiumInflatableCactus 19 1 22 W
+block StadiumInflatableCactus 14 1 23 N
+
+block StadiumRoadMainStartLine 16 2 10 N
+block StadiumPlatformToRoadMain 16 1 11 S
+block StadiumPlatformRoad 16 1 12 N to 16 1 18
+block StadiumCircuitBase 16 2 19 N
+block StadiumCircuitTurboUp 16 3 19 N
+
+# over the start; the next run-up is up here
+block StadiumPlatformRoad 15 7 14 N to 17 7 17
+block StadiumPlatformRoad 16 7 12 N to 16 7 13
+block StadiumPlatformCheckpoint 16 7 11 S
+block StadiumPlatformRoad 16 7 4 N to 16 7 10
+block StadiumCircuitBase 16 8 3 N
+block StadiumCircuitTurboUp 16 9 3 S
+
+block StadiumPlatformRoad 15 13 5 N to 17 13 8
+block StadiumPlatformRoad 16 13 9 N to 16 13 10
+block StadiumPlatformToRoadMain 16 13 11 N
+block StadiumRoadMainFinishLine 16 14 12 N

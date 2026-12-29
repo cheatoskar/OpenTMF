@@ -8,7 +8,7 @@ Good ways to start:
 - **[Make a mod](#make-a-mod):** no Rust and no build of OpenTMF needed; the smallest one is two text files.
 - **Test** on Linux, macOS or a phone we do not have, and tell us GPU, driver and what you saw.
 - **Compare** a scene with the original and report what differs.
-- **Take an [issue](https://github.com/cheatoskar/OpenTMF/issues)**, or one of the [ideas](README.md#ideas-wanted). For
+- **Take an [issue](https://github.com/cheatoskar/OpenTMF/issues)**. For
   larger work such as a new game mode, open an issue first so that we can agree on the approach.
 
 ## Ground rules
@@ -95,6 +95,10 @@ The reason is on the launcher's *Mods* page and in the newest `logs/plugins-*.lo
 - **In the launcher's list:** publish the ZIP as a GitHub release, then open an issue here with the link. The list comes
   from the TM Horizon Hub, which checks each package and its checksum.
 
+### Make a campaign
+
+A folder with tracks and one text file, for normal races and for every mode: [docs/CAMPAIGNS.md](docs/CAMPAIGNS.md). No code.
+
 ### Work on a game mode
 
 Kart Items, Portals, Co-op, Collisions and 3D Tracks are part of OpenTMF and written in Rust, so changes to them come as
@@ -105,9 +109,12 @@ a pull request. Please open an issue first, so that we can agree on the idea.
 | `crates/tmf-modes` | Rules without window or graphics: items, portals, plates and gates, options, objects of a track |
 | `crates/tmf-collide` | Collisions between cars |
 | `crates/tmf-track3d`, `crates/tmf-place` | Tracks made of 3D models, and placing objects on any track |
-| `crates/tmf-client/src/portal*.rs`, `modes.rs` | Controls, forces on the car, sound and picture |
+| `crates/tmf-client/src/modes` | One folder or file for each mode: sound, picture, race display |
 | `crates/tmf-mp/src/modes.rs` | What travels over the network |
 | `crates/tmf-ui/src/addons.rs` | Name, text and picture of the add-on |
+
+**[Adding a game mode](docs/MODES.md)** is the guide: a mode is one folder and one line, with an example to copy and tests it
+gets by itself. It is written for people and their AI agents alike.
 
 A new object starts in `crates/tmf-modes/src/objects.rs`; the plates and gates of co-op are a good example to follow. Rules
 have to give the same result on every computer: no clock, no random numbers of the system. With all modes off, the

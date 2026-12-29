@@ -11,6 +11,7 @@ use crate::catalog::{BlockCatalog, BlockInfo, BlockKind, Grid, Side, UnitInfo, W
 use crate::challenge::{Block, Challenge, Dir, flags};
 use crate::ids::{Ident, collection_name};
 use crate::Result;
+use tmf_scene::Ground;
 
 /// How unit offsets and clip sides map into the world. Fixed to [`Convention::GAME`]; the other
 /// variants exist to measure which one real maps follow.
@@ -130,10 +131,22 @@ pub struct Map {
 /// of the terrain blocks); terrain blocks placed higher (dirt hills) lift it.
 pub const BASE_GROUND_Y: i32 = 1;
 
+/// What a track on open ground says without any game mode (`tmf_modes::objects::Course`).
+pub const OPEN_GROUND_TEXT: &str = "opentmf-mode 1\nground open\n";
+
+pub fn open_ground_text(ground: Ground) -> String {
+    let line = format!("{} {}", OPEN_GROUND_TEXT.trim_end(), ground.name());
+    format!("{}\n", line.trim_end())
+}
+
+/// Sizes the editor offers for open ground, in cells.
+pub const OPEN_SIZES: [u32; 3] = [32, 64, 128];
+
 impl Map {
     pub fn from_challenge(challenge: Challenge) -> Map {
         let mut grid = Grid::for_environment(&challenge.environment());
-        grid.size = challenge.size;
+        // Coordinates in the file are bytes: nothing can stand beyond, whatever it says.
+        grid.size = challenge.size.map(|v| v.clamp(1, 256));
         Map { challenge, grid }
     }
 
@@ -147,6 +160,21 @@ impl Map {
         c.ident.plain = [true, false, author_login != "Nadeo"];
         c.name = name.to_string();
         Map { challenge: c, grid }
+    }
+
+    /// New track on open ground: `cells` x `cells`, and the track says that nothing stands around it.
+    pub fn new_open(environment: &str, mood: &str, name: &str, author_login: &str, cells: u32, ground: Ground) -> Map {
+        let mut m = Map::new(environment, mood, name, author_login);
+        m.set_open_ground(cells, ground);
+        m
+    }
+
+    /// Puts the track on open ground of this size. Block coordinates are bytes in the file.
+    pub fn set_open_ground(&mut self, cells: u32, ground: Ground) {
+        let cells = cells.clamp(1, 255);
+        (self.grid.size[0], self.grid.size[2]) = (cells, cells);
+        self.challenge.size = self.grid.size;
+        self.challenge.set_mode_text(Some(&open_ground_text(ground))).expect("a valid text");
     }
 
     pub fn blocks(&self) -> &[Block] {
@@ -222,7 +250,8 @@ impl Map {
         self.check_block_in(cat, b, skip, &occ, &heights)
     }
 
-    fn check_block_in(
+    /// [`Self::check_block`] with the occupancy and the terrain heights at hand, for many blocks in a row.
+    pub fn check_block_in(
         &self,
         cat: &BlockCatalog,
         b: &Block,
@@ -266,7 +295,7 @@ impl Map {
         out
     }
 
-    /// Cells taken by track blocks (not clips, not terrain) -> block indices.
+    /// Cells taken by track blocks (not clips, not terrain) -> block indices, in the order of the file.
     pub fn occupancy(&self, cat: &BlockCatalog) -> HashMap<[i32; 3], Vec<usize>> {
         let mut occ: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
         for (i, b) in self.challenge.blocks.iter().enumerate() {
@@ -295,6 +324,12 @@ impl Map {
         }
         self.challenge.blocks.push(b);
         Ok(self.challenge.blocks.len() - 1)
+    }
+
+    /// Adds a block whatever stands there already.
+    pub fn put(&mut self, b: Block) -> usize {
+        self.challenge.blocks.push(b);
+        self.challenge.blocks.len() - 1
     }
 
     pub fn remove(&mut self, index: usize) -> Block {
@@ -566,8 +601,12 @@ pub fn header_xml(c: &Challenge) -> String {
             }
         }
     }
+    // Sites and tools that only read the header see here that this is no track for the original game.
+    let ground = if c.open_ground() { format!(r#" ground="open" size="{}x{}""#, c.size[0], c.size[2]) } else { String::new() };
+    let own = if matches!(c.pieces(), Ok(None)) { "" } else { r#" blocks="own""# };
+    let open = if ground.is_empty() && own.is_empty() { String::new() } else { format!("<opentmf{ground}{own}/>") };
     format!(
-        r#"<header type="challenge" version="TMc.6" exever="2.11.26"><ident uid="{}" name="{}" author="{}"/><desc envir="{}" mood="{}" type="{mode}" nblaps="{nblaps}" price="{}" /><times bronze="{}" silver="{}" gold="{}" authortime="{}" authorscore="{}"/><deps>{deps}</deps></header>"#,
+        r#"<header type="challenge" version="TMc.6" exever="2.11.26"><ident uid="{}" name="{}" author="{}"/><desc envir="{}" mood="{}" type="{mode}" nblaps="{nblaps}" price="{}" /><times bronze="{}" silver="{}" gold="{}" authortime="{}" authorscore="{}"/>{open}<deps>{deps}</deps></header>"#,
         xml_escape(c.uid()),
         xml_escape(&c.name),
         xml_escape(c.ident.author.as_str()),
@@ -612,4 +651,18 @@ pub fn block_histogram(c: &Challenge) -> BTreeMap<String, usize> {
 /// Ground flag the game stores for a block at this height.
 pub fn ground_flag(on_ground: bool) -> u32 {
     if on_ground { flags::GROUND } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stated_size_has_a_limit() {
+        let mut c = Map::new("Stadium", "Day", "Huge", "ann").challenge;
+        c.size = [u32::MAX, 0, 100_000];
+        let m = Map::from_challenge(c);
+        assert_eq!((m.grid.size, m.challenge.size), ([256, 1, 256], [u32::MAX, 0, 100_000]));
+        assert_eq!(Map::from_challenge(Map::new_open("Stadium", "Day", "Field", "ann", 128, Ground::Grass).challenge).grid.size, [128, 32, 128]);
+    }
 }

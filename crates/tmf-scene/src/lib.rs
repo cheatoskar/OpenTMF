@@ -103,6 +103,17 @@ pub struct SimSnapshot {
     pub respawn_count: u32,
     /// Stunt points; `None` when the simulation does not compute them.
     pub stunts_score: Option<u32>,
+    /// What the race interface announces about the car.
+    pub notice: Option<CarNotice>,
+}
+
+/// State of the car the original announces in the race (analysis of the original executable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarNotice {
+    /// Boost of a roulette turbo, 100 to 200.
+    Roulette { percent: u16 },
+    /// The engine is cut off; wins over a turbo.
+    FreeWheeling,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +139,36 @@ pub enum Mode {
     Replay,
     /// Track of the replay, inputs live from the player.
     Live,
+}
+
+/// What a track on open ground lies on: `ground open <name>` in its text (`tmf_modes::objects`), grass without a name.
+/// The physics takes the surface from the same line (`cpp/fv_patches/zworld-surface-ground.patch`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Ground {
+    #[default]
+    Grass,
+    Asphalt,
+    Sand,
+    Moon,
+}
+
+impl Ground {
+    pub const ALL: [Ground; 4] = [Ground::Grass, Ground::Asphalt, Ground::Sand, Ground::Moon];
+
+    /// The word in the text of the track; empty for grass.
+    pub fn name(self) -> &'static str {
+        match self {
+            Ground::Grass => "",
+            Ground::Asphalt => "asphalt",
+            Ground::Sand => "sand",
+            Ground::Moon => "moon",
+        }
+    }
+
+    /// Only these exact words are known.
+    pub fn from_name(name: &str) -> Option<Ground> {
+        Ground::ALL.into_iter().find(|g| g.name() == name)
+    }
 }
 
 #[derive(Debug)]
@@ -161,6 +202,33 @@ pub struct CarBody {
     pub center_of_mass: [f32; 3],
     /// Radians per second, 0 = no limit.
     pub max_angular_speed: f32,
+}
+
+/// A portal as a hole in a surface, see [`Simulation::set_portals`]. `right`, `up` and `normal` are orthonormal with
+/// `right = up x normal`; the normal points off the surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PortalHole {
+    pub center: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub normal: [f32; 3],
+    /// Half width and half height.
+    pub half: [f32; 2],
+    /// The car gets in here; it comes out of a closed one all the same.
+    pub open: bool,
+}
+
+/// A platform that moves and carries the car, see [`Simulation::set_lifts`]: an upright box whose top is asphalt.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiftBox {
+    /// Where it is at the end of the coming tick.
+    pub center: [f32; 3],
+    /// Level unit vector.
+    pub forward: [f32; 3],
+    /// Half of the width (across `forward`), height and depth.
+    pub half: [f32; 3],
+    /// Metres per second over the coming tick.
+    pub velocity: [f32; 3],
 }
 
 /// Deterministic simulation of a track. Runs on its own thread
@@ -203,7 +271,7 @@ pub trait Simulation: Send {
         None
     }
 
-    /// Feedback springs that tilt the body in the game, see [`BodyTilt`]; `None` when the simulation does not know.
+    /// What tilts the body and the driver's head in the game; `None` when the simulation does not know.
     fn body_tilt(&self) -> Option<BodyTilt> {
         None
     }
@@ -241,6 +309,26 @@ pub trait Simulation: Send {
     fn set_motion(&mut self, motion: &CarMotion) -> SimResult<()> {
         let _ = motion;
         Err(SimError("this simulation cannot move the car".into()))
+    }
+
+    /// Makes holes of portals the car can stand in half here and half there: `portals[i]` and `portals[i ^ 1]` lead to
+    /// each other, none removes them. The car stays on its side; whoever sets them moves it with [`Self::set_motion`]
+    /// once its centre of mass is behind the plane, looking after every tick. `false`: not possible, nothing changed.
+    fn set_portals(&mut self, portals: &[PortalHole]) -> bool {
+        let _ = portals;
+        false
+    }
+
+    /// Index of the portal the car reached through at the end of the last tick.
+    fn portal_inside(&self) -> Option<usize> {
+        None
+    }
+
+    /// Before every tick: where the lifts of the track get to in it, always the same ones in the same order; none removes
+    /// them. A car on one stands on it as on a road. `false`: not possible, nothing changed.
+    fn set_lifts(&mut self, lifts: &[LiftBox]) -> bool {
+        let _ = lifts;
+        false
     }
 
     /// Mass and inertia behind [`Self::motion`] (its velocity is that of the centre of mass); `None`: not known.
@@ -394,8 +482,8 @@ pub struct RenderDiagnostic {
 //   wheel part i (w = wheels[i], s = wheel_states()[i]):
 //     wheel = T(w.pivot + [0, s.suspension, 0]) * R_y(s.steer) * R_x(if part.spins { s.spin } else { 0 })
 //     world = car * wheel * part.transform
-//   tilted body part (Simulation::body_tilt() = t): world = car * T(p) * Rx(t.forward) * Rz(t.side) * T(-p) * part.transform
-//     with p = CarModel::body_pivot
+//   Simulation::body_tilt() = t: the driver's head turns by Rx(t.forward) * Rz(t.side) about its node, the body by
+//     Rx(-a(t.turbo)) about CarModel::body_pivot (tmf-render/src/car.rs)
 // Car axes: +X left, +Y up, +Z forward. R_y(+) turns +Z towards +X (left), R_x(+) turns +Y towards +Z
 // (rolling forward).
 
@@ -410,7 +498,7 @@ pub struct CarModel {
     pub parts: Vec<CarPart>,
     pub wheels: [CarWheel; 4],
     pub mesh_uv1: Vec<Option<Vec<[f32; 2]>>>,
-    /// Origin of the "<lod>Body" node in car space (the tilt pivot); zero when the model has no such node.
+    /// Origin of the "<lod>Body" node in car space (the body pitches about it); zero when the model has no such node.
     pub body_pivot: [f32; 3],
 }
 
@@ -431,7 +519,7 @@ pub struct CarPart {
     pub lod_far_distance: f32,
     /// Origin in the solid, e.g. "1Body" or "1FLWheel/Unassigned_1"; for a part that is the whole tree "1FLArmBot".
     pub name: String,
-    /// Below the "<lod>Body" tree; tilted about [`CarModel::body_pivot`] by [`BodyTilt`].
+    /// Below the "<lod>Body" tree; pitched about [`CarModel::body_pivot`] by [`BodyTilt::turbo`].
     pub body: bool,
 }
 
@@ -458,17 +546,19 @@ pub struct WheelSlip {
     pub speed: f32,
 }
 
-/// The two feedback springs of `CSceneVehicleCar` after the last tick (clamped to +-1), named by the force axis
-/// that drives them. The game's per-frame vehicle visual update rotates the body node by `Rz(state[10])` then
-/// `Rx(state[9])` (radians, rest matrix in the car frame). `ComputeAsyncState` fills state[9] from the spring that
-/// the z force drives and state[10] from the one the x force drives, so the lateral spring rolls
-/// the body about Z and the longitudinal spring pitches it about X.
+/// State that moves the body and the driver's head against the car, after the last tick.
+///
+/// `side` and `forward` are the two feedback springs of `CSceneVehicleCar` (clamped to +-1), named by the force axis
+/// that drives them. The game rotates the node of the driver's head (`PilHead`) by `Rz(side)`, then `Rx(forward)`, in
+/// radians. The body does not follow them: it only pitches up while a turbo runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BodyTilt {
-    /// Spring driven by the lateral (x) force; rolls about the car's Z axis.
+    /// Spring driven by the lateral (x) force; rolls the head about the car's Z axis.
     pub side: f32,
-    /// Spring driven by the longitudinal (z) force; pitches about the car's X axis.
+    /// Spring driven by the longitudinal (z) force; pitches the head about the car's X axis.
     pub forward: f32,
+    /// Elapsed share (0..1) of the running turbo; 0 without one.
+    pub turbo: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

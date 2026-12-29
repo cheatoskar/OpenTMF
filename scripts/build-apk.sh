@@ -15,7 +15,7 @@
 # Needs: the SDK (ANDROID_HOME) with build-tools (d8), a platform and the NDK; a JDK (javac);
 #        libfv_shim.so per ABI in $TMF_FV_ANDROID/<abi>/dist (scripts/build-fv-android.ps1);
 #        OpenSSL per ABI in $TMF_ANDROID_DEPS/<abi> (scripts/build-openssl-android.sh; native-tls in tmf-tmx).
-# Env: CARGO_TARGET_DIR (default <repo>/target/android), CARGO_BUILD_JOBS (default 2),
+# Env: OPENTMF_LIST ("name#key" of the public server list, built in), CARGO_TARGET_DIR (default <repo>/target/android), CARGO_BUILD_JOBS (default 2),
 #      TMF_FV_ANDROID (default <data dir>/tmnf-fv-build/android), TMF_ANDROID_DEPS (default <data dir>/tmnf-android-deps),
 #      <data dir> = $LOCALAPPDATA on Windows, else ${XDG_DATA_HOME:-~/.local/share}.
 
@@ -64,8 +64,13 @@ bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
 platform="$(ls -d "$ANDROID_HOME"/platforms/android-* | sort -V | tail -n1)"
 strip="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$host/bin/llvm-strip$exe"
 work="$CARGO_TARGET_DIR/apk"
+# Paths as the compiler writes them.
+native() { if command -v cygpath > /dev/null; then cygpath -w "$1"; else echo "$1"; fi; }
 rm -rf "$work"
 mkdir -p "$work/lib" "$out"
+. "$here/release/list-check.sh"
+list_warning
+for abi in "${abis[@]}"; do python -I "$here/release/fv_abi.py" "$TMF_FV_ANDROID/$abi/dist/libfv_shim.so"; done
 
 for abi in "${abis[@]}"; do
     case "$abi" in
@@ -75,10 +80,19 @@ for abi in "${abis[@]}"; do
     esac
     var="$(echo "$triple" | tr 'a-z-' 'A-Z_')"
     export "${var}_OPENSSL_DIR=$TMF_ANDROID_DEPS/$abi"
+    # The flags of android-env.sh, and without the folders of this computer in the messages of a panic.
+    flags="CARGO_TARGET_${var}_RUSTFLAGS"
+    export CARGO_ENCODED_RUSTFLAGS="$(printf '%s' "${!flags}" | sed 's/-C /-C/g; s/ /\x1f/g')$(printf -- \
+        '\x1f--remap-path-prefix=%s=src\x1f--remap-path-prefix=%s=cargo\x1f--remap-path-prefix=%s=rustup' \
+        "$(native "$repo")" "$(native "${CARGO_HOME:-$HOME/.cargo}")" "$(native "${RUSTUP_HOME:-$HOME/.rustup}")")"
     TMF_FV_DIST="$TMF_FV_ANDROID/$abi/dist" cargo build --release -p tmf-android --target "$triple"
     mkdir -p "$work/lib/$abi"
     "$strip" --strip-debug -o "$work/lib/$abi/libtmf_android.so" "$CARGO_TARGET_DIR/$triple/release/libtmf_android.so"
+    list_embedded "$work/lib/$abi/libtmf_android.so"
     "$strip" --strip-debug -o "$work/lib/$abi/libfv_shim.so" "$TMF_FV_ANDROID/$abi/dist/libfv_shim.so"
+    if grep -aoiE '([A-Z]:[\\/]+Users|/home|/Users)[\\/]+[^\\/<>|"]+[\\/]' "$work/lib/$abi"/*.so | grep -viE '[\\/](x+|user|name|public|default)[\\/]$' | sort | uniq -c | grep .; then
+        [ "$release" = 0 ] || { echo "folders of a user in the libraries; no release APK" >&2; exit 1; }
+    fi
 done
 
 manifest="$repo/crates/tmf-android/AndroidManifest.xml"
@@ -97,10 +111,12 @@ if [ -n "$label" ]; then
     sed "s|android:label=\"[^\"]*\"|android:label=\"$label\"|" "$manifest" > "$work/AndroidManifest.label.xml"
     manifest="$work/AndroidManifest.label.xml"
 fi
+# One version for the app and its update check: the manifest's name would stay behind.
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo/crates/tmf-android/Cargo.toml" | head -n1)"
 debug_args=(--debug-mode)
 [ "$release" = 1 ] && debug_args=()
 "$bt/aapt2$exe" link --manifest "$manifest" -I "$platform/android.jar" ${res_args[@]+"${res_args[@]}"} \
-    --min-sdk-version "$TMF_ANDROID_API" --target-sdk-version "${platform##*android-}" ${debug_args[@]+"${debug_args[@]}"} \
+    --version-name "$version" --replace-version --min-sdk-version "$TMF_ANDROID_API" --target-sdk-version "${platform##*android-}" ${debug_args[@]+"${debug_args[@]}"} \
     -o "$work/base.apk"
 mkdir -p "$work/classes" "$work/dex"
 javac --release 11 -nowarn -classpath "$platform/android.jar" -d "$work/classes" \

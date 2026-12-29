@@ -4,6 +4,7 @@ use crate::medal::MedalTargets;
 
 /// Header XML chunk of `CGameCtnChallenge` (legacy class 0x24003000 maps to the same chunk).
 const CHUNK_CHALLENGE_XML: u32 = 0x0304_3005;
+const CHUNK_CHALLENGE_THUMBNAIL: u32 = 0x0304_3007;
 const LEGACY_CHALLENGE_CLASS: u32 = 0x2400_3000;
 const CHALLENGE_CLASS: u32 = 0x0304_3000;
 
@@ -122,9 +123,14 @@ pub fn header_uid(xml: &str) -> Option<String> {
     find_tag(xml, "ident").and_then(|t| attr(t, "uid")).map(str::to_owned)
 }
 
-/// Track name (`<ident name=…>`) as written in the header XML, with format codes.
+/// Track name (`<ident name=…>`) of the header XML, with format codes.
 pub fn header_name(xml: &str) -> Option<String> {
     find_tag(xml, "ident").and_then(|t| attr(t, "name")).map(unescape)
+}
+
+/// Environment (`<desc envir=…>`) as the header names it: "Stadium", "Speed", "Alpine", ...
+pub fn header_environment(xml: &str) -> Option<String> {
+    find_tag(xml, "desc").and_then(|t| attr(t, "envir")).map(unescape)
 }
 
 /// The five names and the numbers of XML, each resolved once; anything else stays as it is.
@@ -154,6 +160,24 @@ fn unescape(s: &str) -> String {
 
 /// Header XML of a binary GBX challenge, version 6.
 pub fn challenge_header_xml(bytes: &[u8]) -> Result<String, RulesError> {
+    let data = header_chunk(bytes, CHUNK_CHALLENGE_XML)?.ok_or(RulesError::NoHeaderXml)?;
+    let mut c = Reader { b: data, pos: 0 };
+    let len = c.u32()? as usize;
+    Ok(String::from_utf8_lossy(c.take(len)?).into_owned())
+}
+
+/// The JPEG picture in the header of a binary GBX challenge. It is stored upside down. Only its first bytes are checked.
+pub fn challenge_picture(bytes: &[u8]) -> Option<&[u8]> {
+    let mut c = Reader { b: header_chunk(bytes, CHUNK_CHALLENGE_THUMBNAIL).ok()??, pos: 0 };
+    if c.u32().ok()? == 0 {
+        return None;
+    }
+    let len = c.u32().ok()? as usize;
+    (c.take(15).ok()? == b"<Thumbnail.jpg>").then_some(())?;
+    c.take(len).ok().filter(|j| j.starts_with(&[0xFF, 0xD8, 0xFF]))
+}
+
+fn header_chunk(bytes: &[u8], wanted: u32) -> Result<Option<&[u8]>, RulesError> {
     let mut r = Reader { b: bytes, pos: 0 };
     if r.take(3)? != b"GBX" {
         return Err(RulesError::NotGbx);
@@ -182,13 +206,11 @@ pub fn challenge_header_xml(bytes: &[u8]) -> Result<String, RulesError> {
     }
     for (id, size) in table {
         let data = r.take(size)?;
-        if normalize_chunk(id) == CHUNK_CHALLENGE_XML {
-            let mut c = Reader { b: data, pos: 0 };
-            let len = c.u32()? as usize;
-            return Ok(String::from_utf8_lossy(c.take(len)?).into_owned());
+        if normalize_chunk(id) == wanted {
+            return Ok(Some(data));
         }
     }
-    Err(RulesError::NoHeaderXml)
+    Ok(None)
 }
 
 fn normalize_chunk(id: u32) -> u32 {
@@ -267,6 +289,7 @@ mod tests {
         assert_eq!(named("&lt;b&gt; &quot;x&quot; &apos;y&apos; &#233;&#xE9;"), "<b> \"x\" 'y' éé");
         assert_eq!(named("&amp;lt;"), "&lt;", "resolved once");
         assert_eq!(named("a & b; &nope; &#xFFFFFFFF; é&"), "a & b; &nope; &#xFFFFFFFF; é&");
+        assert_eq!(header_environment(STUNTS).as_deref(), Some("Stadium"));
     }
 
     #[test]
@@ -322,6 +345,10 @@ mod tests {
     fn gbx_with_xml(class: u32, chunk: u32, xml: &str) -> Vec<u8> {
         let mut data = (xml.len() as u32).to_le_bytes().to_vec();
         data.extend_from_slice(xml.as_bytes());
+        gbx_with(class, chunk, &data)
+    }
+
+    fn gbx_with(class: u32, chunk: u32, data: &[u8]) -> Vec<u8> {
         let mut v = b"GBX".to_vec();
         v.extend_from_slice(&6u16.to_le_bytes());
         v.extend_from_slice(b"BUCR");
@@ -330,8 +357,21 @@ mod tests {
         v.extend_from_slice(&1u32.to_le_bytes());
         v.extend_from_slice(&chunk.to_le_bytes());
         v.extend_from_slice(&((data.len() as u32) | 0x8000_0000).to_le_bytes());
-        v.extend_from_slice(&data);
+        v.extend_from_slice(data);
         v
+    }
+
+    #[test]
+    fn reads_the_picture_of_the_header() {
+        let chunk = |version: u32, len: u32, jpeg: &[u8]| [&version.to_le_bytes(), &len.to_le_bytes(), &b"<Thumbnail.jpg>"[..], jpeg, b"</Thumbnail.jpg>"].concat();
+        let file = |data: &[u8]| gbx_with(0x0304_3000, 0x0304_3007, data);
+        let jpeg = [0xFF, 0xD8, 0xFF, 1, 2];
+        assert_eq!(challenge_picture(&file(&chunk(1, 5, &jpeg))), Some(&jpeg[..]));
+        for bad in [chunk(0, 5, &jpeg), chunk(1, 5000, &jpeg), chunk(1, 5, b"<html"), vec![1, 0, 0]] {
+            assert_eq!(challenge_picture(&file(&bad)), None);
+        }
+        assert_eq!(challenge_picture(&gbx_with_xml(0x0304_3000, 0x0304_3005, LAPS)), None);
+        assert_eq!(challenge_picture(b"GBX"), None);
     }
 
     #[test]

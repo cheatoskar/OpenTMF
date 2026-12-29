@@ -13,6 +13,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use crate::App;
 use crate::input::Action;
 use crate::net_play::{NetRequest, game_title};
+use crate::net_rules::RULES;
 
 /// As many as the original keeps.
 const LINES: usize = 40;
@@ -29,6 +30,16 @@ struct Vote {
     caller: String,
     /// The own vote.
     mine: Option<bool>,
+}
+
+impl Vote {
+    /// Whether this program plays what is voted on; about anything else it has no say.
+    fn is_ours(&self) -> bool {
+        match &self.ballot.what {
+            Motion::Next => true,
+            Motion::Game(g) => RULES.game(g),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -81,7 +92,7 @@ impl Talk {
     /// `false`: not for the chat.
     pub fn take(&mut self, r: &Reply, me: u8, now: Instant, name: impl Fn(u8) -> String) -> bool {
         match r {
-            Reply::Listening { chat, ballots } => self.on = Switches { chat: *chat, ballots: *ballots },
+            Reply::Listening { chat, ballots, panels } => self.on = Switches { chat: *chat, ballots: *ballots, panels: *panels },
             Reply::Chat { player, text } => {
                 // Nor does the own program trust what comes.
                 let text: String = talk::clean(text).chars().take(MAX_CHARS).collect();
@@ -108,8 +119,17 @@ impl Talk {
         true
     }
 
+    /// The large window is open.
+    pub fn is_large(&self) -> bool {
+        self.open
+    }
+
     pub fn asked(&self) -> Option<Asked> {
-        self.vote.as_ref().map(|v| Asked { what: title(&v.ballot.what) })
+        self.vote.as_ref().filter(|v| v.is_ours()).map(|v| Asked { what: title(&v.ballot.what) })
+    }
+
+    pub fn may_vote(&self) -> bool {
+        self.vote.as_ref().is_none_or(Vote::is_ours)
     }
 
     pub fn voted(&mut self, yes: bool) {
@@ -135,7 +155,8 @@ impl Talk {
         let what = title(&v.ballot.what);
         let head = format!("$0F0{}", tr("$<%1$> asks: %2 ?").replace("%2", &tr(&what)).replace("%1", &v.caller));
         let side = |yes: bool, key: &str, word: &str, n: u8| match v.mine {
-            None => format!("{key}{}={n}", tr(word)),
+            None if v.is_ours() => format!("{key}{}={n}", tr(word)),
+            None => format!("{}={n}", tr(word)),
             Some(m) if m == yes => format!("$<$0FF{}={n}$>", tr(word)),
             Some(_) => format!("{}={n}", tr(word)),
         };
@@ -207,7 +228,7 @@ impl App {
                 }
             }
             Action::VoteYes | Action::VoteNo => {
-                if self.net.as_ref().is_some_and(|n| n.talk.vote.as_ref().is_some_and(|v| v.mine.is_none())) {
+                if self.net.as_ref().is_some_and(|n| n.talk.vote.as_ref().is_some_and(|v| v.mine.is_none() && v.is_ours())) {
                     self.net_request(NetRequest::Ballot(action == Action::VoteYes));
                 }
             }
@@ -230,7 +251,7 @@ mod tests {
 
     fn talk() -> Talk {
         let mut t = Talk::default();
-        assert_eq!(t.connected(Switches { chat: true, ballots: true }, true), Some(Request::Listen));
+        assert_eq!(t.connected(Switches { chat: true, ballots: true, panels: false }, true), Some(Request::Listen));
         t
     }
 
@@ -282,6 +303,16 @@ mod tests {
         t.entry = Some("half a wo".into());
         t.new_track();
         assert_eq!(t.key(Some(KeyCode::KeyW), Some("w")), None);
+    }
+
+    #[test]
+    fn no_say_in_a_vote_on_a_game_of_the_mods() {
+        let mut t = talk();
+        let game = tmf_mp::game::Game { modes: tmf_mp::game::Modes { items: true, ..Default::default() }, ..Default::default() };
+        t.take(&Reply::Ballot { ballot: Some(Ballot { what: Motion::Game(game), by: Some(2), yes: 1, no: 0, ends_ms: 30_000 }), passed: None }, 0, Instant::now(), name);
+        assert_eq!((t.asked().is_some(), t.may_vote()), (RULES.mods, RULES.mods));
+        let line = t.vote_line(Some(4_500.0), Instant::now(), &tr).unwrap();
+        assert_eq!((line.contains("Yes=1, "), line.contains("[F1]")), (true, RULES.mods), "{line}");
     }
 
     #[test]

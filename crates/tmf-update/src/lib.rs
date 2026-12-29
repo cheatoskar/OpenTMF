@@ -3,6 +3,7 @@
 //! `tmf-launcher/src/update` and can move onto this crate.
 
 pub mod net;
+pub mod packages;
 pub mod release;
 pub mod semver;
 pub mod sums;

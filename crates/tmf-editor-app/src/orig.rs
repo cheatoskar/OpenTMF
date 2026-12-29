@@ -31,6 +31,10 @@ pub const NOMINAL: (u32, u32) = (2000, 1500);
 
 pub const MEDIA_TRACKER: &str = r"Interface\Mobil\Control\UIMediaTracker.Frame.Gbx";
 
+/// Texture of the colour choosers' hue bar (`ColorChooserHueSlider` shader), and its texels from left to right.
+const HUE_BAR: &str = r"Menu\Media\Texture\HueChooser.Texture.Gbx";
+pub static HUES: std::sync::OnceLock<Vec<[u8; 3]>> = std::sync::OnceLock::new();
+
 /// Styles of the MediaTracker frame that are not part of the menu style sheet.
 const TRACKER_STYLES: [&str; 5] = [
     r"United\TrackerText",
@@ -50,6 +54,7 @@ pub struct OrigUi {
     pub media_tracker: Option<Item>,
     packs_dir: std::path::PathBuf,
     handles: HashMap<usize, egui::TextureHandle>,
+    avatars: HashMap<String, Option<usize>>,
     pub warnings: Vec<String>,
 }
 
@@ -58,6 +63,7 @@ impl OrigUi {
         let packs = tmf_pak::PackSet::open(packs_dir).map_err(|e| e.to_string())?;
         let game = tmf_paths::game_dir_of(packs_dir);
         let mut set = MenuSet::load(&packs, &game, lang).map_err(|e| e.to_string())?;
+        crate::panel::add_texts(&mut set.assets.catalog, lang);
         let mut warnings = std::mem::take(&mut set.warnings);
         let media_tracker = match load_media_tracker(&mut set, &packs) {
             Ok(f) => Some(f),
@@ -66,7 +72,19 @@ impl OrigUi {
                 None
             }
         };
-        Ok(OrigUi { set, media_tracker, packs_dir: packs_dir.to_path_buf(), handles: HashMap::new(), warnings })
+        Ok(OrigUi { set, media_tracker, packs_dir: packs_dir.to_path_buf(), handles: HashMap::new(), avatars: HashMap::new(), warnings })
+    }
+
+    /// The picture of a player as a texture of the set, read once.
+    pub fn avatar(&mut self, rel: &str) -> Option<usize> {
+        if let Some(&i) = self.avatars.get(rel) {
+            return i;
+        }
+        let file = crate::tags::avatar_file(&tmf_paths::game_dir_of(&self.packs_dir), rel);
+        let img = file.and_then(|f| std::fs::read(f).ok()).and_then(|b| tmf_menu::texture::decode_rgba(&b));
+        let i = img.map(|img| self.set.add_texture(img));
+        self.avatars.insert(rel.to_string(), i);
+        i
     }
 
     /// Styles of the painter screen (`Menu\Media\ControlStyle`), which the game's exe assigns to its buttons;
@@ -114,9 +132,9 @@ impl OrigUi {
         Ok(names)
     }
 
-    /// `blur`: the texture as `BackgroundLayerBlur` leaves it (client `menu_gfx.rs` `fs_blur`): texels with alpha above 0.02
-    /// become opaque, the texture blended over the background. egui cannot read the blurred scene, so the background is
-    /// the constant [`BLUR_STAND_IN`].
+    /// `blur`: what the copy of the blurred scene leaves (`Blend::Blur`, client `menu_gfx.rs` `fs_blur`). egui cannot read
+    /// that scene, so it is the constant [`BLUR_STAND_IN`], and only under texels that cover more than half: under the
+    /// soft edges of buttons a constant would show as a box.
     fn texture_as(&mut self, ctx: &egui::Context, i: usize, blur: bool) -> Option<TextureId> {
         let key = if blur { i | BLUR_KEY } else { i };
         if let Some(h) = self.handles.get(&key) {
@@ -127,12 +145,10 @@ impl OrigUi {
             img.pixels
                 .chunks_exact(4)
                 .flat_map(|p| {
-                    let a = p[3] as f32 / 255.0;
-                    if a <= 0.5 {
+                    if p[3] < 128 {
                         return [0, 0, 0, 0];
                     }
-                    let mix = |k: usize| ch(p[k] as f32 / 255.0 * a + BLUR_STAND_IN[k] * (1.0 - a));
-                    [mix(0), mix(1), mix(2), 255]
+                    [ch(BLUR_STAND_IN[0]), ch(BLUR_STAND_IN[1]), ch(BLUR_STAND_IN[2]), 255]
                 })
                 .collect()
         } else {
@@ -244,6 +260,10 @@ fn load_media_tracker(set: &mut MenuSet, packs: &tmf_pak::PackSet) -> Result<Ite
         }
     }
     scene::collect_inline_styles(&root, &mut lib, &mut tex, &mut set.assets.inline_styles);
+    if let Some(img) = tmf_menu::engine_res::load_texture(&mut tex, HUE_BAR).and_then(|i| tex.images.get(i)) {
+        let row = (img.height / 2 * img.width) as usize * 4;
+        HUES.get_or_init(|| img.pixels[row..].chunks_exact(4).take(img.width as usize).map(|p| [p[0], p[1], p[2]]).collect());
+    }
     set.textures = std::mem::take(&mut tex.images);
     Ok(root)
 }
@@ -304,18 +324,21 @@ impl Panel {
     }
 
     /// Rebuilds hit targets and quads (hidden parts and the draw state change with the runtime).
-    pub fn rebuild(&mut self, set: &MenuSet) {
+    /// `width`: nominal width that gives the pixel space the proportions of the window, so glyphs and frame corners are
+    /// not stretched with the menu space (references `mediatracker/01` to `25`).
+    fn rebuild(&mut self, set: &MenuSet, width: u32) {
         let keep = (self.state.hover, self.state.focus, self.state.pressed);
         self.state = MenuState::with_runtime(&self.root, &self.runtime);
         (self.state.hover, self.state.focus, self.state.pressed) = keep;
-        self.list = scene::draw_over_scene(&self.root, &set.assets, &self.runtime, NOMINAL.0, NOMINAL.1, &self.state.visuals());
+        self.list = scene::draw_over_scene(&self.root, &set.assets, &self.runtime, width, NOMINAL.1, &self.state.visuals());
         self.dirty = false;
     }
 
     pub fn paint(&mut self, orig: &mut OrigUi, painter: &egui::Painter, map: &Map) {
         // The hover state changes the picture, so the quads are rebuilt every frame.
-        self.rebuild(&orig.set);
-        orig.paint(painter, &self.list, map);
+        let width = (NOMINAL.0 as f32 * map.sx / map.sy).round().max(1.0);
+        self.rebuild(&orig.set, width as u32);
+        orig.paint(painter, &self.list, &Map { sx: map.sx * NOMINAL.0 as f32 / width, ..*map });
     }
 
     /// Pointer input in window points; returns the activated control id on a click.

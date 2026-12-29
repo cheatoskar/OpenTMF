@@ -29,7 +29,10 @@ pub enum Mode {
 
 impl Mode {
     /// The modes of the setup page.
-    const MENU: [Mode; 4] = [Mode::TimeAttack, Mode::Rounds, Mode::Laps, Mode::Cup];
+    #[cfg(feature = "mods")]
+    const MENU: &[Mode] = &[Mode::TimeAttack, Mode::Rounds, Mode::Laps, Mode::Cup];
+    #[cfg(not(feature = "mods"))]
+    const MENU: &[Mode] = &[Mode::TimeAttack, Mode::Rounds, Mode::Laps];
 
     /// Msgid in the game's catalogue.
     pub fn title(self) -> &'static str {
@@ -79,7 +82,7 @@ impl Mode {
     }
 
     pub fn from_word(s: &str) -> Option<Mode> {
-        Mode::MENU.into_iter().find(|m| m.word() == s)
+        Mode::MENU.iter().copied().find(|m| m.word() == s)
     }
 
     pub fn next(self) -> Mode {
@@ -637,6 +640,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mods")]
     fn a_race_of_a_cup_ends_once_and_tells_the_times() {
         let mut t = Table::new(Settings { mode: Mode::Cup, ..Default::default() }, 3);
         t.finish(1, 40_000);
@@ -848,6 +852,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mods")]
     fn the_plain_race_is_not_offered() {
         let mut m = Mode::Race;
         let seen: Vec<Mode> = (0..5).map(|_| { m = m.next(); m }).collect();

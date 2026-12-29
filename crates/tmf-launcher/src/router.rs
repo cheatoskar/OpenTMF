@@ -3,7 +3,7 @@
 //! standard gateway only and to nobody else. What it answers comes from a stranger: size and time are limited, and it
 //! can only ever name itself.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -11,6 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tmf_mp::addresses::is_public;
+use tmf_mp::wait::{Patient, Timed};
 
 const MAX_BYTES: usize = 256 << 10;
 const HTTP: Duration = Duration::from_secs(3);
@@ -45,10 +46,13 @@ impl Gateway {
 
 /// `Err`: its result code, or `None` without an answer.
 fn pmp(g: &Gateway, request: &[u8], bytes: usize) -> Result<Vec<u8>, Option<u16>> {
-    let socket = UdpSocket::bind((g.own, 0)).and_then(|s| s.connect((g.ip, g.pmp_port)).map(|()| s)).map_err(|_| None)?;
+    let socket = UdpSocket::bind((g.own, 0)).and_then(|s| s.connect((g.ip, g.pmp_port)).map(|()| s));
+    let mut socket = socket.and_then(|s| Patient::new(s, HTTP)).map_err(|_| None)?;
     for wait in [250, 500, 1000, 2000] {
-        socket.send(request).map_err(|_| None)?;
-        socket.set_read_timeout(Some(Duration::from_millis(wait))).map_err(|_| None)?;
+        if socket.send(request).is_err_and(|e| e.kind() != ErrorKind::WouldBlock) {
+            return Err(None);
+        }
+        socket.set_wait(Duration::from_millis(wait)).map_err(|_| None)?;
         let mut b = [0u8; 64];
         let Ok(n) = socket.recv(&mut b) else { continue };
         if n < 8 || b[0] != 0 || b[1] != request[1] | 128 {
@@ -82,12 +86,11 @@ fn left(end: Instant) -> Option<Duration> {
 /// Status and body. No redirects, and never longer than [`HTTP`], also when it trickles in.
 fn http(to: SocketAddrV4, request: &str) -> Option<(u16, String)> {
     let end = Instant::now() + HTTP;
-    let mut s = TcpStream::connect_timeout(&to.into(), HTTP).ok()?;
-    s.set_write_timeout(left(end)).ok()?;
+    let mut s = Timed::new(TcpStream::connect_timeout(&to.into(), HTTP).ok()?, end, HTTP).ok()?;
     s.write_all(request.as_bytes()).ok()?;
     let (mut all, mut b) = (Vec::new(), [0u8; 4096]);
     loop {
-        s.set_read_timeout(Some(left(end)?)).ok()?;
+        left(end)?;
         match s.read(&mut b) {
             Ok(0) => break,
             Ok(n) => all.extend_from_slice(&b[..n]),
@@ -176,19 +179,21 @@ struct Upnp {
 impl Upnp {
     /// Asks the gateway itself instead of the whole network.
     fn find(g: &Gateway) -> Option<Upnp> {
-        let s = UdpSocket::bind((g.own, 0)).ok()?;
+        let mut s = Patient::new(UdpSocket::bind((g.own, 0)).ok()?, SEARCH).ok()?;
         for v in ["1", "2"] {
             let ask = format!("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:{v}\r\n\r\n");
-            s.send_to(ask.as_bytes(), (g.ip, g.ssdp_port)).ok()?;
+            if s.send_to(ask.as_bytes(), (g.ip, g.ssdp_port)).is_err_and(|e| e.kind() != ErrorKind::WouldBlock) {
+                return None;
+            }
         }
         let end = Instant::now() + SEARCH;
         let mut b = [0u8; 2048];
         while let Some(d) = left(end) {
-            s.set_read_timeout(Some(d)).ok()?;
+            s.set_wait(d).ok()?;
             let (n, from) = match s.recv_from(&mut b) {
                 Ok(r) => r,
                 // Windows reports a closed port this way; the second question may still be answered.
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::WouldBlock) => continue,
                 Err(_) => return None,
             };
             if from.ip() != IpAddr::V4(g.ip) {
@@ -595,10 +600,8 @@ mod tests {
             self.notes.lock().unwrap().clone()
         }
 
-        fn udp(&self) -> UdpSocket {
-            let s = UdpSocket::bind((HOME, 0)).unwrap();
-            s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-            s
+        fn udp(&self) -> Patient {
+            Patient::new(UdpSocket::bind((HOME, 0)).unwrap(), Duration::from_millis(20)).unwrap()
         }
 
         /// Without `pmp` or `upnp` nobody answers on that port.

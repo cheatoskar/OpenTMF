@@ -1,13 +1,18 @@
 //! Mod pack of a track (`Skins\Stadium\Mod\<name>.zip`, chunk `0x03043019`) or the resource pack chosen instead, as a
 //! layer over the texture source ([`tmf_tmx::textures`]).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "mods")]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tmf_render::TextureSource;
 use tmf_tmx::textures::ModTextures;
-use tmf_tmx::{Dirs, ModPack, UreqHttp};
+#[cfg(feature = "mods")]
+use tmf_tmx::ModPack;
+use tmf_tmx::{Dirs, UreqHttp};
 
+#[cfg(feature = "mods")]
 use crate::resource_packs::{self, Answer, Choices};
 
 /// Wraps `textures` with the track's mod pack, if it has one and it can be found or downloaded, or with the resource
@@ -20,7 +25,9 @@ pub fn wrap(textures: Arc<dyn TextureSource>, track: &Path, packs: &Path, warnin
     let Ok(bytes) = std::fs::read(track) else { return textures };
     let Some(dirs) = Dirs::system() else { return textures };
     let roots = tmf_paths::user_dirs_for(Some(packs));
+    #[cfg(feature = "mods")]
     let chosen = crate::resource_packs::Choices::current().and_then(|c| chosen_pack(&c, &dirs, &roots, &bytes, warnings));
+    #[cfg(feature = "mods")]
     if let Some(pack) = chosen {
         // The track's custom music is still wanted.
         warnings.extend(tmf_tmx::fetch_track_files(one_try(), &dirs, &roots, &bytes, false, FILES_WAIT));
@@ -66,6 +73,7 @@ pub fn fetch_signs(blocks: &[tmf_bink::skins::PlacedBlock], packs: &Path) -> Vec
 }
 
 /// The answer of the resource packs for a track: `None` = the map's own mod, `Some(None)` = the game's textures.
+#[cfg(feature = "mods")]
 fn chosen_pack(choices: &Choices, dirs: &Dirs, roots: &[PathBuf], track: &[u8], warnings: &mut Vec<String>) -> Option<Option<ModPack>> {
     let ident = tmf_mood::ident::ident_of_file(track).ok()?;
     let map_mod = |b: &[u8]| tmf_tmx::mod_pack_ref(b).ok().flatten().is_some();

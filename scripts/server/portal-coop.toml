@@ -1,0 +1,60 @@
+# A public server nobody has to look after: the tracks of the campaign "Portals Co-op", solved together by two to four players.
+# For scripts/server/install.sh; the guide is docs/PUBLIC-SERVER.md. All settings: opentmf-server --example
+name = "OpenTMF Portals Co-op"
+comment = "Doors, cubes and portals for two to four players who need each other. Who comes later joins the next race."
+port = 23602
+# All of them drive; every meeting point waits for everybody.
+max_players = 4
+max_players_per_address = 4
+tracks_folder = "tracks"
+# The list on the same machine: 127.0.0.1 and the key that `install.sh list-key` prints. For any other list its "name#key".
+list = ""
+
+# Shown to everybody, with the internet address of this machine.
+public = true
+visible_in_lan = false
+player_names = "nobody"
+
+# Passes on what is in the folder. The tracks belong to OpenTMF: this helps a game that has other ones, being older or newer.
+# Put no tracks of others there, or switch this off.
+share_tracks = true
+track3d = false
+
+# Always the game below, once a second player is there.
+choice = "rotation"
+start_after_seconds = 20
+start_min_players = 2
+# Whoever touches nothing only watches, and the others are no longer held up.
+idle_minutes = 3
+max_ping_ms = 250
+# Nobody is there to look after what is written.
+chat = false
+# A race together has no time limit. Who does not get on votes for the next track.
+ballots = true
+
+[sessions]
+timeattack = false
+rounds = false
+cup = false
+coop = true
+
+[modes]
+portal = true
+coop = true
+machines = true
+
+[game]
+session = "coop"
+pick = "in_turn"
+
+[game.modes]
+portal = true
+coop = true
+
+[game.options.coop]
+# Never: otherwise somebody alone gets through after a few respawns.
+help_after = 0
+
+# Nothing listens for a browser. The launcher manages the server over the port of the game.
+[web]
+enabled = false

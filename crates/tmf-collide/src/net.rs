@@ -26,6 +26,7 @@ use tmf_scene::{CarBody, CarMotion, Ellipsoid};
 pub use client::Bumper;
 pub use server::Referee;
 
+use crate::math::matrix;
 use crate::solver::Shape;
 
 /// What every client sends of its own car, about 30 times a second. Loss, repetition and any order are fine.
@@ -86,7 +87,8 @@ pub struct Judgement {
 }
 
 /// The collision body of the car model, for a server without game files. A client reads it from its simulation
-/// ([`crate::outline`]); the server takes the one of the first player who sends a valid one.
+/// ([`crate::outline`]); the server takes the one of the first player who sends a valid one, on a
+/// Stadium track only one of the Stadium car's size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outline {
     /// In car space.
@@ -96,6 +98,23 @@ pub struct Outline {
 
 impl Outline {
     pub const MAX_ELLIPSOIDS: usize = 16;
+
+    /// Whether this can be the Stadium car: its size, how much of it is solid, and how it turns. So nobody can give all cars
+    /// a larger or an emptier body than they have. `tmf-client` holds the real one against it (`the_server_knows_the_car`).
+    pub fn is_stadium_car(&self) -> bool {
+        let half = |e: &Ellipsoid, axis: usize| {
+            let axes = matrix(e.rotation.map(f64::from));
+            (0..3).map(|i| (axes[axis][i] * f64::from(e.radii[i])).powi(2)).sum::<f64>().sqrt()
+        };
+        let reach = |side: f64, axis: usize| self.ellipsoids.iter().map(|e| side * f64::from(e.center[axis]) + half(e, axis)).fold(f64::MIN, f64::max);
+        let near = |v: f64, is: f64, off: f64| (v - is).abs() <= off;
+        let size = [(1.07, 1.07), (0.01, 1.17), (1.93, 2.15)].iter().enumerate().all(|(a, (low, high))| near(reach(-1.0, a), *low, 0.03) && near(reach(1.0, a), *high, 0.03));
+        let solid: f64 = self.ellipsoids.iter().map(|e| e.radii.iter().map(|r| f64::from(*r)).product::<f64>()).sum();
+        let b = &self.body;
+        let turns = b.inverse_inertia.iter().zip([0.48, 0.48, 1.2]).all(|(v, is)| near(f64::from(*v), is, 0.01));
+        let middle = b.center_of_mass.iter().zip([0.0, 0.44, 0.29]).all(|(v, is)| near(f64::from(*v), is, 0.02));
+        size && near(solid, 1.63, 0.03) && turns && middle && near(f64::from(b.mass), 1.0, 0.01) && near(f64::from(b.max_angular_speed), 100.0, 1.0)
+    }
 
     /// `None` for values no car has: the outline comes from another computer.
     pub fn shape(&self) -> Option<Shape> {

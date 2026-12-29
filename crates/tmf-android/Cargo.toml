@@ -1,6 +1,6 @@
 [package]
 name = "tmf-android"
-version = "0.4.2"
+version = "0.5.0-beta.1"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -18,14 +18,16 @@ doctest = false
 bench = false
 
 [features]
-default = ["fv"]
+default = ["fv", "mods"]
+# The app is one program: tmf-client-mods.
+mods = ["tmf-render/mods", "tmf-editor-app/mods", "tmf-library/campaign-folders"]
 # Same as tmf-client's `fv`.
 fv = ["dep:tmf-physics", "dep:tmf-replay", "dep:tmf-gbx", "dep:tmf-media", "tmf-render/pak", "tmf-tmx/textures", "tmf-editor-app/fv", "tmf-skin/body"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv"))', 'cfg(tmf_android_stub)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv", "mods"))', 'cfg(tmf_android_stub)'] }
 
-# Keep in step with crates/tmf-client/Cargo.toml (same crate source); Android-only additions at the end.
+# Keep in step with crates/tmf-client-mods/Cargo.toml (same crate source; tests/dependencies.rs compares them); Android-only additions at the end.
 [target.'cfg(target_os = "android")'.dependencies]
 tmf-scene = { path = "../tmf-scene" }
 tmf-devwin = { path = "../tmf-devwin" }
@@ -54,6 +56,7 @@ tmf-place = { path = "../tmf-place" }
 tmf-fx = { path = "../tmf-fx" }
 tmf-editor = { path = "../tmf-editor", default-features = false }
 tmf-modes = { path = "../tmf-modes" }
+tmf-kart = { path = "../tmf-kart" }
 tmf-editor-app = { path = "../tmf-editor-app", default-features = false }
 tmf-menu = { path = "../tmf-menu", default-features = false }
 tmf-gbx = { path = "../tmf-gbx", optional = true }
@@ -61,10 +64,13 @@ tmf-media = { path = "../tmf-media", optional = true }
 wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
 winit = { version = "0.30", features = ["android-native-activity"] }
 glam = "0.34"
+egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
 gilrs = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+toml = "1"
+serde_json = "1"
 libc = "0.2"
 # Reading the intent of "Open with" (src/intent.rs); same version as cpal (no second jni build).
 jni = "0.21"

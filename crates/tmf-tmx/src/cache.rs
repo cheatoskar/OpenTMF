@@ -20,7 +20,7 @@ pub struct Dirs {
 impl Dirs {
     /// The real folders (`tmf_paths::data_dir` / `cache_dir`); `None` if the platform has none.
     pub fn system() -> Option<Dirs> {
-        Some(Dirs { data: tmf_paths::data_dir()?, cache: tmf_paths::cache_dir()? })
+        Some(Dirs { data: tmf_paths::shared_dir()?, cache: tmf_paths::cache_dir()? })
     }
 
     /// Everything below one folder (tests, `TMF_CACHE_DIR`-style overrides).

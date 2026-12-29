@@ -21,16 +21,18 @@ pub fn show(ui: &mut Ui, st: &mut LauncherState, f: &mut Filter) {
     if v_packs || v_fv || v_lm || v_cache || v_ff {
         f.matches += probe.matches;
         section_card(ui, S::SEC_CONFIG(), |ui| {
-            let client_exe = crate::app::LauncherState::client_path();
+            let client_exe = crate::app::LauncherState::client_path(st.edition);
             let packs_err = st.paths_draft.packs_error();
             let fv_err = st.paths_draft.fv_error(&client_exe);
             let ff_err = st.paths_draft.ffmpeg_error();
 
             if v_packs {
                 let effective = st.paths_draft.effective_packs().map(|p| st.shown_path(&p));
+                // The registry, the usual folders and Steam often name the same one.
+                let mut seen = std::collections::HashSet::new();
                 let candidates: Vec<String> = tmf_paths::packs_candidates()
                     .into_iter()
-                    .filter(|p| tmf_paths::is_packs_dir(p))
+                    .filter(|p| tmf_paths::is_packs_dir(p) && p.canonicalize().is_ok_and(|c| seen.insert(c)))
                     .take(3)
                     .map(|p| st.shown_path(&p))
                     .collect();

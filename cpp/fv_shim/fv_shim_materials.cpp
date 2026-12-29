@@ -348,10 +348,11 @@ bool OverlayBuilder::OpenPack(const fv::native_detail::InstalledPackRoot &root, 
 
 // Copy of AddArchiveSceneModels() from static_scene_asset_linker.cpp (anonymous namespace there).
 bool AddArchiveSceneModels(const CGameCtnReplayArchiveStaticModelCollection &archiveModels,
-                           StaticSceneModelCollection &models) {
+                           StaticSceneModelCollection &models, bool openGround) {
     bool ok = models.Reserve(archiveModels.Count());
     archiveModels.ForEachRecord([&](const StaticSceneArchiveModelRecord &record) {
         if (record.dependencyOnly) return 1;
+        if (openGround && !record.source.sceneObjectId.empty()) return 1;  // cpp/fv_patches/zworld-open-ground.patch
         const CGameCtnReplayArchiveStaticModel &source = record.model;
         if (!source.Prototype().IsValid()) {
             models.MarkIncomplete();
@@ -417,7 +418,7 @@ bool OverlayBuilder::BuildLoad(StaticSceneArchiveLoad &load, InstalledPackAssetR
     Lap("material mapping");
     load.sceneModels.Clear();
     if (!LinkStaticSceneAssets(load.archive, assembler, load.archiveModels, placements, *references) ||
-        !AddArchiveSceneModels(load.archiveModels, load.sceneModels) ||
+        !AddArchiveSceneModels(load.archiveModels, load.sceneModels, mapInput.OpenGround()) ||
         !AppendBlockPlacementModels(placements, load.sceneModels)) {
         load.sceneModels.Clear();
         error = "scene models cannot be linked";

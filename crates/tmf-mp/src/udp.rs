@@ -8,10 +8,11 @@ use crate::secure::Id;
 use crate::server::{Outbox, Server, ServerEvent};
 use crate::state::Stamped;
 use crate::track::Track;
+use crate::wait::Patient;
 use crate::{DEFAULT_PORT, MAX_PACKET};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::Arc;
@@ -51,6 +52,8 @@ pub fn bind(port: u16) -> std::io::Result<Vec<UdpSocket>> {
     }
 }
 
+/// How often is looked whether the public list has to hear something.
+const REPORT_TICK_US: u64 = 250_000;
 /// The longest wait for the server's thread, which answers within milliseconds unless it writes a file.
 const ORDER_WAIT: Duration = Duration::from_secs(10);
 
@@ -58,6 +61,7 @@ enum Order {
     Ask { role: Role, request: Request, back: SyncSender<Reply> },
     Upload { role: Role, track: Result<Track, String>, bytes: Vec<u8>, back: SyncSender<Reply> },
     Code { code: String, back: SyncSender<bool> },
+    TrackPath { sha256: String, back: SyncSender<Option<PathBuf>> },
 }
 
 /// Orders for the thread a server runs on; see [`desk`].
@@ -97,12 +101,17 @@ impl Admin for Desk {
         if bytes.len() > MAX_UPLOAD {
             return Reply::error(Refusal::Limit, "too large for a track");
         }
-        let track = Track::from_bytes(&bytes, Path::new(""));
+        let track = Track::from_upload(&bytes);
         self.order(|back| Order::Upload { role, track, bytes, back }).unwrap_or_else(gone)
     }
 
     fn check_code(&self, code: &str) -> bool {
         self.order(|back| Order::Code { code: code.into(), back }).unwrap_or(false)
+    }
+
+    fn picture(&self, sha256: &str) -> Option<Vec<u8>> {
+        // Read here, not on the server's thread.
+        Track::picture(&self.order(|back| Order::TrackPath { sha256: sha256.into(), back })??)
     }
 }
 
@@ -117,21 +126,37 @@ pub fn run_server(mut server: Server, sockets: Vec<UdpSocket>, stop: &AtomicBool
         }
         let epoch = Instant::now();
         let mut out: Outbox = Vec::new();
+        let mut reporter = server.reporter();
+        let mut next_report = 0;
+        let (mut received, mut sent) = (0u64, 0u64);
         while !stop.load(Ordering::Relaxed) {
-            let mut next = match rx.recv_timeout(Duration::from_millis(5)) {
+            // A packet ends the wait; an empty server has nothing else to be in time for.
+            let mut next = match rx.recv_timeout(Duration::from_millis(if server.is_deserted() { 50 } else { 5 })) {
                 Ok(p) => Some(p),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             let now = epoch.elapsed().as_micros() as u64;
             // Not endlessly: a flood must not keep the clock from ticking.
+            let mut receive = |(from, bytes): (SocketAddr, Vec<u8>)| match &mut reporter {
+                Some(r) if r.is_list(from, &bytes) => r.receive(now, &bytes, server.entry().as_ref(), &mut out),
+                _ => server.receive(now, from, &bytes, &mut out),
+            };
             for _ in 0..256 {
-                let Some((from, bytes)) = next else { break };
-                server.receive(now, from, &bytes, &mut out);
+                let Some(packet) = next else { break };
+                received += packet.1.len() as u64;
+                receive(packet);
                 next = rx.try_recv().ok();
             }
-            if let Some((from, bytes)) = next {
-                server.receive(now, from, &bytes, &mut out);
+            if let Some(packet) = next {
+                received += packet.1.len() as u64;
+                receive(packet);
+            }
+            server.note_traffic(received, sent);
+            if let Some(r) = reporter.as_mut().filter(|_| now >= next_report) {
+                next_report = now + REPORT_TICK_US;
+                r.tick_with(now, server.entry().as_ref(), &sockets, &mut out);
+                server.note_standing(r.standing);
             }
             while let Ok(o) = orders.0.try_recv() {
                 // Nobody waiting any more is no reason to stop.
@@ -139,9 +164,11 @@ pub fn run_server(mut server: Server, sockets: Vec<UdpSocket>, stop: &AtomicBool
                     Order::Ask { role, request, back } => drop(back.try_send(server.ask(role, None, request, now))),
                     Order::Upload { role, track, bytes, back } => drop(back.try_send(server.take_upload(role, track, &bytes, now))),
                     Order::Code { code, back } => drop(back.try_send(server.check_code(&code, now))),
+                    Order::TrackPath { sha256, back } => drop(back.try_send(server.track_path(&sha256))),
                 }
             }
             server.tick(epoch.elapsed().as_micros() as u64, &mut out);
+            sent += out.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>();
             flush(&sockets, &mut out);
             for e in server.take_events() {
                 on_event(&server, e);
@@ -154,7 +181,7 @@ pub fn run_server(mut server: Server, sockets: Vec<UdpSocket>, stop: &AtomicBool
 }
 
 fn read_socket(s: &UdpSocket, tx: &SyncSender<(SocketAddr, Vec<u8>)>, done: &AtomicBool) {
-    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+    let Ok(s) = Patient::new(s, Duration::from_millis(200)) else { return };
     // One byte more than allowed shows a packet that is too long.
     let mut buf = [0u8; MAX_PACKET + 1];
     while !done.load(Ordering::Relaxed) {
@@ -422,13 +449,12 @@ impl RemoteAdmin {
     }
 }
 
-fn open_socket(to: SocketAddr) -> std::io::Result<UdpSocket> {
+fn open_socket(to: SocketAddr) -> std::io::Result<Patient> {
     let any: IpAddr = if to.is_ipv6() { Ipv6Addr::UNSPECIFIED.into() } else { Ipv4Addr::UNSPECIFIED.into() };
     let s = UdpSocket::bind((any, 0))?;
     // The system then only hands on packets of this server.
     s.connect(to)?;
-    s.set_read_timeout(Some(Duration::from_millis(4)))?;
-    Ok(s)
+    Patient::new(s, Duration::from_millis(4))
 }
 
 fn run_client(host: &str, port: u16, cfg: ClientConfig, clock: &SharedClock, todo: &Receiver<Cmd>, (events, states): (&SyncSender<ClientEvent>, &SyncSender<ClientEvent>)) {

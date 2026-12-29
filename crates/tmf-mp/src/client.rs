@@ -10,15 +10,16 @@ use crate::limit::Bucket;
 use crate::modes::Tag;
 use crate::msg::{Data, DataWriter, Login, MAX_MESSAGE, PROOF_CHUNK, Packet, PhaseInfo, PlayerInfo, Reason, ScoreRow, ToClient, ToServer, TrackOffer, Welcome};
 use crate::name;
+use crate::panel::{Board, Panel};
 use crate::reliable::Channel;
 use crate::secure::{Caller, Id, Identity, Session};
 use crate::state::Stamped;
 use crate::stream::{Kind, Stream};
 use crate::wire::WireError;
-use crate::{MAX_PLAYERS, PROTOCOL};
+use crate::{MAX_PLAYERS, PHYSICS, PROTOCOL};
 use std::collections::VecDeque;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub name: String,
     pub password: Option<String>,
@@ -28,6 +29,14 @@ pub struct ClientConfig {
     pub server: Option<Id>,
     /// Only administers the server ([`crate::udp::RemoteAdmin`]).
     pub desk: bool,
+    /// Version of the physics library that is loaded.
+    pub physics: u16,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        ClientConfig { name: String::new(), password: None, me: Identity::new(), server: None, desk: false, physics: PHYSICS }
+    }
 }
 
 /// The server as it introduced itself.
@@ -67,6 +76,8 @@ pub enum ClientEvent {
     Mode { index: u8, data: Vec<u8> },
     /// Answers to [`Client::request`] in their order; the lobby also comes by itself.
     Reply(Reply),
+    /// All panels of the server as they are now, inside the limits of [`crate::panel`].
+    Panels(Vec<Panel>),
     States(Vec<(u8, Stamped)>),
     /// Round trips of the players, ms.
     Delays(Vec<(u8, u16)>),
@@ -139,6 +150,7 @@ pub struct Client {
     round_of: u16,
     /// Files asked for, oldest first; the server may have moved on meanwhile.
     fetching: VecDeque<u16>,
+    board: Board,
     events: Vec<ClientEvent>,
 }
 
@@ -167,6 +179,7 @@ impl Client {
             runs: VecDeque::new(),
             round_of: 0,
             fetching: VecDeque::new(),
+            board: Board::default(),
             events: Vec::new(),
         }
     }
@@ -264,10 +277,12 @@ impl Client {
     pub fn receive(&mut self, now_us: u64, bytes: &[u8]) {
         let Ok(p) = Packet::read(bytes) else { return };
         match p {
-            Packet::Challenge { version, nonce, stamp, token, salt, password } if matches!(self.link, Link::Hello { nonce: own } if own == nonce) => {
+            Packet::Challenge { version, nonce, stamp, token, salt, password, physics } if matches!(self.link, Link::Hello { nonce: own } if own == nonce) => {
                 self.answered = true;
-                if version != PROTOCOL {
-                    return self.close(Reason::Version);
+                // Whoever only administers drives nothing.
+                let theirs = physics.filter(|_| !self.cfg.desk).unwrap_or(self.cfg.physics);
+                if let Some(why) = Reason::of_versions((PROTOCOL, self.cfg.physics), (version, theirs)) {
+                    return self.close(why);
                 }
                 let psk = match &self.cfg.password {
                     Some(p) if password => password_key(p, &salt),
@@ -310,7 +325,7 @@ impl Client {
             // Nothing about the player has been said yet, and nothing will be.
             return self.close(Reason::ServerKey);
         }
-        let login = Login { name: self.cfg.name.clone(), resume: self.resume, desk: self.cfg.desk }.write();
+        let login = Login { name: self.cfg.name.clone(), resume: self.resume, desk: self.cfg.desk, physics: self.cfg.physics }.write();
         let Some((last, session)) = caller.take().and_then(|c| c.finish(&login)) else { return self.close(Reason::Protocol) };
         let packet = Packet::Finish { nonce, last: &last }.write();
         self.link = Link::Finishing { nonce, server, session, packet, tries: 0 };
@@ -333,6 +348,7 @@ impl Client {
             self.runs.clear();
             self.fetching.clear();
             self.loose.clear();
+            self.board = Board::default();
         }
         // From now on it has to stay this one.
         self.cfg.server = Some(server_key);
@@ -396,8 +412,16 @@ impl Client {
                         self.fetching.clear();
                         self.events.push(ClientEvent::TrackFile { round_of, bytes });
                     }
-                    // One this program does not know is from a newer server.
-                    Kind::Reply => self.events.extend(Reply::from_json(&bytes).ok().map(ClientEvent::Reply)),
+                    Kind::Reply => match Reply::from_json(&bytes) {
+                        Ok(Reply::Error { why, text }) => self.events.push(ClientEvent::Reply(Reply::Error { why, text: name::plain(&text) })),
+                        Ok(Reply::Panels { whole, set, gone }) => {
+                            let news = self.board.take(whole, set, &gone, bytes.len(), now_us);
+                            self.events.extend(news.map(ClientEvent::Panels));
+                        }
+                        Ok(r) => self.events.push(ClientEvent::Reply(r)),
+                        // One this program does not know is from a newer server.
+                        Err(_) => {}
+                    },
                     Kind::Request => {}
                 }
             }
@@ -416,7 +440,8 @@ impl Client {
 
     fn message(&mut self, m: ToClient) {
         self.events.push(match m {
-            ToClient::Track(t) => {
+            ToClient::Track(mut t) => {
+                t.title = name::plain(&t.title);
                 self.round_of = t.round_of;
                 self.loose.clear();
                 ClientEvent::Track(t)

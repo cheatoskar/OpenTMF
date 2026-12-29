@@ -1,0 +1,25 @@
+# full gas and nothing else
+gas 1
+wait 7
+
+# the floor of the landing takes no portal
+gas 1
+wait 1.2
+gas 0
+stop
+shoot 1 720 80 860
+
+# straight on from the checkpoint
+gas 1
+wait 2.6
+shoot 1 720 85 960
+wait 0.4
+shoot 2 528 80 802
+wait 5
+to 720 800 speed 30
+to 720 718 speed 20 within 3
+stop
+respawn
+try
+gas 1
+wait 7

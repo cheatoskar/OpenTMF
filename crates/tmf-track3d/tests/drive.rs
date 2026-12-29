@@ -124,7 +124,8 @@ fn a_restart_gives_the_same_run() {
     assert_eq!(a, b);
 }
 
-/// Two seconds on the brake: the car comes to rest where it was put and still races from tick 0.
+/// The car comes to rest where it was put, races from tick 0 and drives off. Without the brake, which is the reverse gear
+/// here: in half a second it took a car three metres back, over the edge behind a short start block.
 fn settles(sim: Box<dyn Simulation>, own: &CarMotion) -> Result<(), String> {
     let (mut sim, error) = Placed::put(sim, *own);
     if let Some(e) = error {
@@ -134,9 +135,7 @@ fn settles(sim: Box<dyn Simulation>, own: &CarMotion) -> Result<(), String> {
     if s.tick != 0 || s.race_time_ms != 0 || s.car.position != own.position {
         return Err(format!("put to {:?} in tick {}", s.car.position, s.tick));
     }
-    sim.push_input(Input::Switch { action: InputAction::Brake, pressed: true }).unwrap();
     let early = sim.step(50).unwrap();
-    sim.push_input(Input::Switch { action: InputAction::Brake, pressed: false }).unwrap();
     let up = tmf_track3d::glam::Quat::from_array(early.car.rotation) * Vec3::Y;
     let fell = own.position[1] - early.car.position[1];
     let wheels = early.car.wheel_contact.iter().filter(|c| **c).count();
@@ -145,6 +144,13 @@ fn settles(sim: Box<dyn Simulation>, own: &CarMotion) -> Result<(), String> {
     }
     if early.race_time_ms != 500 {
         return Err(format!("race time {} ms", early.race_time_ms));
+    }
+    sim.push_input(Input::Switch { action: InputAction::Accelerate, pressed: true }).unwrap();
+    let s = sim.step(100).unwrap();
+    let ahead = tmf_track3d::glam::Quat::from_array(own.rotation) * Vec3::Z;
+    let way = (Vec3::from_array(s.car.position) - Vec3::from_array(early.car.position)).dot(ahead);
+    if way < 3.0 {
+        return Err(format!("{way} m in the first second on the gas"));
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ default = ["tls"]
 # The management page on an address other than 127.0.0.1.
 tls = ["dep:rustls"]
 # Drives every finish again with the real physics; needs the physics library and the game's Packs folder.
-fv = ["dep:tmf-physics", "dep:tmf-scene"]
+fv = ["dep:tmf-physics", "dep:tmf-scene", "dep:tmf-track3d", "tmf-track3d/fv"]
 
 [dependencies]
 tmf-mp = { path = "../tmf-mp" }
@@ -19,6 +19,7 @@ tmf-rules = { path = "../tmf-rules" }
 tmf-admin = { path = "../tmf-admin" }
 tmf-physics = { path = "../tmf-physics", optional = true }
 tmf-scene = { path = "../tmf-scene", optional = true }
+tmf-track3d = { path = "../tmf-track3d", optional = true }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 # Changes values in server.toml without losing its comments.
@@ -30,4 +31,4 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

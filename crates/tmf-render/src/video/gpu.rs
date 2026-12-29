@@ -55,7 +55,7 @@ pub(super) fn unsupported(device: &wgpu::Device, target: wgpu::TextureFormat, sp
     if !matches!(spec.format, OutputFormat::Nv12 | OutputFormat::P010) {
         return Some(format!("{:?} output", spec.format));
     }
-    if !matches!(target, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba16Float) {
+    if !matches!(target, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba16Float) {
         return Some(format!("{target:?} target"));
     }
     if !spec.width.is_multiple_of(4) || !spec.height.is_multiple_of(2) {

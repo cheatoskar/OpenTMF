@@ -232,6 +232,7 @@ fn graphics_tab(ui: &mut Ui, nav: &mut Nav, s: &mut Settings, video: &VideoCaps)
     g.lightmap_quality = cycle(&LightmapQuality::ALL, g.lightmap_quality, d);
     slider_row(ui, nav, "Interface size", &mut s.interface.ui_scale, (0.6, 2.0), 0.1, |v| format!("{:.0} %", v * 100.0));
     toggle_row(ui, nav, "FPS display while racing (F3)", &mut s.interface.show_fps, None);
+    toggle_row(ui, nav, "Mod menu (Insert)", &mut s.interface.mod_menu, Some("always there while a mod is on"));
 }
 
 fn camera_tab(ui: &mut Ui, nav: &mut Nav, s: &mut Settings) {

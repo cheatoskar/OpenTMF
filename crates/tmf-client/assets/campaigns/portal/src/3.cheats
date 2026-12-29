@@ -1,0 +1,35 @@
+# straight on from the start, past the wall
+to 560 300 within 6
+gas 1
+wait 5
+
+# without the run-up
+to 528 200 speed 20 within 6
+shoot 1 736 28 464
+to 528 300 speed 12 within 6
+shoot 2 528 26 352
+through 528 352 speed 12
+gas 1
+wait 6
+
+# the floor beyond the water takes no portal
+to 540 140 speed 20 within 6
+to 556 200 speed 15 within 6
+stop
+shoot 1 562 24 455
+
+# the second jump without the run-up
+to 528 130 within 6
+shoot 1 736 28 464
+shoot 2 528 26 352
+through 528 352
+to 580 464
+to 440 464 speed 25
+to 400 464 speed 12
+shoot 1 128 28 656
+shoot 2 160 26 464
+to 200 464 speed 12
+through 160 464 speed 12
+try
+gas 1
+wait 6

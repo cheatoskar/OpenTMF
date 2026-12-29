@@ -31,20 +31,28 @@ pub(crate) struct Target {
     pub alpha_to_coverage: bool,
 }
 
+type Pipes = (Vec<wgpu::RenderPipeline>, wgpu::RenderPipeline);
+
 pub(crate) struct Sprites {
     bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
-    cutout: wgpu::RenderPipeline,
+    /// With alpha-to-coverage two passes: depth of the covered samples, then colour at equal depth.
+    cutout: Vec<wgpu::RenderPipeline>,
     blend: wgpu::RenderPipeline,
     target: Target,
     /// `cutout` and `blend` while the TMVS chain runs (`set_chain`), swapped in while `chain_on`.
-    chain: Option<((wgpu::TextureFormat, bool), (wgpu::RenderPipeline, wgpu::RenderPipeline))>,
+    chain: Option<((wgpu::TextureFormat, bool), Pipes)>,
     chain_on: bool,
     cam: wgpu::Buffer,
     bind: Option<wgpu::BindGroup>,
     verts: Option<wgpu::Buffer>,
     pub draws: Vec<Draw>,
+    /// The coarsest level of the cut-out batches for the water mirror: the original's mirror pictures set `TreeMipForceLowQ`,
+    /// with which analysis of the original executable takes the last level at any distance.
+    mirror: Option<(wgpu::Buffer, Vec<Draw>)>,
+    /// Depth of the solid parts, then colour at equal depth.
+    mirror_pipes: [wgpu::RenderPipeline; 2],
 }
 
 /// Bounding box of the batch's sprites in batch space, as scale and bias to [0, 1]
@@ -102,6 +110,7 @@ impl Sprites {
             immediate_size: 0,
         });
         let (cutout, blend) = Self::pipelines(device, &layout, shader, t);
+        let mirror_pipes = Self::mirror_pipelines(device, &layout, shader, t.format);
         let cam = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tmf-render-sprite-cam"),
             size: 32,
@@ -121,11 +130,16 @@ impl Sprites {
             bind: None,
             verts: None,
             draws: Vec::new(),
+            mirror: None,
+            mirror_pipes,
         }
     }
 
     pub fn retarget(&mut self, device: &crate::dev::Dev, t: &Target) {
         (self.cutout, self.blend) = Self::pipelines(device, &self.layout, &self.shader, t);
+        if t.format != self.target.format {
+            self.mirror_pipes = Self::mirror_pipelines(device, &self.layout, &self.shader, t.format);
+        }
         self.target = t.clone();
         self.chain = None;
         self.chain_on = false;
@@ -173,7 +187,7 @@ impl Sprites {
         layout: &wgpu::PipelineLayout,
         module: &wgpu::ShaderModule,
         t: &Target,
-    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    ) -> Pipes {
         Self::pipelines_tagged(device, layout, module, t, false)
     }
 
@@ -183,71 +197,85 @@ impl Sprites {
         module: &wgpu::ShaderModule,
         t: &Target,
         tag: bool,
-    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
-        let make = |blend: bool| {
-            let a2c = t.alpha_to_coverage && t.samples > 1 && !blend;
-            let fs = if blend {
-                "fs_sprite_blend"
-            } else if a2c {
-                "fs_sprite_a2c"
-            } else {
-                "fs_sprite_cutout"
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(fs),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vs_sprite"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<SpriteVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &ATTRS,
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[
-                        Some(wgpu::ColorTargetState {
-                            format: t.format,
-                            blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                            // As in the scene pipelines: coverage never reaches the target's alpha.
-                            write_mask: if a2c && !tag { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL },
-                        }),
-                        Some(crate::matmask::tag_of(fs).target()),
-                    ][..if tag { 2 } else { 1 }],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: crate::DEPTH_FORMAT,
-                    depth_write_enabled: Some(!blend),
-                    depth_compare: Some(if blend {
-                        wgpu::CompareFunction::GreaterEqual
-                    } else {
-                        wgpu::CompareFunction::Greater
+    ) -> Pipes {
+        let make = |fs: &str| Self::pipeline(device, layout, module, t, "vs_sprite", fs, tag);
+        let cutout: &[&str] =
+            if t.alpha_to_coverage && t.samples > 1 { &["fs_sprite_depth_a2c", "fs_sprite_color"] } else { &["fs_sprite_cutout"] };
+        (cutout.iter().map(|fs| make(fs)).collect(), make("fs_sprite_blend"))
+    }
+
+    fn mirror_pipelines(device: &crate::dev::Dev, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, format: wgpu::TextureFormat) -> [wgpu::RenderPipeline; 2] {
+        let t = Target { format, samples: 1, alpha_to_coverage: false };
+        ["fs_sprite_refl_depth", "fs_sprite_color"].map(|fs| Self::pipeline(device, layout, module, &t, "vs_sprite_refl", fs, false))
+    }
+
+    fn pipeline(
+        device: &crate::dev::Dev,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        t: &Target,
+        vs: &str,
+        fs: &str,
+        tag: bool,
+    ) -> wgpu::RenderPipeline {
+        let blend = fs == "fs_sprite_blend";
+        let (a2c, equal) = (fs == "fs_sprite_depth_a2c", fs == "fs_sprite_color");
+        let depth_only = a2c || fs == "fs_sprite_refl_depth";
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(fs),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some(vs),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SpriteVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &ATTRS,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: t.format,
+                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: if depth_only { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
                     }),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
+                    Some(crate::matmask::tag_of(fs).target()),
+                ][..if tag { 2 } else { 1 }],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::DEPTH_FORMAT,
+                depth_write_enabled: Some(!blend && !equal),
+                depth_compare: Some(if equal {
+                    wgpu::CompareFunction::Equal
+                } else if blend {
+                    wgpu::CompareFunction::GreaterEqual
+                } else {
+                    wgpu::CompareFunction::Greater
                 }),
-                multisample: wgpu::MultisampleState {
-                    count: t.samples,
-                    mask: !0,
-                    alpha_to_coverage_enabled: a2c,
-                },
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        (make(false), make(true))
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: t.samples,
+                mask: !0,
+                alpha_to_coverage_enabled: a2c,
+            },
+            multiview_mask: None,
+            cache: None,
+        })
     }
 
     pub fn clear(&mut self) {
+        self.mirror = None;
         self.draws.clear();
         self.verts = None;
         self.bind = None;
@@ -276,6 +304,8 @@ impl Sprites {
         }
         let mut table: Vec<[f32; 4]> = Vec::with_capacity(order.len() * BATCH_VEC4);
         let mut verts: Vec<SpriteVertex> = Vec::new();
+        let last = lod_last(batches.iter().map(|b| (key_of(b), b.lod_level)));
+        let (mut mirror_verts, mut mirror_draws): (Vec<SpriteVertex>, Vec<Draw>) = Default::default();
         for (k, &bi) in order.iter().enumerate() {
             let b = &batches[bi];
             let m = Mat4::from_cols_array_2d(&b.transform);
@@ -296,14 +326,12 @@ impl Sprites {
                 pos_size: [s.position[0], s.position[1], s.position[2], s.size],
                 ids: [k as u32, s.frame],
             }));
-            let end = verts.len() as u32;
-            match self.draws.last_mut() {
-                Some(d) if d.material == b.material => d.range.end = end,
-                _ => self.draws.push(Draw {
-                    material: b.material,
-                    blend: blend.get(b.material as usize).copied().unwrap_or(false),
-                    range: first..end,
-                }),
+            let blend = blend.get(b.material as usize).copied().unwrap_or(false);
+            add_draw(&mut self.draws, b.material, blend, first..verts.len() as u32);
+            if last[bi] && !blend {
+                let from = mirror_verts.len() as u32;
+                mirror_verts.extend_from_slice(&verts[first as usize..]);
+                add_draw(&mut mirror_draws, b.material, false, from..mirror_verts.len() as u32);
             }
         }
         let table_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -319,11 +347,15 @@ impl Sprites {
                 wgpu::BindGroupEntry { binding: 1, resource: table_buf.as_entire_binding() },
             ],
         }));
-        self.verts = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tmf-render-sprite-vertices"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        }));
+        let buffer = |verts: &[SpriteVertex]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tmf-render-sprite-vertices"),
+                contents: bytemuck::cast_slice(verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        };
+        self.verts = Some(buffer(&verts));
+        self.mirror = (!mirror_draws.is_empty()).then(|| (buffer(&mirror_verts), mirror_draws));
     }
 
     /// Camera right and up axes in world space (rows of the view matrix).
@@ -340,6 +372,22 @@ impl Sprites {
         self.draws.is_empty()
     }
 
+    /// Draws the leaves into the water mirror.
+    pub fn encode_mirror<'b>(&self, pass: &mut wgpu::RenderPass<'_>, bind0: &wgpu::BindGroup, mut bind_for: impl FnMut(u32) -> &'b wgpu::BindGroup) -> u32 {
+        let (Some((verts, draws)), Some(bind)) = (&self.mirror, &self.bind) else { return 0 };
+        for pipe in &self.mirror_pipes {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, bind0, &[]);
+            pass.set_bind_group(2, bind, &[]);
+            pass.set_vertex_buffer(0, verts.slice(..));
+            for d in draws {
+                pass.set_bind_group(1, bind_for(d.material), &[]);
+                pass.draw(0..4, d.range.clone());
+            }
+        }
+        2 * draws.len() as u32
+    }
+
     /// Draws the cut-out (`blend == false`) or the blended batches; `bind_for` gives the texture bind group
     /// (group 1) of a scene material.
     pub fn encode<'b>(
@@ -351,21 +399,52 @@ impl Sprites {
     ) -> u32 {
         let (Some(verts), Some(bind)) = (&self.verts, &self.bind) else { return 0 };
         let mut n = 0;
-        let mut first = true;
-        for d in self.draws.iter().filter(|d| d.blend == blend) {
-            if first {
-                pass.set_pipeline(if blend { &self.blend } else { &self.cutout });
-                pass.set_bind_group(0, bind0, &[]);
-                pass.set_bind_group(2, bind, &[]);
-                pass.set_vertex_buffer(0, verts.slice(..));
-                first = false;
+        let pipes = if blend { std::slice::from_ref(&self.blend) } else { &self.cutout[..] };
+        for pipe in pipes {
+            let mut first = true;
+            for d in self.draws.iter().filter(|d| d.blend == blend) {
+                if first {
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, bind0, &[]);
+                    pass.set_bind_group(2, bind, &[]);
+                    pass.set_vertex_buffer(0, verts.slice(..));
+                    first = false;
+                }
+                pass.set_bind_group(1, bind_for(d.material), &[]);
+                pass.draw(0..4, d.range.clone());
+                n += 1;
             }
-            pass.set_bind_group(1, bind_for(d.material), &[]);
-            pass.draw(0..4, d.range.clone());
-            n += 1;
         }
         n
     }
+}
+
+fn add_draw(draws: &mut Vec<Draw>, material: u32, blend: bool, range: std::ops::Range<u32>) {
+    match draws.last_mut() {
+        Some(d) if d.material == material => d.range.end = range.end,
+        _ => draws.push(Draw { material, blend, range }),
+    }
+}
+
+type Place = [i32; 3];
+
+fn place(p: [f32; 3]) -> Place {
+    p.map(|v| (v * 100.0).round() as i32)
+}
+
+fn key_of(b: &SpriteBatch) -> Place {
+    let t = b.transform[3];
+    place([t[0], t[1], t[2]])
+}
+
+/// Whether each LOD entry is the coarsest level of its placement (matched as in `lod_near`).
+fn lod_last(entries: impl Iterator<Item = (Place, u32)> + Clone) -> Vec<bool> {
+    let mut last: std::collections::HashMap<Place, u32> = Default::default();
+    for (p, level) in entries.clone() {
+        let l = last.entry(p).or_default();
+        *l = level.max(*l);
+    }
+    entries.map(|(p, level)| last[&p] == level).collect()
 }
 
 /// Camera distance from which each LOD entry is drawn: the far limit of the next finer level of the same
@@ -373,24 +452,29 @@ impl Sprites {
 /// runs from the far limit of level n-1 to its own).
 pub(crate) fn lod_near(entries: impl Iterator<Item = ([f32; 3], u32, f32)> + Clone) -> Vec<f32> {
     use std::collections::HashMap;
-    let key = |p: [f32; 3]| p.map(|v| (v * 100.0).round() as i32);
-    let mut far: HashMap<([i32; 3], u32), f32> = HashMap::new();
+    let mut far: HashMap<(Place, u32), f32> = HashMap::new();
     for (p, level, f) in entries.clone() {
-        far.insert((key(p), level), f);
+        far.insert((place(p), level), f);
     }
     entries
         .map(|(p, level, _)| {
             if level == 0 {
                 return 0.0;
             }
-            far.get(&(key(p), level - 1)).copied().unwrap_or(0.0)
+            far.get(&(place(p), level - 1)).copied().unwrap_or(0.0)
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::lod_near;
+    use super::{lod_last, lod_near};
+
+    #[test]
+    fn the_mirror_takes_the_coarsest_level() {
+        let e = [([1, 2, 3], 0), ([1, 2, 3], 2), ([1, 2, 3], 1), ([5, 0, 0], 0)];
+        assert_eq!(lod_last(e.into_iter()), vec![false, true, false, true]);
+    }
 
     #[test]
     fn near_is_far_of_previous_level() {

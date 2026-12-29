@@ -98,6 +98,9 @@ pub fn start_if_missing(
     if let Some(q) = std::env::var("TMF_LIGHTMAP_QUALITY").ok().and_then(|v| tmf_lightmap::bake::Quality::parse(&v)) {
         params.size = q.size()?;
     }
+    if crate::course::current().open_ground {
+        params.size = tmf_lightmap::bake::open_ground_size(params.size, extras.corpora.len());
+    }
     // Phones: 2k only (a larger atlas costs 4-16x the GPU time and memory) and two CPU threads at background
     // priority, so the CPU stages leave the cores of the render thread alone.
     #[cfg(target_os = "android")]

@@ -473,11 +473,13 @@ pub struct Interface {
     pub show_fps: bool,
     /// Add-ons and news in the middle of the main menu; off = empty as in the original offline.
     pub start_pages: bool,
+    /// The menu of mods and add-ons (Insert) also without any switched on; with one it is always there.
+    pub mod_menu: bool,
 }
 
 impl Default for Interface {
     fn default() -> Self {
-        Interface { ui_scale: 1.0, show_fps: false, start_pages: true }
+        Interface { ui_scale: 1.0, show_fps: false, start_pages: true, mod_menu: false }
     }
 }
 
@@ -487,6 +489,7 @@ pub struct Controls {
     /// Keyboard bindings: action -> key names (`key_name`). Up to two per action in the UI.
     pub keyboard: BTreeMap<GameAction, Vec<String>>,
     /// Gamepad bindings: action -> buttons (triggers count as buttons). Analogue steering is fixed to the left stick.
+    #[serde(deserialize_with = "known_buttons")]
     pub gamepad: BTreeMap<GameAction, Vec<GpButton>>,
     /// Dead zone of the left stick as in the game's `SetAnalogSensitivity` (0.01..0.9, original 0.1).
     pub dead_zone: f32,
@@ -501,6 +504,19 @@ pub struct Controls {
     /// The original's binding list of the inputs page (all actions, keyboard and pad, in list order). The entries
     /// of the [`GameAction`]s mirror `keyboard`/`gamepad`; see [`Controls::sync_list`] and [`Controls::sync_maps`].
     pub bindings: Vec<Binding>,
+    /// What the players changed beside that list: split screen, single controllers, the keys of the added modes.
+    pub players: crate::player_keys::Players,
+}
+
+/// A button of another version or a typing mistake costs only itself, not the whole file. An action left without any gets
+/// its default ([`Settings::normalize`]).
+fn known_buttons<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<GameAction, Vec<GpButton>>, D::Error> {
+    let all = BTreeMap::<GameAction, Vec<String>>::deserialize(d)?;
+    let known = |v: Vec<String>| {
+        let good: Vec<GpButton> = v.iter().filter_map(|n| GpButton::from_name(n)).collect();
+        (v.is_empty() || !good.is_empty()).then_some(good)
+    };
+    Ok(all.into_iter().filter_map(|(a, v)| Some((a, known(v)?))).collect())
 }
 
 /// Ranges of the original pad settings (analysis of the original executable).
@@ -546,6 +562,7 @@ impl Default for Controls {
             rumble: true,
             freeze_unused_axes: true,
             bindings: default_bindings(),
+            players: Default::default(),
         }
     }
 }
@@ -651,6 +668,7 @@ impl Controls {
     /// Assigning a binding as the original does: the action keeps the new input and, unless the new input was
     /// one of them, the first of its old inputs on that device; an input of another action moves over.
     pub fn assign(&mut self, action: &str, device: BindDevice, input: &str) {
+        self.players.take(device, input);
         let old = self.inputs(action, device);
         let found = old.iter().any(|o| o == input);
         self.clear_bindings(action, device);
@@ -672,6 +690,8 @@ impl Controls {
     /// go, then every device gets the defaults.
     pub fn restore_defaults(&mut self) {
         self.bindings = default_bindings();
+        self.players.keyboard.clear();
+        self.players.pads.clear();
         self.sync_maps();
     }
 
@@ -1067,14 +1087,31 @@ pub struct Game {
     pub opponents: bool,
     /// Maximum number of opponents drawn besides the first ghost (0..=`MAX_OPPONENTS`).
     pub max_opponents: u8,
+    /// "Hide Too Close" of the original, there and here on at first: cars that stand in the own one are not drawn.
+    pub hide_close: bool,
+    /// Show what a server puts at the edge of the screen (key P toggles).
+    pub server_panels: bool,
+    /// Splits compare with the own best run although opponents run along (own option; the original has the first
+    /// ghost).
+    pub own_splits: bool,
+    /// Attempts on the track in the race display (own option).
+    pub count_tries: bool,
+    /// Every attempt becomes a replay, unfinished ones too (own option).
+    pub save_tries: bool,
+    /// So many of a track at most, then the oldest go.
+    pub keep_tries: u32,
+    /// Autosaves have a folder for each track; else all lie side by side, as in the original.
+    pub sort_autosaves: bool,
 }
 
-/// Four ghosts at most run along (`MAX_GHOSTS` in tmf-client), the first is not an opponent.
-pub const MAX_OPPONENTS: u8 = 3;
+/// As many ghosts as can be chosen (`MAX_GHOSTS` in tmf-client).
+pub const MAX_OPPONENTS: u8 = 8;
+/// The limit, and with it the default, up to 0.4.
+const OLD_MAX_OPPONENTS: u8 = 3;
 
 impl Default for Game {
     fn default() -> Self {
-        Game { opponents: true, max_opponents: MAX_OPPONENTS }
+        Game { opponents: true, max_opponents: MAX_OPPONENTS, hide_close: true, server_panels: true, own_splits: false, count_tries: false, save_tries: false, keep_tries: 1000, sort_autosaves: true }
     }
 }
 
@@ -1199,6 +1236,8 @@ pub struct Settings {
 pub struct Network {
     /// Addresses joined last, newest first; the menu can clear them.
     pub last_addresses: Vec<String>,
+    /// The public list of servers, "name#key"; empty = ask none, missing = the usual one.
+    pub server_list: Option<String>,
 }
 
 impl Network {
@@ -1244,6 +1283,13 @@ impl Settings {
             }
         }
         for a in GameAction::ALL {
+            // Keys nobody knows here, of another version or a typing mistake.
+            if let Some(v) = self.controls.keyboard.get(&a)
+                && !v.is_empty()
+                && v.iter().all(|k| crate::player_keys::parse_key(k).is_none())
+            {
+                self.controls.keyboard.remove(&a);
+            }
             self.controls.keyboard.entry(a).or_insert_with(|| def.keys(a).to_vec());
             self.controls.gamepad.entry(a).or_insert_with(|| def.buttons(a).to_vec());
             if let Some(v) = self.controls.keyboard.get_mut(&a) {
@@ -1293,6 +1339,10 @@ impl Settings {
 
     pub fn from_toml(text: &str) -> Result<Settings, String> {
         let mut s: Settings = toml::from_str(text).map_err(|e| format!("settings.toml invalid: {e}"))?;
+        // Files without the newer keys mean "all" by the old limit.
+        if s.game.max_opponents == OLD_MAX_OPPONENTS && by_0_4(text) {
+            s.game.max_opponents = MAX_OPPONENTS;
+        }
         s.normalize();
         Ok(s)
     }
@@ -1304,10 +1354,18 @@ impl Settings {
     }
 
     /// Loads the file; if it is missing the defaults apply (not an error). A broken file gives `Err`,
-    /// the caller then takes `Settings::default()` and keeps the file until the next save.
+    /// the caller then takes `Settings::default()`; the next save puts the file aside.
     pub fn load(path: &Path) -> Result<Settings, String> {
         match std::fs::read_to_string(path) {
-            Ok(t) => Settings::from_toml(&t),
+            Ok(t) => {
+                let mut s = Settings::from_toml(&t)?;
+                if by_0_4(&t)
+                    && let Some(known) = std::fs::read_to_string(beside(path)).ok().and_then(|t| Settings::from_toml(&t).ok())
+                {
+                    s.take_newer(known);
+                }
+                Ok(s)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
@@ -1320,19 +1378,117 @@ impl Settings {
         })
     }
 
-    /// Writes atomically (`.tmp` first, then rename), creates the folder.
+    /// Writes atomically (`.tmp` first, then rename), creates the folder. A file nobody could read stays beside it as `.old`;
+    /// what another version put into it stays in it.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = self.to_toml()?;
+        let mut text = self.to_toml()?;
+        if let Some(more) = std::fs::read_to_string(path).ok().and_then(|old| self.with_unknown_of(&old)) {
+            text = more;
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+        if Settings::load(path).is_err() {
+            let _ = std::fs::copy(path, path.with_extension("toml.old"));
+        }
+        let write = |to: &Path| {
+            let tmp = to.with_extension("toml.tmp");
+            std::fs::write(&tmp, &text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, to).map_err(|e| format!("{}: {e}", to.display()))
+        };
+        write(path)?;
+        // Only of use after a visit to 0.4: no reason to call the settings unsaved.
+        let _ = write(&beside(path));
+        Ok(())
+    }
+
+    /// The file for `self` with the entries of `old` that no setting of this version reads; `None` without any.
+    fn with_unknown_of(&self, old: &str) -> Option<String> {
+        let known = toml::Table::try_from(Settings::from_toml(old).ok()?).ok()?;
+        let mut out = toml::Table::try_from(self).ok()?;
+        add_unknown(&mut out, &old.parse().ok()?, &known).then(|| toml::to_string(&out).ok()).flatten()
+    }
+
+    /// What 0.4 does not know and leaves out when it saves.
+    fn take_newer(&mut self, known: Settings) {
+        self.interface.mod_menu = known.interface.mod_menu;
+        self.controls.players = known.controls.players;
+        self.network.server_list = known.network.server_list;
+        self.addons.used = known.addons.used;
+        let (g, k) = (&mut self.game, known.game);
+        (g.hide_close, g.server_panels, g.own_splits) = (k.hide_close, k.server_panels, k.own_splits);
+        (g.count_tries, g.save_tries, g.keep_tries, g.sort_autosaves) = (k.count_tries, k.save_tries, k.keep_tries, k.sort_autosaves);
+    }
+
+    /// Saves what differs from `base`, the state this program last read or wrote; everything else stays as the file has it
+    /// by now (the launcher beside the running game).
+    pub fn save_changes(&self, base: &Settings, path: &Path) -> Result<(), String> {
+        let theirs = Settings::load(path).ok().filter(|t| t != base && path.is_file());
+        theirs.and_then(|t| self.merged(base, &t)).as_ref().unwrap_or(self).save(path)
+    }
+
+    fn merged(&self, base: &Settings, theirs: &Settings) -> Option<Settings> {
+        let table = |s: &Settings| toml::Table::try_from(s).ok();
+        let mut out = table(self)?;
+        take_theirs(&mut out, &table(base)?, &table(theirs)?);
+        let mut s: Settings = out.try_into().ok()?;
+        s.normalize();
+        Some(s)
+    }
+
+    /// When the file last changed. The launcher and the game both keep the settings in memory: whoever sees another time than
+    /// that of their own last look reads the file again before writing it.
+    pub fn stamp(path: &Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(path).ok()?.modified().ok()
     }
 
     pub fn save_default(&self) -> Result<(), String> {
         self.save(&Settings::default_path())
+    }
+}
+
+/// The settings as this version last saved them.
+fn beside(path: &Path) -> PathBuf {
+    path.with_extension("0.5.toml")
+}
+
+fn by_0_4(text: &str) -> bool {
+    !text.contains("count_tries")
+}
+
+/// Puts what is in `file` but not in `known` into `mine`; `true`: there was something.
+fn add_unknown(mine: &mut toml::Table, file: &toml::Table, known: &toml::Table) -> bool {
+    let mut any = false;
+    for (k, v) in file {
+        match (known.get(k), v, mine.get_mut(k)) {
+            (None, _, None) => {
+                mine.insert(k.clone(), v.clone());
+                any = true;
+            }
+            (Some(toml::Value::Table(known)), toml::Value::Table(v), Some(toml::Value::Table(m))) => any |= add_unknown(m, v, known),
+            _ => {}
+        }
+    }
+    any
+}
+
+/// Every value of `mine` that is still that of `base` becomes the one of `theirs`.
+fn take_theirs(mine: &mut toml::Table, base: &toml::Table, theirs: &toml::Table) {
+    // `None` is a missing key.
+    let keys: std::collections::BTreeSet<String> = mine.keys().chain(theirs.keys()).cloned().collect();
+    for k in keys {
+        let (b, t) = (base.get(&k), theirs.get(&k));
+        if mine.get(&k) == b {
+            match t {
+                Some(t) => _ = mine.insert(k, t.clone()),
+                None => _ = mine.remove(&k),
+            }
+        // Its parts repeat each other (`Controls::sync_list`), so they stay together.
+        } else if k != "controls"
+            && let (Some(toml::Value::Table(m)), Some(toml::Value::Table(b)), Some(toml::Value::Table(t))) = (mine.get_mut(&k), b, t)
+        {
+            take_theirs(m, b, t);
+        }
     }
 }
 
@@ -1341,11 +1497,127 @@ mod tests {
     use super::*;
 
     #[test]
+    fn entries_nobody_here_knows_stay_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("tmf-ui-unknown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let text = "later = 3\n[graphics]\nmsaa = 8\nrays = true\n[profile.skins]\nStadiumCar = \"a.zip\"\n[hovercraft]\nlift = 0.5\n[addons]\nadded = [\"kart\", \"later\"]\n[race_modes.solo]\nmodes = [\"items\"]\n";
+        std::fs::write(&path, text).unwrap();
+        let base = Settings::load(&path).unwrap();
+        let mut s = base.clone();
+        s.graphics.msaa = 2;
+        s.profile.skins.clear();
+        s.save_changes(&base, &path).unwrap();
+        s.save(&path).unwrap();
+        let t: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!((t["later"].as_integer(), t["graphics"]["rays"].as_bool(), t["hovercraft"]["lift"].as_float()), (Some(3), Some(true), Some(0.5)));
+        let again = Settings::load(&path).unwrap();
+        assert_eq!(again.graphics.msaa, 2);
+        assert!(again.profile.skins.is_empty(), "what was taken out stays out");
+        assert_eq!(again.addons.added, ["kart", "later"]);
+        assert!(again.race_modes.solo.has("items"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_another_program_changed_meanwhile_stays() {
+        let dir = std::env::temp_dir().join(format!("tmf-ui-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.toml");
+        let mut base = Settings::default();
+        base.audio.device = Some("Speakers".into());
+        let mut game = base.clone();
+        game.audio.music = 0.25;
+        game.save_changes(&base, &path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), game, "no file yet: everything");
+        let base = game.clone();
+
+        let mut launcher = Settings::load(&path).unwrap();
+        (launcher.graphics.msaa, launcher.audio.effects, launcher.audio.device) = (2, 0.5, None);
+        launcher.controls.dead_zone = 0.3;
+        launcher.save(&path).unwrap();
+        game.audio.music = 0.75;
+        game.graphics.vsync ^= true;
+        game.save_changes(&base, &path).unwrap();
+        let mut both = launcher.clone();
+        (both.audio.music, both.graphics.vsync) = (0.75, game.graphics.vsync);
+        assert_eq!(Settings::load(&path).unwrap(), both);
+
+        // The next save of the game knows no more of it than before.
+        let base = game.clone();
+        game.audio.music = 0.5;
+        both.audio.music = 0.5;
+        game.save_changes(&base, &path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), both);
+        // Changed in both: the one saving last.
+        game.graphics.msaa = 1;
+        game.save_changes(&base, &path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().graphics.msaa, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_visit_to_0_4_costs_no_setting() {
+        let dir = std::env::temp_dir().join(format!("tmf-ui-visit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.toml");
+        let mut s = Settings::default();
+        s.interface.mod_menu ^= true;
+        let g = &mut s.game;
+        (g.hide_close, g.server_panels, g.own_splits, g.count_tries, g.save_tries, g.sort_autosaves) =
+            (!g.hide_close, !g.server_panels, !g.own_splits, !g.count_tries, !g.save_tries, !g.sort_autosaves);
+        g.keep_tries = 77;
+        s.network.server_list = Some("list.example:23600".into());
+        s.addons.set("machines", true);
+        s.controls.set_player_inputs(&crate::player_keys::Seat::Keyboard, crate::player_keys::PlayerAction::Jump, vec!["KeyB".into()]);
+        s.save(&path).unwrap();
+
+        // 0.4 saves only what it knows, here with another volume.
+        let mut old = toml::Table::try_from(&s).unwrap();
+        let of = |t: &mut toml::Table, name: &str, keys: &[&str]| {
+            let Some(toml::Value::Table(t)) = t.get_mut(name) else { panic!("{name}") };
+            keys.iter().for_each(|k| assert!(t.remove(*k).is_some(), "{k}"));
+        };
+        of(&mut old, "network", &["server_list"]);
+        of(&mut old, "addons", &["used"]);
+        of(&mut old, "interface", &["mod_menu"]);
+        of(&mut old, "controls", &["players"]);
+        of(&mut old, "game", &["hide_close", "server_panels", "own_splits", "count_tries", "save_tries", "keep_tries", "sort_autosaves"]);
+        let Some(toml::Value::Table(audio)) = old.get_mut("audio") else { panic!() };
+        audio.insert("music".into(), 0.25.into());
+        std::fs::write(&path, old.to_string()).unwrap();
+        s.audio.music = 0.25;
+        assert_eq!(Settings::load(&path).unwrap(), s);
+
+        // Nothing is brought back that this version took away itself.
+        s.network.server_list = None;
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn roundtrip_default() {
         let s = Settings::default();
         let t = s.to_toml().unwrap();
         let back = Settings::from_toml(&t).unwrap();
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept_beside_the_new_one() {
+        let dir = std::env::temp_dir().join(format!("tmf-ui-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, old) = (dir.join("settings.toml"), dir.join("settings.toml.old"));
+        std::fs::write(&path, "[graphics]\nquality = \"of a later version\"\nbroken").unwrap();
+        assert!(Settings::load(&path).is_err());
+        Settings::default().save(&path).unwrap();
+        assert!(std::fs::read_to_string(&old).unwrap().ends_with("broken"));
+        assert_eq!(Settings::load(&path).unwrap(), Settings::default());
+        std::fs::remove_file(&old).unwrap();
+        Settings::default().save(&path).unwrap();
+        assert!(!old.exists(), "a good one is not kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1392,6 +1664,16 @@ solo_opponents = false
 solo_opponents = false
 ").unwrap();
         assert!(s.profile.solo_opponents);
+    }
+
+    #[test]
+    fn the_old_limit_of_opponents_means_all_once() {
+        let max = |t: &str| Settings::from_toml(t).unwrap().game.max_opponents;
+        assert_eq!([max(""), max("[game]\nmax_opponents = 3\n"), max("[game]\nmax_opponents = 2\n")], [8, 8, 2]);
+        let mut s = Settings::default();
+        assert!(!s.game.own_splits && !s.game.count_tries && !s.game.save_tries, "the original's look");
+        s.game.max_opponents = 3;
+        assert_eq!(max(&s.to_toml().unwrap()), 3, "a choice made with this version stays");
     }
 
     #[test]

@@ -14,7 +14,7 @@ fn arena(wait: Duration) -> Arena {
 
 fn car(x: f32) -> Entry {
     let motion = CarMotion { position: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
-    Entry { motion, grounded: true, solid: 0 }
+    Entry { motion, grounded: true, solid: 0, moving: Vec::new() }
 }
 
 #[test]

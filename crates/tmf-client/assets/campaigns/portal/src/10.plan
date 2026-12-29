@@ -1,0 +1,40 @@
+to 345 304 speed 14
+to 368 325 speed 10
+shoot 1 368 100 384
+stop
+shoot 2 368 100 256
+gas 1
+through 368 900
+through 368 900
+through 368 900
+through 368 900
+wait 0.3
+shoot 2 320 121 432
+through 368 900
+brake 1
+wait 0.15
+brake 0
+land
+to 620 432 speed 25 within 8
+to 690 432 speed 20
+to 735 420 speed 14
+to 750 435 speed 10 within 3
+to 752 460 speed 8 within 3
+shoot 1 752 60 512
+stop
+shoot 2 752 60 384
+gas 1
+through 752 1200
+through 752 1200
+through 752 1200
+through 752 1200
+wait 0.3
+shoot 2 800 137 560
+through 752 1200
+brake 1
+wait 0.15
+brake 0
+land
+to 530 560 speed 25 within 6
+to 496 575 speed 12
+to 496 640

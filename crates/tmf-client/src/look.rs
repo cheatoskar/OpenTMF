@@ -19,7 +19,7 @@ const FOLLOW: f32 = 12.0;
 const RETURN: f32 = 5.0;
 /// Seconds without input until the view returns: after the mouse, and while aiming.
 const HOLD_MOUSE: f32 = 0.8;
-const HOLD_AIM: f32 = 2.5;
+const HOLD_AIM: f32 = 1.5;
 /// How far the head turns in the seat.
 const HEAD_YAW: f32 = 2.6;
 const PITCH_DOWN: f32 = -1.2;
@@ -50,6 +50,9 @@ pub struct Look {
     pub pitch: f32,
     idle: f32,
     hold: f32,
+    /// Direction in the world the view had in the last frame, as long as the mouse or the aiming stick has it: the car
+    /// turns below it.
+    seen: Option<Vec3>,
 }
 
 fn approach(rate: f32, dt: f32) -> f32 {
@@ -61,7 +64,42 @@ fn wrapped(a: f32) -> f32 {
     crate::camera::angle_diff(0.0, a)
 }
 
+/// What the view turns around. Outside the world's up; on a wall or upside down (the game's cameras roll with the car) the
+/// camera's.
+fn axis(up: Vec3, inside: bool) -> Vec3 {
+    if inside {
+        return up;
+    }
+    let w = ((up.y - 0.3) / 0.5).clamp(0.0, 1.0);
+    up.lerp(Vec3::Y, w).normalize_or(up)
+}
+
 impl Look {
+    /// Before [`Self::update`]: while the player looks around, the angles follow from where the view was, not from the car.
+    pub fn keep(&mut self, pose: &CameraPose, inside: bool) {
+        let Some(seen) = self.seen.take().filter(|_| self.hold > 0.0 && self.idle <= self.hold) else { return };
+        let axis = axis(Vec3::from_array(pose.up), inside);
+        let flat = |v: Vec3| (v - axis * v.dot(axis)).try_normalize();
+        let steep = |v: Vec3| v.dot(axis).clamp(-1.0, 1.0).asin();
+        // Outside with a rolled camera `turn` tilts around a slanted axis: one step is not exact and the view would drift.
+        for _ in 0..4 {
+            let now = Vec3::from_array(self.turn(pose, Vec3::ZERO, inside).forward);
+            let (Some(a), Some(b)) = (flat(now), flat(seen)) else { return };
+            self.yaw = wrapped(self.yaw + a.cross(b).dot(axis).atan2(a.dot(b)));
+            self.pitch += steep(seen) - steep(now);
+        }
+    }
+
+    /// After [`Self::turn`].
+    pub fn saw(&mut self, turned: &CameraPose) {
+        self.seen = (!self.is_rest()).then(|| Vec3::from_array(turned.forward));
+    }
+
+    /// The car was put elsewhere, or went through a portal: the view goes along with it.
+    pub fn moved(&mut self) {
+        self.seen = None;
+    }
+
     pub fn update(&mut self, dt: f32, i: &LookInput) {
         let dt = dt.clamp(0.0, 0.1);
         let [x, y] = i.stick.map(|v| steer_curve(v.clamp(-1.0, 1.0), STICK_DEAD_ZONE, 1.0));
@@ -115,13 +153,7 @@ impl Look {
         let v = Vec3::from_array;
         let (mut pos, mut fwd, mut up) = (v(pose.position), v(pose.forward), v(pose.up));
         let pivot = car + PIVOT;
-        // Outside, around the world's up; on a wall or upside down (the game's cameras roll with the car) around the camera's.
-        let axis = if inside {
-            up
-        } else {
-            let w = ((up.y - 0.3) / 0.5).clamp(0.0, 1.0);
-            up.lerp(Vec3::Y, w).normalize_or(up)
-        };
+        let axis = axis(up, inside);
         let q = Quat::from_axis_angle(axis, self.yaw);
         (fwd, up) = (q * fwd, q * up);
         if !inside {
@@ -254,8 +286,53 @@ mod tests {
         assert!(l.is_rest());
         let aim = LookInput { aim: true, ..Default::default() };
         l.update(0.01, &LookInput { mouse: [0.5, 0.0], ..aim });
-        run(&mut l, aim, 2.4);
+        run(&mut l, aim, HOLD_AIM - 0.1);
         assert!((l.yaw + 0.5).abs() < 1e-6);
+    }
+
+    /// `behind`, with the car turned by `yaw`, its nose up by `nose`, and rolled.
+    fn base(yaw: f32, nose: f32, roll: f32) -> CameraPose {
+        let rot = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-nose) * Quat::from_rotation_z(roll);
+        CameraPose { rotation: rot.to_array(), forward: (rot * Vec3::Z).to_array(), up: (rot * Vec3::Y).to_array(), ..behind() }
+    }
+
+    fn frame(l: &mut Look, pose: &CameraPose, i: LookInput) -> Vec3 {
+        l.keep(pose, i.inside);
+        l.update(0.01, &i);
+        let t = l.turn(pose, Vec3::ZERO, i.inside);
+        l.saw(&t);
+        Vec3::from_array(t.forward)
+    }
+
+    #[test]
+    fn the_car_turns_below_a_view_the_mouse_holds() {
+        for inside in [false, true] {
+            let still = LookInput { aim: true, inside, ..Default::default() };
+            let mut l = Look::default();
+            let first = frame(&mut l, &base(0.0, 0.0, 0.0), LookInput { mouse: [0.4, 0.2], ..still });
+            for k in 1..140 {
+                let f = k as f32 * 0.01;
+                let now = frame(&mut l, &base(f, 0.2 * (f * 5.0).sin(), 0.15 * f), still);
+                assert!(now.angle_between(first) < 2e-3, "{inside} {k}: {now} {first}");
+            }
+            // The mouse turns it as far as before, whatever the car does.
+            let moved = frame(&mut l, &base(1.9, 0.0, 0.0), LookInput { mouse: [0.1, 0.0], ..still });
+            let turn = |v: Vec3| v.x.atan2(v.z);
+            assert!((crate::camera::angle_diff(turn(first), turn(moved)) + 0.1).abs() < 5e-3, "{inside}: {first} {moved}");
+            // Then it goes back behind the car.
+            let end = (0..500).map(|_| frame(&mut l, &base(2.4, 0.0, 0.0), still)).last().unwrap();
+            assert!(l.is_rest() && end.angle_between(Vec3::from_array(base(2.4, 0.0, 0.0).forward)) < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_portal_takes_the_view_along() {
+        let still = LookInput { aim: true, ..Default::default() };
+        let mut l = Look::default();
+        frame(&mut l, &base(0.0, 0.0, 0.0), LookInput { mouse: [0.4, 0.0], ..still });
+        l.moved();
+        let there = frame(&mut l, &base(2.0, 0.0, 0.0), still);
+        assert!((there.x.atan2(there.z) - 1.6).abs() < 1e-3, "{there}");
     }
 
     #[test]

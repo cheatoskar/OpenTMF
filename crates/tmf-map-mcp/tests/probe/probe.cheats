@@ -1,0 +1,49 @@
+# the gate without the cube
+to 528 340 speed 20
+gas 1
+wait 5
+
+# beside the bridge with all speed
+# the cube onto its plate
+to 520 165 speed 12
+to 497 200 speed 10 within 4
+to 496 266 speed 10 within 4
+# around it and through the gate
+to 516 285 speed 8 within 4
+to 528 320 speed 14 within 4
+to 528 410 speed 18
+try
+to 541 440
+gas 1
+wait 4
+
+# over the water without portals
+# the cube onto its plate
+to 520 165 speed 12
+to 497 200 speed 10 within 4
+to 496 266 speed 10 within 4
+# around it and through the gate
+to 516 285 speed 8 within 4
+to 528 320 speed 14 within 4
+to 528 410 speed 18
+to 528 500 speed 20
+# the tunnel
+to 528 545 speed 14 within 4
+to 536 568 speed 12 within 4
+to 544 592 speed 12 within 4
+to 536 616 speed 12 within 4
+to 528 642 speed 12 within 4
+# the second checkpoint is that of the way
+to 536 662 speed 9
+try
+to 545 690
+to 620 790
+
+# past the gate by portals: one behind the bridge, one at the end of the cube's lane
+to 536 200 speed 10
+try
+shoot 1 540 45 544
+shoot 2 496 45 352
+to 496 345 speed 20 for 10
+gas 1
+wait 4

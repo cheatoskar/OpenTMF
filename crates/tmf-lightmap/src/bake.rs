@@ -20,9 +20,16 @@ use crate::{CorpusTable, Format, Texture};
 /// Bump when the output of the same input changes; part of the cache key. v10: Night adds the shadowed block
 /// lights. v11: soft spot sources, no shell shadows, Night moon cone 40°. v12: only the receivers of the game's
 /// lightmap pass write texels ([`writes_lightmap`]). v13: stadium lamps on the ground in Sunset. v14: Sunset lamps on most
-/// materials, fabric tents, small parts keep off the islands of others.
-pub const BAKER_VERSION: u32 = 14;
+/// materials, fabric tents, small parts keep off the islands of others. v15: every block material writes the UV set its
+/// shader reads.
+pub const BAKER_VERSION: u32 = 15;
 pub const ATLAS_SIZE: u32 = 2048;
+
+/// Atlas for a track on open ground of any size: from about twice the cells of the game's field on, 2k leaves each
+/// cell too few texels for the shadows on it. Other tracks keep the size they always had.
+pub fn open_ground_size(size: u32, corpora: usize) -> u32 {
+    if corpora > 2500 { size.max(2 * ATLAS_SIZE) } else { size }
+}
 /// First quality parameter of our cache files ("KBML"); TM writes small counts there.
 pub const BAKED_MARKER: u32 = 0x4C4D_424B;
 
@@ -89,6 +96,13 @@ pub fn writes_lightmap(source_path: &str, outside: bool) -> bool {
     let name = source_path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
     let stem = name.strip_suffix(".material.gbx").unwrap_or(&name);
     if outside { stem == SHELL_RECEIVER } else { !NO_LIGHTMAP.contains(&stem) }
+}
+
+/// Parts of the stadium shell that read a lightmap but write none: the game leaves them black, in every mood
+///. `StadiumWarpGrass` reads none (`Grass TOcc NoLightGenP`).
+pub(crate) fn shell_stays_black(source_path: &str) -> bool {
+    let name = source_path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    name.starts_with("stadiumwarp") && name != "stadiumwarpgrass.material.gbx" && !writes_lightmap(source_path, true)
 }
 
 /// Stadium sun per mood as the game's lightmap pass uses it: half angle of the sample cone in degrees
@@ -608,7 +622,7 @@ fn bake_in_pool(
             let metrics = uv_set_metrics(&sets, &scene.meshes[mi].indices, scene.meshes[mi].vertices.len(), tiles);
             let material = &scene.materials[scene.instances[insts[0]].material as usize].source_path;
             let table = table_uv_set(material, &sets, &scene.meshes[mi].indices, scene.meshes[mi].vertices.len(), tiles);
-            let mut choice = baked_choice(table, &metrics);
+            let mut choice = table.or_else(|| pick(&metrics));
             let mut agree = None;
             if let Some(reference) = &p.reference {
                 // Calibration only: among the valid sets, the one landing on the most lit texels.
@@ -701,6 +715,8 @@ fn bake_in_pool(
         size: p.size,
     };
     let gpu = gpu_baker(p);
+    #[cfg(feature = "gpu")]
+    let _alone = gpu.map(|g| g.alone());
     #[cfg(feature = "gpu")]
     if let Some(g) = gpu.filter(|_| p.gpu_raster && !p.fit_light) {
         let t = Instant::now();
@@ -1185,26 +1201,12 @@ pub fn table_uv_set(material: &str, sets: &[Vec<[f32; 2]>], indices: &[u32], n_v
 
 /// Lightmap UV set of a mesh in our own atlas: the material table first, then [`choose_uv_set`]. Bake and
 /// [`crate::prepare::prepare`] must agree on it.
-///
-/// A table set that maps the mesh twice over (StadiumPlatformFabric: set 0 overlap 2.0, set 2 overlap 1.0) gives
-/// way to an unshared set: in the game's atlases such meshes use either set, and a shared set mixes the top
-/// and bottom faces into hard-edged dark tiles in our bake.
 pub fn baked_uv_set(material: &str, sets: &[Vec<[f32; 2]>], indices: &[u32], n_vertices: usize, tiles: u32) -> Option<usize> {
-    let table = table_uv_set(material, sets, indices, n_vertices, tiles);
-    baked_choice(table, &uv_set_metrics(sets, indices, n_vertices, tiles))
+    table_uv_set(material, sets, indices, n_vertices, tiles).or_else(|| choose_uv_set(sets, indices, n_vertices, tiles))
 }
 
 /// Overlap ([`uv_set_metrics`]) above which a set maps several surfaces to the same texels.
 const SHARED: f32 = 1.5;
-
-fn baked_choice(table: Option<usize>, m: &[Option<(f32, f32)>]) -> Option<usize> {
-    let Some(k) = table else { return pick(m) };
-    let shared = m.get(k).copied().flatten().is_some_and(|(overlap, _)| overlap > SHARED);
-    if shared && let Some(alt) = pick(m).filter(|&a| m[a].is_some_and(|(overlap, _)| overlap < 1.2)) {
-        return Some(alt);
-    }
-    Some(k)
-}
 
 fn pick(m: &[Option<(f32, f32)>]) -> Option<usize> {
     let mut best: Option<(usize, f32, f32)> = None;
@@ -2109,7 +2111,7 @@ mod tests {
     #[test]
     fn a_texture_set_takes_no_texels_from_an_island() {
         let (mut scene, mut extras) = scene();
-        scene.materials = vec![material("StadiumFabric"), material("StadiumScreen2x1")];
+        scene.materials = vec![material("StadiumFabric"), material("NotInTheTable")];
         let mut p = BakeParams::base("Stadium", "Sunset", [0.0, 1.0, 0.0]);
         p.size = 64;
         let before = bake_scene(&scene, &extras, "uid", "Sunset", &p).unwrap();
@@ -2122,6 +2124,41 @@ mod tests {
         let after = bake_scene(&scene, &extras, "uid", "Sunset", &p).unwrap();
         assert_eq!(after.mesh_set.last(), Some(&Some(0)), "it is a receiver");
         assert_eq!(before.atlas.mips, after.atlas.mips, "neither position nor material");
+    }
+
+    /// The details below a platform between others are strips too small for [`uv_set_metrics`]. With their texture's set they
+    /// lay as bright strokes on the plate; the shader reads the lightmap from set 2, where they have islands of their own.
+    #[test]
+    fn small_parts_write_the_set_their_shader_reads() {
+        let (mut scene, mut extras) = scene();
+        scene.materials = vec![material("StadiumPlatform"), material("StadiumPlatformRoadDetails")];
+        extras.corpora[0].tile_count_u = Some(2);
+        let sets = |texture: [[f32; 2]; 2], light: [[f32; 2]; 2]| {
+            let of = |[a, b]: [[f32; 2]; 2]| vec![[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]]];
+            vec![of(texture), Vec::new(), of(light)]
+        };
+        extras.mesh_uv_sets = vec![sets([[0.0, 0.0], [7.0, 7.0]], [[0.0, 0.0], [1.0, 1.0]]), Vec::new()];
+        let mut p = BakeParams::base("Stadium", "Sunset", [0.0, 1.0, 0.0]);
+        p.size = 128;
+        scene.meshes.push(quad(-50.0, 10.0, false));
+        extras.mesh_uv_sets.push(sets([[0.5, 0.6], [0.55, 0.95]], [[1.2, 0.1], [1.9, 0.9]]));
+        scene.instances.push(Instance { mesh: 2, material: 1, ..scene.instances[0].clone() });
+        extras.instance_corpus.push(None);
+        let before = bake_scene(&scene, &extras, "uid", "Sunset", &p).unwrap();
+        extras.instance_corpus[2] = Some(0);
+        let after = bake_scene(&scene, &extras, "uid", "Sunset", &p).unwrap();
+        assert_eq!(after.mesh_set, vec![Some(2), None, Some(2)]);
+        let r = crate::instance_rects(&after.mapping, &after.table.instance_corpus)[0];
+        let px = |v: f32| (v * 128.0) as usize;
+        let (mut plate, mut strip) = (0, 0);
+        for y in px(r[3])..px(r[3] + r[1]) {
+            for x in px(r[2])..px(r[2] + 2.0 * r[0]) {
+                let o = (y * 128 + x) * 4;
+                let differs = usize::from(before.atlas.mips[0][o..o + 3] != after.atlas.mips[0][o..o + 3]);
+                *(if x < px(r[2] + r[0]) { &mut plate } else { &mut strip }) += differs;
+            }
+        }
+        assert!(plate == 0 && strip > 0, "{plate} texels of the plate changed, {strip} beside it");
     }
 
     /// The outside block holds the islands of the shell's grass, grown a little, and black.
@@ -2201,6 +2238,13 @@ mod tests {
         bake_scene(&scene, &extras, "uid", "Sunset", p).unwrap()
     }
 
+    /// The same bake twice: one in some hundred has a few texels one step off (Arc 140V, also alone on the device).
+    #[cfg(feature = "gpu")]
+    fn same(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+        let steps = |x: &Vec<u8>, y: &Vec<u8>| x.iter().zip(y).filter(|(x, y)| x != y).map(|(x, y)| x.abs_diff(*y)).collect::<Vec<_>>();
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len() && { let d = steps(x, y); d.len() * 2000 <= x.len() && d.iter().all(|s| *s == 1) })
+    }
+
     fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
         a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len() as f64
     }
@@ -2266,9 +2310,36 @@ mod tests {
                 p.lamp_shortcuts = false;
                 let full = bake_scene(&scene, &extras, "uid", mood, &p).unwrap();
                 assert!(short.stats.gpu_atlas && full.stats.light_tiles > 0);
-                assert!(short.atlas.mips == full.atlas.mips, "{mood}, ground material {ground}");
+                assert!(same(&short.atlas.mips, &full.atlas.mips), "{mood}, ground material {ground}");
             }
         }
+    }
+
+    /// The bake of the last track still runs when the next one is loaded.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn bakes_at_the_same_time_do_not_disturb_each_other() {
+        if crate::gpu::GpuBaker::shared().is_none() {
+            return;
+        }
+        let of = |mood: &str| {
+            let mut p = BakeParams::new("Stadium", mood, [0.3, 0.8, 0.2]);
+            p.size = 256;
+            bake_with(&p)
+        };
+        let moods = ["Day", "Sunset", "Night"];
+        let alone = moods.map(|m| of(m).atlas.mips);
+        std::thread::scope(|s| {
+            for k in 0..6 {
+                let (of, alone) = (&of, &alone);
+                s.spawn(move || {
+                    for i in 0..3 {
+                        let m = (k + i) % 3;
+                        assert!(same(&of(moods[m]).atlas.mips, &alone[m]), "{}", moods[m]);
+                    }
+                });
+            }
+        });
     }
 
     /// A strip needs the halo for smoothing and dilation: baking in strips must not leave seams.

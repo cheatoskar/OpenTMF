@@ -1,0 +1,33 @@
+to 176 195 speed 15 within 4
+to 144 215 speed 10 within 4
+to 144 262 speed 14 within 4
+to 200 280 speed 10 within 4
+to 210 320 speed 10 within 4
+to 240 336 speed 10 within 4
+to 340 336 speed 25 within 4
+to 456 336 speed 18 within 4
+gas 0
+brake 1
+wait 2
+brake 0
+to 456 326 speed 10 within 3
+to 470 325 speed 12 within 4
+to 496 340 speed 12 within 4
+to 496 400 speed 20
+to 512 436 speed 14 within 4
+to 524 448 speed 9 within 3
+shoot 1 448 44 464
+to 526 460 speed 8 within 3
+to 516 464 speed 8 within 3
+stop
+aim 2 448 44 528
+through 440 464 speed 16
+to 598 528 speed 18
+gas 0
+brake 1
+wait 2
+brake 0
+to 600 538 speed 10 within 3
+to 625 537 speed 14 within 4
+to 648 532 speed 10 within 4
+to 656 640

@@ -3,7 +3,7 @@
 
 use egui::epaint::CornerRadius;
 use egui::{Align, CursorIcon, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, pos2, vec2};
-use tmf_admin::form::{KNOBS, item_name, missing, mode_mut, mode_name, why_not};
+use tmf_admin::form::{item_name, missing, mode_mut, mode_name, why_not};
 use tmf_library::cups::{Cup, Folders};
 use tmf_modes::items::Item;
 use tmf_mp::admin::{MAX_PASSWORD_BYTES, MAX_RACES, Reply, Request, Role, Settings, Status, TrackRow};
@@ -19,26 +19,26 @@ use super::tracks;
 use crate::app::LauncherState;
 use crate::cups::{Cups, set_game};
 use crate::router::{Firewall, News, Port, Reach, Router};
-use crate::servers::{Connection, Form, ServersState, Step, Tab};
+use crate::servers::{Connection, Form, ServersState, Step, Tab, is_plain};
 use crate::strings::servers as S;
-use crate::theme::{ACCENT, ACCENT_LIGHT, BAD, BORDER, BORDER_STRONG, CARD_GAP, GOOD, H_REGULAR, R_ROW, SURFACE_HOVER, SURFACE_ROW, TEXT, TEXT_DIM, WARN, ty};
+use crate::theme::{ACCENT, ACCENT_LIGHT, BAD, BORDER, BORDER_STRONG, CARD_GAP, GOOD, H_REGULAR, R_ROW, TEXT, TEXT_DIM, WARN, ty};
 use crate::thumbs::Thumbs;
 use crate::tracks::Tracks;
-use crate::widgets::{BtnSize, Icon, StatusKind, activated, alpha, banner, button, button_width, combo, draw_focus_ring, ellipsize_right, font, icon, r, row, section_card, setting_row, status_badge, tab, text, text_field, tick, toggle};
+use crate::widgets::{BtnSize, Icon, StatusKind, activated, alpha, banner, button, button_width, combo, draw_focus_ring, ellipsize_right, font, icon, r, row, section_card, semi, setting_row, status_badge, tab, text, text_field, tick, toggle, TAB_GAP};
 
 pub fn show(ui: &mut Ui, st: &mut LauncherState) {
     let s = &mut st.servers;
     s.enter(st.packs.as_deref());
     s.thumbs.begin(ui.ctx());
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.spacing_mut().item_spacing.x = TAB_GAP;
         for (which, name) in [(Tab::Host, S::TAB_HOST()), (Tab::Join, S::TAB_JOIN()), (Tab::Remote, S::TAB_REMOTE())] {
             if tab(ui, name, s.tab == which) {
                 s.tab = which;
             }
         }
     });
-    ui.add_space(CARD_GAP);
+    ui.add_space(16.0);
     if let Some((good, m)) = s.message.clone() {
         let c = if good { GOOD } else { BAD };
         banner(ui, c, TEXT, &m);
@@ -268,7 +268,9 @@ fn running(ui: &mut Ui, s: &mut ServersState, join: &mut Join) {
     if let Some(g) = h.connection.played.take() {
         s.form.take_game(g);
     }
-    play_cup(ui, &s.cups, &s.tracks, &mut s.thumbs, &s.form, &mut h.connection);
+    if !s.form.plain {
+        play_cup(ui, &s.cups, &s.tracks, &mut s.thumbs, &s.form, &mut h.connection);
+    }
     change(ui, "home", &mut s.form, pictures);
     save_button(ui, &s.form, &mut h.connection);
     server_tracks(ui, &s.form.settings, &mut h.connection);
@@ -536,52 +538,53 @@ fn about_template(i: usize) -> (Option<&'static str>, &'static str, &'static str
         3 => (Some("portal"), S::T_KART_PORTALS(), S::FOR_GROUP()),
         4 => (Some("portal"), S::T_PORTALS(), S::FOR_GROUP()),
         5 => (Some("coop"), S::T_COOP(), S::FOR_COOP()),
-        6 => (None, S::T_TIME(), S::FOR_ANY()),
-        7 => (None, S::T_ROUNDS(), S::FOR_GROUP()),
+        6 => (Some("football"), S::T_FOOTBALL(), S::FOR_GROUP()),
+        7 => (None, S::T_TIME(), S::FOR_ANY()),
+        8 => (None, S::T_ROUNDS(), S::FOR_GROUP()),
         _ => (None, S::T_OWN(), S::FOR_GROUP()),
     }
 }
 
 /// Cards of the templates: a click fills everything in. `true`: one was loaded.
 fn templates(ui: &mut Ui, form: &mut Form, tracks: [Option<TextureId>; 2]) -> bool {
-    let mut all = presets();
-    all.extend(form.settings.presets.iter().cloned());
+    const GAP: f32 = 18.0;
+    let mut all: Vec<_> = presets().into_iter().enumerate().collect();
+    all.extend(form.settings.presets.iter().cloned().map(|p| (usize::MAX, p)));
+    all.retain(|(_, p)| !form.plain || is_plain(&p.game));
     let full = ui.available_width();
     let n = ((full / 215.0) as usize).clamp(1, 4);
-    let w = ((full - CARD_GAP * (n - 1) as f32) / n as f32).floor();
-    let (pic_h, pad) = ((w * 9.0 / 16.0).round(), 10.0);
+    let w = ((full - GAP * (n - 1) as f32) / n as f32).floor();
+    let pic_h = (w * 9.0 / 16.0).round();
     let mut clicked = None;
     for (line, cards) in all.chunks(n).enumerate() {
-        let lay = |s: &str, size, color| ui.painter().layout(s.to_string(), font(size), color, w - 2.0 * pad);
+        let lay = |s: &str, size, color| ui.painter().layout(s.to_string(), font(size), color, w);
         let texts: Vec<_> = cards
             .iter()
-            .enumerate()
-            .map(|(k, p)| {
-                let (_, what, who) = about_template(line * n + k);
+            .map(|(which, p)| {
+                let (_, what, who) = about_template(*which);
                 [lay(&p.name, ty::BODY, TEXT), lay(what, ty::SMALL, TEXT_DIM), lay(who, ty::SMALL, ACCENT_LIGHT)]
             })
             .collect();
         let h = texts.iter().map(|t| t.iter().map(|g| g.size().y + 4.0).sum::<f32>()).fold(0.0, f32::max) + pic_h + 14.0;
         let (rect, _) = ui.allocate_exact_size(vec2(full, h), Sense::hover());
-        for (k, (p, t)) in cards.iter().zip(texts).enumerate() {
+        for (k, ((which, p), t)) in cards.iter().zip(texts).enumerate() {
             let i = line * n + k;
-            let at = Rect::from_min_size(rect.min + vec2(k as f32 * (w + CARD_GAP), 0.0), vec2(w, h));
+            let at = Rect::from_min_size(rect.min + vec2(k as f32 * (w + GAP), 0.0), vec2(w, h));
             let resp = ui.interact(at, ui.scope_id().with(("template", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             let g = &form.settings.game;
             let on = (g.session, g.modes) == (p.game.session, p.game.modes);
-            ui.painter().rect_filled(at, r(R_ROW), if resp.hovered() { SURFACE_HOVER } else { SURFACE_ROW });
             let pic = Rect::from_min_size(at.min, vec2(w, pic_h));
-            let tex = match about_template(i).0 {
+            let tex = match about_template(*which).0 {
                 Some(id) => picture(ui, id),
                 None => tracks[i % 2],
             };
-            paint_picture(ui, pic, tex, &p.name, CornerRadius { nw: R_ROW, ne: R_ROW, sw: 0, se: 0 });
-            let (width, border) = if on { (2.0, ACCENT_LIGHT) } else { (1.0, if resp.hovered() { BORDER_STRONG } else { BORDER }) };
-            ui.painter().rect_stroke(at, r(R_ROW), Stroke::new(width, border), StrokeKind::Inside);
+            paint_picture(ui, pic, tex, &p.name, CornerRadius::same(R_ROW));
+            let (width, border) = if on { (3.0, ACCENT_LIGHT) } else { (1.0, if resp.hovered() { TEXT_DIM } else { BORDER }) };
+            ui.painter().rect_stroke(pic, r(R_ROW), Stroke::new(width, border), StrokeKind::Outside);
             let mut y = pic.bottom() + 8.0;
             for g in t {
                 let step = g.size().y + 4.0;
-                ui.painter().galley(pos2(at.left() + pad, y), g, TEXT);
+                ui.painter().galley(pos2(at.left(), y), g, TEXT);
                 y += step;
             }
             draw_focus_ring(ui.painter(), at, R_ROW, resp.has_focus());
@@ -589,10 +592,10 @@ fn templates(ui: &mut Ui, form: &mut Form, tracks: [Option<TextureId>; 2]) -> bo
                 clicked = Some(i);
             }
         }
-        ui.add_space(CARD_GAP);
+        ui.add_space(GAP);
     }
     if let Some(i) = clicked {
-        form.choose(&all[i].game);
+        form.choose(&all[i].1.game);
     }
     clicked.is_some()
 }
@@ -601,9 +604,10 @@ fn templates(ui: &mut Ui, form: &mut Form, tracks: [Option<TextureId>; 2]) -> bo
 fn customize(ui: &mut Ui, of: &str, form: &mut Form) {
     setting_row(ui, S::KIND(), Some(S::KIND_HINT()), false, |ui| {
         let names = [Mode::TimeAttack, Mode::Rounds, Mode::Cup, Mode::Coop].map(|m| (m, session_name(m)));
-        pick(ui, &format!("{of}-kind"), &names, &mut form.settings.game.session);
+        pick(ui, &format!("{of}-kind"), if form.plain { &names[..2] } else { &names }, &mut form.settings.game.session);
     });
-    for name in Modes::NAMES {
+    let choices: &[&str] = if form.plain { &[] } else { &Modes::CHOICES };
+    for name in choices.iter().copied() {
         let mut on = form.settings.game.modes.has(name);
         let id = ui.scope_id().with((of, "addon", name));
         let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(false);
@@ -646,6 +650,27 @@ fn advanced(ui: &mut Ui, of: &str, form: &mut Form) {
     setting_row(ui, S::MAX_PING(), Some(S::MAX_PING_HINT()), false, |ui| _ = number(ui, &mut s.max_ping_ms, 0, 2000));
     switch(ui, S::LAN(), Some(S::LAN_HINT()), Some(&mut s.visible_in_lan));
     switch(ui, S::SHARE(), Some(S::SHARE_HINT()), Some(&mut s.share_tracks));
+    text(ui, S::PANELS(), ty::BODY, TEXT);
+    text(ui, S::PANELS_HINT(), ty::SMALL, TEXT_DIM);
+    let p = &mut s.panels;
+    switch(ui, S::PANEL_LIVE(), None, Some(&mut p.live));
+    // The server the launcher starts compares times with the clock only.
+    if of != "home" {
+        switch(ui, S::PANEL_RECORDS(), Some(S::PANEL_RECORDS_HINT()), Some(&mut p.records));
+    }
+    switch(ui, S::PANEL_TRACK(), None, Some(&mut p.track));
+    switch(ui, S::PANEL_VOTE(), Some(S::PANEL_VOTE_HINT()), Some(&mut p.vote));
+    switch(ui, S::PANEL_OWN(), Some(S::PANEL_OWN_HINT()), Some(&mut p.own));
+    setting_row(ui, S::PANEL_WELCOME(), Some(S::PANEL_WELCOME_HINT()), false, |ui| {
+        toggle(ui, &mut p.welcome);
+        // One line here; the web page and server.toml have five.
+        if p.welcome && !p.welcome_text.contains('\n') {
+            text_field(ui, &mut p.welcome_text, (of, "welcome"), "", 320.0);
+        }
+    });
+    if form.plain {
+        return;
+    }
     text(ui, S::SEC_MODES(), ty::BODY, TEXT);
     text(ui, S::MODES_HINT(), ty::SMALL, TEXT_DIM);
     for name in Modes::NAMES {
@@ -685,6 +710,9 @@ fn by_itself(ui: &mut Ui, form: &mut Form) {
 
 /// How a mode plays.
 fn mode_options(ui: &mut Ui, mode: &str, form: &mut Form) {
+    if mode == "football" && form.settings.few_places().is_some() {
+        text(ui, S::FEW_PLACES(), ty::SMALL, WARN);
+    }
     if mode == "items" {
         setting_row(ui, S::WHICH_ITEMS(), Some(S::WHICH_ITEMS_HINT()), true, |ui| {
             let set = form.items();
@@ -698,9 +726,10 @@ fn mode_options(ui: &mut Ui, mode: &str, form: &mut Form) {
         });
     }
     let o = &mut form.settings.game.options;
-    for k in KNOBS.iter().filter(|k| k.mode == mode) {
+    for k in tmf_modes::catalog::knobs().filter(|k| k.mode == mode) {
         let mut v = k.get(o);
         setting_row(ui, k.label, k.hint, true, |ui| match k.range {
+            Some(_) if k.unit == tmf_modes::catalog::Unit::Arena => pick(ui, k.key, &[(0, S::ARENA_AUTO()), (1, S::ARENA_SMALL()), (2, S::ARENA_LARGE())], &mut v),
             Some((least, most)) => _ = number(ui, &mut v, least, most),
             None => {
                 let mut on = v == 1;
@@ -720,7 +749,8 @@ fn race(ui: &mut Ui, of: &str, form: &mut Form) {
             g.laps = Some(n).filter(|n| *n > 0);
         }
     });
-    if g.session == Mode::TimeAttack {
+    // A football match has its own clock, among the settings of the mode.
+    if g.session == Mode::TimeAttack && !g.modes.football {
         setting_row(ui, S::TIME_LIMIT(), None, false, |ui| _ = number(ui, &mut g.time_limit_minutes, 1, 1440));
     }
     if g.session == Mode::Rounds {
@@ -894,9 +924,15 @@ fn join_page(ui: &mut Ui, s: &mut ServersState, join: &mut Join) {
             s.search_network();
         }
         for g in &s.games {
+            // The game that is started comes with the same package.
+            let info = g.info.as_ref().filter(|i| i.fits(tmf_mp::PHYSICS));
+            // Add-ons are not in the answer; the game itself refuses those.
+            if s.form.plain && info.is_some_and(|i| !matches!(i.mode, Mode::TimeAttack | Mode::Rounds)) {
+                continue;
+            }
             row(ui, |ui, _| {
                 ui.horizontal(|ui| {
-                    match &g.info {
+                    match info {
                         Some(i) => {
                             text(ui, ellipsize_right(&i.server, 32), ty::BODY, TEXT);
                             let lock = if i.password { format!(" · {}", S::PASSWORD()) } else { String::new() };
@@ -905,7 +941,7 @@ fn join_page(ui: &mut Ui, s: &mut ServersState, join: &mut Join) {
                         None => _ = text(ui, S::OTHER_VERSION(), ty::BODY, TEXT_DIM),
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, S::JOIN(), BtnSize::Small, true, g.info.is_some()) {
+                        if button(ui, S::JOIN(), BtnSize::Small, true, info.is_some()) {
                             let to = Invite { host: g.address.ip().to_string(), port: g.address.port(), server: Some(g.server) };
                             *join = Some((to.to_string(), s.join_password.clone()));
                         }
@@ -952,7 +988,10 @@ fn remote(ui: &mut Ui, s: &mut ServersState) {
         if let Some(g) = c.played.take() {
             form.take_game(g);
         }
-        play_cup(ui, &s.cups, &s.tracks, &mut s.thumbs, &form, c);
+        form.plain = s.form.plain;
+        if !form.plain {
+            play_cup(ui, &s.cups, &s.tracks, &mut s.thumbs, &form, c);
+        }
         change(ui, "remote", &mut form, pictures);
         save_button(ui, &form, c);
         server_tracks(ui, &form.settings, c);
@@ -974,7 +1013,7 @@ fn section(ui: &mut Ui, title: &str, help: &str, add: impl FnOnce(&mut Ui)) {
         let id = ui.scope_id().with(("help", title));
         let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(false);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(title).font(font(ty::SMALL)).color(ACCENT_LIGHT).strong());
+            ui.label(egui::RichText::new(title).font(semi(ty::SECTION)).color(TEXT));
             if button(ui, "?", BtnSize::Compact, open, true) {
                 open = !open;
                 ui.data_mut(|d| d.insert_temp(id, open));
@@ -989,10 +1028,14 @@ fn section(ui: &mut Ui, title: &str, help: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 /// `about`: shown at the top when it is open.
+/// While `true` in the interface's memory, everything folded is open: for pictures.
+pub const SHOW_FOLDS: &str = "show folds";
+
 fn fold(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, title: &str, about: &str, add: impl FnOnce(&mut Ui)) {
     crate::widgets::card(ui, |ui, _| {
-        let head = egui::RichText::new(title).font(font(ty::BODY)).color(TEXT);
-        egui::CollapsingHeader::new(head).id_salt(id).show_unindented(ui, |ui| {
+        let head = egui::RichText::new(title).font(semi(ty::BODY)).color(TEXT);
+        let shown = ui.data(|d| d.get_temp(egui::Id::unique(SHOW_FOLDS))).filter(|on: &bool| *on);
+        egui::CollapsingHeader::new(head).id_salt(id).open(shown).show_unindented(ui, |ui| {
             if !about.is_empty() {
                 text(ui, about, ty::CONTROL, TEXT_DIM);
                 ui.add_space(4.0);
@@ -1102,7 +1145,8 @@ mod tests {
             let mut st = LauncherState::new(true);
             st.page = Page::Servers;
             st.servers.tracks = Tracks::of(crate::tracks::made_up(30));
-            Bench { ctx: egui::Context::default(), st, width: 1000.0 }
+            st.servers.set_edition(crate::edition::Edition::Mods);
+            Bench { ctx: crate::theme::context(), st, width: 1000.0 }
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
@@ -1190,6 +1234,20 @@ mod tests {
     }
 
     #[test]
+    fn the_original_half_offers_its_own_rules_only() {
+        let mut b = Bench::new();
+        b.st.servers.set_edition(crate::edition::Edition::Original);
+        assert!(b.sees("Time Attack") && b.sees("Rounds") && !b.sees("Kart Cup") && !b.sees("Car Football"));
+        b.click(S::CUSTOMIZE());
+        assert!(b.sees(S::KIND()) && !b.sees(mode_name("items")));
+        b.st.servers.step = Step::Tracks;
+        assert!(b.sees("Track 00") && !b.sees(S::TRACKS_3D()) && !b.sees(S::CUPS()));
+        b.st.servers.step = Step::People;
+        b.click(S::ADVANCED());
+        assert!(b.sees(S::PORT()) && !b.sees(S::SEC_MODES()) && !b.sees(S::TRACKS_3D()));
+    }
+
+    #[test]
     fn single_values_are_folded_away() {
         let mut b = Bench::new();
         assert!(!b.sees(S::KIND()) && !b.sees(mode_name("items")));
@@ -1233,7 +1291,7 @@ mod tests {
     #[test]
     fn every_template_has_its_card() {
         let n = presets().len();
-        assert_eq!(n, 8);
+        assert_eq!(n, 9);
         for (i, p) in presets().iter().enumerate() {
             let (picture, what, _) = about_template(i);
             assert_ne!(what, S::T_OWN(), "{}", p.name);

@@ -3,6 +3,7 @@
 use egui::epaint::{CornerRadius, RectShape};
 use egui::{Align2, Color32, Context, Painter, Rect, Stroke, TextureHandle, TextureId, Ui, pos2};
 
+use super::agent;
 use crate::mods::decode_picture;
 use crate::theme::{ACCENT, ACCENT_LIGHT, ty};
 use crate::widgets::{alpha, font};
@@ -49,7 +50,7 @@ pub fn paint_picture(ui: &Ui, rect: Rect, tex: Option<TextureId>, name: &str, co
 }
 
 pub(super) fn picture(ui: &Ui, id: &'static str) -> Option<TextureId> {
-    texture(ui.ctx(), "picture", pictures::PICTURES, id, PICTURE)
+    texture(ui.ctx(), "picture", if id == agent::ID { agent::PICTURE } else { pictures::PICTURES }, id, PICTURE)
 }
 
 fn texture(ctx: &Context, kind: &str, files: &[(&str, &[u8])], id: &str, fit: [u32; 2]) -> Option<TextureId> {

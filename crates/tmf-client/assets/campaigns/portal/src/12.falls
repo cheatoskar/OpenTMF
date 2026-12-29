@@ -1,0 +1,55 @@
+to 352 200 speed 15
+fall
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 336 322 speed 20
+to 352 312 speed 10
+to 384 304 speed 12
+to 470 300 speed 12
+to 466 335 speed 10
+fall
+to 470 300 speed 12
+to 496 330 speed 10
+shoot 1 496 60 384
+shoot 2 496 60 256
+gas 1
+through 496 900
+through 496 900
+through 496 900
+through 496 900
+wait 0.2
+shoot 2 448 60 272
+through 496 900
+to 600 272 within 10
+land
+to 752 272 speed 25 within 8
+to 800 272 speed 12
+to 815 300 speed 10
+fall
+to 794 272 speed 12
+shoot 2 784 46 448
+to 865 277 speed 12
+to 880 292 speed 9
+to 862 304 speed 9
+shoot 1 768 44 304
+through 760 304 speed 12
+to 784 382 speed 20
+to 800 372 speed 10
+to 806 386 speed 9
+to 790 408 speed 9 within 3
+to 784 424 speed 8 within 3
+through 784 455 speed 10
+to 785 304 speed 12
+shoot 2 816 45 448
+to 862 304 speed 14
+to 880 290 speed 9
+to 862 278 speed 9
+to 840 304 speed 10
+through 760 304 speed 25
+to 816 425 speed 14
+to 845 400 speed 14
+to 930 400

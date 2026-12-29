@@ -130,11 +130,12 @@ fn fs_particle_add(i: POut) -> @location(0) vec4<f32> {
 }
 
 // Lens flares (additive, no depth test, large quads at MSAA 8): a texel that adds nothing is dropped before the
-// blend, which leaves the colour unchanged exactly.
+// blend, which leaves the colour unchanged exactly. No fog: the original draws them as pretransformed quads with a
+// state block of their own (`LensFlareRasterizeQuads` 009a1980).
 @fragment
 fn fs_particle_lamp(i: POut) -> @location(0) vec4<f32> {
     let c = shade(i);
-    let o = p_to_out(c.rgb * (1.0 - i.fog));
+    let o = p_to_out(c.rgb);
     if (all(o * c.a == vec3<f32>(0.0))) {
         discard;
     }

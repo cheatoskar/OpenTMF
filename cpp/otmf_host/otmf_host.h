@@ -86,6 +86,7 @@ void otmf_ui_set_plugins(const OtmfUiPluginRow* rows, uint32_t count);
 #define OTMF_HOST_ROW_NOTE    4 /* label only */
 #define OTMF_HOST_ROW_TILE    5 /* a switch as a large tile with a picture, side by side with its neighbours */
 #define OTMF_HOST_ROW_PACKAGE 6 /* a flat one with the icon of plugin `value`; a click beside the switch is step 2 */
+#define OTMF_HOST_ROW_KEYS    7 /* value is one key or combination per line, those of a gamepad after a tab */
 typedef struct OtmfUiHostRow {
     const char* label;
     const char* value;
@@ -136,6 +137,8 @@ void otmf_ui_set_hud_rects(const OtmfHudRect* rects, int32_t count);
 void otmf_ui_frame_end(void);
 uint32_t otmf_ui_flags(void);
 void otmf_ui_set_menu(int32_t open);
+/* 0: no bar, and with it no way to open the menu by mouse. */
+void otmf_ui_allow_menu(int32_t on);
 void otmf_ui_set_view(int32_t view);
 /* size of the client's OTMF_TEX_MENU_BLUR for the coming frame, 0 = it has none */
 /* The picture of plugin `id` in the plugin menu. */

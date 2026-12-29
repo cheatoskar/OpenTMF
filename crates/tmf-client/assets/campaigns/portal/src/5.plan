@@ -1,0 +1,19 @@
+gas 1
+wait 2.6
+shoot 1 720 85 960
+wait 0.4
+shoot 2 528 80 802
+wait 5
+to 720 800 speed 30
+to 720 718 speed 20 within 3
+stop
+respawn
+gas 1
+wait 1.8
+shoot 1 720 32 528
+wait 0.4
+shoot 2 720 32 656
+wait 4.5
+gas 0
+to 690 464 speed 25
+to 600 464

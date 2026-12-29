@@ -1,0 +1,304 @@
+diff --git a/src/engine/game/replay_challenge_map_input.cpp b/src/engine/game/replay_challenge_map_input.cpp
+index e31ea51..63aa5d0 100644
+--- a/src/engine/game/replay_challenge_map_input.cpp
++++ b/src/engine/game/replay_challenge_map_input.cpp
+@@ -92,6 +92,7 @@ void CGameCtnReplayMapInput::Clear() {
+     decorationAuthor = {};
+     blocks.clear();
+     openGround = false;
++    groundSurface = 2u;
+ }
+ 
+ const GmNat3 &CGameCtnReplayMapInput::Size() const {
+diff --git a/src/engine/game/replay_challenge_map_input.h b/src/engine/game/replay_challenge_map_input.h
+index dcf93ef..56b6914 100644
+--- a/src/engine/game/replay_challenge_map_input.h
++++ b/src/engine/game/replay_challenge_map_input.h
+@@ -97,6 +97,9 @@ public:
+     // The track says `ground open` (OpenTMF): only the terrain, without the buildings of the decoration.
+     bool OpenGround() const { return openGround; }
+     void SetOpenGround(bool open) { openGround = open; }
++    // What the ground of such a track is made of instead of grass (`ground open moon`), an EPlugSurfaceMaterialId.
++    u32 GroundSurface() const { return groundSurface; }
++    void SetGroundSurface(u32 surface) { groundSurface = surface; }
+ private:
+     GmNat3 size{};
+     CGameCtnReplayMapIdentifier defaultCollection;
+@@ -105,6 +108,7 @@ private:
+     CGameCtnReplayMapIdentifier decorationAuthor;
+     std::vector<CGameCtnReplayMapInputBlock> blocks;
+     bool openGround = false;
++    u32 groundSurface = 2u;
+ };
+ 
+ bool ReplayMapAuthoredCoordinatesFit(
+diff --git a/src/format/replay/replay_file_reader.cpp b/src/format/replay/replay_file_reader.cpp
+index f436949..2b6ea32 100644
+--- a/src/format/replay/replay_file_reader.cpp
++++ b/src/format/replay/replay_file_reader.cpp
+@@ -923,13 +923,27 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
+ }
+ 
+ // The chunk of OpenTMF (crates/tmf-editor/src/mode_chunk.rs), a text that tmf_modes::objects::Course reads: the line
+-// `ground open` in it takes the buildings of the decoration away. `#` starts a comment.
++// `ground open` in it takes the buildings of the decoration away, a name behind it chooses the ground. `#` starts a comment.
+ constexpr Nat32 OpenTmfModeChunk = 0x4f544d00u;
+ 
+-bool SaysOpenGround(std::string_view text) {
++// The names of tmf_scene::Ground and the surfaces they are driven on (EPlugSurfaceMaterialId).
++// Moon dust drives like snow: little grip, long ways to stop, but unlike ice the car still gets going.
++struct OpenTmfGround {
++    std::string_view name;
++    Nat32 surface;
++};
++constexpr OpenTmfGround OpenTmfGrounds[] = {
++    {"asphalt", 16u},
++    {"sand", 5u},
++    {"moon", 21u},
++};
++
++// The surface of the ground of a track on open ground; nothing for every other track. The first line of this kind counts,
++// one with an unknown name is none.
++std::optional<Nat32> OpenGroundSurface(std::string_view text) {
+     constexpr std::string_view Space = " \t\r";
+-    if (text.substr(0u, 13u) != "opentmf-mode ") {
+-        return false;
++    if (text.size() > 256u * 1024u || text.substr(0u, 13u) != "opentmf-mode ") {
++        return std::nullopt;
+     }
+     while (!text.empty()) {
+         const std::size_t end = text.find('\n');
+@@ -937,7 +951,7 @@ bool SaysOpenGround(std::string_view text) {
+         text = end == std::string_view::npos ? std::string_view{}
+                                              : text.substr(end + 1u);
+         line = line.substr(0u, line.find('#'));
+-        std::string_view words[3];
++        std::string_view words[4];
+         for (std::string_view &word : words) {
+             const std::size_t begin = line.find_first_not_of(Space);
+             if (begin == std::string_view::npos) {
+@@ -947,15 +961,24 @@ bool SaysOpenGround(std::string_view text) {
+             word = line.substr(0u, line.find_first_of(Space));
+             line.remove_prefix(word.size());
+         }
+-        if (words[0] == "ground" && words[1] == "open" && words[2].empty()) {
+-            return true;
++        if (words[0] != "ground" || words[1] != "open") {
++            continue;
++        }
++        if (words[2].empty()) {
++            return 2u;
++        }
++        for (const OpenTmfGround &ground : OpenTmfGrounds) {
++            if (words[2] == ground.name && words[3].empty()) {
++                return ground.surface;
++            }
+         }
+     }
+-    return false;
++    return std::nullopt;
+ }
+ 
+ bool HasChallengePostBlocks(
+-        Bytes bytes, std::size_t offset, bool *outOpenGround) {
++        Bytes bytes, std::size_t offset, std::optional<Nat32> *outOpenGround) {
++    bool found = false;
+     while (bytes.Contains(offset, 4u)) {
+         Nat32 archivedChunkId = 0u;
+         if (!bytes.ReadU32(offset, &archivedChunkId)) {
+@@ -969,9 +992,10 @@ bool HasChallengePostBlocks(
+         if (!SkipWrapped(bytes, offset, &offset)) {
+             return false;
+         }
+-        if (archivedChunkId == OpenTmfModeChunk) {
++        // The first one counts, as in mode_chunk.rs.
++        if (archivedChunkId == OpenTmfModeChunk && !std::exchange(found, true)) {
+             const std::size_t begin = chunkOffset + 12u;
+-            *outOpenGround = SaysOpenGround(std::string_view(
++            *outOpenGround = OpenGroundSurface(std::string_view(
+                     reinterpret_cast<const char *>(bytes.data + begin),
+                     offset - begin));
+         }
+@@ -1006,7 +1030,7 @@ ReplayFileReadError ParseChallengeBody(
+     }
+     auto blocks = ReadChallengeBlocks(
+             challengeBody, cursor, identifiers, nodes, *header);
+-    bool openGround = false;
++    std::optional<Nat32> openGround;
+     if (!blocks.has_value() ||
+         !HasChallengePostBlocks(
+                 challengeBody, cursor.Offset(), &openGround)) {
+@@ -1024,7 +1048,8 @@ ReplayFileReadError ParseChallengeBody(
+     if (!created) {
+         return ReplayFileReadError::InvalidMap;
+     }
+-    outMap->SetOpenGround(openGround);
++    outMap->SetOpenGround(openGround.has_value());
++    outMap->SetGroundSurface(openGround.value_or(2u));
+     outMetadata->mapName = std::move(header->mapName);
+     return ReplayFileReadError::Success;
+ }
+diff --git a/src/format/static_solid/static_scene_archive_loader.cpp b/src/format/static_solid/static_scene_archive_loader.cpp
+index a274912..7afb869 100644
+--- a/src/format/static_solid/static_scene_archive_loader.cpp
++++ b/src/format/static_solid/static_scene_archive_loader.cpp
+@@ -824,7 +824,8 @@ int StaticSceneArchiveLoad::Build(
+                                        archiveModels,
+                                        placements,
+                                        sceneModels,
+-                                       mapInput.OpenGround());
++                                       mapInput.OpenGround(),
++                                       mapInput.GroundSurface());
+ }
+ 
+ int StaticSceneArchiveLoad::BuildMap(
+@@ -856,7 +857,8 @@ int StaticSceneArchiveLoad::BuildMap(
+                                        archiveModels,
+                                        placements,
+                                        sceneModels,
+-                                       mapInput.OpenGround());
++                                       mapInput.OpenGround(),
++                                       mapInput.GroundSurface());
+ }
+ 
+ int StaticSceneArchiveLoad::BuildDecoration(
+@@ -880,7 +882,8 @@ int StaticSceneArchiveLoad::BuildDecoration(
+                                        archiveModels,
+                                        placements,
+                                        sceneModels,
+-                                       mapInput.OpenGround());
++                                       mapInput.OpenGround(),
++                                       mapInput.GroundSurface());
+ }
+ 
+ namespace {
+diff --git a/src/format/static_solid/static_scene_asset_linker.cpp b/src/format/static_solid/static_scene_asset_linker.cpp
+index 17ec88d..008f4db 100644
+--- a/src/format/static_solid/static_scene_asset_linker.cpp
++++ b/src/format/static_solid/static_scene_asset_linker.cpp
+@@ -7,6 +7,7 @@
+ #include <vector>
+ 
+ #include "engine/game/game_ctn_block.h"
++#include "engine/physics/geometry/plug_surface_material_library.h"
+ #include "format/static_solid/static_scene_archive_loader.h"
+ #include "engine/scene/replay_scene_placements.h"
+ #include "engine/scene/replay_static_scene_corpuses.h"
+@@ -58,6 +59,26 @@ CMwNodRef<CPlugSolid> BuildPrototypeSolid(
+     return solid;
+ }
+ 
++// Another ground than grass, for `ground open <name>` of OpenTMF: what is grass to the car becomes `surface`. The tree is a
++// model instance with surfaces of its own.
++void LayGround(CPlugTree *tree, u32 surface) {
++    if (tree == nullptr) {
++        return;
++    }
++    if (CPlugSurface *own = tree->Surface()) {
++        for (u32 index = 0u; index < own->MaterialCount(); ++index) {
++            const CPlugMaterial *material = own->MaterialAt(index);
++            if (material != nullptr &&
++                material->SurfaceMaterialId() == EPlugSurfaceMaterialId_Grass) {
++                own->SetMaterialAt(index, PlugSurfaceMaterials().Default(surface));
++            }
++        }
++    }
++    for (u32 index = 0u; index < tree->GetChildCount(); ++index) {
++        LayGround(tree->GetChild(index), surface);
++    }
++}
++
+ const LinkedAsset *FindAsset(const std::vector<LinkedAsset> &assets,
+                              const std::string &archivePath) {
+     for (const LinkedAsset &entry : assets) {
+@@ -71,7 +92,8 @@ const LinkedAsset *FindAsset(const std::vector<LinkedAsset> &assets,
+ bool BuildAssets(
+         StaticSolidArchiveLoadSession &payloads,
+         StaticSolidArchiveAssembler &archive,
+-        std::vector<LinkedAsset> &assets) {
++        std::vector<LinkedAsset> &assets,
++        u32 groundSurface) {
+     assets.clear();
+     bool ok = true;
+     payloads.ForEachPayload(
+@@ -112,6 +134,14 @@ bool BuildAssets(
+                         [&](CPlugTree *root) {
+                             archive.ApplyWarpDecoration(root);
+                         });
++        if (groundSurface != EPlugSurfaceMaterialId_Grass) {
++            for (CPlugSolid *solid : {base.Get(), blockMobil.Get(),
++                                      replacement.Get(), decorationSkin.Get(),
++                                      warp.Get()}) {
++                LayGround(solid != nullptr ? solid->CollisionTree() : nullptr,
++                          groundSurface);
++            }
++        }
+         asset->SetPrototype(StaticSolidMaterialVariant::Base, base.Get());
+         asset->SetPrototype(
+                 StaticSolidMaterialVariant::BlockMobil,
+@@ -284,9 +314,10 @@ bool LinkStaticSceneAssets(
+         StaticSolidArchiveAssembler &archive,
+         CGameCtnReplayArchiveStaticModelCollection &archiveModels,
+         const ReplaySceneBlockPlacements &placements,
+-        const StaticSolidArchiveReferenceCatalog &references) {
++        const StaticSolidArchiveReferenceCatalog &references,
++        u32 groundSurface) {
+     std::vector<LinkedAsset> assets;
+-    if (!BuildAssets(payloads, archive, assets)) {
++    if (!BuildAssets(payloads, archive, assets, groundSurface)) {
+         return false;
+     }
+     for (const ReplaySceneBlockPlacement &placement :
+@@ -300,12 +331,23 @@ bool LinkStaticSceneAssets(
+     return BindArchiveModels(archiveModels, assets, archive);
+ }
+ 
++bool LinkStaticSceneAssets(
++        StaticSolidArchiveLoadSession &payloads,
++        StaticSolidArchiveAssembler &archive,
++        CGameCtnReplayArchiveStaticModelCollection &archiveModels,
++        const ReplaySceneBlockPlacements &placements,
++        const StaticSolidArchiveReferenceCatalog &references) {
++    return LinkStaticSceneAssets(payloads, archive, archiveModels, placements,
++                                 references, EPlugSurfaceMaterialId_Grass);
++}
++
+ bool BuildStaticSceneFromArchive(
+         StaticSolidArchiveLoadSession &payloads,
+         CGameCtnReplayArchiveStaticModelCollection &archiveModels,
+         const ReplaySceneBlockPlacements &placements,
+         StaticSceneModelCollection &models,
+-        bool openGround) {
++        bool openGround,
++        u32 groundSurface) {
+     StaticSolidArchiveAssembler archive;
+     models.Clear();
+     StaticSolidArchiveReferenceCatalog *references =
+@@ -317,7 +359,8 @@ bool BuildStaticSceneFromArchive(
+                 archive,
+                 archiveModels,
+                 placements,
+-                *references) ||
++                *references,
++                groundSurface) ||
+         !AddArchiveSceneModels(archiveModels, models, openGround) ||
+         !AppendBlockPlacementModels(placements, models)) {
+         models.Clear();
+diff --git a/src/format/static_solid/static_scene_asset_linker.h b/src/format/static_solid/static_scene_asset_linker.h
+index ff6a6e7..3142c38 100644
+--- a/src/format/static_solid/static_scene_asset_linker.h
++++ b/src/format/static_solid/static_scene_asset_linker.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "engine/core/engine_types.h"
+ class CGameCtnReplayArchiveStaticModelCollection;
+ class ReplaySceneBlockPlacements;
+ class StaticSolidArchiveLoadSession;
+@@ -10,4 +11,5 @@ bool BuildStaticSceneFromArchive(
+         CGameCtnReplayArchiveStaticModelCollection &archiveModels,
+         const ReplaySceneBlockPlacements &placements,
+         StaticSceneModelCollection &models,
+-        bool openGround = false);
++        bool openGround = false,
++        u32 groundSurface = 2u);

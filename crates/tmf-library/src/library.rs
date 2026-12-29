@@ -218,6 +218,12 @@ impl Library {
         v
     }
 
+    /// Leaves tracks out of the index in memory; the cache keeps them.
+    pub fn leave_out(&mut self, uids: &[&str]) {
+        self.maps.retain(|m| !uids.contains(&m.uid.as_str()));
+        (self.map_by_uid, self.dir_index) = (OnceLock::new(), OnceLock::new());
+    }
+
     // ---- Raw access -------------------------------------------------------------------
 
     pub fn maps(&self) -> &[MapEntry] {

@@ -364,7 +364,7 @@ mod tests {
     fn only_what_is_shown_is_loaded_and_memory_is_bounded() {
         let d = Dir::new("page");
         let (good, bad) = (in_track(&d.0, "a.gbx", &jpeg(64, 64)), Source::File(d.0.join("none.png")));
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::context();
         let mut t = Thumbs::new(None);
         let frame = |t: &mut Thumbs, all: &[Source]| {
             t.begin(&ctx);

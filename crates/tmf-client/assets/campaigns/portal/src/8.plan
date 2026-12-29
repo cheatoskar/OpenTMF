@@ -1,0 +1,19 @@
+gas 1
+wait 2.6
+shoot 1 512 85 304
+wait 0.4
+shoot 2 208 80 194
+wait 4
+to 330 304 speed 25 within 8
+to 304 353 speed 20 within 8
+to 304 418 speed 15
+shoot 1 304 104 624
+shoot 2 304 82 608
+through 304 608
+wait 3.4
+land
+to 304 340 speed 15
+shoot 1 576 130 400
+shoot 2 304 130 256
+through 304 256
+to 400 400

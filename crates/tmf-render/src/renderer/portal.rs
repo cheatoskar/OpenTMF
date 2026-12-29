@@ -3,7 +3,7 @@
 //!
 //! The picture covers only the part of the screen the portal takes: the projection is cut down to it, so a small portal
 //! costs few pixels and few meshes. It is read by pixel position. It is drawn without shader packs and post-processing,
-//! which the main image applies to it like to everything else, and without portals of its own.
+//! which the main image applies to it like to everything else. The portals in it can show pictures too, drawn before it.
 
 use crate::dev::Dev;
 use super::{Camera, DynamicObject, GAME_HDR_FORMAT, SceneRenderer};
@@ -13,13 +13,15 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 const FIRST_VIEW: usize = 4;
 /// Pictures of one view.
 pub const PORTAL_SLOTS: usize = 8;
+/// Pictures inside of those: the slots from [`PORTAL_SLOTS`] on.
+pub const PORTAL_INNER_SLOTS: usize = 4;
 /// Slots that keep shadow maps of their own between frames (50 MB each at the high setting, made on first use). The rest
 /// is for plain pictures and shares one state.
 pub const PORTAL_LIT_SLOTS: usize = 3;
 /// Sizes a picture can have, in sixteenths of the screen: a portal coming closer needs a new one only now and then.
 const STEPS: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
 /// Depth and multisample targets kept for pictures, and the frames an unused one lives.
-const KEPT: usize = 6;
+const KEPT: usize = PORTAL_SLOTS + PORTAL_INNER_SLOTS;
 const KEPT_FRAMES: u64 = 240;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +32,8 @@ pub enum PortalLook {
     Closed,
     /// The picture of this number, from [`SceneRenderer::render_portal_view`].
     View(usize),
+    /// The one a picture looks out of: it only keeps the grass out of the opening.
+    Unseen,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -70,6 +74,44 @@ pub struct PortalCamera {
     pub plain: bool,
 }
 
+/// An image that shows portals: the screen, or the picture in one of them.
+#[derive(Clone, Copy, Debug)]
+pub struct PortalWindow {
+    pub camera: Camera,
+    size: (u32, u32),
+    /// Of the target, where the image begins.
+    corner: (u32, u32),
+    /// The part that is seen.
+    rect: [u32; 4],
+    /// Pixels of the whole screen in this resolution.
+    screen: f32,
+}
+
+impl PortalWindow {
+    fn rect(&self, q: &PortalQuad) -> Option<[u32; 4]> {
+        let [x, y, w, h] = screen_rect(self.camera.proj * self.camera.view, q, self.size)?;
+        let [sx, sy, sw, sh] = self.rect;
+        let (lo, hi) = ((x.max(sx), y.max(sy)), ((x + w).min(sx + sw), (y + h).min(sy + sh)));
+        (hi.0 > lo.0 && hi.1 > lo.1).then(|| [lo.0, lo.1, hi.0 - lo.0, hi.1 - lo.1])
+    }
+
+    /// Share of the screen that `q` takes in here at most.
+    pub fn share(&self, q: &PortalQuad) -> f32 {
+        self.rect(q).map_or(0.0, |[_, _, w, h]| w as f32 * h as f32 / self.screen)
+    }
+
+    /// The picture of what `through` sees behind `quad`.
+    pub fn behind(&self, quad: &PortalQuad, through: &PortalCamera) -> Option<PortalWindow> {
+        let shrink = through.shrink.clamp(1, 4);
+        Some(self.inner(&part(self.rect(quad)?, self.size, shrink), through, shrink))
+    }
+
+    fn inner(&self, part: &Part, through: &PortalCamera, shrink: u32) -> PortalWindow {
+        let camera = Camera { proj: cut(through.camera.proj, part, self.size, shrink), ..through.camera };
+        PortalWindow { camera, size: part.size, corner: (0, 0), rect: part.scissor, screen: self.screen / (shrink * shrink) as f32 }
+    }
+}
+
 pub(super) struct Portals {
     quads: Vec<PortalQuad>,
     buf: wgpu::Buffer,
@@ -101,6 +143,27 @@ struct Picture {
     shrink: u32,
     view: wgpu::TextureView,
     bind: wgpu::BindGroup,
+}
+
+/// Portals in the ground that the grass knows of at a time: the nearest to the camera.
+pub(super) const HOLES: usize = 8;
+
+/// `Globals::holes` and how many there are.
+pub(super) fn holes(portals: Option<&Portals>, eye: Vec3) -> ([[f32; 4]; 3 * HOLES], usize) {
+    nearest_holes(portals.map_or(&[], |p| &p.quads), eye)
+}
+
+fn nearest_holes(quads: &[PortalQuad], eye: Vec3) -> ([[f32; 4]; 3 * HOLES], usize) {
+    let mut out = [[0.0; 4]; 3 * HOLES];
+    let mut all: Vec<&PortalQuad> = quads.iter().filter(|q| q.look != PortalLook::Ring && q.right.cross(q.up).y.abs() > 0.5).collect();
+    all.sort_by(|a, b| a.center.distance_squared(eye).total_cmp(&b.center.distance_squared(eye)));
+    all.truncate(HOLES);
+    for (o, q) in out.chunks_exact_mut(3).zip(&all) {
+        o[0] = q.center.extend(1.0 / q.half.x).to_array();
+        o[1] = q.right.extend(1.0 / q.half.y).to_array();
+        o[2] = q.up.extend(0.0).to_array();
+    }
+    (out, all.len())
 }
 
 /// The 64 of a track or of 32 players, and the one being aimed.
@@ -254,6 +317,9 @@ impl Portals {
         pass.set_bind_group(0, bind0, &[]);
         pass.set_vertex_buffer(0, self.buf.slice(..));
         for (i, q) in self.quads.iter().enumerate() {
+            if q.look == PortalLook::Unseen {
+                continue;
+            }
             pass.set_bind_group(1, self.picture(q.look).map_or(&self.empty, |p| &p.bind), &[]);
             pass.draw(0..4, i as u32..i as u32 + 1);
         }
@@ -368,10 +434,14 @@ impl SceneRenderer {
         if self.portals.is_none() && quads.is_empty() {
             return;
         }
+        self.fill_portals(quads).frame += 1;
+    }
+
+    /// For the next submission.
+    fn fill_portals(&mut self, quads: &[PortalQuad]) -> &mut Portals {
         let p = self.portals.get_or_insert_with(|| Portals::new(&self.device, &self.bgl0, self.format));
         p.quads.clear();
         p.quads.extend(quads.iter().take(MAX_QUADS));
-        p.frame += 1;
         let mut bytes = Vec::with_capacity(MAX_QUADS * STRIDE);
         for q in &p.quads {
             let picture = p.picture(q.look).map(|v| (v.origin, v.shrink));
@@ -380,35 +450,44 @@ impl SceneRenderer {
         if !bytes.is_empty() {
             self.queue.write_buffer(&p.buf, 0, &bytes);
         }
+        p
     }
 
-    /// Draws what `through` sees behind `quad` into the picture `slot` (below [`PORTAL_SLOTS`]) of view `of`
-    /// ([`Self::select_view`]), for the frame that `viewer` renders next there. Submits on its own, since the renderer
-    /// stages its buffers on the queue. `None` if the quad is not on the screen: nothing was drawn.
-    pub fn render_portal_view(&mut self, of: usize, slot: usize, viewer: &Camera, quad: &PortalQuad, through: &PortalCamera, dynamic: &[DynamicObject]) -> Option<PortalLook> {
-        if slot >= PORTAL_SLOTS {
-            return None;
-        }
+    /// The image that `viewer` renders next.
+    pub fn portal_window(&mut self, viewer: &Camera) -> PortalWindow {
         self.set_scene_size(self.scene_size());
         // The camera sees the viewport's part of the target.
-        let (corner, full) = self.viewport.map(|v| v.clamped(self.size)).map_or(((0, 0), self.size), |v| ((v.x, v.y), (v.width, v.height)));
+        let (corner, size) = self.viewport.map(|v| v.clamped(self.size)).map_or(((0, 0), self.size), |v| ((v.x, v.y), (v.width, v.height)));
+        PortalWindow { camera: *viewer, size, corner, rect: [0, 0, size.0, size.1], screen: size.0 as f32 * size.1 as f32 }
+    }
+
+    /// Draws what `through` sees behind `quad`, which `window` shows, into the picture `slot` of view `of`
+    /// ([`Self::select_view`]), with `quads` as the portals in it. Pictures in those come first, and
+    /// [`Self::set_portals`] last. Submits on its own, since the renderer stages its buffers on the queue. `None` if the
+    /// quad is not in the window: nothing was drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_portal_view(&mut self, of: usize, slot: usize, window: &PortalWindow, quad: &PortalQuad, through: &PortalCamera, quads: &[PortalQuad], dynamic: &[DynamicObject]) -> Option<PortalLook> {
+        const SLOTS: usize = PORTAL_SLOTS + PORTAL_INNER_SLOTS;
+        if slot >= SLOTS {
+            return None;
+        }
         let shrink = through.shrink.clamp(1, 4);
-        let part = part(screen_rect(viewer.proj * viewer.view, quad, full)?, full, shrink);
-        let sampled_depth = self.sampled_depth();
-        let p = self.portals.get_or_insert_with(|| Portals::new(&self.device, &self.bgl0, self.format));
-        let index = of * PORTAL_SLOTS + slot;
+        let part = part(window.rect(quad)?, window.size, shrink);
+        let (device, format, samples, sampled_depth) = (self.device.clone(), self.format, self.caps.samples, self.sampled_depth());
+        let p = self.fill_portals(quads);
+        let index = of * SLOTS + slot;
         if p.pictures.len() <= index {
             p.pictures.resize_with(index + 1, || None);
         }
         let pic = match &mut p.pictures[index] {
             Some(v) if v.size == part.size => v,
-            other => other.insert(picture(&self.device, &p.tex_layout, self.format, part.size)),
+            other => other.insert(picture(&device, &p.tex_layout, format, part.size)),
         };
-        (pic.origin, pic.shrink) = ((corner.0 + part.origin.0, corner.1 + part.origin.1), shrink);
+        (pic.origin, pic.shrink) = ((window.corner.0 + part.origin.0, window.corner.1 + part.origin.1), shrink);
         let target = pic.view.clone();
-        let small = p.targets(&self.device, self.format, part.size, self.caps.samples, sampled_depth);
+        let small = p.targets(&device, format, part.size, samples, sampled_depth);
         let (depth, msaa) = (p.targets[small].depth.clone(), p.targets[small].msaa.clone());
-        let camera = Camera { proj: cut(through.camera.proj, &part, full, shrink), ..through.camera };
+        let camera = window.inner(&part, through, shrink).camera;
 
         // Everything a frame leaves behind for the next one stays as the main image needs it.
         let packs = self.packs.take();
@@ -440,11 +519,8 @@ impl SceneRenderer {
         Some(PortalLook::View(index))
     }
 
-    /// Before the main pass, which draws into `game_hdr` or the target's format.
+    /// Before a main pass, which draws into `game_hdr` or the target's format.
     pub(super) fn prepare_portals(&mut self, game_hdr: bool) {
-        if self.nested.is_some() {
-            return;
-        }
         if let Some(p) = &mut self.portals {
             let format = if game_hdr { GAME_HDR_FORMAT } else { self.format };
             p.prepare(&self.device, (format, self.caps.samples, self.mat_mask.is_some()));
@@ -467,6 +543,27 @@ pub(super) struct Nested {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grass_makes_way_for_portals_in_the_ground() {
+        let quad = |x: f32, flat: bool, look| PortalQuad {
+            center: Vec3::new(x, 0.0, 0.0),
+            right: Vec3::X,
+            up: if flat { Vec3::NEG_Z } else { Vec3::Y },
+            half: Vec2::new(2.0, 4.0),
+            color: [1.0; 3],
+            rim: PortalRim::Plain,
+            marks: 0,
+            look,
+        };
+        let all = [quad(30.0, true, PortalLook::Closed), quad(1.0, false, PortalLook::Closed), quad(5.0, true, PortalLook::View(0)), quad(2.0, true, PortalLook::Ring)];
+        let (rows, n) = nearest_holes(&all, Vec3::ZERO);
+        assert_eq!((n, rows[0], rows[3][0]), (2, [5.0, 0.0, 0.0, 0.5], 30.0), "the wall and the one being aimed are none");
+        assert_eq!((rows[1], rows[2]), ([1.0, 0.0, 0.0, 0.25], [0.0, 0.0, -1.0, 0.0]));
+        let many: Vec<_> = (0..20).map(|k| quad(k as f32, true, PortalLook::Closed)).collect();
+        assert_eq!(nearest_holes(&many, Vec3::new(19.0, 0.0, 0.0)).0[3 * (HOLES - 1)][0], 12.0);
+        assert_eq!(nearest_holes(&[], Vec3::ZERO), ([[0.0; 4]; 3 * HOLES], 0));
+    }
     use glam::camera::rh::{proj::directx::perspective, view::look_to_mat4};
 
     fn camera() -> (Mat4, Mat4) {
@@ -572,6 +669,117 @@ mod tests {
         let at = |z: f32| portal_share(&cam, &quad(cam.position + Vec3::new(0.2, -0.1, 1.0).normalize() * z));
         assert!(at(10.0) > at(30.0) && at(30.0) > at(200.0) && at(200.0) > 0.0 && at(200.0) < 0.002);
         assert_eq!(at(-30.0), 0.0);
+    }
+
+    /// An empty scene; `None` without a GPU.
+    fn renderer(size: (u32, u32)) -> Option<SceneRenderer> {
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return None };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: crate::wanted_features(&adapter),
+            required_limits: crate::wanted_limits(&adapter),
+            ..Default::default()
+        })) else {
+            return None;
+        };
+        struct Nothing;
+        impl crate::TextureSource for Nothing {
+            fn load(&self, path: &str) -> Result<crate::TextureImage, crate::TextureError> {
+                Err(crate::TextureError::NoImage(path.to_string()))
+            }
+            fn describe_material(&self, _: &str) -> Option<crate::MaterialDesc> {
+                None
+            }
+        }
+        let mut r = SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, crate::Settings::default(), Some(&adapter));
+        r.load_scene(&tmf_scene::RenderScene::default(), std::sync::Arc::new(Nothing));
+        r.resize(size.0, size.1);
+        r.set_time(Some(10.0));
+        Some(r)
+    }
+
+    #[test]
+    fn a_picture_shows_the_portals_in_it_and_their_pictures() {
+        const W: u32 = 640;
+        const H: u32 = 400;
+        let Some(mut r) = renderer((W, H)) else { return };
+        // Three places far apart; the views lead from the first to the second and on to the third.
+        let at = |x: f32| PortalQuad { look: PortalLook::Closed, ..quad(Vec3::new(x, 20.0, 60.0)) };
+        let color = |c: [f32; 3], q: PortalQuad| PortalQuad { color: c, ..q };
+        let (first, second, third) = (color([1.0, 0.0, 0.0], at(0.0)), color([0.0, 1.0, 0.0], at(500.0)), color([0.0, 0.0, 1.0], at(1000.0)));
+        let eye = |x: f32, back: f32| Camera::look_at(Vec3::new(x + 0.4, 20.3, 60.0 - back), Vec3::new(x, 20.0, 60.0), 1.0, W as f32 / H as f32, 0.2, 30_000.0);
+        // Out of an exit that hangs between the camera and the portal it sees.
+        let through = |x: f32, back: f32, shrink| PortalCamera { camera: eye(x, back), plane: Vec4::new(0.0, 0.0, 1.0, -50.0), shrink, plain: true };
+        let exit = |x: f32| PortalQuad { center: Vec3::new(x, 20.0, 50.05), look: PortalLook::Unseen, half: Vec2::splat(30.0), ..color([1.0, 1.0, 1.0], at(x)) };
+        let (near, far) = (through(500.0, 14.0, 1), through(1000.0, 14.0, 2));
+        let viewer = eye(0.0, 6.0);
+        // How many pixels each of red, green and blue leads in.
+        let count = |r: &mut SceneRenderer, look| {
+            r.set_portals(&[PortalQuad { look, ..first }]);
+            let rgba = r.capture(&viewer, &[]).unwrap().2;
+            [0, 1, 2].map(|c| rgba.chunks_exact(4).filter(|p| (0..3).all(|o| o == c || p[c] > p[o].saturating_add(60))).count())
+        };
+        let closed = count(&mut r, PortalLook::Closed);
+        assert!(closed[0] > 1000 && closed[1..] == [0, 0], "{closed:?}");
+        let window = r.portal_window(&viewer);
+        let inside = window.behind(&first, &near).unwrap();
+        assert!(inside.share(&second) > 0.02 && inside.share(&second) < window.share(&first) && inside.share(&third) == 0.0);
+        let inner = r.render_portal_view(0, PORTAL_SLOTS, &inside, &second, &far, &[exit(1000.0), third], &[]).unwrap();
+        let mut seen = |look| {
+            let look = r.render_portal_view(0, 0, &window, &first, &near, &[exit(500.0), PortalQuad { look, ..second }], &[]).unwrap();
+            count(&mut r, look)
+        };
+        let one = seen(PortalLook::Closed);
+        assert!(one[0] > 500 && one[1] > 300 && one[2] == 0, "{one:?}");
+        let two = seen(inner);
+        assert!(two[1] > 300 && two[2] > 50, "{two:?}");
+    }
+
+    /// A ring that half covers a portal, and a portal's own glow, lie in one plane with it. Needs a GPU, skips without one.
+    #[test]
+    fn what_lies_in_one_plane_does_not_fight() {
+        const W: u32 = 640;
+        const H: u32 = 400;
+        let Some(mut r) = renderer((W, H)) else { return };
+        let portal = PortalQuad { color: [1.0, 0.0, 0.0], look: PortalLook::Closed, ..quad(Vec3::new(431.7, 18.3, 512.05)) };
+        let ring = PortalQuad { center: portal.center + Vec3::X * 2.9, color: [0.0, 1.0, 0.0], look: PortalLook::Ring, ..portal };
+        let (mut covered, mut holes, mut band, mut specks) = (0, 0, 0, 0);
+        for k in 0..24 {
+            let f = k as f32;
+            let eye = portal.center + Vec3::new((f * 1.7).sin() * 4.0, (f * 0.9).cos() * 1.5, -2.5 - 0.37 * f);
+            let camera = Camera::look_at(eye, portal.center + Vec3::X, 1.1, W as f32 / H as f32, 0.2, 30_000.0);
+            let mut shot = |quads: &[PortalQuad]| {
+                r.set_portals(quads);
+                r.capture(&camera, &[]).unwrap().2
+            };
+            let (alone, both, own) = (shot(&[ring]), shot(&[portal, ring]), shot(&[portal]));
+            let back = (camera.proj * camera.view).inverse();
+            // Distance from the middle of `q` as the shader has it.
+            let r_of = |q: &PortalQuad, x: u32, y: u32| {
+                let ndc = Vec2::new((x as f32 + 0.5) / W as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / H as f32 * 2.0);
+                let to = back.project_point3(ndc.extend(0.5)) - eye;
+                let at = eye + to * ((q.center.z - eye.z) / to.z) - q.center;
+                Vec2::new(at.dot(q.right) / q.half.x, at.dot(q.up) / q.half.y).length()
+            };
+            let px = |v: &[u8], x: u32, y: u32| [0, 1, 2].map(|c| i32::from(v[((y * W + x) * 4 + c) as usize]));
+            for (y, x) in (2..H - 2).flat_map(|y| (2..W - 2).map(move |x| (y, x))) {
+                let (at_portal, at_ring) = (r_of(&portal, x, y), r_of(&ring, x, y));
+                if at_portal < 0.6 && (0.97..0.99).contains(&at_ring) && px(&alone, x, y)[1] > 90 {
+                    covered += 1;
+                    holes += u32::from(px(&both, x, y)[1] < 60);
+                }
+                if (0.89..0.98).contains(&at_portal) {
+                    band += 1;
+                    let mut near: Vec<i32> = [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(a, b): (i32, i32)| px(&own, x.wrapping_add_signed(a), y.wrapping_add_signed(b))[0]).to_vec();
+                    near.sort_unstable();
+                    let v = px(&own, x, y)[0];
+                    specks += u32::from(v < near[0] - 24 || v > near[3] + 24);
+                }
+            }
+        }
+        println!("ring over the portal: {holes} holes in {covered} pixels; rim: {specks} specks in {band} pixels");
+        assert!(covered > 1000 && band > 10_000, "{covered} {band}");
+        assert!(holes == 0 && specks * 1000 < band, "{holes} of {covered}, {specks} of {band}");
     }
 
     #[test]

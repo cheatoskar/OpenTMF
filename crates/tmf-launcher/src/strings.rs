@@ -13,24 +13,47 @@ macro_rules! text {
 
 pub mod app {
     text! {
-        TAGLINE = "Standalone launcher for your installed game data";
-        SEARCH_HINT = "Search settings… (Ctrl+F)";
-        SEARCH_CLEAR = "Clear";
+        KEY_ENTER = "Enter";
+        KEY_TAB = "Tab";
+        KEY_ESC = "Esc";
+        KEY_ARROWS = "Arrow keys";
+        KEY_PAGES = "Alt+1 to {n}";
+        DO_PLAY = "Play";
+        DO_DRIVE = "Drive";
+        DO_CHOOSE = "Choose";
+        DO_NEXT = "Next";
+        DO_PAGES = "Pages";
+        DO_BACK = "Back";
+        DO_SETTING = "Setting";
+        DO_CHANGE = "Change";
+        DO_SEARCH = "Search";
+        SEARCH_HINT = "Search";
         SEARCH_EMPTY = "No matching settings found.";
-        SEARCH_TITLE = "Search results";
         RESET_PAGE = "Default values";
         QUIT = "Quit";
-        SHOT_NOTICE = "Screenshot mode: changes are not saved.";
-        SAVED_IN = "Saved in";
-        AUTO_SAVE_IN = "Saved automatically in";
+        AUTO_SAVE_IN = "Saved automatically";
         SAVE_FAILED = "Saving failed";
         SETTINGS_CORRUPT_PREFIX = "The settings file could not be read";
-        SETTINGS_CORRUPT_HINT = "Defaults apply; a clean file is written on the next change.";
+        SETTINGS_CORRUPT_HINT = "Defaults apply; a clean file is written on the next change, the old one stays beside it.";
+    }
+}
+
+pub mod edition {
+    text! {
+        ORIGINAL = "Original";
+        MODS = "Mods";
+        ORIGINAL_GAME = "Original game";
+        WITHOUT = "No mods on";
+        WITH_ONE = "With 1 mod";
+        WITH_MANY = "With {n} mods";
     }
 }
 
 pub mod nav {
     text! {
+        RACING = "Racing";
+        AGENT = "Map-MCP";
+        SETTINGS = "Settings";
         PLAY = "Play";
         GRAPHICS = "Graphics";
         AUDIO = "Sound";
@@ -38,16 +61,8 @@ pub mod nav {
         PATHS = "Paths";
         MODS = "Mods";
         SERVERS = "Servers";
+        TRACKS = "Tracks";
         INFO = "Info";
-
-        PLAY_SUB = "Start the game, check the status and open recent replays or tracks";
-        GRAPHICS_SUB = "Display, visual presets, quality, effects and interface";
-        AUDIO_SUB = "Output device, volumes and background behaviour";
-        CONTROLS_SUB = "Input devices, gamepad response, key bindings and camera";
-        PATHS_SUB = "Game data, physics library, cache and own data folders";
-        MODS_SUB = "Plugins, shader packs and scripts: switch them on and off, install and update";
-        SERVERS_SUB = "Play with friends: host a server, join one, manage one elsewhere";
-        INFO_SUB = "Build version, system detection, notes and keyboard shortcuts";
     }
 }
 
@@ -81,6 +96,7 @@ pub mod servers {
         T_KART_PORTALS = "Everything at once: items, bumps and portals you place yourself.";
         T_PORTALS = "Place two portals and take the short way. The fastest wins.";
         T_COOP = "Solve the track together: gates open when somebody stands on the switch.";
+        T_FOOTBALL = "Two teams and a ball on a track with a pitch. Collect boost, jump and fly to it first.";
         T_TIME = "Everybody drives as often as they like; the best time counts.";
         T_ROUNDS = "All start together, points for every round. The classic.";
         T_OWN = "Your own template on this server.";
@@ -232,6 +248,10 @@ pub mod servers {
         ORDER_REVERSE = "Last of the race before starts first";
         ORDER_STANDINGS = "Leader starts first";
         ORDER_JOINED = "Who joined first";
+        ARENA_AUTO = "By the number of players";
+        ARENA_SMALL = "Small";
+        ARENA_LARGE = "Large";
+        FEW_PLACES = "5 against 5 needs 10 places. Raise \"Players at most\" under Advanced.";
         POINTS = "Points by place";
         POINTS_HINT = "Empty: 15, 12, 10 ... with items, else 10, 6, 4 ...";
         POINTS_RULE = "Points";
@@ -268,6 +288,18 @@ pub mod servers {
         LAN_HINT = "Others in your house or Wi-Fi find it without an invitation.";
         SHARE = "Send tracks to players who lack them";
         SHARE_HINT = "Only share tracks you may pass on.";
+        PANELS = "Shown to the players during a race";
+        PANELS_HINT = "Small panels at the edge of the screen. Every player can hide them.";
+        PANEL_LIVE = "Live ranking";
+        PANEL_RECORDS = "Server records";
+        PANEL_RECORDS_HINT = "The best times on each track. Only a server that drives every finish again itself (packs in its server.toml) keeps them.";
+        PANEL_TRACK = "This track and the next one";
+        PANEL_VOTE = "Button to vote for the next track";
+        PANEL_VOTE_HINT = "Only while votes are allowed.";
+        PANEL_OWN = "Your own panels";
+        PANEL_OWN_HINT = "From panels.json in the server's folder.";
+        PANEL_WELCOME = "Greeting for new players";
+        PANEL_WELCOME_HINT = "At most 80 characters; colors as in names, like $f00.";
         SEC_NETWORK = "Network";
         PORT = "UDP port";
         PORT_HINT = "The door your friends come in through. Only change it if another program uses it.";
@@ -322,83 +354,117 @@ pub mod servers {
     }
 }
 
+pub mod library {
+    text! {
+        BY_NEW = "Newest first";
+        SEC_RACE = "While racing";
+        OWN_SPLITS = "Split times against your best run";
+        OWN_SPLITS_HINT = "At every checkpoint, also when opponents run along. Off: against the first opponent, as in the original";
+        TRIES = "Count attempts";
+        TRIES_HINT = "Under the track name: since the start of the game, and in all in brackets. Not with game modes, on servers or in split screen";
+        SORT_AUTOSAVES = "Autosaves in a folder for each track";
+        SORT_AUTOSAVES_HINT = "Off: all in one folder. Switching sorts the files that are there, in both directions. Only OpenTMF's own replay folder, never that of TrackMania";
+        SAVE_TRIES = "Save every attempt";
+        SAVE_TRIES_HINT = "Also unfinished ones, from 3 seconds on. In the replay folder under Autosaves, up to 1000 attempts for a track; then the oldest are deleted, unfinished ones first. In split screen for every player, on servers only your own; not in Car Football";
+        TALLY = "{driven} of {all} tracks driven";
+        FIND = "Find a track…";
+        ANY_ENVIRONMENT = "Any environment";
+        ALL = "All tracks";
+        DRIVEN = "Driven";
+        NOT_DRIVEN = "Not driven";
+        NO_MEDAL = "Without a medal";
+        BRONZE = "Bronze";
+        SILVER = "Silver";
+        GOLD = "Gold";
+        AUTHOR = "Author";
+        BY_NAME = "By name";
+        BY_DRIVEN = "Last driven first";
+        BY_MEDAL = "Best medal first";
+        BY_LENGTH = "Shortest first";
+        RESPAWNS = "respawns";
+        POINTS = "points";
+        OWN_BLOCKS = "Own blocks: no records";
+        NEXT = "Next:";
+        LOADING = "Listing the tracks…";
+        NOTHING = "No tracks found.";
+    }
+}
+
 pub mod play {
     text! {
+        TAB_REPLAYS = "Replays";
+        ALL_TRACKS = "All tracks";
+        MODS = "Mods";
+        MORE = "+{n} more";
+        OFF_FOR_NOW = "Horizon and external mods are switched off.";
+        NEW_IN = "New in {version}";
+        WHATS_NEW = "What's new";
+        CLOSE = "Close";
+        FIND_TITLE = "Where is TrackMania installed?";
+        FIND_TEXT = "OpenTMF plays with the files of your TrackMania Nations Forever or United Forever. Give the folder of the game.";
+        FIND_HINT = "Folder of the game";
+        FIND_USE = "Use this folder";
+        FIND_WRONG = "There is no Packs folder with packlist.dat in it.";
+        FIND_SEEN = "Found:";
         BTN_PLAY = "Play";
         BTN_RUNNING = "Game running…";
-        BTN_GRAPHICS = "Adjust graphics";
         BTN_PATHS = "Check paths";
 
         CLIENT_STARTED = "Client started.";
-        CLIENT_MISSING_TITLE = "Game program tmf-client not found";
+        CLIENT_MISSING_TITLE = "The game program {name} was not found";
         CLIENT_EXPECTED_DIR = "Expected folder";
         CLIENT_SPAWN_ERR = "The client could not be started";
         CLIENT_EXITED = "Game ended";
 
-        STATUS_PACKS = "Game data";
-        STATUS_PHYSICS = "Physics";
-        STATUS_BUILD = "Game program";
         FOUND = "Found";
         MISSING = "Missing";
         READY = "Ready";
-        NOT_BUILT = "Client missing";
+        NOT_BUILT = "Missing";
 
-        PACKS_MISSING_HINT = "The \"Packs\" folder with packlist.dat is missing. Set it under Paths.";
-        PHYSICS_MISSING_HINT = "The folder with the physics DLL is missing. Set it under Paths.";
+        PHYSICS_MISSING_HINT = "The folder with the physics library is missing. Set it under Settings, Paths.";
         CLIENT_ABSENT_DIR_PREFIX = "Expected in:";
 
-        SUMMARY_FULLSCREEN = "Fullscreen";
-        SUMMARY_WINDOWED = "Window";
-        SUMMARY_VSYNC = "VSync";
-        SUMMARY_UNLIMITED = "No FPS limit";
+        BACK_ONE = "Previous mod";
+        NEXT_ONE = "Next mod";
 
         TAB_DRIVEN = "Recently driven";
         NOTHING_DRIVEN = "Nothing driven yet. After your first saved race the track is here, one click away.";
         ALL_MODS = "All mods";
-        NO_MODS = "None yet";
         BOX_SERVERS = "Servers";
-        BOX_REPLAYS = "Replays";
         OPEN = "Open";
         NO_SERVERS = "Race with friends on your own server, or join theirs.";
         SERVER_RUNS = "Your server is running.";
         YOUR_SERVER = "Your server";
         TRACKS = "tracks";
         LAST_JOINED = "Last joined";
-        CLICK_ON = "Off, click to switch on";
-        CLICK_OFF = "On, click to switch off";
-        CLICK_DETAILS = "Click for details";
         BTN_HOST = "Start a server";
         BTN_JOIN = "Join with invitation";
         BTN_JOIN_ONE = "Join";
         NO_REPLAYS = "No replays yet. Save one at the end of a race and watch it again here.";
-        TAB_MAPS = "Latest tracks";
         LIB_LOADING = "Loading library index…";
-        LIB_EMPTY = "No library index yet. It is created the first time the game starts.";
         MAP_UNINDEXED = "(track not in the index)";
         ACTION_WATCH = "Watch";
-        AUTHOR_TIME = "Author";
     }
 }
 
 pub mod graphics {
     text! {
-        SEC_PRESET = "VISUAL PRESET & GRAPHICS CARD";
-        SEC_DISPLAY = "DISPLAY & WINDOW";
-        SEC_QUALITY = "QUALITY & RENDERING";
-        SEC_EFFECTS = "EFFECTS & WORLD";
-        SEC_HUD = "INTERFACE";
+        SEC_DISPLAY = "Display";
+        SEC_QUALITY = "Quality";
+        SEC_EFFECTS = "Effects and world";
+        SEC_HUD = "Interface";
 
-        GPU_LABEL = "Detected graphics card";
+        GPU_LABEL = "Graphics card";
         GPU_UNKNOWN = "Default graphics adapter";
         PRESET_LABEL = "Visual preset";
-        PRESET_HINT = "Preset for MSAA, filtering, shadows, shaders, textures and effects";
+        PRESET_HINT = "Sets antialiasing, filtering, shadows, shaders, textures and effects together.";
         PRESET_LOW = "Low";
         PRESET_MEDIUM = "|BackgroundQuality|Medium";
         PRESET_HIGH = "High";
         PRESET_MAX = "Maximum";
         PRESET_CUSTOM = "Custom";
 
-        DISPLAY_MODE = "Display Mode";
+        DISPLAY_MODE = "Display mode";
         MODE_WINDOW = "Window";
         MODE_FULLSCREEN = "Fullscreen";
         MONITOR = "Monitor";
@@ -419,9 +485,9 @@ pub mod graphics {
         ANISO = "Texture filtering (Max filtering)";
         ANISO_HINT = "Anisotropic filtering for sharp roads at shallow angles";
         SHADOWS = "Shadows";
-        SHADOWS_HINT = "Off disables real-time shadows; levels are passed to the renderer";
+        SHADOWS_HINT = "Off disables real-time shadows.";
         SHADER_QUALITY = "Shader quality";
-        SHADER_QUALITY_HINT = "Original level (PC0–PC3); stored for the renderer's control";
+        SHADER_QUALITY_HINT = "The levels of the original, PC0 to PC3.";
         TEXTURE_QUALITY = "Texture quality";
         TEXTURE_QUALITY_HINT = "Resolution of the loaded world and car textures (applies from the next race)";
         DETAIL = "Geometry details";
@@ -452,7 +518,7 @@ pub mod graphics {
         SHOW_FPS = "FPS display while racing";
         SHOW_FPS_HINT = "Can be toggled at any time with F3 while racing";
         START_PAGES = "Add-ons and news in the main menu";
-        START_PAGES_HINT = "Fills the middle of the main menu; off = original look";
+        START_PAGES_HINT = "Fills the middle of the main menu once an add-on is on; off = original look";
 
         OFF = "Off";
         TRILINEAR = "Off (trilinear)";
@@ -461,8 +527,8 @@ pub mod graphics {
 
 pub mod audio {
     text! {
-        SEC_DEVICE = "AUDIO DEVICE & PLAYBACK";
-        SEC_VOLUMES = "VOLUMES";
+        SEC_DEVICE = "Sound device";
+        SEC_VOLUMES = "Volume";
 
         ENABLED = "Sound enabled";
         ENABLED_HINT = "Off: no audio device is opened";
@@ -483,8 +549,9 @@ pub mod audio {
 
 pub mod controls {
     text! {
-        SEC_DEVICES = "INPUT DEVICES & ANALOGUE";
-        SEC_CAMERA = "CAMERA & RACE";
+        SEC_DEVICES = "Devices";
+        SEC_CAMERA = "Camera";
+        SEC_OPPONENTS = "Opponents";
 
         DETECTED_PADS = "Connected gamepads";
         NO_PAD_DETECTED = "No gamepad detected (keyboard always active)";
@@ -501,6 +568,32 @@ pub mod controls {
         RUMBLE_HINT = "Controller vibration on impact and surface";
         FREEZE_AXES = "Lock unused axes";
         FREEZE_AXES_HINT = "Prevents noise from unused analogue axes";
+
+        TAB_SETTINGS = "Settings";
+        TAB_PLAYERS = "Players";
+        TAB_ALL_KEYS = "All keys";
+        KEYS_SEARCH = "Search for a key or what it does…";
+        KEYS_NOTE = "Race keys are the ones set under Settings. All others are fixed.";
+        KEYS_NONE = "No key found.";
+
+        PLAYERS_NOTE = "Keys for split screen, and for each gamepad. Somebody who drives alone uses the keys under Settings, and a gamepad without keys of its own the ones of all gamepads.";
+        LEFT_HALF = "Left half of the keyboard";
+        RIGHT_HALF = "Right half of the keyboard";
+        ALL_PADS = "All gamepads";
+        COL_KEY3 = "Key 3";
+        COL_BUTTON1 = "Button 1";
+        COL_BUTTON2 = "Button 2";
+        COL_BUTTON3 = "Button 3";
+        CLASH_USED = "%1 is already used for “%2”.";
+        CLASH_USED_LEFT = "%1 is already used for “%2” on the left half.";
+        CLASH_USED_RIGHT = "%1 is already used for “%2” on the right half.";
+        CLASH_RESERVED = "%1 is reserved for “%2”.";
+        CLASH_STICKY = "%1 opens the sticky keys of Windows when it is pressed five times.";
+        CLASH_TAKE = "Use it here";
+        CLASH_KEEP = "Cancel";
+        CLASH_OK = "OK";
+        ALSO = "%1 is also “%2”.";
+        PLAYER_RESET = "Reset to default";
 
         COL_ACTION = "Action";
         COL_KEY1 = "Key 1";
@@ -525,6 +618,8 @@ pub mod controls {
         OPPONENTS = "Show opponent ghosts";
         OPPONENTS_HINT = "Further opponents besides the first ghost (while racing: O)";
         MAX_OPPONENTS = "Maximum opponents";
+        HIDE_CLOSE = "Hide opponents that are too close";
+        HIDE_CLOSE_HINT = "As in the original: a car that stands inside yours is not drawn";
         MAX_OPPONENTS_HINT = "Opponents shown at once besides the first ghost";
         ASK_OPPONENTS = "Ask for opponents before the start";
         ASK_OPPONENTS_HINT = "Shows the ghost quick selection before a track starts";
@@ -535,9 +630,10 @@ pub mod controls {
 
 pub mod bindings {
     text! {
-        SEC_DRIVING = "DRIVING KEYS";
-        SEC_CAMERA = "CAMERA KEYS";
-        SEC_OTHER = "OTHER KEYS";
+        SEC_DRIVING = "Driving";
+        SEC_CAMERA = "Cameras";
+        SEC_MODES = "Items, Car Football and portals";
+        SEC_OTHER = "Other keys";
 
         MENU = "Menu";
         GIVE_UP = "Give up";
@@ -637,8 +733,8 @@ pub mod bindings {
 
 pub mod paths {
     text! {
-        SEC_CONFIG = "GAME DATA & LIBRARIES (PATHS.TOML)";
-        SEC_OWN = "OWN & READ-ONLY FOLDERS";
+        SEC_CONFIG = "Game data and libraries";
+        SEC_OWN = "Own folders, and folders that are only read";
 
         PACKS_LABEL = "Game data (Packs folder)";
         PACKS_HINT = "Contains packlist.dat (e.g. C:\\Program Files (x86)\\TmUnitedForever\\Packs)";
@@ -689,7 +785,7 @@ pub mod paths {
 
 pub mod update {
     text! {
-        SEC = "UPDATES";
+        SEC = "Updates";
         INSTALLED = "Installed version";
         LATEST = "Latest release";
         NOT_CHECKED = "Not checked yet";
@@ -721,9 +817,9 @@ pub mod update {
 
 pub mod info {
     text! {
-        SEC_BUILD = "VERSION & SYSTEM";
-        SEC_SCOPE = "SETUP & NOTES";
-        SEC_SHORTCUTS = "KEYBOARD NAVIGATION";
+        SEC_BUILD = "Version and system";
+        SEC_SCOPE = "Good to know";
+        SEC_SHORTCUTS = "Keyboard";
 
         PRODUCT = "Application";
         VERSION = "Build version";
@@ -731,25 +827,26 @@ pub mod info {
         GPU = "Graphics adapter";
         CLIENT_BIN = "Client program";
         PACKS_STATUS = "Game data";
-        PHYSICS_STATUS = "Physics DLL";
+        PHYSICS_STATUS = "Physics library";
         DEFAULT_ADAPTER = "Default adapter";
 
         SCOPE_1 = "• All modern graphics, display, sound, path and performance options live here in the launcher. The game itself only has the original menu pages.";
         SCOPE_2 = "• The client also starts directly without the launcher and reads the same settings.toml and paths.toml.";
-        SCOPE_3 = "• The launcher only goes online for the update check below (latest release on GitHub, no account, no telemetry); no other data is sent and no original TrackMania is started.";
+        SCOPE_3 = "• The launcher goes online for the update check above (GitHub), in Mods also for the list and downloads of mods (hub.tm-horizon.com, GitHub), and for servers you host, join or manage. No account, no telemetry, and no original TrackMania is started.";
+        SCOPE_3_ORIGINAL = "• The launcher goes online for the update check above (GitHub) and for servers you host, join or manage. No account, no telemetry, and no original TrackMania is started.";
         SCOPE_4 = "• All game data and Documents\\TrackMania stay unchanged (read access only).";
         SCOPE_5 = "• Standalone build: if tmf-client is missing next to the launcher, build it with: cargo build --release -p tmf-client --features fv";
 
-        SHORTCUT_1_KEYS = "Alt + 1 to 7";
-        SHORTCUT_1_TEXT = "Switch between Play, Graphics, Sound, Inputs, Paths, Mods and Info";
+        SHORTCUT_1_KEYS = "Alt + 1 to {n}";
+        SHORTCUT_1_TEXT = "Switch between the pages, from left to right";
         SHORTCUT_2_KEYS = "Tab / Shift + Tab";
         SHORTCUT_2_TEXT = "Move the focus between controls";
         SHORTCUT_3_KEYS = "Enter / Space";
         SHORTCUT_3_TEXT = "Press the selected button or flip the switch";
-        SHORTCUT_4_KEYS = "Arrow left / right";
-        SHORTCUT_4_TEXT = "Adjust sliders step by step";
+        SHORTCUT_4_KEYS = "Arrow keys";
+        SHORTCUT_4_TEXT = "Up and down: next setting. Left and right: change its value";
         SHORTCUT_5_KEYS = "Ctrl + F";
-        SHORTCUT_5_TEXT = "Focus the search field at the top right";
+        SHORTCUT_5_TEXT = "Search all settings";
         SHORTCUT_6_KEYS = "Esc";
         SHORTCUT_6_TEXT = "Cancel key capture, clear the search or return to Play";
     }
@@ -768,9 +865,7 @@ pub mod info {
 
 pub mod news {
     text! {
-        IN_VERSION = "New in this version";
-        NEW_MOD = "New or updated mod";
-        BTN_NOTES = "What's new";
+        BTN_NOTES = "Release notes";
         BTN_MOD = "View mod";
     }
 }
@@ -815,11 +910,11 @@ pub mod mods {
         EXAMPLE_HERE = "In your 3D tracks";
         EXAMPLE_FAILED = "The example track could not be loaded";
 
-        SEC_SOURCES = "INDEX SOURCES";
-        SEC_ZIP = "INSTALL FROM A ZIP FILE";
+        SEC_SOURCES = "Index sources";
+        SEC_ZIP = "Install from a ZIP file";
 
         NO_DATA_DIR = "The data folder could not be found, so there are no mods to show.";
-        GAME_RUNNING = "The game is running. Switches take effect at the next start; install, update and remove are only possible with the game closed.";
+        GAME_RUNNING = "The game is running. It takes over new mods and those you turn on when its mod menu is open (Insert). Updates and mods you turn off take effect at its next start; remove mods with the game closed.";
         PROFILE_ERR = "profile.json could not be read and was left untouched";
         BTN_CLOSE = "Close";
 
@@ -827,6 +922,10 @@ pub mod mods {
         ALL_HINT = "TM Vibrant Shaders is one of them. Your choices are kept. Takes effect at the next start of the game.";
         ALL_OFF = "Off";
         ALL_OFF_HINT = "Horizon and external mods are switched off above the tiles, so the game does not load this one.";
+        MOD_MENU = "Menu in the game";
+        MOD_MENU_ON = "Menu in the game: on while a mod is on";
+        MOD_MENU_HINT = "Opens with Insert: mods, add-ons and graphics while you play. Off keeps the game plain.";
+        MOD_MENU_FORCED = "On as long as a mod or an add-on is switched on. It opens with Insert.";
         AUTO_UPDATE = "Update automatically";
         AUTO_UPDATE_HINT = "All installed mods, once at each start of the launcher and never while the game runs. New rights are asked for first.";
         AUTO_UPDATE_HORIZON = "TM Horizon updates the mods of this install.";
@@ -874,6 +973,9 @@ pub mod mods {
         NEEDS_HOST = "Needs OpenTMF";
         NEEDS_HOST_SUFFIX = "or newer";
         ONLY_GAME_CLOSED = "Only with the game closed";
+        UPDATE_WAITS = "The running game keeps the old version until its next start";
+        NOTE_WAITS = "Updated at next start";
+        WAITS = "Version %1 is installed and is used from the next start of the game.";
 
         CONFIRM_ENABLE = "Turn this mod on? It runs inside the game with these rights:";
         CONFIRM_ENABLE_NATIVE = "A native plugin is program code from its author and runs with the rights of the game. Rights are a promise of the plugin, not a lock.";
@@ -925,6 +1027,26 @@ pub mod mods {
 }
 
 /// The page of each add-on (`tmf_ui::addons`): what the client does, as its code says it.
+pub mod agent {
+    text! {
+        SECTION = "Map-MCP (beta)";
+        DOES = "A coding agent, for example Claude Code, builds Stadium tracks for you: normal ones for the original game, or tracks with the objects of OpenTMF. It places the blocks, drives the track, looks at it and checks it for falls and shortcuts.";
+        READS = "It works in the folder you give it and reads your TrackMania installation. The launcher changes nothing in other programs, it only copies text.";
+        STEP_FOLDER = "Create an empty folder for the tracks";
+        FOLDER_HINT = "Folder for the tracks";
+        STEP_TELL = "Tell your agent about the server";
+        CLAUDE = "Claude Code, in a terminal";
+        OTHERS = "Other agents, in their JSON file";
+        BTN_COPY = "Copy";
+        COPIED = "Copied";
+        COPY_FAILED = "The text could not be copied.";
+        STEP_ASK = "Ask for a track";
+        ASK_FOR = "Build a Stadium track of about 40 seconds with a loop and two checkpoints, drive it and show me pictures.";
+        BTN_GUIDE = "Open the guide";
+        MISSING = "{file} is missing. It belongs next to the launcher; the complete package of OpenTMF contains it.";
+    }
+}
+
 pub mod addon {
     text! {
         TURN_ON = "How to switch it on";
@@ -979,13 +1101,18 @@ pub mod addon {
         PORTAL_OWN_TEXT = "You go only through your own portals and those of the track. In split screen and on servers. At first off.";
 
         COOP_1 = "Tracks with plates, gates and meeting points: a plate opens gates while a car stands on it or for good, and a meeting point waits until everybody is there. The race counts when all have finished.";
-        COOP_2 = "The track editor gets the tools to build such tracks.";
-        COOP_ALONE = "No. You can drive such a track alone, but all its gates are open.";
+        COOP_2 = "The OpenTMF editor has the tools to build such tracks.";
+        COOP_ALONE = "A track that needs a second player can be driven alone too, but then all its gates are open.";
         COOP_SERVER = "Yes, except in Time Attack and without fire and water.";
         COOP_FIRE = "Fire and water";
         COOP_FIRE_TEXT = "Players 1 and 3 are fire, 2 and 4 water; on the wrong half of a divided field a car slows down. In split screen only. At first off.";
         COOP_HELP = "Way opens after";
         COOP_HELP_TEXT = "After 1, 3, 5 or 10 respawns without getting on, or never. At first 3.";
+
+        MOVE_1 = "Tracks with sliding, rolling and iris gates, platforms that lift or carry the car, jump plates, and switches that ask for speed, cars, checkpoints or time.";
+        MOVE_2 = "The OpenTMF editor has the tools to build such tracks.";
+        MOVE_ON = "Add it with the switch above. An example track with one of everything is then among your own tracks.";
+        MOVE_SERVER = "Yes, if the server allows moving parts.";
 
         SEAT_1 = "Camera 3 shows the race from the driver's seat, and you can turn your head. When you let go, the view returns to the front.";
         SEAT_ON = "Add it with the switch above. It is then on in every race; there is nothing to choose before the start. It changes only the view, so records count.";
@@ -1013,6 +1140,22 @@ pub mod addon {
         HIT_BOUNCE_TEXT = "How hard cars bounce off each other: none, normal or strong. At first normal.";
         HIT_SPIN = "Spin";
         HIT_SPIN_TEXT = "How much a hit turns the car: none, normal or strong. At first normal.";
+
+        BALL_1 = "Push the big ball into the goal of the others. Players 1 and 3 are blue, 2 and 4 orange.";
+        BALL_2 = "It needs a track with a pitch. Two come with it: a small arena for up to 3 against 3 and a large one for 5 against 5. In the OpenTMF editor one click places either on level ground.";
+        BALL_3 = "Cars hit each other. Holding the boost empties the tank; the plates in the ground fill it, small ones a little and the six large ones all of it.";
+        BALL_4 = "Jump, jump again in the air, tilt the nose up and boost: that way the car flies to a high ball. A car on its roof gets up by itself, or at once with a jump.";
+        BALL_5 = "Goals, assists, saves and shots on goal give points, with a table at the end. The clock stands from a goal to the next kickoff.";
+        BALL_KEYBOARD = "Q boosts while held, E jumps. In the air Brake and Accelerate tilt the nose up and down and steering turns the car; with E held after the second jump it rolls.";
+        BALL_SHARED = "W A S D: Q boosts, Space jumps. Arrows: Num 1 or the key left of the right Shift key boosts, Num 2 or the key left of that one jumps.";
+        BALL_PAD = "LB boosts while held, RB jumps, the left stick tilts and turns the car in the air.";
+        BALL_ALONE = "Yes, for practice.";
+        BALL_TIME = "Match lasts";
+        BALL_TIME_TEXT = "3, 5 or 10 minutes, or without end. At first 5. After a draw the next goal wins.";
+        BALL_GOALS = "Goals to win";
+        BALL_GOALS_TEXT = "So many goals end the match at once. At first unlimited.";
+        BALL_ARENA = "Arena";
+        BALL_ARENA_TEXT = "On a server: the small or the large arena for every match, or the one that fits the number of players. At first that.";
     }
 
     pub type Pairs = Vec<(&'static str, &'static str)>;
@@ -1058,6 +1201,13 @@ pub mod addon {
                 places: vec![(ALONE(), COOP_ALONE()), (SPLIT(), YES()), (SERVER(), COOP_SERVER())],
                 settings: vec![(COOP_FIRE(), COOP_FIRE_TEXT()), (COOP_HELP(), COOP_HELP_TEXT())],
             },
+            "machines" => Page {
+                does: vec![MOVE_1(), MOVE_2(), NO_RECORD()],
+                turn_on: vec![(IN_LAUNCHER(), MOVE_ON()), track],
+                keys: Vec::new(),
+                places: vec![(ALONE(), YES()), (SPLIT(), YES()), (SERVER(), MOVE_SERVER())],
+                settings: Vec::new(),
+            },
             "firstperson" => Page {
                 does: vec![SEAT_1()],
                 turn_on: vec![(IN_LAUNCHER(), SEAT_ON())],
@@ -1078,6 +1228,13 @@ pub mod addon {
                 keys: Vec::new(),
                 places: vec![(ALONE(), HIT_ALONE()), (SPLIT(), YES()), (SERVER(), YES())],
                 settings: vec![(HIT_BOUNCE(), HIT_BOUNCE_TEXT()), (HIT_SPIN(), HIT_SPIN_TEXT())],
+            },
+            "football" => Page {
+                does: vec![BALL_1(), BALL_2(), BALL_3(), BALL_4(), BALL_5(), NO_RECORD()],
+                turn_on: vec![launcher, alone, split, server, track],
+                keys: vec![(KEYBOARD(), BALL_KEYBOARD()), (KEYBOARD_SHARED(), BALL_SHARED()), (CONTROLLER(), BALL_PAD())],
+                places: vec![(ALONE(), BALL_ALONE()), (SPLIT(), YES()), (SERVER(), YES())],
+                settings: vec![(BALL_TIME(), BALL_TIME_TEXT()), (BALL_GOALS(), BALL_GOALS_TEXT()), (BALL_ARENA(), BALL_ARENA_TEXT())],
             },
             _ => return None,
         })

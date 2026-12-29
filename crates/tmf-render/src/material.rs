@@ -43,6 +43,11 @@ pub struct MaterialDesc {
     pub lightmap_set: Option<usize>,
     /// The shader's own `Fresnel` default, also when the material overrides it.
     pub shader_fresnel: Option<String>,
+    /// `MipMapLodBiasDefault` of the diffuse bitmap (`CPlugBitmap` +0x18, fourth word after the flags of its image chunk).
+    pub lod_bias: f32,
+    /// `TexAddressU` (low two bits) and `TexAddressV` of the diffuse bitmap: 0 wrap, 1 mirror, 2 clamp, 3 border. Bits 25 to 28
+    /// of the flags of its image chunk; the sampler takes them over (analysis of the original executable, device analysis of the original executable).
+    pub tex_address: u32,
 }
 
 /// `CFuncShaderLayerUV` kind 4 (chunk 0x0501500d `[u0, v0, u1, v1, su, sv]`): `uv' = uv * s + lerp(p0, p1, t / period)`.
@@ -170,6 +175,13 @@ impl MaterialDesc {
         stem.starts_with("TDiffG") && stem.contains("CSpecL")
     }
 
+    /// `TDiff_Spec_Nrm TLight CSpecSoft NoLightV PC3`: the night shader of the `… NoLightV` models (stadium roof), which runs the
+    /// pixel shader `TDiff_Spec_Nrm TLight CSpecSoft NoAmbient PC3.PHlsl`.
+    pub fn no_ambient(&self) -> bool {
+        let stem = self.shader.rsplit(['\\', '/']).next().unwrap_or("");
+        stem.starts_with("TDiff") && stem.contains("TLight") && stem.contains("NoLightV")
+    }
+
     /// `TDiffG_SelfI CSpecL` (night variant of the `… CSpecL NightSI` models, run in Sunset and Night): adds the
     /// `SelfIllum` bitmap (lit windows) to `Diffuse * Light + Gloss * Specular`.
     pub fn self_illum(&self) -> bool {
@@ -200,6 +212,20 @@ impl MaterialDesc {
                 .any(|x| stem.starts_with(x))
     }
 
+    /// Blend factors of a translucent surface, but a base texture marked `Alpha01` (`CPlugBitmap` flag 0x200000): the
+    /// original takes the blended bit away again (`ComputeRequireAlphaBlending`, TmForever.analysis of the original executable), draws with
+    /// alpha test and depth writes and before everything sorted by distance (0analysis of the original executable).
+    pub fn cut_out(&self) -> bool {
+        self.blend == 0xa4 && self.shader_flags & (SHADER_ALPHA | SHADER_ALPHA_BLENDED) == SHADER_ALPHA
+    }
+
+    /// What passes the alpha test of a [`cut_out`](Self::cut_out) (above 128, `Alpha01ClipRef`) is still blended with its
+    /// alpha: `Alpha01BlendEdges`, on by default (analysis of the original executable), for shaders with bit 31. Far away
+    /// a grid lets the background through that way.
+    pub fn blends_edges(&self) -> bool {
+        self.cut_out() && self.shader_flags & 0x8000_0000 != 0
+    }
+
     /// `… 2Sided …`: `DGbxVGenCodePC3_Prelight_NoDot` (foliage).
     pub fn two_sided_light(&self) -> bool {
         self.shader.to_ascii_lowercase().contains("2sided")
@@ -224,6 +250,13 @@ impl MaterialDesc {
 }
 
 /// Class from the shader render state. `None`: the material is not drawn.
+/// Race banners, one mesh for both directions: without depth writes the rear one covers the front one, mirrored. The
+/// other cut-outs (foliage, grids) stay blended, unlike the original: as cut-outs they cost 0.4 to 0.9 ms of GPU time
+/// per frame on an Arc 140V.
+fn layered_signs(source_path: &str) -> bool {
+    source_path.to_ascii_lowercase().contains("flags")
+}
+
 pub fn classify_desc(m: &Material, d: &MaterialDesc, layer: RenderLayer) -> Option<MaterialClass> {
     if d.invisible() {
         return None;
@@ -252,6 +285,8 @@ pub fn classify_desc(m: &Material, d: &MaterialDesc, layer: RenderLayer) -> Opti
         MaterialClass::Additive
     } else if f & SHADER_DEPTH_BIAS != 0 && f & SHADER_ALPHA != 0 {
         MaterialClass::Decal
+    } else if d.cut_out() && layered_signs(&m.source_path) {
+        MaterialClass::AlphaTest
     } else if f & SHADER_ALPHA_BLENDED != 0 || dst == 0xa || src == 6 {
         MaterialClass::AlphaBlend
     } else if f & SHADER_ALPHA != 0 {
@@ -611,6 +646,14 @@ mod tests {
     }
 
     #[test]
+    fn only_the_night_shader_of_the_roof_has_no_ambient() {
+        let of = |s: &str| MaterialDesc { shader: format!(r"Techno2\Media\Shader\{s}.Shader.Gbx"), ..Default::default() }.no_ambient();
+        assert!(of("TDiff_Spec_Nrm TLight CSpecSoft NoLightV PC3"));
+        assert!(!of("TDiff_Spec_Nrm TLight CSpecSoft PC3"));
+        assert!(!of("TDiff_Spec_Nrm TOcc CSpecSoft PC3"));
+    }
+
+    #[test]
     fn tokens_split_camel_digits_and_separators() {
         assert_eq!(
             tokens(r"Stadium\Media\Material\RoadTech2Fence.Material.Gbx"),
@@ -752,6 +795,8 @@ mod tests {
             uv_anims: Vec::new(),
             lightmap_set: None,
             shader_fresnel: None,
+            lod_bias: 0.0,
+            tex_address: 0,
         }
     }
 
@@ -767,6 +812,12 @@ mod tests {
         assert_eq!(c(&desc("TSelfI Add PC0", 0xb003_8180, 0x21, &[], 0)), Some(MaterialClass::Additive));
         assert_eq!(c(&desc("TAdd ZBias", 0xb003_8b84, 0x24, &[], 0)), Some(MaterialClass::Additive));
         assert_eq!(c(&desc("ShadowSkirtPC1", 0xb003_9384, 0xa4, &[], 0)), Some(MaterialClass::Decal));
+        // RallyFlags and foliage (textures Alpha01), CoastGrid
+        let cut = desc("TDiff PX2 Trans PC3", 0xb003_9c80, 0xa4, &[], 0);
+        let flags = mat(r"Rally\Media\Material\RallyFlags.Material.Gbx", &[]);
+        assert_eq!(classify_desc(&flags, &cut, w), Some(MaterialClass::AlphaTest));
+        assert_eq!(c(&cut), Some(MaterialClass::AlphaBlend));
+        assert_eq!(c(&desc("TDiff PX2 Trans PC3", 0xb003_9980, 0xa4, &[], 0)), Some(MaterialClass::AlphaBlend));
         assert_eq!(c(&desc("SportCarGlassPC3", 0xb003_9980, 0x06, &[], 0)), Some(MaterialClass::AlphaBlend));
         assert_eq!(c(&desc(r"Effects\Media\Shader\Invisible.Shader.Gbx", 0xb003_8800, 0x01, &[], 0)), None);
         let mut water = mat("X", &[]);

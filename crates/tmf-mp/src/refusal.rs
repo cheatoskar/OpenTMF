@@ -2,11 +2,12 @@
 //! that a program can say it in its own language.
 
 /// Messages with names or numbers in them, as [`crate::game::Obstacle::text`] and the checks write them.
-const WITH_PLACES: [&str; 6] = [
+const WITH_PLACES: [&str; 7] = [
     "'%1' is not allowed on this server",
     "'%1' is not possible over the network yet",
     "%1 tracks are not ranked by time and cannot be played over the network yet",
     "%1 tracks are the most",
+    "all tracks together may have %1 MB",
     "%1: %2 is not between %3 and %4",
     "name: 1 to %1 bytes of visible characters",
 ];

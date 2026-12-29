@@ -38,6 +38,7 @@ mod dynwater;
 mod fsr;
 mod mirror;
 pub mod portal;
+mod underwater;
 mod warm;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -48,6 +49,8 @@ const INSTANCE_ALPHA_FROM_TINT: u32 = 1;
 /// `GpuInstance::misc[3]` bit of dynamic instances: part of the player's own best-run ghost, drawn with
 /// `fs_ghost_glass` (see [`SceneRenderer::set_ghost_glass`]). Bits 2, 4 and 8 are taken by static instances.
 const INSTANCE_GHOST_GLASS: u32 = 16;
+/// `GpuInstance::misc[3]` bit of dynamic instances: `lm` holds a plane, see [`SceneRenderer::set_cuts`].
+const INSTANCE_CUT: u32 = 32;
 /// Rebuilding the bindless bind group is costly; throttle it while textures stream in.
 const REBIND_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -210,6 +213,25 @@ fn depth_prepass_on(adapter: Option<&wgpu::Adapter>) -> bool {
     adapter.is_some_and(|a| !TILERS.contains(&a.get_info().vendor))
 }
 
+/// Target of pictures without a window (`render-bench`, picture tests): blends like [`surface_format`]'s choice.
+pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// The window's format out of those its surface offers. Without sRGB: the original's D3D9 target has no sRGB write, so it
+/// blends gamma values; an sRGB target blends linear light and makes every glow too weak.
+/// A surface with sRGB formats only gets one of them, the shaders then write linear values.
+/// `TMF_SRGB_WINDOW=1` takes that way on any device, for comparisons.
+pub fn surface_format(offered: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    pick_surface_format(offered, env_on("TMF_SRGB_WINDOW"))
+}
+
+fn pick_surface_format(offered: &[wgpu::TextureFormat], srgb: bool) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
+    let first = |set: [wgpu::TextureFormat; 2]| offered.iter().copied().find(|f| set.contains(f));
+    let (plain, encoded) = (first([Bgra8Unorm, Rgba8Unorm]), first([Bgra8UnormSrgb, Rgba8UnormSrgb]));
+    let (wish, other) = if srgb { (encoded, plain) } else { (plain, encoded) };
+    wish.or(other).or_else(|| offered.first().copied())
+}
+
 /// Features tmf-render uses, limited to what the adapter offers. Pass to `request_device`.
 ///
 /// Developer switches to run the phone paths on a PC: `TMF_FORCE_NO_BC=1` hides BC texture compression
@@ -330,6 +352,18 @@ const SUN_PROBE_DEG: f32 = 0.05;
 /// `BitmapFlareSun` / `BitmapFlareMoon` of the weather, drawn as one camera-facing quad.
 struct SunLayer {
     tex: ParticleTextureId,
+}
+
+/// A lens flare of this frame for `SceneRenderer::update_lamps` (world space).
+struct FlareNow {
+    pos: Vec3,
+    dir: Vec3,
+    /// Cosine of the cone the eye must be in.
+    cos: f32,
+    bias_z: f32,
+    size: f32,
+    color: [f32; 3],
+    intensity: f32,
 }
 
 struct LampLayer {
@@ -768,6 +802,13 @@ struct Globals {
     // game's size, unused; rows of 4, the general ones first
     free: [f32; 4],
     free_rows: [[f32; 4]; 4 * FREE_ROWS],
+    // portals in the ground, `car_lamp_n[1]` of them (`portal::holes`)
+    holes: [[f32; 4]; 3 * portal::HOLES],
+    // 1 / FogMaxDepth of the sea water (0: none), part of the refraction target in use (x, y)
+    sea: [f32; 4],
+    // height of the near plane above the water at the middle of the picture, and per NDC x and y (`Under`)
+    under: [f32; 4],
+    sea_fog: [[f32; 4]; crate::env::WATER_FOG_ROWS],
 }
 
 /// Different row sets of a [`FreeLight`]; materials beyond take the general one.
@@ -836,7 +877,7 @@ fn ground_lightmap_mean(atlas: &TextureImage, rects: impl Iterator<Item = [f32; 
 const SHADOW_SIZE_LOW: u32 = 1024;
 const SHADOW_SIZE_HIGH: u32 = 2048;
 /// Half extent of the far cascade (m, in light space around the car): opponents and ghosts.
-const SHADOW_FAR_EXTENT: f32 = 48.0;
+pub(crate) const SHADOW_FAR_EXTENT: f32 = 48.0;
 /// Near/far plane distance of the light camera (m).
 const SHADOW_DEPTH_RANGE: f32 = 399.0;
 /// Contact-hardening filter (`QualityLevel::High`): penumbra width per metre between receiver and
@@ -849,7 +890,7 @@ fn shadow_size(level: QualityLevel) -> u32 {
 }
 /// Only the car casts, so the map covers the car alone (in light space; its shadow reaches any
 /// distance along the light): receivers outside this footprint skip the taps.
-const SHADOW_EXTENT: f32 = 4.0;
+pub(crate) const SHADOW_EXTENT: f32 = 4.0;
 /// Static cascade (scenes without a baked lightmap): the original lights these with its shadow buffer
 /// (`DeferredShadowPssm`, `ShadowDiffus` in the Techno shaders); one sun map of the static scene around the
 /// camera stands in for its splits. Half width, snapping step of the centre, distance of the eye along the sun.
@@ -857,11 +898,18 @@ const STATIC_SHADOW_EXTENT: f32 = 256.0;
 const STATIC_SHADOW_SNAP: f32 = 32.0;
 /// Largest half width of the wide static map, which covers the whole track beyond the static cascade.
 const WIDE_SHADOW_MAX: f32 = 1500.0;
-/// Fine static cascade of the vertex-lit environments: the original's splits end at 4, 10, 27 and 60 m
-/// (analysis of the original executable) with 2048 texels each; the 0.25 m texels of the wide
-/// one lose anything as thin as a lamp head (BayA3).
+/// Fine static cascade: the original's splits end at 4, 10, 27, 60 and 140 m (analysis of the original executable,
+/// analysis of the original executable) with 1280 texels each; the 0.25 m texels of the wide one lose anything as thin as a lamp
+/// head (BayA3) or the girder of a start arch (A04).
 const FINE_SHADOW_EXTENT: f32 = 64.0;
 const FINE_SHADOW_SNAP: f32 = 8.0;
+/// Over a lightmap the fine cascade serves the original's splits up to this depth and is cut to what the camera sees of it:
+/// the original fits each split to its slice of the view (analysis of the original executable), which gives the third one
+/// about 0.05 x 0.03 m texels at the start of A04. With 0.0625 m the grid above it falls into dots.
+const FINE_SPLIT_FAR: f32 = 27.0;
+const FINE_SPLIT_SNAP: f32 = 4.0;
+/// Step of the fitted reach, so that the map stands still while the camera nods.
+const FINE_REACH_STEP: f32 = 4.0;
 /// Fixed-pipeline draw lists that go through the indirect buffer: water reflection (opaque, cut-out, sky; above
 /// the water), refraction (opaque, underwater, cut-out; below it), each split into the groups wholly on that side
 /// (`water_side`) and the rest, then the static cascade (opaque, cut-out).
@@ -937,6 +985,8 @@ fn f16_bits(v: f32) -> u16 {
 const INSTANCE_HAS_UV2: u32 = 2;
 /// Instance of a `VDep Fence` strip mesh (vertex shader collapses and slides the strips).
 const INSTANCE_FENCE: u32 = 4;
+/// More blade meshes than any field of 32 x 32 cells has (up to 5 per cell).
+const BLADES_OF_A_STADIUM: u32 = 5 * 32 * 32;
 /// Opaque and cut-out scene instances: `vs_world` orders coplanar surfaces of different instances by a tiny depth step.
 const INSTANCE_TIE_ORDER: u32 = 8;
 
@@ -976,12 +1026,17 @@ const SHADING_FULL: u32 = 16;
 /// Marks blended draw groups of one-sided materials: their pipeline culls back faces, which `fs_blend` would
 /// discard anyway (RallyA3 start: the bridge underside cost 0.2 ms at 1440p).
 const SHADING_ONE_SIDED: u32 = 32;
+/// Marks cut-out groups of the scenery (foliage, grids): drawn after the other cut-outs in two passes, coverage into the depth
+/// first, then the colour at equal depth. In one pass discard and alpha-to-coverage cost up to a quarter of the frame rate
+///.
+pub(crate) const SHADING_CUT: u32 = 64;
 const SPECIAL_FLAGS: u32 = crate::env::MATERIAL_FLAG_CSPEC
     | crate::env::MATERIAL_FLAG_VLIT
     | crate::env::MATERIAL_FLAG_SOIL
     | crate::env::MATERIAL_FLAG_WINDOWS
     | crate::env::MATERIAL_FLAG_CAR_GLASS
-    | crate::env::MATERIAL_FLAG_TRAFFIC_GLOW;
+    | crate::env::MATERIAL_FLAG_TRAFFIC_GLOW
+    | crate::env::MATERIAL_FLAG_NO_AMBIENT;
 
 /// Pipeline key of a material: its shading model, plus `SHADING_FULL` where a lean pipeline would drop a
 /// branch it needs (the upper flag half holds texture scales for terrain and grass).
@@ -995,6 +1050,12 @@ fn class_pipeline_shading(class: MaterialClass, shading: u32, flags: u32) -> u32
     let one_sided = class == MaterialClass::AlphaBlend && flags & crate::env::MATERIAL_FLAG_ONE_SIDED != 0;
     pipeline_shading(shading, flags) | if one_sided { SHADING_ONE_SIDED } else { 0 }
 }
+
+/// The scenery cut-outs `SHADING_CUT` covers: their alpha comes from the diffuse map alone (`vs_cut_depth`).
+fn cut_in_two_passes(d: &MaterialDesc, class: MaterialClass, shading: u32) -> bool {
+    class == MaterialClass::AlphaBlend && shading == SHADING_LEGACY && d.cut_out() && !d.island_windows() && !car_glass(d)
+}
+
 const SHADING_ALL: [u32; SHADING_MODELS] = [
     SHADING_LEGACY,
     SHADING_BLOCK,
@@ -1066,6 +1127,9 @@ struct Pipelines {
     /// Full shader for the lean shading models, per `SHADING_LEAN`.
     opaque_full: [wgpu::RenderPipeline; 4],
     alphatest_full: [wgpu::RenderPipeline; 4],
+    /// `SHADING_CUT`: depth of the covered samples, then colour at equal depth; two-sided, one-sided.
+    cut_depth: [wgpu::RenderPipeline; 2],
+    cut_color: [wgpu::RenderPipeline; 2],
     decal: wgpu::RenderPipeline,
     water: wgpu::RenderPipeline,
     /// Background, opaque and cut-out geometry drawn mirrored at the water level into the
@@ -1073,6 +1137,8 @@ struct Pipelines {
     reflect: wgpu::RenderPipeline,
     reflect_opaque: wgpu::RenderPipeline,
     reflect_cutout: wgpu::RenderPipeline,
+    /// `SHADING_CUT` in the mirror: depth of the solid parts, then colour at equal depth.
+    reflect_cut: [wgpu::RenderPipeline; 2],
     /// Opaque groups wholly above the water level: no discard, so the early depth test stays on.
     reflect_solid: wgpu::RenderPipeline,
     /// Opaque and cut-out geometry below the water level into the refraction target.
@@ -1080,6 +1146,11 @@ struct Pipelines {
     refract_cutout: wgpu::RenderPipeline,
     /// Opaque and underwater groups wholly below the water level (no discard).
     refract_solid: wgpu::RenderPipeline,
+    /// Cars and moving parts below the water level: solid, blended (colour only, alpha keeps the depth of what lies
+    /// behind), ghost glass.
+    refract_moving: [wgpu::RenderPipeline; 3],
+    /// The refraction target over the whole picture (`underwater.rs`).
+    under: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
     blend_one_sided: wgpu::RenderPipeline,
     /// Parts of the own best-run ghost (`INSTANCE_GHOST_GLASS`): blended, one-sided, no texture reads.
@@ -1100,6 +1171,9 @@ struct Pipelines {
 
 impl Pipelines {
     fn for_class(&self, c: MaterialClass, shading: u32) -> &wgpu::RenderPipeline {
+        if c == MaterialClass::AlphaTest && shading & SHADING_CUT != 0 {
+            return &self.cut_color[usize::from(shading & SHADING_ONE_SIDED != 0)];
+        }
         if shading & SHADING_FULL != 0
             && let Some(k) = SHADING_LEAN.iter().position(|&l| l == shading & !SHADING_FULL)
         {
@@ -1138,9 +1212,36 @@ struct Reflection {
     bind: wgpu::BindGroup,
 }
 
+/// See [`SceneRenderer::dynamic_limit`].
+const DYNAMIC_BYTES: usize = 192 << 20;
+
+fn box_around(mesh: &Mesh) -> Mesh {
+    let (lo, hi) = mesh_aabb(&mesh.vertices);
+    let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
+    let n = mesh.vertices.len().max(1) as f32;
+    let color = mesh.vertices.iter().fold([0.0; 4], |sum: [f32; 4], v| std::array::from_fn(|i| sum[i] + v.color[i] / n));
+    let mut out = Mesh::default();
+    for axis in 0..3 {
+        for side in [0.0f32, 1.0] {
+            let mut normal = [0.0; 3];
+            normal[axis] = 2.0 * side - 1.0;
+            let base = out.vertices.len() as u32;
+            for [a, b] in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0f32]] {
+                let mut share = Vec3::splat(side);
+                (share[(axis + 1) % 3], share[(axis + 2) % 3]) = (a, b);
+                out.vertices.push(tmf_scene::Vertex { position: (lo + (hi - lo) * share).to_array(), normal, color, uv0: [a, b] });
+            }
+            out.indices.extend(if side > 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] }.map(|i| base + i));
+        }
+    }
+    out
+}
+
 struct DynMesh {
     range: MeshRange,
     material: u32,
+    /// Vertices and indices [`SceneRenderer::replace_dynamic_mesh`] may write.
+    room: [usize; 2],
 }
 
 struct Bundles {
@@ -1231,6 +1332,8 @@ pub struct SceneRenderer {
     dome_height: f32,
     /// Most common height of the water surfaces; `None`: no water, no reflection pass.
     water_level: Option<f32>,
+    water: crate::water::Water,
+    under: Option<underwater::Under>,
     dyn_water: dynwater::DynWater,
     /// Water reflection target (half size) with its depth, recreated with the size, and the
     /// group-0 bindings for drawing into it (without the target itself).
@@ -1404,6 +1507,7 @@ pub struct SceneRenderer {
     shadow_roles: Option<ShadowRoles>,
     ghost_glass: std::ops::Range<usize>,
     ghost_cars: std::ops::Range<usize>,
+    cuts: Vec<(std::ops::Range<usize>, Vec4)>,
     /// `ShadowRoles::map_key` of the map parts last drawn into the static cascade.
     map_shadow_key: u64,
     shadow: ShadowMap,
@@ -1416,12 +1520,15 @@ pub struct SceneRenderer {
     globals_far_buf: wgpu::Buffer,
     globals_static_buf: wgpu::Buffer,
     globals_fine_buf: wgpu::Buffer,
+    globals_wide_buf: wgpu::Buffer,
     /// Fine static cascade (`FINE_SHADOW_EXTENT`), in the last layer; `None`: off.
     fine: FineShadow,
     /// Sun map of the static scene around the camera; redrawn when its snapped centre or the sun moves.
     shadow_vp_static: Option<Mat4>,
     /// Static cascade casters over an RG lightmap (all but grass blades and the planar grass ground).
     lm_casters: Vec<bool>,
+    /// Per group: backdrop, casts no sun shadow (`mark_backdrop`).
+    backdrop: Vec<bool>,
     static_shadow_key: Option<[i32; 6]>,
     static_shadow_redraw: bool,
     /// One coarse sun map of the whole track over an RG lightmap, and its half width: the original has no baked sun
@@ -1489,8 +1596,12 @@ struct Readback {
 #[derive(Clone, Copy, Debug, Default)]
 struct FineShadow {
     vp: Option<Mat4>,
-    key: Option<[i32; 6]>,
+    key: Option<[i32; 8]>,
     redraw: bool,
+    /// Half width and height (m); height runs up across the sun direction.
+    half: Vec2,
+    /// `fine_reach` in steps; (0, 0) with the fixed size.
+    reach: [i32; 2],
 }
 
 struct ViewState {
@@ -2076,7 +2187,7 @@ impl SceneRenderer {
         .expect("1x1 cube")
         .0;
         let env_views = [grey_cube.clone(), grey_cube, white_view.clone()];
-        let shadow = ShadowMap::new(device, shadow_size(RenderQuality::default().shadows), 4);
+        let shadow = ShadowMap::new(device, shadow_size(RenderQuality::default().shadows), 5);
         let globals_far_buf = empty_buffer(
             device,
             "tmf-render-globals-far",
@@ -2086,6 +2197,12 @@ impl SceneRenderer {
         let globals_fine_buf = empty_buffer(
             device,
             "tmf-render-globals-fine",
+            std::mem::size_of::<Globals>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let globals_wide_buf = empty_buffer(
+            device,
+            "tmf-render-globals-wide",
             std::mem::size_of::<Globals>() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
@@ -2186,6 +2303,8 @@ impl SceneRenderer {
             media_overlays: crate::media::Overlays::new(device, queue, format),
             dome_height: 0.0,
             water_level: None,
+            water: Default::default(),
+            under: None,
             dyn_water: Default::default(),
             reflection: None,
             mirror_mips: None,
@@ -2314,6 +2433,7 @@ impl SceneRenderer {
             shadow_roles: None,
             ghost_glass: 0..0,
             ghost_cars: 0..0,
+            cuts: Vec::new(),
             map_shadow_key: 0,
             shadow,
             shadow_vp: None,
@@ -2321,12 +2441,14 @@ impl SceneRenderer {
             shadow_box: EMPTY_CASTER_BOUNDS,
             shadow_vp_static: None,
             lm_casters: Vec::new(),
+            backdrop: Vec::new(),
             static_shadow_key: None,
             static_shadow_redraw: false,
             shadow_vp_wide: None,
             wide_shadow_redraw: false,
             globals_static_buf,
             globals_fine_buf,
+            globals_wide_buf,
             fine: FineShadow::default(),
             globals_far_buf,
             shadow_focus: Vec3::ZERO,
@@ -2442,7 +2564,7 @@ impl SceneRenderer {
     /// pipelines when the shader effects change.
     pub fn set_improved(&mut self, effects: u32) {
         self.drop_request(false, true);
-        let effects = effects & crate::improved::IMPROVED_ALL;
+        let effects = if crate::MODS { effects & crate::improved::IMPROVED_ALL } else { 0 };
         if effects == self.improved {
             return;
         }
@@ -2496,10 +2618,10 @@ impl SceneRenderer {
         self.improved
     }
 
-    /// Shadow map layers: both car cascades, the static cascade, with the improved spot shadows one per spot, and last
-    /// the fine static cascade (scenes without a lightmap) or the wide static map (with one).
+    /// Shadow map layers: both car cascades, the static cascade, with the improved spot shadows one per spot, the wide
+    /// static map (scenes with a lightmap) and last the fine static cascade.
     fn shadow_layers(&self) -> u32 {
-        if self.improved & crate::improved::IMPROVED_SPOT_SHADOWS != 0 { 4 + crate::improved::SPOT_MAPS as u32 } else { 4 }
+        if self.improved & crate::improved::IMPROVED_SPOT_SHADOWS != 0 { 5 + crate::improved::SPOT_MAPS as u32 } else { 5 }
     }
 
     /// Picks the floodlights with a shadow map for this frame (improved look, lamps on); marks the maps for
@@ -2661,10 +2783,11 @@ impl SceneRenderer {
     /// left out (the plugin host switches them off with a message).
     pub fn set_shader_packs(&mut self, list: Vec<crate::pack::ActivePack>) -> Vec<(String, String)> {
         self.drop_request(true, false);
+        let list = if crate::MODS { list } else { Vec::new() };
         let before = self.sampled_depth();
         self.pack_list = list.clone();
         let mut failed = Vec::new();
-        if list.is_empty() {
+        if !crate::MODS || list.is_empty() {
             if let Some(p) = &mut self.packs {
                 p.set(&self.device, &self.queue, Vec::new());
             }
@@ -2716,7 +2839,7 @@ impl SceneRenderer {
     /// TMVS photo mode: `in.photo` of the chain, no ViewDistance, the wider maps; the packs read `frame.mode.w` 1.
     pub fn set_photo(&mut self, view: Option<PhotoView>) {
         let before = self.sampled_depth();
-        self.photo = view;
+        self.photo = view.filter(|_| crate::MODS);
         if view.is_none() {
             self.focus = None;
             self.photo_dof = None;
@@ -3013,6 +3136,15 @@ impl SceneRenderer {
         self.viewport = viewport;
     }
 
+    /// Pixels the 3D scene is high.
+    pub(crate) fn view_height(&self) -> f32 {
+        self.viewport.map_or(self.size.1 as f32, |v| v.clamped(self.size).height as f32)
+    }
+
+    pub(crate) fn sun_dir(&self) -> Vec3 {
+        self.env.sun_dir
+    }
+
     /// A TMVS capture as the TMVS chain's input instead of this renderer's frame (render-bench `--tmvs-capture`): its
     /// float image, added light, depth, materials, sun and light colour. The frame size must be the capture's.
     pub fn set_tmvs_capture(&mut self, capture: Option<std::sync::Arc<crate::TmvsCapture>>) {
@@ -3038,6 +3170,12 @@ impl SceneRenderer {
         self.ghost_cars = parts;
     }
 
+    /// Entries of the `dynamic` slice of the following renders of which only the part in front of a plane (normal,
+    /// `-normal . point`) is drawn: vertices behind it are moved onto it, in the shadow maps too.
+    pub fn set_cuts(&mut self, cuts: Vec<(std::ops::Range<usize>, Vec4)>) {
+        self.cuts = cuts;
+    }
+
     pub fn viewport(&self) -> Option<Viewport> {
         self.viewport
     }
@@ -3058,7 +3196,9 @@ impl SceneRenderer {
     /// discard-free pipelines of the water passes, 4194304 the per-instance block light masks (every slot again),
     /// 8388608 the lightmap G as sun limit inside the static cascade too (the rule before light2), 33554432 the material's
     /// own Fresnel table on block shaders (read at scene load; the rule before light3), 67108864 the depth pre-pass,
-    /// 134217728 the water refraction pass even where no water reads it, 536870912 the fine static cascade.
+    /// 134217728 the water refraction pass even where no water reads it, 536870912 the fine static cascade,
+    /// 2147483648 the fitted size of the fine cascade over a lightmap, the original's alpha test of its cut-out casters and the roof's night
+    /// shader (the latter read at scene load).
     #[doc(hidden)]
     pub fn set_debug_features(&mut self, bits: u32) {
         self.debug_features = bits;
@@ -3185,7 +3325,7 @@ impl SceneRenderer {
                 (&self.shadow.view, &self.shadow.sampler),
             );
         }
-        for (k, globals) in [&self.globals_buf, &self.globals_far_buf, &self.globals_static_buf, &self.globals_fine_buf].into_iter().enumerate() {
+        for (k, globals) in [&self.globals_buf, &self.globals_far_buf, &self.globals_static_buf, &self.globals_fine_buf, &self.globals_wide_buf].into_iter().enumerate() {
             self.shadow.pass_bind[k] = Some(make_bind0(
                 &self.device,
                 &self.bgl0,
@@ -3318,9 +3458,14 @@ impl SceneRenderer {
         self.time_step = step;
     }
 
+    /// The flares with an occlusion query and a fade of their own: block lights, then the car's lamps.
+    fn flare_count(&self) -> usize {
+        self.block_flares.len() + self.lamps.as_ref().map_or(0, |l| l.lamps.len())
+    }
+
     /// Frames [`Self::capture`] renders.
     pub fn capture_frames(&self) -> usize {
-        if self.sun.is_some() || !self.block_flares.is_empty() { 2 } else { 1 }
+        if self.sun.is_some() || self.flare_count() > 0 { 2 } else { 1 }
     }
 
     /// Block skins of the next scene ([`tmf_bink::map::map_skins`] on that scene); consumed by the next
@@ -3426,46 +3571,15 @@ impl SceneRenderer {
         self.particles.set_sun(&self.device, &self.queue, &[batch]);
     }
 
-    /// The car's flare lights at the pose of `set_headlight_pose`, after `LensFlaresFindVisible` (00959730): a spot
-    /// flare shows while the eye is inside the cone, colour = light colour clamped to 1, no depth test. Missing: the
-    /// visibility ray against the world and the fade in/out over time [V: which cone angle the test uses].
+    /// Lens flares of the car's lamps and of the block lights, after `LensFlaresFindVisible` (00959730) and
+    /// `LensFlareAdd` (00959260). Accepted when the eye is inside the flare cone and the centre inside the view frustum
+    /// (analysis of the original executable); a block light also only while the eye is within its range (+0x74), cone `to_eye · dir >=
+    /// cos(flare angle / 2)` (+0xb4 from `UpdateCosHalfAngles` 00838ca0) [V: which cone angle the car's lamps use].
+    /// An accepted, unoccluded flare fades in by 3·dt·I up to I (peak intensity), otherwise it fades out by 3·dt; after
+    /// the fade-in the value is scaled by `LensFlareGetIntensityAtZ01` (1 up to 0.8 of the far plane, 0.8,
+    /// then linear to 0 at the far plane). Colour = light colour × value, clamped to 1. Occlusion: a query at the point
+    /// the original's ray ends (`sunocc`), issued only for accepted flares as in the original.
     fn update_lamps(&mut self, camera: &Camera) {
-        let lights_on = self.lights_on();
-        let flare = |pos: Vec3, dir: Vec3, cone_deg: f32, size: f32, color: [f32; 3]| {
-            let to_eye = (camera.position - pos).normalize_or_zero();
-            (to_eye.dot(dir) >= cone_deg.to_radians().cos()).then(|| Particle {
-                position: pos.to_array(),
-                rotation: 0.0,
-                size: [2.0 * size; 2],
-                color: [color[0].clamp(0.0, 1.0), color[1].clamp(0.0, 1.0), color[2].clamp(0.0, 1.0), 1.0],
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                axis: [0.0; 3],
-            })
-        };
-        let mut sets: Vec<(ParticleTextureId, Vec<Particle>)> = Vec::new();
-        // The rear lights carry no NightOnly flag, yet the reference captures of the original show their flares only
-        // when the car lights are on (sunset, night: 000, 001, 007-009, 404, 405 and the night starts) and never by
-        // day or at sunrise (003, 004, 010, 011, 012, IslandA1 start). Mechanism in the exe not read.
-        if let (Some(layer), Some(pose)) = (self.lamps.as_ref().filter(|_| lights_on && !self.car_lamps_hidden), self.headlight_pose) {
-            let parts: Vec<Particle> = layer
-                .lamps
-                .iter()
-                .filter_map(|l| {
-                    let p = pose.transform_point3(Vec3::from_array(l.position));
-                    let dir = pose.transform_vector3(Vec3::from_array(l.dir)).normalize_or_zero();
-                    flare(p, dir, l.cone_deg[1], l.size, l.color)
-                })
-                .collect();
-            sets.push((layer.tex, parts));
-        }
-        // Block light flares (`LensFlaresFindVisible` 00959730, `LensFlareAdd` 00959260): added while the eye is
-        // within the light's range (+0x74); accepted when the eye is inside the flare cone (spot: `to_eye · dir >=
-        // cos(flare angle / 2)`, +0xb4 from `UpdateCosHalfAngles` 00838ca0) and the centre inside the view frustum
-        // (analysis of the original executable). An accepted, unoccluded flare fades in by 3·dt·I up to I (peak intensity),
-        // otherwise it fades out by 3·dt; after the fade-in the value is scaled by `LensFlareGetIntensityAtZ01`
-        // (1 up to 0.8 of the far plane, 0.8, then linear to 0 at the far plane). Colour =
-        // light colour × value, clamped to 1. Occlusion: a query at the point the original's ray ends (`sunocc`),
-        // issued only for accepted flares as in the original.
         // view space looks down -z (right-handed)
         let fwd = -camera.view.row(2).truncate();
         let px = 2.0 / (camera.proj.y_axis.y * self.size.1.max(1) as f32);
@@ -3475,28 +3589,19 @@ impl SceneRenderer {
         let dt = self.flare_clock.map_or(0.0, |c| (clock - c).clamp(0.0, 0.25)) as f32;
         self.flare_clock = Some(clock);
         let settle = std::mem::take(&mut self.flare_settle);
-        // NightOnly block lights flare only at night: at sunset the Stadium masts show none (capture 409),
-        // unlike the car lamps.
-        let night = self.mood.as_ref().is_none_or(|m| m.is_night);
         let view_proj = camera.proj * camera.view;
-        self.flare_fade.resize(self.block_flares.len(), 0.0);
+        let mut fades = std::mem::take(&mut self.flare_fade);
+        fades.resize(self.flare_count(), 0.0);
+        let mut sets: Vec<(ParticleTextureId, Vec<Particle>)> = Vec::new();
         let mut candidates = Vec::new();
         let mut probes = Vec::new();
-        for (id, f) in self.block_flares.iter().enumerate() {
-            let fade = &mut self.flare_fade[id];
+        let mut add = |id: usize, fade: &mut f32, tex: ParticleTextureId, f: FlareNow| {
             let to = f.pos - camera.position;
-            let d2 = to.length_squared();
-            let Some(&tex) = self.flare_tex.get(&f.texture) else { continue };
-            if (f.night_only && !night) || d2 < 1e-10 || d2 > f.radius * f.radius {
-                *fade = 0.0;
-                continue;
-            }
             let clip = view_proj * f.pos.extend(1.0);
             let in_frustum = clip.w >= 1e-5 && clip.x.abs() <= clip.w && clip.y.abs() <= clip.w && clip.z >= 0.0 && clip.z <= clip.w;
-            let to_eye = -to / d2.sqrt();
-            let accept = in_frustum && to_eye.dot(f.dir) >= (f.cone_deg * 0.5).to_radians().cos();
+            let accept = in_frustum && (-to).normalize_or_zero().dot(f.dir) >= f.cos;
             if !accept && *fade == 0.0 {
-                continue;
+                return;
             }
             let z = to.dot(fwd);
             let visible = accept && {
@@ -3522,7 +3627,7 @@ impl SceneRenderer {
                 *fade = if settle { 0.0 } else { (*fade - 3.0 * dt).max(0.0) };
             }
             if *fade <= 0.0 || clip.w < 1e-5 {
-                continue;
+                return;
             }
             let k = *fade;
             let p = Particle {
@@ -3537,7 +3642,51 @@ impl SceneRenderer {
                 Some((_, v)) => v.push(p),
                 None => sets.push((tex, vec![p])),
             }
+        };
+        let (block_fades, car_fades) = fades.split_at_mut(self.block_flares.len());
+        // The rear lights carry no NightOnly flag, yet the reference captures of the original show their flares only
+        // when the car lights are on (sunset, night: 000, 001, 007-009, 404, 405 and the night starts) and never by
+        // day or at sunrise (003, 004, 010, 011, 012, IslandA1 start). Mechanism in the exe not read.
+        let lights_on = self.lights_on();
+        // The car's lamps first: they get their queries even with many block lights in view.
+        if let (Some(layer), Some(pose)) = (self.lamps.as_ref().filter(|_| lights_on && !self.car_lamps_hidden), self.headlight_pose) {
+            for (k, l) in layer.lamps.iter().enumerate() {
+                let f = FlareNow {
+                    pos: pose.transform_point3(Vec3::from_array(l.position)),
+                    dir: pose.transform_vector3(Vec3::from_array(l.dir)).normalize_or_zero(),
+                    cos: l.cone_deg[1].to_radians().cos(),
+                    bias_z: l.bias_z,
+                    size: l.size,
+                    color: l.color,
+                    intensity: 1.0,
+                };
+                add(self.block_flares.len() + k, &mut car_fades[k], layer.tex, f);
+            }
+        } else {
+            car_fades.fill(0.0);
         }
+        // NightOnly block lights flare only at night: at sunset the Stadium masts show none (capture 409),
+        // unlike the car lamps.
+        let night = self.mood.as_ref().is_none_or(|m| m.is_night);
+        for (id, f) in self.block_flares.iter().enumerate() {
+            let d2 = (f.pos - camera.position).length_squared();
+            let Some(&tex) = self.flare_tex.get(&f.texture) else { continue };
+            if (f.night_only && !night) || d2 < 1e-10 || d2 > f.radius * f.radius {
+                block_fades[id] = 0.0;
+                continue;
+            }
+            let now = FlareNow {
+                pos: f.pos,
+                dir: f.dir,
+                cos: (f.cone_deg * 0.5).to_radians().cos(),
+                bias_z: f.bias_z,
+                size: f.size,
+                color: f.color,
+                intensity: f.intensity,
+            };
+            add(id, &mut block_fades[id], tex, now);
+        }
+        self.flare_fade = fades;
         let queued = self.sun_occ.queue_flares(candidates).len();
         probes.truncate(queued);
         self.particles.set_flare_probes(&self.device, &self.queue, &probes);
@@ -3552,7 +3701,7 @@ impl SceneRenderer {
     pub fn set_block_flares(&mut self, flares: Vec<crate::blocklight::BlockFlare>) {
         self.block_flares = flares;
         self.flare_fade.clear();
-        self.sun_occ.reset_flares(self.block_flares.len());
+        self.sun_occ.reset_flares(self.flare_count());
         self.views.clear();
         self.load_flare_textures();
     }
@@ -3568,7 +3717,7 @@ impl SceneRenderer {
         self.views.resize_with(len, || None);
         let incoming = self.views[k].take().unwrap_or_else(|| {
             let mut sun_occ = crate::sunocc::SunOcclusion::new(&self.device);
-            sun_occ.reset_flares(self.block_flares.len());
+            sun_occ.reset_flares(self.flare_count());
             ViewState { sun_occ, flare_fade: Vec::new(), flare_clock: None, cache: None }
         });
         let cache = self.swap_view_cache(incoming.cache);
@@ -3735,15 +3884,35 @@ impl SceneRenderer {
         self.pending_blocks = blocks;
     }
 
+    /// Marks the groups of the backdrop (`crate::tie::BACKDROP`), which cast no sun shadow, and takes the mark off the blocks.
+    fn mark_backdrop(&mut self, scene: &RenderScene) {
+        let blocks = &self.pending_blocks;
+        let marked = |si: &u32| blocks.len() == scene.instances.len() && blocks.get(*si as usize).is_some_and(|b| b & crate::tie::BACKDROP != 0);
+        self.backdrop = self
+            .groups
+            .iter()
+            .map(|g| self.scene_index[g.first_instance as usize..(g.first_instance + g.count) as usize].iter().all(marked))
+            .collect();
+        for b in &mut self.pending_blocks {
+            *b &= !crate::tie::BACKDROP;
+        }
+    }
+
     /// Ranks of blocks with faces in one plane (`crate::tie`) into the instances.
     fn rank_blocks(&mut self, scene: &RenderScene) {
         let mut blocks = std::mem::take(&mut self.pending_blocks);
-        if blocks.len() != scene.instances.len() {
+        if blocks.len() != scene.instances.len() || blocks.iter().all(|b| *b == 0) {
             blocks = blocks_by_origin(&scene.instances);
         }
         let mut at = Vec::new();
         let mut parts = Vec::new();
+        // Every strip of grass is a face of its own: on a large open ground they alone took gigabytes here.
+        let blades = self.groups.iter().filter(|g| self.is_blades(g)).map(|g| g.count).sum::<u32>();
+        let skip_blades = blades > BLADES_OF_A_STADIUM;
         for g in self.groups.iter().filter(|g| !matches!(g.class, MaterialClass::Sky | MaterialClass::Water)) {
+            if skip_blades && self.is_blades(g) {
+                continue;
+            }
             for k in g.first_instance..g.first_instance + g.count {
                 let si = self.scene_index[k as usize] as usize;
                 let (Some(i), Some(&block)) = (scene.instances.get(si), blocks.get(si)) else { continue };
@@ -4094,6 +4263,7 @@ impl SceneRenderer {
             self.env.clouds_gain = clouds_gain(source.as_ref());
             let shade_y = ambient_shade_y(self.mood.as_ref().map_or("", |m| m.environment.as_str()));
             self.env.vlit_ambient = vlit_ambient(source.as_ref(), shade_y);
+            self.env.water_fog = self.mood.as_ref().and_then(|m| underwater::water_fog(source.as_ref(), m));
             if let Some(p) = self.mood.as_ref().and_then(|m| source.prelight(&m.environment)) {
                 self.env.prelight = p;
             }
@@ -4264,9 +4434,10 @@ impl SceneRenderer {
             let (mut amb_layer, mut refl_layer) = (0, 0);
             if is_block(shading)
                 && let Some(d) = &desc
-                && let (Some(a), Some(r)) = (d.bitmap("CubeAmbient"), d.bitmap("ReflectSoft"))
+                && let (a, Some(r)) = (d.bitmap("CubeAmbient"), d.bitmap("ReflectSoft"))
+                && (a.is_some() || (d.no_ambient() && self.debug_features & 2147483648 == 0))
             {
-                amb_layer = layer(&mut amb_paths, a);
+                amb_layer = a.map_or(0, |a| layer(&mut amb_paths, a));
                 refl_layer = layer(&mut refl_paths, r);
                 if fresnel.is_none() {
                     fresnel = d.shader_fresnel.as_deref().or(d.bitmap("Fresnel")).map(str::to_string);
@@ -4278,6 +4449,8 @@ impl SceneRenderer {
             }
             visible.push(class.is_some());
             let class = class.unwrap_or(MaterialClass::Opaque);
+            let two_pass = desc.as_ref().is_some_and(|d| cut_in_two_passes(d, class, shading));
+            let class = if two_pass { MaterialClass::AlphaTest } else { class };
             let slot = diffuse.as_ref().map_or(0, |p| self.slot_for(p, mi as u32));
             let c = if self.slots[slot as usize].state == SlotState::Loaded && slot != 0 {
                 [1.0; 3]
@@ -4361,7 +4534,7 @@ impl SceneRenderer {
             self.materials.push(GpuMaterial {
                 color: [c[0], c[1], c[2], 1.0],
                 slot,
-                class: class.index() | desc.as_ref().map_or(0, |d| crate::matmask::of_desc(d) | crate::improved::light_class(d)),
+                class: class.index() | desc.as_ref().map_or(0, |d| crate::matmask::of_desc(d) | crate::improved::light_class(d) | sampling_bits(d)),
                 flags: crate::env::material_flags(&m.source_path)
                     | if src_one { crate::env::MATERIAL_FLAG_SRC_ONE } else { 0 }
                     | if flat_lake { crate::env::MATERIAL_FLAG_FLAT_LAKE } else { 0 }
@@ -4377,6 +4550,12 @@ impl SceneRenderer {
                     | if desc.as_ref().is_some_and(MaterialDesc::self_illum) { crate::env::MATERIAL_FLAG_SELF_ILLUM } else { 0 }
                     | if desc.as_ref().is_some_and(MaterialDesc::island_windows) { crate::env::MATERIAL_FLAG_WINDOWS } else { 0 }
                     | if desc.as_ref().is_some_and(MaterialDesc::one_sided) { crate::env::MATERIAL_FLAG_ONE_SIDED } else { 0 }
+                    | if is_block(shading) && self.debug_features & 2147483648 == 0 && desc.as_ref().is_some_and(MaterialDesc::no_ambient) {
+                        crate::env::MATERIAL_FLAG_NO_AMBIENT
+                    } else {
+                        0
+                    }
+                    | if desc.as_ref().is_some_and(MaterialDesc::blends_edges) { crate::env::MATERIAL_FLAG_BLEND_EDGES } else { 0 }
                     | if desc.as_ref().is_some_and(MaterialDesc::vertex_lit) { crate::env::MATERIAL_FLAG_VLIT } else { 0 }
                     | if desc.as_ref().is_some_and(|d| d.vertex_lit() && d.two_sided_light()) {
                         crate::env::MATERIAL_FLAG_VLIT_2SIDED
@@ -4407,7 +4586,12 @@ impl SceneRenderer {
             classes.push(class);
             // Without bindless a draw binds its material's textures: one group per material.
             mat_slots.push(if self.caps.bindless { slot } else { mi as u32 });
-            mat_shading.push(class_pipeline_shading(class, shading, self.materials[mi].flags));
+            mat_shading.push(if two_pass {
+                let one_sided = self.materials[mi].flags & crate::env::MATERIAL_FLAG_ONE_SIDED != 0;
+                SHADING_CUT | if one_sided { SHADING_ONE_SIDED } else { 0 }
+            } else {
+                class_pipeline_shading(class, shading, self.materials[mi].flags)
+            });
             mat_lm_set.push(desc.as_ref().and_then(lightmap_uv_set));
         }
         self.material_time = t0.elapsed();
@@ -4597,6 +4781,7 @@ impl SceneRenderer {
         self.dome_height = dome_height(scene, &built.groups, &built.scene_index);
         let scene_water = water_heights(scene, &built.groups, &built.scene_index);
         self.water_level = common_height(&scene_water);
+        self.water = crate::water::Water::of(scene, self.mood.as_ref().map_or("", |m| m.environment.as_str()));
         self.dyn_water = dynwater::DynWater { scene: scene_water, ..Default::default() };
         self.update_reflection();
         self.groups = built.groups;
@@ -4633,6 +4818,7 @@ impl SceneRenderer {
                 }
             }
         }
+        self.mark_backdrop(scene);
         self.rank_blocks(scene);
         self.horizon_groups = (0..self.groups.len() as u32)
             .filter(|&gi| {
@@ -4740,6 +4926,8 @@ impl SceneRenderer {
             }
         }
         self.load_flare_textures();
+        self.flare_fade.clear();
+        self.sun_occ.reset_flares(self.flare_count());
         self.sun = None;
         self.sun_occ.reset();
         self.views.clear();
@@ -4940,7 +5128,7 @@ impl SceneRenderer {
             }
         }
         self.materials[table] = gm;
-        if let Some(c) = MaterialClass::ALL.get(gm.class as usize)
+        if let Some(c) = MaterialClass::ALL.get((gm.class & 0xffff) as usize)
             && let Some(d) = self.dyn_materials.get_mut(dm as usize)
         {
             d.class = *c;
@@ -5145,7 +5333,7 @@ impl SceneRenderer {
             *c = bits;
         }
         if let Some(m) = self.materials.get_mut(self.scene_material_count + mat as usize) {
-            m.class = (m.class & 0xff) | bits;
+            m.class = (m.class & 0xffff_00ff) | bits;
             self.dyn_dirty = true;
         }
         if stem.contains("CarSkin")
@@ -5272,7 +5460,26 @@ impl SceneRenderer {
         self.dyn_dirty = true;
     }
 
+    /// Bytes the vertices, and as many the indices, of all dynamic meshes may take. They lie in one buffer each, and a
+    /// device takes one of 256 MB for certain; asking for more ends the program.
+    fn dynamic_limit(&self) -> usize {
+        DYNAMIC_BYTES.min((self.device.limits().max_buffer_size / 4 * 3) as usize)
+    }
+
+    /// How many more bytes of meshes are drawn as they are.
+    pub fn dynamic_room(&self) -> usize {
+        let used = (self.dyn_verts.len() * size_of::<GpuVertex>()).max(self.dyn_idx.len() * 4);
+        self.dynamic_limit().saturating_sub(used)
+    }
+
+    fn dynamic_fits(&self, mesh: &Mesh, times: usize) -> bool {
+        times * (mesh.vertices.len() * size_of::<GpuVertex>()).max(mesh.indices.len() * 4) <= self.dynamic_room()
+    }
+
+    /// Without room for the mesh it becomes the box around it: whatever stops a car can still be seen.
     pub fn add_dynamic_mesh(&mut self, mesh: &Mesh, material: DynamicMaterial) -> DynamicMeshId {
+        let boxed = (!self.dynamic_fits(mesh, 1)).then(|| box_around(mesh));
+        let mesh = boxed.as_ref().unwrap_or(mesh);
         let (center, radius) = mesh_bounds(&mesh.vertices);
         let (lo, hi) = mesh_aabb(&mesh.vertices);
         let range = MeshRange {
@@ -5300,10 +5507,38 @@ impl SceneRenderer {
         self.dyn_meshes.push(DynMesh {
             range,
             material: mat_idx,
+            room: [mesh.vertices.len(), mesh.indices.len()],
         });
         // uploaded once before the next frame instead of per mesh
         self.dyn_dirty = true;
         DynamicMeshId(self.dyn_meshes.len() as u32 - 1)
+    }
+
+    /// Another shape under the same id, for a mesh that changes while the player looks. It is written over the old one
+    /// where that has room; else it gets twice the room at the end, so that changing often does not fill the memory.
+    pub fn replace_dynamic_mesh(&mut self, id: DynamicMeshId, mesh: &Mesh) {
+        let Some(room) = self.dyn_meshes.get(id.0 as usize).map(|m| m.room) else { return };
+        let grows = mesh.vertices.len() > room[0] || mesh.indices.len() > room[1];
+        let boxed = (grows && !self.dynamic_fits(mesh, 2)).then(|| box_around(mesh));
+        let mesh = boxed.as_ref().unwrap_or(mesh);
+        let dm = &mut self.dyn_meshes[id.0 as usize];
+        let need = [mesh.vertices.len(), mesh.indices.len()];
+        if need[0] > dm.room[0] || need[1] > dm.room[1] {
+            dm.room = need.map(|n| n * 2);
+            (dm.range.base_vertex, dm.range.first_index) = (self.dyn_verts.len() as i32, self.dyn_idx.len() as u32);
+            self.dyn_verts.resize(self.dyn_verts.len() + dm.room[0], bytemuck::Zeroable::zeroed());
+            self.dyn_idx.resize(self.dyn_idx.len() + dm.room[1], 0);
+        }
+        let r = &mut dm.range;
+        r.index_count = need[1] as u32;
+        (r.center, r.radius) = mesh_bounds(&mesh.vertices);
+        (r.lo, r.hi) = mesh_aabb(&mesh.vertices);
+        let (v, i) = (r.base_vertex as usize, r.first_index as usize);
+        for (to, from) in self.dyn_verts[v..].iter_mut().zip(&mesh.vertices) {
+            *to = convert_vertex(from, [0.0; 2], [0.0; 2]);
+        }
+        self.dyn_idx[i..i + need[1]].copy_from_slice(&mesh.indices);
+        self.dyn_dirty = true;
     }
 
     /// Clear glass: the vertex colours carry the opacity, and each face shows from its front only.
@@ -5333,7 +5568,7 @@ impl SceneRenderer {
             self.materials.push(dyn_gpu_material(&copy, slot));
             self.dyn_materials.push(copy);
             self.dyn_tmvs_class.push(0);
-            self.dyn_meshes.push(DynMesh { range, material: self.dyn_materials.len() as u32 - 1 });
+            self.dyn_meshes.push(DynMesh { range, material: self.dyn_materials.len() as u32 - 1, room: [0; 2] });
             out.insert(DynamicMeshId(i as u32), DynamicMeshId(self.dyn_meshes.len() as u32 - 1));
         }
         self.dyn_dirty = true;
@@ -5697,6 +5932,7 @@ impl SceneRenderer {
         water[3] = e.water_alpha;
         let (blk_n, blk) = self.block_light_globals();
         let (imp, imp_spot_vp, imp_spot) = self.improved_globals();
+        let (holes, hole_count) = portal::holes(self.portals.as_ref(), cam.position);
         let g = Globals {
             view_proj: (proj * cam.view).to_cols_array_2d(),
             sky_view_proj: sky_vp.to_cols_array_2d(),
@@ -5814,8 +6050,8 @@ impl SceneRenderer {
             shadow_view_proj2: self.shadow_vp_static.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
             shadow3: [
                 f32::from(u8::from(self.shadow_vp_static.is_some())),
-                // Four corner taps like the original's SoftShadow; over a lightmap one texel apart: a single tap left
-                // stair-stepped bands on the StadiumA1 start block (0 would select one tap in the shader).
+                // Four corner taps like the original's SoftShadow; over a lightmap (without the fine cascade) one texel
+                // apart: a single tap left stair-stepped bands on the StadiumA1 start block.
                 if self.has_lightmap && self.settings.lightmap { 1.0 } else { 0.5 } / self.shadow.size as f32,
                 STATIC_SHADOW_EXTENT,
                 2.5 * STATIC_SHADOW_EXTENT / self.shadow.size as f32,
@@ -5830,7 +6066,7 @@ impl SceneRenderer {
                 self.shadow_box.1,
                 f32::from(u8::from(self.fine.vp.is_some())),
                 (self.shadow.layers.len() - 1) as f32,
-                2.5 * FINE_SHADOW_EXTENT / self.shadow.size as f32,
+                2.5 * self.fine.half.max_element() / self.shadow.size as f32,
             ],
             car_lfm: [self.car_lfm, f32::from(u8::from(self.car_lfm_on())), 0.0, 0.0],
             blk_n,
@@ -5841,13 +6077,13 @@ impl SceneRenderer {
             tmvs: self.tmvs_engine_globals(),
             ghost_tint: self.ghost_tint().unwrap_or_default(),
             scale: self.scale_globals(),
-            car_lamp_n: [self.car_lamps.len() as f32, 0.0, 0.0, 0.0],
+            car_lamp_n: [self.car_lamps.len() as f32, hole_count as f32, 0.0, 0.0],
             car_lamp_vp: std::array::from_fn(|k| self.car_lamps.get(k).map_or([[0.0; 4]; 4], |l| l.view_proj.to_cols_array_2d())),
             car_lamp: std::array::from_fn(|k| self.car_lamps.get(k).map_or([0.0; 4], |l| l.pos.extend(l.dark).to_array())),
             shadow5: [
-                self.shadow_vp_wide.map_or(0.0, |_| (self.shadow_layers() - 1) as f32),
+                self.shadow_vp_wide.map_or(0.0, |_| (self.shadow_layers() - 2) as f32),
                 self.shadow_vp_wide.map_or(0.0, |(_, e)| 2.5 * e / self.shadow.size as f32),
-                0.0,
+                f32::from(u8::from(self.has_lightmap && self.settings.lightmap && self.fine.vp.is_some())),
                 0.0,
             ],
             shadow_view_projw: self.shadow_vp_wide.map_or(Mat4::IDENTITY, |(vp, _)| vp).to_cols_array_2d(),
@@ -5859,6 +6095,15 @@ impl SceneRenderer {
                 0.0,
             ],
             free_rows: self.free_rows,
+            holes,
+            sea: self.sea_globals(),
+            under: self.under.map_or([0.0; 4], |u| u.plane.extend(1.0).to_array()),
+            sea_fog: e.water_fog.map_or([[0.0; 4]; crate::env::WATER_FOG_ROWS], |f| {
+                f.map(|r| {
+                    let k = c([r[0], r[1], r[2]]);
+                    [k[0], k[1], k[2], r[3]]
+                })
+            }),
         };
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&g));
@@ -5885,7 +6130,7 @@ impl SceneRenderer {
             let mut w_g = g;
             w_g.shadow_view_proj = vp.to_cols_array_2d();
             self.queue
-                .write_buffer(&self.globals_fine_buf, 0, bytemuck::bytes_of(&w_g));
+                .write_buffer(&self.globals_wide_buf, 0, bytemuck::bytes_of(&w_g));
         }
         if self.fine.redraw && let Some(vp) = self.fine.vp {
             let mut fine_g = g;
@@ -5919,11 +6164,20 @@ impl SceneRenderer {
         if c == MaterialClass::Sky {
             return (Vec::new(), list.clone());
         }
+        if above && c == MaterialClass::AlphaTest {
+            // The scenery cut-outs take the place of the solid part (`reflect_cut`).
+            let reaches = |gi: &u32| self.groups[*gi as usize].center.y + self.groups[*gi as usize].radius > level;
+            return list.iter().copied().filter(reaches).partition(|&gi| self.groups[gi as usize].shading & SHADING_CUT != 0);
+        }
         let solid_class = c == MaterialClass::Opaque || (!above && c == MaterialClass::Underwater);
         let split = solid_class && self.debug_features & 2097152 == 0;
         let (mut solid, mut rest) = (Vec::new(), Vec::new());
         for &gi in list {
             let g = &self.groups[gi as usize];
+            // The original's mirror takes the scenery cut-outs (visible id `Reflected`), its refraction does not (`Refracted`).
+            if g.shading & SHADING_CUT != 0 {
+                continue;
+            }
             let (reaches, wholly) = if above {
                 (g.center.y + g.radius > level, g.center.y - g.radius > level)
             } else {
@@ -5946,18 +6200,18 @@ impl SceneRenderer {
         mode: DrawMode,
         k: usize,
         fixed_runs: &[(u64, u32); FIXED_LISTS],
-        pipes: [&wgpu::RenderPipeline; 2],
+        pipes: [Option<&wgpu::RenderPipeline>; 2],
         st: &mut FrameStats,
     ) {
         let (c, above) = WATER_LISTS[k];
         if mode == DrawMode::Indirect {
-            for (part, p) in pipes.into_iter().enumerate() {
+            for (part, p) in pipes.into_iter().enumerate().filter_map(|(part, p)| Some((part, p?))) {
                 self.encode_fixed_indirect(pass, bind0, fixed_runs[2 * k + part], p, st);
             }
         } else {
             let (solid, rest) = self.water_side(c, above);
-            for (list, p) in [(&solid, pipes[0]), (&rest, pipes[1])] {
-                self.encode_list_in(pass, bind0, c, list, st, Some(p));
+            for (list, p) in [(&solid, pipes[0]), (&rest, pipes[1])].into_iter().filter(|(_, p)| p.is_some()) {
+                self.encode_list_in(pass, bind0, c, list, st, p);
             }
         }
     }
@@ -6025,6 +6279,10 @@ impl SceneRenderer {
         self.settings.draw_mode == DrawMode::Indirect && self.caps.bindless && self.caps.indirect_first_instance
     }
 
+    fn is_blades(&self, g: &DrawGroup) -> bool {
+        self.instances.get(g.first_instance as usize).is_some_and(|i| i.misc[3] & INSTANCE_FENCE != 0)
+    }
+
     fn plan(&mut self, cam: &Camera) {
         for v in &mut self.visible {
             v.clear();
@@ -6034,6 +6292,10 @@ impl SceneRenderer {
         for (i, g) in self.groups.iter().enumerate() {
             if g.class != MaterialClass::Sky && cull && !frustum.sphere_visible(g.center, g.radius)
             {
+                continue;
+            }
+            // Switch 0x40000000 draws them anyway (same image).
+            if self.debug_features & 0x4000_0000 == 0 && self.is_blades(g) && crate::improved::blades_collapsed(g.center, g.radius, cam.position) {
                 continue;
             }
             self.visible[class_slot(g.class)].push(i as u32);
@@ -6111,6 +6373,21 @@ impl SceneRenderer {
     ) {
         if list.is_empty() {
             return;
+        }
+        if class == MaterialClass::AlphaTest && pipeline.is_none() {
+            let (cut, rest): (Vec<u32>, Vec<u32>) = list.iter().copied().partition(|&gi| self.groups[gi as usize].shading & SHADING_CUT != 0);
+            if !cut.is_empty() {
+                self.encode_list_in(enc, bind0, class, &rest, st, None);
+                for side in [0, SHADING_ONE_SIDED] {
+                    let part: Vec<u32> = cut.iter().copied().filter(|&gi| self.groups[gi as usize].shading & SHADING_ONE_SIDED == side).collect();
+                    self.encode_list_in(enc, bind0, class, &part, st, Some(&self.pipes.cut_depth[usize::from(side != 0)]));
+                }
+                for side in [0, SHADING_ONE_SIDED] {
+                    let part: Vec<u32> = cut.iter().copied().filter(|&gi| self.groups[gi as usize].shading & SHADING_ONE_SIDED == side).collect();
+                    self.encode_list_in(enc, bind0, class, &part, st, Some(&self.pipes.cut_color[usize::from(side != 0)]));
+                }
+                return;
+            }
         }
         enc.set_bind_group(0, Some(bind0), &[]);
         enc.set_vertex_buffer(0, Some(self.vbuf.slice(..)));
@@ -6218,10 +6495,11 @@ impl SceneRenderer {
         }
         self.plan(camera);
         let wire = self.settings.debug_view == DebugView::Wireframe && self.pipes.wire.is_some();
+        self.under = self.under_water(camera).filter(|_| !wire && self.debug_features & 64 == 0);
         let reflection = self.reflection.is_some()
             && !wire
             && self.debug_features & 64 == 0
-            && (self.dyn_water.on || !self.visible[class_slot(MaterialClass::Water)].is_empty());
+            && (self.dyn_water.on || self.under.is_some() || !self.visible[class_slot(MaterialClass::Water)].is_empty());
         let roles = self.shadow_roles.clone();
         let car = |i: usize| ShadowRoles::role(roles.as_ref(), i) == ROLE_CAR;
         // The car casts: the first opaque, untinted dynamic object (of the car role) is the focus.
@@ -6309,14 +6587,15 @@ impl SceneRenderer {
         self.dyn_roles.clear();
         let eye = camera.position;
         let tinted = if self.ghost_tint().is_some() { self.ghost_cars.clone() } else { 0..0 };
-        let mut sorted: Vec<(&DynamicObject, MaterialClass, u32, u8, bool)> = dynamic
+        let mut sorted: Vec<(&DynamicObject, MaterialClass, u32, u8, bool, Option<Vec4>)> = dynamic
             .iter()
             .enumerate()
             .filter(|(_, o)| (o.mesh.0 as usize) < self.dyn_meshes.len())
             .map(|(i, o)| {
                 let dm = &self.dyn_meshes[o.mesh.0 as usize];
                 let (c, flags) = class_of(i, o, self.dyn_materials[dm.material as usize].class);
-                (o, c, flags, ShadowRoles::role(roles.as_ref(), i), tinted.contains(&i))
+                let cut = self.cuts.iter().find(|(r, _)| r.contains(&i)).map(|(_, plane)| *plane);
+                (o, c, flags, ShadowRoles::role(roles.as_ref(), i), tinted.contains(&i), cut)
             })
             .collect();
         // Own-ghost parts last, far to near (the original sorts each blended part by depth); the others keep their order.
@@ -6325,7 +6604,7 @@ impl SceneRenderer {
             let far_first = if glass { u32::MAX - o.transform.w_axis.truncate().distance(eye).to_bits() } else { 0 };
             (glass, far_first, o.mesh.0, *c)
         });
-        for (o, class, flags, role, tint) in sorted {
+        for (o, class, flags, role, tint, cut) in sorted {
             self.dyn_roles.push(role);
             let dm = &self.dyn_meshes[o.mesh.0 as usize];
             let table = (self.scene_material_count + dm.material as usize) as u32;
@@ -6333,6 +6612,9 @@ impl SceneRenderer {
             let mut inst =
                 GpuInstance::new(o.transform, [0.0; 4], table, class, pack_rgba8(o.tint));
             inst.misc[3] = flags;
+            if let Some(plane) = cut {
+                (inst.lm, inst.misc[3]) = (plane.to_array(), flags | INSTANCE_CUT);
+            }
             self.dyn_scratch.push(inst);
             let glass = flags & INSTANCE_GHOST_GLASS != 0;
             match self.dyn_draws.last() {
@@ -6474,7 +6756,7 @@ impl SceneRenderer {
             self.static_shadow_redraw = false;
         }
         if self.wide_shadow_redraw && let Some((vp, _)) = self.shadow_vp_wide {
-            self.encode_static_map(encoder, &mut st, None, vp, 3, self.shadow_layers() as usize - 1);
+            self.encode_static_map(encoder, &mut st, None, vp, 4, self.shadow_layers() as usize - 2);
             self.wide_shadow_redraw = false;
         }
         if self.fine.redraw {
@@ -6490,7 +6772,7 @@ impl SceneRenderer {
         }
         // Reflection: what the main camera sees above the water, mirrored (objects outside the
         // main frustum are missing from it), then the background.
-        if reflection && let Some(rf) = &self.reflection {
+        if reflection && self.under.is_none_or(|u| !u.whole) && let Some(rf) = &self.reflection {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tmf-render-water-reflection"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6519,8 +6801,16 @@ impl SceneRenderer {
                 if !world && WATER_LISTS[k].0 != MaterialClass::Sky {
                     continue;
                 }
-                self.encode_water_list(&mut pass, &rf.bind, mode, k, &fixed_runs, [&self.pipes.reflect_solid, p], &mut st);
+                let [cut_depth, cut_color] = &self.pipes.reflect_cut;
+                let cut = WATER_LISTS[k].0 == MaterialClass::AlphaTest;
+                self.encode_water_list(&mut pass, &rf.bind, mode, k, &fixed_runs, [Some(if cut { cut_depth } else { &self.pipes.reflect_solid }), Some(p)], &mut st);
+                if cut {
+                    self.encode_water_list(&mut pass, &rf.bind, mode, k, &fixed_runs, [Some(cut_color), None], &mut st);
+                }
                 self.encode_dyn_water_list(&mut pass, &rf.bind, k, p, &mut st);
+                if cut {
+                    st.draw_calls += self.sprites.encode_mirror(&mut pass, &rf.bind, |m| self.mat_bind(Some(m)));
+                }
             }
             drop(pass);
             if let Some(m) = &self.mirror_mips {
@@ -6529,7 +6819,7 @@ impl SceneRenderer {
         }
         // Refraction: the main camera's view of what lies below the water level; alpha
         // holds the depth below the water (0 = nothing drawn).
-        if reflection && self.water_reads_refraction() && let Some(rf) = &self.reflection {
+        if reflection && (self.under.is_some() || self.water_reads_refraction()) && let Some(rf) = &self.reflection {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tmf-render-water-refraction"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6537,7 +6827,7 @@ impl SceneRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Clear(underwater::clear(self.env.water_fog.as_ref(), self.format)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -6554,13 +6844,17 @@ impl SceneRenderer {
                 multiview_mask: None,
             });
             if self.debug_features & 128 == 0 {
-                if let Some([x, y, w, h]) = self.refraction_rect(camera, rf.size) {
+                if self.under.is_some() {
+                    let [w, h] = underwater::size(rf.size);
+                    pass.set_viewport(0.0, 0.0, w, h, 0.0, 1.0);
+                } else if let Some([x, y, w, h]) = self.refraction_rect(camera, rf.size) {
                     pass.set_scissor_rect(x, y, w, h);
                 }
                 for (k, p) in [&self.pipes.refract_opaque, &self.pipes.refract_opaque, &self.pipes.refract_cutout].into_iter().enumerate() {
-                    self.encode_water_list(&mut pass, &rf.bind, mode, 3 + k, &fixed_runs, [&self.pipes.refract_solid, p], &mut st);
+                    self.encode_water_list(&mut pass, &rf.bind, mode, 3 + k, &fixed_runs, [Some(&self.pipes.refract_solid), Some(p)], &mut st);
                     self.encode_dyn_water_list(&mut pass, &rf.bind, 3 + k, p, &mut st);
                 }
+                self.encode_dyn_refraction(&mut pass, &rf.bind, &mut st);
             }
         }
         // The picture in a portal gets its post-processing with the image around it.
@@ -6808,7 +7102,7 @@ impl SceneRenderer {
                 }
                 mark(&mut pass, &self.timing, TS_OPAQUE);
                 self.encode_dynamic(&mut pass, false, &mut st);
-                if let Some(p) = self.portals.as_ref().filter(|_| self.nested.is_none()) {
+                if let Some(p) = self.portals.as_ref().filter(|_| self.under.is_none()) {
                     st.draw_calls += p.encode(&mut pass, &self.bind0, false);
                 }
                 if !self.sprites.is_empty() {
@@ -6873,13 +7167,14 @@ impl SceneRenderer {
                     });
                 }
                 self.encode_dynamic(&mut pass, true, &mut st);
-                if let Some(p) = self.portals.as_ref().filter(|_| self.nested.is_none()) {
+                if let Some(p) = self.portals.as_ref().filter(|_| self.under.is_none()) {
                     st.draw_calls += p.encode(&mut pass, &self.bind0, true);
                 }
                 if self.debug_features & 4096 != 0 {
                     st.draw_calls += self.particles.encode_sky(&mut pass, &self.bind0);
                 }
                 st.draw_calls += self.particles.encode(&mut pass, &self.bind0);
+                self.encode_under_water(&mut pass, &mut st);
                 mark(&mut pass, &self.timing, TS_TRANSPARENT);
             }
         }
@@ -7050,7 +7345,15 @@ impl SceneRenderer {
         pass.set_vertex_buffer(2, self.light_mask_buf.slice(..));
         pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
         st.bind_group_switches += 1;
-        for &(offset, count, shading) in runs {
+        // Runs are ordered by shading, so the two-pass cut-outs come last.
+        let cut = if pipeline.is_none() && class == MaterialClass::AlphaTest {
+            runs.partition_point(|r| r.2 & SHADING_CUT == 0)
+        } else {
+            runs.len()
+        };
+        let depth = runs[cut..].iter().map(|r| (r, Some(&self.pipes.cut_depth[usize::from(r.2 & SHADING_ONE_SIDED != 0)])));
+        let order = runs[..cut].iter().map(|r| (r, pipeline)).chain(depth).chain(runs[cut..].iter().map(|r| (r, None)));
+        for (&(offset, count, shading), pipeline) in order {
             pass.set_pipeline(pipeline.unwrap_or_else(|| self.pipes.for_class(class, shading)));
             multi_draw(pass, &self.indirect_buf, offset, count);
             st.draw_calls += 1;
@@ -7102,18 +7405,17 @@ impl SceneRenderer {
             let r = self.dyn_meshes[mesh as usize].range;
             // Only instances inside the cascade; glass and other transparent parts cast nothing, but
             // the translucent ghost cars (opaque materials drawn with a tint) do.
-            for i in first..end {
+            let casts = |i: u32| {
                 let inst = &self.dyn_scratch[i as usize];
                 let ghost = inst.misc[3] & INSTANCE_ALPHA_FROM_TINT != 0;
-                if self.dyn_roles[i as usize] != ROLE_CAR || class.is_transparent() && !ghost || ghost && !tinted {
-                    continue;
-                }
                 let t = &inst.rows;
-                let p = Vec3::new(t[0][3], t[1][3], t[2][3]);
-                if p.distance(self.shadow_focus) <= reach {
-                    pass.draw_indexed(r.first_index..r.first_index + r.index_count, r.base_vertex, i..i + 1);
-                    st.draw_calls += 1;
-                }
+                self.dyn_roles[i as usize] == ROLE_CAR
+                    && (ghost && tinted || !ghost && !class.is_transparent())
+                    && Vec3::new(t[0][3], t[1][3], t[2][3]).distance(self.shadow_focus) <= reach
+            };
+            for run in runs_of(first..end, casts) {
+                pass.draw_indexed(r.first_index..r.first_index + r.index_count, r.base_vertex, run);
+                st.draw_calls += 1;
             }
         }
     }
@@ -7170,19 +7472,26 @@ impl SceneRenderer {
             // Also after a reset of the key (new scene, new maps).
             self.fine.key = None;
             self.static_shadow_key = Some(key);
-            self.shadow_vp_static = static_shadow_view_proj(d, centre, STATIC_SHADOW_EXTENT, self.shadow.size);
+            self.shadow_vp_static = static_shadow_view_proj(d, centre, Vec2::splat(STATIC_SHADOW_EXTENT), self.shadow.size);
             self.static_shadow_redraw = self.shadow_vp_static.is_some();
         }
-        // Not over a lightmap: there the wide cascade is matched to the captures.
-        if baked || self.quality.shadows < QualityLevel::Medium || self.debug_features & 536870912 != 0 {
+        // The improved shadows over a lightmap are tuned to the wide cascade.
+        let improved = baked && self.improved & crate::improved::IMPROVED_SHADOWS != 0;
+        if improved || self.quality.shadows < QualityLevel::Medium || self.debug_features & 536870912 != 0 {
             self.fine = FineShadow::default();
             return;
         }
-        let snap = (camera.position / FINE_SHADOW_SNAP).round();
-        let key = [snap.x as i32, snap.y as i32, snap.z as i32, key[3], key[4], key[5]];
+        let (step, reach) = if baked && self.debug_features & 2147483648 == 0 {
+            (FINE_SPLIT_SNAP, hold_reach(self.fine.reach, fine_reach(camera)))
+        } else {
+            (FINE_SHADOW_SNAP, [0; 2])
+        };
+        let snap = (camera.position / step).round();
+        let key = [snap.x as i32, snap.y as i32, snap.z as i32, key[3], key[4], key[5], reach[0], reach[1]];
         if self.fine.key != Some(key) {
-            let vp = static_shadow_view_proj(d, snap * FINE_SHADOW_SNAP, FINE_SHADOW_EXTENT, self.shadow.size);
-            self.fine = FineShadow { vp, key: Some(key), redraw: vp.is_some() };
+            let half = if reach == [0; 2] { Vec2::splat(FINE_SHADOW_EXTENT) } else { fine_half(d, reach) };
+            let vp = static_shadow_view_proj(d, snap * step, half, self.shadow.size);
+            self.fine = FineShadow { vp, key: Some(key), redraw: vp.is_some(), half, reach };
         }
     }
 
@@ -7198,7 +7507,7 @@ impl SceneRenderer {
         }
         let extent = ((hi - lo) * 0.5).max_element().min(WIDE_SHADOW_MAX);
         (extent > STATIC_SHADOW_EXTENT)
-            .then(|| static_shadow_view_proj(sun_dir, (lo + hi) * 0.5, extent, self.shadow.size))
+            .then(|| static_shadow_view_proj(sun_dir, (lo + hi) * 0.5, Vec2::splat(extent), self.shadow.size))
             .flatten()
             .map(|vp| (vp, extent))
     }
@@ -7412,6 +7721,9 @@ impl SceneRenderer {
         let mut opaque = Vec::new();
         let mut cut = Vec::new();
         for (gi, g) in self.groups.iter().enumerate() {
+            if self.backdrop.get(gi) == Some(&true) {
+                continue;
+            }
             if !frustum.sphere_visible(g.center, g.radius) || (baked && !self.lm_casters.get(gi).copied().unwrap_or(false)) {
                 continue;
             }
@@ -7499,6 +7811,9 @@ impl SceneRenderer {
 
     /// The packs of the compare split's other side; empty: the game's image, and their targets are freed.
     pub fn set_other_packs(&mut self, list: Vec<crate::pack::ActivePack>, reset_history: bool) {
+        if !crate::MODS {
+            return;
+        }
         self.other_list = list.clone();
         if list.is_empty() {
             self.other_packs = None;
@@ -7805,6 +8120,7 @@ pub(crate) fn shader_source(bindless: bool, slots: u32) -> String {
         format!(
             "@group(1) @binding(0) var textures: binding_array<texture_2d<f32>, {slots}>;
              fn albedo_tex(slot: u32, uv: vec2<f32>) -> vec4<f32> {{ return textureSampleBias(textures[slot], samp, uv, g.scale.x); }}
+             fn albedo_bias(slot: u32, uv: vec2<f32>, bias: f32) -> vec4<f32> {{ return textureSampleBias(textures[slot], samp, uv, g.scale.x + bias); }}
              fn aux_tex(slot: u32, uv: vec2<f32>) -> vec4<f32> {{ return textureSampleBias(textures[slot], lin_samp, uv, g.scale.x); }}
              fn aux_grad(slot: u32, uv: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>) -> vec4<f32> {{ return textureSampleGrad(textures[slot], lin_samp, uv, gx * g.scale.y, gy * g.scale.y); }}
              fn tex_level(slot: u32, uv: vec2<f32>) -> vec4<f32> {{ return textureSampleLevel(textures[slot], lm_samp, uv, 0.0); }}
@@ -7829,6 +8145,12 @@ pub(crate) fn shader_source(bindless: bool, slots: u32) -> String {
         );
         for (name, sig, call, miss) in [
             ("albedo_tex", "uv: vec2<f32>", "textureSampleBias(T, samp, uv, g.scale.x)", "textureSampleBias(tex, samp, uv, g.scale.x)"),
+            (
+                "albedo_bias",
+                "uv: vec2<f32>, bias: f32",
+                "textureSampleBias(T, samp, uv, g.scale.x + bias)",
+                "textureSampleBias(tex, samp, uv, g.scale.x + bias)",
+            ),
             ("aux_tex", "uv: vec2<f32>", "textureSampleBias(T, lin_samp, uv, g.scale.x)", "vec4<f32>(1.0)"),
             (
                 "aux_grad",
@@ -7857,6 +8179,11 @@ pub(crate) fn shader_source(bindless: bool, slots: u32) -> String {
     } else {
         body
     }
+}
+
+/// Sampler of the diffuse map in the upper half of the class word (shader.wgsl `mat_tex`): mip bias in sixteenths, address modes.
+fn sampling_bits(d: &MaterialDesc) -> u32 {
+    u32::from((d.lod_bias * 16.0).round().clamp(-127.0, 127.0) as i8 as u8) << 24 | (d.tex_address & 15) << 16
 }
 
 /// Car glass with the `car_glass` shading (shader.wgsl). Not the Stadium car: there the reference capture of the
@@ -8073,8 +8400,7 @@ fn make_bind0(
 /// The sun shadow map, a 1x1 stand-in bound while the map itself is the render target, and the
 /// comparison sampler.
 struct ShadowMap {
-    /// Both car cascades and the static cascade as a 3-layer array (sampled), one view per layer (render targets);
-    /// with the improved spot shadows one more layer per spot.
+    /// One array (sampled) and one view per layer (render targets), see `shadow_layers`.
     view: wgpu::TextureView,
     layers: Vec<wgpu::TextureView>,
     size: u32,
@@ -8082,7 +8408,7 @@ struct ShadowMap {
     sampler: wgpu::Sampler,
     /// `bind0` with `dummy` in place of the map, for the shadow passes of cascade 0 and 1
     /// (each with its own globals).
-    pass_bind: [Option<wgpu::BindGroup>; 4],
+    pass_bind: [Option<wgpu::BindGroup>; 5],
 }
 
 impl ShadowMap {
@@ -8127,14 +8453,14 @@ impl ShadowMap {
                 compare: Some(wgpu::CompareFunction::LessEqual),
                 ..Default::default()
             }),
-            pass_bind: [None, None, None, None],
+            pass_bind: [const { None }; 5],
         }
     }
 }
 
 /// Sphere around the car and the ground its shadow can fall on: a 2.5 m high caster's shadow
 /// runs away from the sun for 2.5 / tan(elevation), capped at 80 m.
-fn shadow_reach(sun_dir: Vec3, focus: Vec3) -> (Vec3, f32) {
+pub(crate) fn shadow_reach(sun_dir: Vec3, focus: Vec3) -> (Vec3, f32) {
     let d = sun_dir.normalize_or_zero();
     let flat = Vec3::new(d.x, 0.0, d.z);
     let len = (2.5 * flat.length() / d.y.max(0.03)).min(80.0);
@@ -8158,6 +8484,21 @@ fn car_lamp_view_proj(pos: Vec3, centre: Vec3) -> Option<Mat4> {
 
 /// Orthographic sun view around `focus`, snapped to whole shadow texels against shimmering.
 /// `None` with the sun at or below the horizon.
+/// The neighbours in `all` that pass `test`, each stretch once.
+fn runs_of(all: std::ops::Range<u32>, test: impl Fn(u32) -> bool) -> impl Iterator<Item = std::ops::Range<u32>> {
+    let mut at = all.start;
+    std::iter::from_fn(move || {
+        while at < all.end && !test(at) {
+            at += 1;
+        }
+        let first = at;
+        while at < all.end && test(at) {
+            at += 1;
+        }
+        (first < at).then_some(first..at)
+    })
+}
+
 /// No caster: every receiver is outside.
 const EMPTY_CASTER_BOUNDS: ([f32; 4], f32) = ([2.0, 2.0, -1.0, -1.0], 2.0);
 
@@ -8204,16 +8545,46 @@ fn shadow_view_proj(sun_dir: Vec3, focus: Vec3, extent: f32, size: u32) -> Optio
     Some(fix * proj * view)
 }
 
-/// Orthographic sun view of a static sun map around `centre`, half width `e`; the eye sits far up the sun direction so that
+/// How far the view reaches from the camera up to `FINE_SPLIT_FAR`: along the ground and up or down (m).
+fn fine_reach(camera: &Camera) -> [f32; 2] {
+    let turn = camera.view.transpose();
+    let (tx, ty) = (1.0 / camera.proj.x_axis.x.abs(), 1.0 / camera.proj.y_axis.y.abs());
+    let mut reach = [0.0f32; 2];
+    for (x, y) in [(tx, ty), (-tx, ty), (tx, -ty), (-tx, -ty)] {
+        let p = turn.transform_vector3(Vec3::new(x, y, -1.0)) * FINE_SPLIT_FAR;
+        reach = [reach[0].max(p.x.hypot(p.z)), reach[1].max(p.y.abs())];
+    }
+    reach
+}
+
+/// `need` in whole steps; a reach that still suffices stays until it is two steps too wide.
+fn hold_reach(now: [i32; 2], need: [f32; 2]) -> [i32; 2] {
+    std::array::from_fn(|k| {
+        let n = (need[k] / FINE_REACH_STEP).ceil().min(1e3) as i32;
+        if n <= now[k] && now[k] < n + 2 { now[k] } else { n }
+    })
+}
+
+/// Half size of the fine cascade for a `reach` in steps: its up axis sees heights at cos and the ground at sin of the sun's
+/// elevation. Room for the snapped centre and the edge the shader leaves out (0.96); never wider than the fixed size.
+fn fine_half(sun_dir: Vec3, reach: [i32; 2]) -> Vec2 {
+    let d = sun_dir.normalize_or_zero();
+    let [ground, up] = reach.map(|r| r as f32 * FINE_REACH_STEP);
+    let off = FINE_SPLIT_SNAP * 0.5 * 3f32.sqrt();
+    let y = (up * d.x.hypot(d.z) + ground * d.y).min(ground.hypot(up));
+    ((Vec2::new(ground, y) + off) / 0.96).min(Vec2::splat(FINE_SHADOW_EXTENT))
+}
+
+/// Orthographic sun view of a static sun map around `centre`, half width and height `e`; the eye sits far up the sun direction so that
 /// casters towards a low sun stay inside the depth range. `None` with the sun at or below the horizon.
-fn static_shadow_view_proj(sun_dir: Vec3, centre: Vec3, e: f32, size: u32) -> Option<Mat4> {
+fn static_shadow_view_proj(sun_dir: Vec3, centre: Vec3, e: Vec2, size: u32) -> Option<Mat4> {
     let d = sun_dir.normalize_or_zero();
     if d.y < 0.03 {
         return None;
     }
     let up = if d.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     let view = glam::camera::rh::view::look_at_mat4(centre + d * STATIC_SHADOW_EYE, centre, up);
-    let proj = glam::camera::rh::proj::directx::orthographic(-e, e, -e, e, 1.0, 2.0 * STATIC_SHADOW_EYE);
+    let proj = glam::camera::rh::proj::directx::orthographic(-e.x, e.x, -e.y, e.y, 1.0, 2.0 * STATIC_SHADOW_EYE);
     let o = (proj * view).project_point3(Vec3::ZERO);
     let half = size as f32 * 0.5;
     let snap = |v: f32| (v * half).round() / half - v;
@@ -8535,6 +8906,8 @@ struct PipeDesc<'a> {
     shading: Option<u32>,
     /// Lean pipeline (`LEAN` in the shader).
     lean: bool,
+    /// `SAMPLED` in the shader.
+    sampled: bool,
     color_writes: wgpu::ColorWrites,
     /// One sample into `crate::added::FORMAT` instead of the scene target.
     added: bool,
@@ -8688,9 +9061,12 @@ fn make_pipelines(
             }),
             Some(crate::matmask::tag_of(d.fs).target()),
         ];
-        let constants = d.shading.map(|s| [("SHADING", f64::from(s)), ("LEAN", f64::from(u8::from(d.lean)))]);
+        let constants = d.shading.map(|s| {
+            [("SHADING", f64::from(s)), ("LEAN", f64::from(u8::from(d.lean))), ("SAMPLED", f64::from(u8::from(d.sampled)))]
+        });
+        let only_sampled = [("SAMPLED", 1.0)];
         let options = wgpu::PipelineCompilationOptions {
-            constants: constants.as_ref().map_or(&[], |c| &c[..]),
+            constants: constants.as_ref().map_or(if d.sampled { &only_sampled[..] } else { &[] }, |c| &c[..]),
             ..Default::default()
         };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -8745,6 +9121,7 @@ fn make_pipelines(
         bias: wgpu::DepthBiasState::default(),
         shading: None,
         lean: false,
+        sampled: false,
         color_writes: wgpu::ColorWrites::ALL,
         added: false,
     };
@@ -8762,6 +9139,7 @@ fn make_pipelines(
     };
     let a2c = settings.alpha_to_coverage && samples > 1;
     let reflect_pipe = |vs: &str, fs: &str, cull: Option<wgpu::Face>, opaque: bool| {
+        let (depth_only, equal) = (fs == "fs_cut_depth_refl", vs == "vs_cut_color_refl");
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tmf-render-reflect"),
             layout: Some(layout),
@@ -8778,14 +9156,22 @@ fn make_pipelines(
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: (!opaque).then_some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: if depth_only {
+                        wgpu::ColorWrites::empty()
+                    } else if !opaque && fs.starts_with("fs_refract") {
+                        wgpu::ColorWrites::COLOR
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
                 })],
             }),
             primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
-                depth_write_enabled: Some(opaque),
-                depth_compare: Some(if opaque {
+                depth_write_enabled: Some(opaque && !equal),
+                depth_compare: Some(if equal {
+                    wgpu::CompareFunction::Equal
+                } else if opaque {
                     wgpu::CompareFunction::Greater
                 } else {
                     wgpu::CompareFunction::GreaterEqual
@@ -8819,8 +9205,18 @@ fn make_pipelines(
             ..base_copy(&base)
         })
     });
+    let cut_pass = |label, vs, fs| PipeDesc { label, vs, fs, shading: Some(SHADING_LEGACY), sampled: true, ..base_copy(&base) };
+    let sides = [None, Some(wgpu::Face::Back)];
     Pipelines {
         prepass,
+        cut_depth: sides.map(|cull| {
+            let fs = if a2c { "fs_cut_depth_a2c" } else { "fs_cut_depth" };
+            make(PipeDesc { cull, a2c, color_writes: wgpu::ColorWrites::empty(), ..cut_pass("tmf-render-cut-depth", "vs_cut_depth", fs) })
+        }),
+        cut_color: sides.map(|cull| {
+            let equal = wgpu::CompareFunction::Equal;
+            make(PipeDesc { cull, compare: equal, depth_write: false, ..cut_pass("tmf-render-cut-color", "vs_cut_color", "fs_cut_color") })
+        }),
         opaque: SHADING_ALL.map(|sh| {
             make(PipeDesc {
                 shading: Some(sh),
@@ -8840,6 +9236,7 @@ fn make_pipelines(
                 fs: if a2c { "fs_alphatest_a2c" } else { "fs_alphatest" },
                 cull: None,
                 a2c,
+                sampled: true,
                 shading: Some(sh),
                 ..base_copy(&base)
             })
@@ -8869,6 +9266,7 @@ fn make_pipelines(
                 },
                 cull: None,
                 a2c,
+                sampled: true,
                 shading: Some(sh),
                 lean: SHADING_LEAN.contains(&sh),
                 ..base_copy(&base)
@@ -8934,7 +9332,7 @@ fn make_pipelines(
             fragment: Some(wgpu::FragmentState {
                 module: shader,
                 entry_point: Some("fs_shadow_cut"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &[("SAMPLED", 1.0)], ..Default::default() },
                 targets: &[],
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -8952,10 +9350,26 @@ fn make_pipelines(
         reflect: reflect_pipe("vs_background_refl", "fs_background", None, false),
         reflect_opaque: reflect_pipe("vs_world_refl", "fs_reflect", Some(wgpu::Face::Front), true),
         reflect_cutout: reflect_pipe("vs_world_refl", "fs_reflect", None, true),
+        reflect_cut: [("vs_cut_depth_refl", "fs_cut_depth_refl"), ("vs_cut_color_refl", "fs_reflect_solid")].map(|(vs, fs)| reflect_pipe(vs, fs, None, true)),
         refract_opaque: reflect_pipe("vs_world", "fs_refract", Some(wgpu::Face::Back), true),
         refract_cutout: reflect_pipe("vs_world", "fs_refract", None, true),
         reflect_solid: reflect_pipe("vs_world_refl", "fs_reflect_solid", Some(wgpu::Face::Front), true),
         refract_solid: reflect_pipe("vs_world", "fs_refract_solid", Some(wgpu::Face::Back), true),
+        refract_moving: [
+            reflect_pipe("vs_world", "fs_refract_moving", None, true),
+            reflect_pipe("vs_world", "fs_refract_blend", None, false),
+            reflect_pipe("vs_world", "fs_refract_ghost_glass", Some(wgpu::Face::Back), false),
+        ],
+        under: make(PipeDesc {
+            label: "tmf-render-under-water",
+            vs: "vs_under",
+            fs: "fs_under",
+            depth_write: false,
+            compare: wgpu::CompareFunction::Always,
+            cull: None,
+            buffers: false,
+            ..base_copy(&base)
+        }),
         blend: make(transparent(
             "tmf-render-blend",
             "fs_blend",
@@ -9000,8 +9414,15 @@ fn base_copy<'a>(b: &PipeDesc<'a>) -> PipeDesc<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ambient_shade_y, car_lamp_view_proj, shader_source, CAR_LAMP_RADIUS};
+    use super::{ambient_shade_y, car_lamp_view_proj, runs_of, shader_source, CAR_LAMP_RADIUS};
     use glam::Vec3;
+
+    #[test]
+    fn neighbouring_instances_make_one_draw() {
+        let of = |v: &[u32]| runs_of(3..10, |i| v.contains(&i)).collect::<Vec<_>>();
+        assert_eq!(of(&[3, 4, 6, 8, 9]), [3..5, 6..7, 8..10]);
+        assert_eq!(of(&[2, 10]), []);
+    }
 
     #[test]
     fn ambient_shade_y_per_environment() {
@@ -9053,6 +9474,8 @@ mod tests {
                 uv_anims: Vec::new(),
                 lightmap_set: None,
                 shader_fresnel: None,
+                lod_bias: 0.0,
+                tex_address: 0,
             })
         }
     }
@@ -9141,6 +9564,8 @@ mod tests {
                 uv_anims: Vec::new(),
                 lightmap_set: None,
                 shader_fresnel: None,
+                lod_bias: 0.0,
+                tex_address: 0,
             })
         }
     }
@@ -9216,6 +9641,484 @@ mod tests {
         assert!(s != 0 && r.slots[s as usize].state == super::SlotState::Loaded);
         assert_eq!(r.materials[2].slot, s);
         assert_eq!(r.materials[0].slot, screen_slot);
+    }
+
+    /// More meshes than a device has room for become boxes instead of ending the program.
+    #[test]
+    fn meshes_without_room_become_boxes() {
+        let Some((_device, _queue, mut r)) = super::warm::tests::renderer() else { return };
+        let corner = |i: u32| tmf_scene::Vertex { position: [(i % 2) as f32, (i / 2 % 2) as f32 + 50.0, (i % 5) as f32], normal: [0.0, 1.0, 0.0], color: [0.5; 4], uv0: [0.0; 2] };
+        let large = tmf_scene::Mesh { vertices: (0..1_600_000).map(corner).collect(), indices: (0..1_600_000).collect() };
+        let plain = || super::DynamicMaterial { class: crate::MaterialClass::Opaque, color: [1.0; 4], texture: None };
+        let ids: Vec<_> = (0..5).map(|_| r.add_dynamic_mesh(&large, plain())).collect();
+        let count = |r: &super::SceneRenderer, k: usize| r.dyn_meshes[ids[k].0 as usize].range.index_count;
+        assert_eq!([0, 1, 2, 3, 4].map(|k| count(&r, k)), [1_600_000, 1_600_000, 36, 36, 36]);
+        r.replace_dynamic_mesh(ids[4], &large);
+        assert_eq!(count(&r, 4), 36);
+        r.replace_dynamic_mesh(ids[0], &large);
+        assert_eq!(count(&r, 0), 1_600_000);
+        let (boxed, whole) = (&r.dyn_meshes[ids[3].0 as usize].range, &r.dyn_meshes[ids[0].0 as usize].range);
+        assert_eq!((boxed.lo, boxed.hi), (whole.lo, whole.hi));
+        let camera = crate::Camera::look_at(Vec3::new(0.0, 50.0, 8.0), Vec3::new(0.0, 50.0, 0.0), 1.0, 1.6, 0.3, 5000.0);
+        r.capture(&camera, &[crate::DynamicObject { mesh: ids[3], transform: glam::Mat4::IDENTITY, tint: [1.0; 4] }]).unwrap();
+    }
+
+    /// Without cuts, and before the plane of one, the picture is the same to the last byte, in every look; behind it
+    /// there is nothing. Needs a GPU adapter, skips without one.
+    #[test]
+    fn a_cut_takes_what_is_behind_it_and_nothing_else() {
+        use super::warm::tests::{pack, renderer};
+        use super::{Camera, DynamicMaterial, DynamicObject};
+        let Some((_device, _queue, mut r)) = renderer() else { return };
+        let corner = |x: f32, y: f32| tmf_scene::Vertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], color: [1.0; 4], uv0: [0.0; 2] };
+        let quad = tmf_scene::Mesh { vertices: vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)], indices: vec![0, 1, 2, 0, 2, 3] };
+        let mesh = r.add_dynamic_mesh(&quad, DynamicMaterial { class: super::MaterialClass::Opaque, color: [1.0, 0.3, 0.1, 1.0], texture: None });
+        let at = |y: f32| DynamicObject { mesh, transform: glam::Mat4::from_translation(Vec3::new(0.0, y, 0.0)), tint: [1.0; 4] };
+        let objects = [at(51.5), at(48.5)];
+        let camera = Camera::look_at(Vec3::new(0.0, 50.0, 8.0), Vec3::new(0.0, 50.0, 0.0), 1.0, 1.6, 0.3, 5000.0);
+        let shot = |r: &mut super::SceneRenderer, objects: &[DynamicObject]| r.capture(&camera, objects).unwrap();
+        let far = (0..2, glam::Vec4::new(-1.0, 0.0, 0.0, 5.0));
+        r.set_time(Some(100.0));
+        for look in 0..3 {
+            r.set_improved(if look == 1 { crate::improved::IMPROVED_ALL } else { 0 });
+            let failed = r.set_shader_packs(if look == 2 { vec![pack("cut", "")] } else { Vec::new() });
+            assert!(failed.is_empty(), "{failed:?}");
+            r.set_ghost_cars(if look == 2 { 1..2 } else { 0..0 });
+            // TMVS without the jitter of its TAA.
+            r.export_samples = if look == 2 { 2 } else { 1 };
+            // The first pictures of a look differ: things load, and TMVS keeps a history.
+            for _ in 0..if look == 2 { 40 } else { 4 } {
+                shot(&mut r, &objects);
+            }
+            let plain = shot(&mut r, &objects);
+            if shot(&mut r, &objects) != plain {
+                eprintln!("look {look}: two pictures of the same differ, nothing to compare");
+                continue;
+            }
+            r.set_cuts(Vec::new());
+            assert!(shot(&mut r, &objects) == plain, "look {look}: empty list");
+            r.set_cuts(vec![far.clone()]);
+            assert!(shot(&mut r, &objects) == plain, "look {look}: all of it before the plane");
+            r.set_cuts(Vec::new());
+            assert!(shot(&mut r, &objects) == plain, "look {look}: the cut is gone again");
+        }
+        r.set_shader_packs(Vec::new());
+        r.set_ghost_cars(0..0);
+        r.export_samples = 1;
+        for _ in 0..4 {
+            shot(&mut r, &objects);
+        }
+        let ((w, h, empty), (.., plain)) = (shot(&mut r, &[]), shot(&mut r, &objects));
+        r.set_cuts(vec![(0..1, glam::Vec4::new(-1.0, 0.0, 0.0, 0.0))]);
+        let cut = shot(&mut r, &objects).2;
+        let mut seen = [0; 4];
+        for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+            // Edges are blended.
+            if x.abs_diff(w / 2) < 2 || y.abs_diff(h / 2) < 2 {
+                continue;
+            }
+            let (part, i) = (usize::from(x > w / 2) + 2 * usize::from(y > h / 2), ((y * w + x) * 4) as usize);
+            let of = |p: &Vec<u8>| p[i..i + 4].to_vec();
+            let want = if part == 1 { of(&empty) } else { of(&plain) };
+            assert_eq!(of(&cut), want, "{x} {y}");
+            seen[part] += u32::from(of(&plain) != of(&empty));
+        }
+        assert!(seen.iter().all(|n| *n > 500), "{seen:?}");
+    }
+
+    #[test]
+    fn windows_blend_gamma_values_like_the_original() {
+        use super::{OFFSCREEN_FORMAT, linear_target, pick_surface_format as pick};
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgb10a2Unorm, Rgba8Unorm, Rgba8UnormSrgb, Rgba16Float};
+        // The orders of DX12, Vulkan and Android.
+        assert_eq!(pick(&[Bgra8UnormSrgb, Bgra8Unorm, Rgba16Float], false), Some(Bgra8Unorm));
+        assert_eq!(pick(&[Rgba16Float, Rgb10a2Unorm, Bgra8UnormSrgb, Bgra8Unorm], false), Some(Bgra8Unorm));
+        assert_eq!(pick(&[Rgba8UnormSrgb, Rgba8Unorm], false), Some(Rgba8Unorm));
+        // Ways back: sRGB formats only, neither of them, no surface.
+        assert_eq!(pick(&[Rgba16Float, Bgra8UnormSrgb], false), Some(Bgra8UnormSrgb));
+        assert_eq!(pick(&[Rgba16Float], false), Some(Rgba16Float));
+        assert_eq!(pick(&[], false), None);
+        assert_eq!(pick(&[Bgra8UnormSrgb, Bgra8Unorm], true), Some(Bgra8UnormSrgb));
+        assert!(!linear_target(OFFSCREEN_FORMAT), "render-bench blends like the window");
+    }
+
+    #[test]
+    fn only_cut_out_scenery_goes_in_two_passes() {
+        use super::{MaterialDesc, SHADING_BLOCK, SHADING_LEGACY, cut_in_two_passes};
+        use crate::material::{SHADER_ALPHA, SHADER_ALPHA_BLENDED};
+        use super::MaterialClass::{AlphaBlend, AlphaTest, Opaque};
+        let leaves = MaterialDesc { blend: 0xa4, shader_flags: SHADER_ALPHA, ..Default::default() };
+        assert!(cut_in_two_passes(&leaves, AlphaBlend, SHADING_LEGACY));
+        // Banners (already tested), dense faces and other shading models keep their pass.
+        assert!(!cut_in_two_passes(&leaves, AlphaTest, SHADING_LEGACY));
+        assert!(!cut_in_two_passes(&leaves, Opaque, SHADING_LEGACY));
+        assert!(!cut_in_two_passes(&leaves, AlphaBlend, SHADING_BLOCK));
+        let glass = MaterialDesc { shader_flags: SHADER_ALPHA | SHADER_ALPHA_BLENDED, ..leaves };
+        assert!(!cut_in_two_passes(&glass, AlphaBlend, SHADING_LEGACY));
+    }
+
+    /// Leaves as in the game's cut-out materials: a texture whose left half is solid and whose right half is empty.
+    struct Leaves;
+
+    impl crate::TextureSource for Leaves {
+        fn load(&self, path: &str) -> Result<crate::TextureImage, crate::TextureError> {
+            let c: [u8; 3] = if path.starts_with("Near") { [220, 40, 40] } else { [40, 220, 40] };
+            let mips = (0..4).map(|m| {
+                let n = 8 >> m;
+                (0..n * n).flat_map(|i| [c[0], c[1], c[2], if n > 1 && i % n < n / 2 { 255 } else { 0 }]).collect()
+            });
+            Ok(crate::TextureImage { format: crate::TexFormat::Rgba8, width: 8, height: 8, mips: mips.collect(), cube: false })
+        }
+
+        fn describe_material(&self, source_path: &str) -> Option<crate::MaterialDesc> {
+            let bitmaps = vec![("Diffuse".into(), format!("{source_path}.Texture.gbx"))];
+            Some(crate::MaterialDesc { bitmaps, own_bitmaps: 1, blend: 0xa4, shader_flags: crate::material::SHADER_ALPHA, ..Default::default() })
+        }
+    }
+
+    /// Meshes and leaf sprites, near and far in both orders: the picture does not depend on the order, and no far tree shows
+    /// through a near one.
+    /// Needs a GPU adapter, skips without one.
+    #[test]
+    fn a_far_tree_does_not_show_through_a_near_one() {
+        use super::warm::tests::renderer;
+        let Some((_device, _queue, mut r)) = renderer() else { return };
+        let camera = super::Camera::look_at(Vec3::new(0.0, 50.0, 8.0), Vec3::new(0.0, 50.0, 0.0), 1.0, 1.6, 0.3, 5000.0);
+        let corner = |x: f32, y: f32| tmf_scene::Vertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], color: [1.0; 4], uv0: [x + 0.5, y + 0.5] };
+        let quad = tmf_scene::Mesh { vertices: vec![corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5)], indices: vec![0, 1, 2, 0, 2, 3] };
+        // `trees`: near or far, as sprites or as a mesh; the drawing order follows the materials.
+        let mut shot = |trees: &[(bool, bool)]| {
+            let place = |near: bool| {
+                let (z, size) = if near { (0.0, 3.0) } else { (-6.0, 12.0) };
+                (glam::Mat4::from_translation(Vec3::new(0.0, 50.0, z)) * glam::Mat4::from_scale(Vec3::splat(size))).to_cols_array_2d()
+            };
+            let of = |sprite: bool| trees.iter().enumerate().filter(move |(_, t)| t.1 == sprite);
+            let scene = tmf_scene::RenderScene {
+                meshes: vec![quad.clone()],
+                materials: trees.iter().map(|t| tmf_scene::Material { source_path: if t.0 { "Near" } else { "Far" }.into(), ..Default::default() }).collect(),
+                instances: of(false)
+                    .map(|(m, t)| tmf_scene::Instance {
+                        mesh: 0,
+                        material: m as u32,
+                        transform: place(t.0),
+                        layer: tmf_scene::RenderLayer::World,
+                        visible: true,
+                        lod_level: 0,
+                        lod_far_distance: 0.0,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            r.set_sprites(
+                of(true)
+                    .map(|(m, t)| tmf_scene::SpriteBatch {
+                        material: m as u32,
+                        transform: place(t.0),
+                        visible: true,
+                        atlas_columns: 1,
+                        atlas_rows: 1,
+                        scale: 1.0,
+                        sprites: vec![tmf_scene::Sprite { size: if t.0 { 3.0 } else { 12.0 }, extra: 1.0, color: u32::MAX, ..Default::default() }],
+                        ..Default::default()
+                    })
+                    .collect(),
+            );
+            r.load_scene(&scene, std::sync::Arc::new(Leaves));
+            r.set_time(Some(100.0));
+            let mut last = r.capture(&camera, &[]).unwrap();
+            for _ in 0..200 {
+                let next = r.capture(&camera, &[]).unwrap();
+                if r.textures_pending() == 0 && next == last {
+                    break;
+                }
+                last = next;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            last
+        };
+        for (near, far) in [(false, false), (true, true), (true, false), (false, true)] {
+            let case = format!("near sprite {near}, far sprite {far}");
+            let (n, f) = ((true, near), (false, far));
+            let ((w, h, one), (.., other)) = (shot(&[n, f]), shot(&[f, n]));
+            let ((.., only_near), (.., only_far)) = (shot(&[n]), shot(&[f]));
+            assert!(one == other, "{case}: the order shows");
+            // The solid half of the near tree, away from its edges; the far one stands behind all of it.
+            let (mut seen, mut through) = (0, 0);
+            for y in h / 2 - h / 16..h / 2 + h / 16 {
+                for x in w / 2 - w / 12..w / 2 - w / 24 {
+                    let i = ((y * w + x) * 4) as usize;
+                    seen += u32::from(only_near[i..i + 3] != only_far[i..i + 3]);
+                    through += u32::from(one[i..i + 3] != only_near[i..i + 3]);
+                }
+            }
+            assert!(seen > 500, "{case}: nothing to see, {seen}");
+            assert_eq!(through, 0, "{case}: the far tree shows through");
+        }
+    }
+
+    /// White glass in front of a white ambient cube and a blue reflection cube; the path names the shader.
+    struct Glass;
+
+    impl crate::TextureSource for Glass {
+        fn load(&self, path: &str) -> Result<crate::TextureImage, crate::TextureError> {
+            let cube = path.starts_with("Cube");
+            let c: [u8; 4] = if path == "CubeBlue" { [0, 0, 200, 0] } else { [255; 4] };
+            let mips = vec![c.repeat(16); if cube { 6 } else { 1 }];
+            Ok(crate::TextureImage { format: crate::TexFormat::Rgba8, width: 4, height: 4, mips, cube })
+        }
+
+        fn describe_material(&self, source_path: &str) -> Option<crate::MaterialDesc> {
+            use crate::material::{SHADER_ALPHA, SHADER_ALPHA_BLENDED, SHADER_DOUBLE_SIDED};
+            let roles = [("Diffuse", "White"), ("Specular", "White"), ("Fresnel", "White"), ("CubeAmbient", "CubeWhite"), ("ReflectSoft", "CubeBlue")];
+            Some(crate::MaterialDesc {
+                shader: format!(r"Techno2\Media\Shader\{source_path} PC3.Shader.Gbx"),
+                bitmaps: roles.iter().map(|(r, p)| (r.to_string(), p.to_string())).collect(),
+                own_bitmaps: roles.len(),
+                blend: 0xa4,
+                shader_flags: SHADER_ALPHA | SHADER_ALPHA_BLENDED | SHADER_DOUBLE_SIDED,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// The roof's night shader takes nothing from the ambient cube and reflects at full strength.
+    /// Needs a GPU adapter, skips without one.
+    #[test]
+    fn no_ambient_glass_only_reflects_without_its_light_map() {
+        use super::warm::tests::renderer;
+        let Some((_device, _queue, mut r)) = renderer() else { return };
+        let camera = super::Camera::look_at(Vec3::new(0.0, 50.0, 3.0), Vec3::new(0.0, 50.0, 0.0), 1.0, 1.6, 0.3, 5000.0);
+        let corner = |x: f32, y: f32| tmf_scene::Vertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], color: [1.0; 4], uv0: [0.5; 2] };
+        let quad = tmf_scene::Mesh { vertices: vec![corner(-1.0, 49.0), corner(1.0, 49.0), corner(1.0, 51.0), corner(-1.0, 51.0)], indices: vec![0, 1, 2, 0, 2, 3] };
+        let mut shot = |shader: &str| {
+            let scene = tmf_scene::RenderScene {
+                meshes: vec![quad.clone()],
+                materials: vec![tmf_scene::Material { source_path: shader.into(), ..Default::default() }],
+                instances: vec![tmf_scene::Instance {
+                    mesh: 0,
+                    material: 0,
+                    transform: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    layer: tmf_scene::RenderLayer::World,
+                    visible: true,
+                    lod_level: 0,
+                    lod_far_distance: 0.0,
+                }],
+                ..Default::default()
+            };
+            r.load_scene(&scene, std::sync::Arc::new(Glass));
+            r.set_time(Some(100.0));
+            let mut last = r.capture(&camera, &[]).unwrap();
+            for _ in 0..200 {
+                let next = r.capture(&camera, &[]).unwrap();
+                if r.textures_pending() == 0 && next == last {
+                    break;
+                }
+                last = next;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let (w, h, px) = last;
+            let i = ((h / 2 * w + w / 2) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        let night = shot("TDiff_Spec_Nrm TLight CSpecSoft NoLightV");
+        assert!(night[0] < 12 && night[1] < 12 && night[2].abs_diff(200) < 12, "{night:?}");
+        let other = shot("TDiff_Spec_Nrm TLight CSpecSoft");
+        assert!(other[0] > 60, "the ambient cube lights the others: {other:?}");
+    }
+
+    /// A material whose texture has the alpha its path names.
+    struct Panel;
+
+    impl crate::TextureSource for Panel {
+        fn load(&self, path: &str) -> Result<crate::TextureImage, crate::TextureError> {
+            let alpha = path.parse::<u8>().map_err(|_| crate::TextureError::NoImage(path.into()))?;
+            Ok(crate::TextureImage { format: crate::TexFormat::Rgba8, width: 4, height: 4, mips: vec![[255, 255, 255, alpha].repeat(16)], cube: false })
+        }
+
+        fn describe_material(&self, source_path: &str) -> Option<crate::MaterialDesc> {
+            use crate::material::{SHADER_ALPHA, SHADER_DOUBLE_SIDED};
+            source_path.parse::<u8>().ok()?;
+            Some(crate::MaterialDesc {
+                shader: r"Techno\Media\Shader\TDiff PX2 Trans.Shader.Gbx".into(),
+                bitmaps: vec![("Diffuse".into(), source_path.into())],
+                own_bitmaps: 1,
+                blend: 1,
+                shader_flags: SHADER_ALPHA | SHADER_DOUBLE_SIDED,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Cut-outs cast from alpha 0x34 on although the view shows them from 128 on.
+    /// Needs a GPU adapter, skips without one.
+    #[test]
+    fn cut_outs_cast_above_the_shadow_alpha() {
+        use super::warm::tests::renderer;
+        let Some((_device, _queue, mut r)) = renderer() else { return };
+        let camera = super::Camera::look_at(Vec3::new(0.0, 3.0, 0.5), Vec3::ZERO, 1.0, 1.6, 0.3, 5000.0);
+        let plane = |y: f32| {
+            let corner = |x: f32, z: f32| tmf_scene::Vertex { position: [x, y, z], normal: [0.0, 1.0, 0.0], color: [1.0; 4], uv0: [0.5; 2] };
+            tmf_scene::Mesh { vertices: vec![corner(-30.0, 30.0), corner(30.0, 30.0), corner(30.0, -30.0), corner(-30.0, -30.0)], indices: vec![0, 1, 2, 0, 2, 3] }
+        };
+        let mut shot = |alpha: &str| {
+            let instance = |k: u32| tmf_scene::Instance {
+                mesh: k,
+                material: k,
+                transform: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                layer: tmf_scene::RenderLayer::World,
+                visible: true,
+                lod_level: 0,
+                lod_far_distance: 0.0,
+            };
+            let scene = tmf_scene::RenderScene {
+                meshes: vec![plane(0.0), plane(5.0)],
+                materials: ["Ground", alpha].map(|p| tmf_scene::Material { source_path: p.into(), ..Default::default() }).into(),
+                instances: vec![instance(0), instance(1)],
+                ..Default::default()
+            };
+            r.load_scene(&scene, std::sync::Arc::new(Panel));
+            r.set_time(Some(100.0));
+            // The map stays as first drawn when a caster's texture arrives later.
+            r.capture(&camera, &[]).unwrap();
+            assert!(r.wait_for_textures(std::time::Duration::from_secs(20)));
+            r.redraw_camera_maps();
+            let (w, h, px) = r.capture(&camera, &[]).unwrap();
+            i32::from(px[((h / 2 * w + w / 2) * 4 + 1) as usize])
+        };
+        let (below, above) = (shot("50"), shot("60"));
+        assert!(above + 20 < below, "alpha 60 shades the ground: {above}, alpha 50 does not: {below}");
+    }
+
+    /// The soft edge of a track's shadow runs smoothly over a car with the improved look, without dice.
+    /// Needs a GPU adapter, skips without one.
+    #[test]
+    fn soft_shadows_have_no_dice_on_the_car() {
+        use super::warm::tests::renderer;
+        let Some((_device, _queue, mut r)) = renderer() else { return };
+        let quad = |x0: f32, x1: f32, z: f32, y: f32| {
+            let corner = |x: f32, z: f32| tmf_scene::Vertex { position: [x, y, z], normal: [0.0, 1.0, 0.0], color: [1.0; 4], uv0: [0.5; 2] };
+            tmf_scene::Mesh { vertices: vec![corner(x0, z), corner(x1, z), corner(x1, -z), corner(x0, -z)], indices: vec![0, 1, 2, 0, 2, 3] }
+        };
+        let scene = tmf_scene::RenderScene {
+            meshes: vec![quad(0.0, 40.0, 40.0, 40.0)],
+            materials: vec![tmf_scene::Material { source_path: "Ground".into(), ..Default::default() }],
+            instances: vec![tmf_scene::Instance {
+                mesh: 0,
+                material: 0,
+                transform: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                layer: tmf_scene::RenderLayer::World,
+                visible: true,
+                lod_level: 0,
+                lod_far_distance: 0.0,
+            }],
+            ..Default::default()
+        };
+        r.load_scene(&scene, std::sync::Arc::new(Panel));
+        r.env.sun_dir = Vec3::Y;
+        r.set_time(Some(100.0));
+        r.set_improved(crate::improved::IMPROVED_SHADOWS);
+        let car = r.add_dynamic_mesh(&quad(-1.0, 1.0, 1.0, 0.0), super::DynamicMaterial { class: crate::MaterialClass::Opaque, color: [0.5, 0.5, 0.5, 1.0], texture: None });
+        let table = r.scene_material_count;
+        r.materials[table].shading = super::SHADING_CAR;
+        let camera = super::Camera::look_at(Vec3::new(0.0, 1.5, 0.01), Vec3::ZERO, 1.0, 1.6, 0.3, 5000.0);
+        let object = super::DynamicObject { mesh: car, transform: glam::Mat4::IDENTITY, tint: [1.0; 4] };
+        for _ in 0..4 {
+            r.capture(&camera, &[object]).unwrap();
+        }
+        let (w, h, px) = r.capture(&camera, &[object]).unwrap();
+        let at = |x: u32, y: u32| i32::from(px[((y * w + x) * 4 + 1) as usize]);
+        let (xs, ys) = (w / 2 - h / 3..w / 2 + h / 3, h / 4..h * 3 / 4);
+        let all: Vec<i32> = ys.clone().flat_map(|y| xs.clone().map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect();
+        let range = all.iter().max().unwrap() - all.iter().min().unwrap();
+        assert!(range > 40, "the edge of the shadow is on the car: {range}");
+        let step = ys.flat_map(|y| xs.clone().map(move |x| (x, y))).map(|(x, y)| (at(x + 1, y) - at(x, y)).abs().max((at(x, y + 1) - at(x, y)).abs())).max().unwrap();
+        assert!(step * 8 < range, "largest step {step} of {range}");
+    }
+
+    /// Over a lightmap the fine cascade holds the view up to the third split and has the original's texels at the start of A04.
+    #[test]
+    fn the_fine_cascade_is_cut_to_the_view() {
+        use super::{Camera, FINE_REACH_STEP, FINE_SHADOW_EXTENT, FINE_SPLIT_FAR, FINE_SPLIT_SNAP, fine_half, fine_reach, hold_reach, static_shadow_view_proj};
+        let mut texels = Vec::new();
+        for elevation in [6.0f32, 11.2, 30.0, 60.0, 85.0] {
+            let (s, c) = elevation.to_radians().sin_cos();
+            let sun = Vec3::new(c * 0.6, s, c * 0.8);
+            for pitch in [-80.0f32, -30.0, -10.0, 0.0, 45.0] {
+                for yaw in [0.0f32, 40.0, 130.0, 250.0] {
+                    let eye = Vec3::new(301.9, 33.9, -77.9);
+                    let ahead = glam::Mat4::from_rotation_y(yaw.to_radians()).transform_vector3(Vec3::new(0.0, pitch.to_radians().sin(), pitch.to_radians().cos()));
+                    let cam = Camera::look_at(eye, eye + ahead, 58f32.to_radians(), 16.0 / 9.0, 0.3, 5000.0);
+                    let half = fine_half(sun, hold_reach([0; 2], fine_reach(&cam)));
+                    let centre = (eye / FINE_SPLIT_SNAP).round() * FINE_SPLIT_SNAP;
+                    let vp = static_shadow_view_proj(sun, centre, half, 2048).unwrap();
+                    let back = (cam.proj * cam.view).inverse();
+                    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (0.0, 0.0)] {
+                        let ray = back.project_point3(Vec3::new(x, y, 0.5)) - eye;
+                        let p = vp.project_point3(eye + ray * (FINE_SPLIT_FAR / ray.dot(ahead.normalize())));
+                        assert!(half.max_element() >= FINE_SHADOW_EXTENT || (p.x.abs() < 0.96 && p.y.abs() < 0.96), "sun {elevation}, pitch {pitch}, yaw {yaw}: {p}");
+                    }
+                    if elevation == 11.2 && pitch == -10.0 {
+                        texels.push(half / 1024.0);
+                    }
+                }
+            }
+        }
+        assert!(texels.iter().all(|t| t.x < 0.048 && t.y < 0.034), "{texels:?}");
+        // Nodding by less than a step keeps the map.
+        let now = hold_reach([0; 2], [40.0, 18.0]);
+        assert_eq!(hold_reach(now, [40.0 - FINE_REACH_STEP, 18.0 - FINE_REACH_STEP]), now);
+        assert_ne!(hold_reach(now, [40.0 + 0.1, 18.0]), now);
+    }
+
+    /// A slanted plate of the car, lit by the sun, finds no shadow of its own in the wide taps; what stands above it still
+    /// casts one.
+    /// Needs a GPU adapter, skips without one.
+    #[test]
+    fn a_car_surface_does_not_shade_itself() {
+        use super::warm::tests::renderer;
+        let Some((_device, _queue, mut r)) = renderer() else { return };
+        r.env.sun_dir = Vec3::new(0.3, 0.9, 0.3).normalize();
+        r.set_time(Some(100.0));
+        let corner = |x: f32, z: f32| tmf_scene::Vertex { position: [x, 0.0, z], normal: [0.0, 1.0, 0.0], color: [1.0; 4], uv0: [0.0; 2] };
+        let plate = tmf_scene::Mesh { vertices: vec![corner(-1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0), corner(1.0, -1.0)], indices: vec![0, 1, 2, 0, 2, 3] };
+        let id = r.add_dynamic_mesh(&plate, super::DynamicMaterial { class: crate::MaterialClass::Opaque, color: [0.5, 0.5, 0.5, 1.0], texture: None });
+        let table = r.scene_material_count;
+        r.materials[table].shading = super::SHADING_CAR;
+        let at = Vec3::new(0.0, 50.0, 0.0);
+        for quality in [super::QualityLevel::Low, super::QualityLevel::Medium, super::QualityLevel::High] {
+            r.set_quality(super::RenderQuality { shadows: quality, ..r.quality });
+            for tilt in [0.2f32, 0.5, 0.8, 1.1] {
+                let turn = glam::Mat4::from_rotation_x(-tilt);
+                let normal = turn.transform_vector3(Vec3::Y);
+                assert!(normal.dot(r.env.sun_dir) > 0.1, "{tilt}: the plate faces the sun");
+                let place = glam::Mat4::from_translation(at) * turn;
+                let object = |transform| super::DynamicObject { mesh: id, transform, tint: [1.0; 4] };
+                let camera = super::Camera::look_at(at + normal * 3.0, at, 1.0, 1.6, 0.3, 5000.0);
+                let above = glam::Mat4::from_translation(r.env.sun_dir * 2.0) * place * glam::Mat4::from_scale(Vec3::splat(0.2));
+                let mut shot = |on: bool, objects: &[super::DynamicObject]| {
+                    r.set_shadows(on);
+                    let mut last = r.capture(&camera, objects).unwrap();
+                    for _ in 0..200 {
+                        let next = r.capture(&camera, objects).unwrap();
+                        if next == last {
+                            break;
+                        }
+                        last = next;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    last
+                };
+                let case = format!("{quality:?}, tilt {tilt}");
+                let ((w, h, free), (.., own)) = (shot(false, &[object(place)]), shot(true, &[object(place)]));
+                let (.., cast) = shot(true, &[object(place), object(above)]);
+                let differ = |other: &[u8]| {
+                    (h / 2 - 40..h / 2 + 40).flat_map(|y| (w / 2 - 40..w / 2 + 40).map(move |x| ((y * w + x) * 4) as usize)).filter(|&i| free[i..i + 3] != other[i..i + 3]).count()
+                };
+                assert!(differ(&shot(true, &[]).2) > 6000, "{case}: no plate");
+                assert_eq!(differ(&own), 0, "{case}: the plate shades itself");
+                assert!(differ(&cast) > 100, "{case}: no shadow falls on the plate");
+            }
+        }
     }
 
     #[test]

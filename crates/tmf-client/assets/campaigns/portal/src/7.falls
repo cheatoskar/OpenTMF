@@ -1,0 +1,29 @@
+to 555 215 speed 15 within 6
+to 590 235 speed 15 within 6
+fall 13
+wait 5
+to 528 215 speed 18 within 6
+shoot 1 720 26 448
+shoot 2 528 26 288
+through 528 288
+to 720 412 speed 14
+to 720 404 speed 5 within 2
+brake 1
+wait 0.35
+brake 0
+gas 0
+wait 11.6
+to 720 205 speed 25 within 4
+to 750 175 speed 15 within 6
+to 785 160 speed 15 within 6
+fall 13
+wait 9
+to 720 175 speed 15 within 5
+shoot 1 416 28 48
+to 720 136 speed 14 within 3
+to 720 112 speed 9 within 2
+stop
+
+shoot 2 720 66 64
+through 720 64 speed 14
+to 520 48

@@ -18,7 +18,7 @@
 //! 32  q16 x4  wheel rotation per wheel (rad, 0..256*2pi, i.e. turns * 256 mod 65536)
 //! 40  q8      steering input (-1..1), 41: gas (0..1), 42: brake (0..1)
 //! 43  u8 x2   event flags collected since the previous sample (impacts); 0 = none
-//! 45  q8 x2   two car values in -1..1 (unknown; 127 at rest)
+//! 45  q8 x2   feedback springs, longitudinal then lateral (-1..1, 127 at rest)
 //! 47  q8      turbo effect ramp (0..1, grows during a turbo)
 //! 48  q8      front wheel steer angle (rad, -pi..pi; rear wheels are 0)
 //! 49  per wheel: q8 suspension (m, -2..2), u8 ground surface id (0 = none)
@@ -101,7 +101,7 @@ fn dq8(q: u8, lo: f32, hi: f32) -> f32 {
 }
 
 impl VehicleBytes {
-    /// Bytes the simulation cannot provide (event flags, the two unknown car values, turbo ramp,
+    /// Bytes the simulation cannot provide (event flags, the feedback springs, turbo ramp,
     /// the car state bits, skid intensity) keep their start values.
     pub fn encode(v: &VehicleInputs) -> VehicleBytes {
         let mut b = VEHICLE_AT_START;
@@ -170,6 +170,14 @@ impl VehicleBytes {
     pub fn sliding(&self, wheel: usize) -> bool {
         self.flags() >> (6 + 2 * wheel) & 1 != 0
     }
+    /// Feedback springs of the car, longitudinal then lateral (-1..1, 0 at rest).
+    pub fn springs(&self) -> [f32; 2] {
+        [23, 24].map(|o| (f32::from(self.0[o]) + 0.5) / 255.0 * 2.0 - 1.0)
+    }
+    /// Elapsed share of the running turbo (0..1).
+    pub fn turbo_progress(&self) -> f32 {
+        dq8(self.0[25], 0.0, 1.0)
+    }
     pub fn turbo(&self) -> bool {
         self.0[35] & 0x80 != 0
     }
@@ -225,6 +233,16 @@ pub fn decode(s: &[u8]) -> Result<GhostTick> {
     Ok(t)
 }
 
+/// Whether something put the car elsewhere between two samples while it drove on (a portal, in races with game modes): no
+/// speed takes it there. After a respawn it stands still, and between those the game draws it on the way.
+pub(crate) fn torn(a: &GhostTick, b: &GhostTick, period_ms: u32) -> bool {
+    let s = period_ms as f32 / 1000.0;
+    let length = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let (va, vb) = (length(a.velocity), length(b.velocity));
+    let way = length(std::array::from_fn(|i| b.position[i] - a.position[i]));
+    va > 5.0 && vb > 5.0 && way > 5.0 + 2.0 * (va + vb) * s
+}
+
 pub fn encode(t: &GhostTick) -> [u8; SAMPLE_SIZE] {
     let mut out = [0u8; SAMPLE_SIZE];
     for (i, v) in t.position.iter().enumerate() {
@@ -264,6 +282,17 @@ mod tests {
     use std::f32::consts::TAU;
 
     use super::*;
+
+    #[test]
+    fn only_a_portal_tears_a_run() {
+        let tick = |x: f32, v: f32| GhostTick::new([x, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [v, 0.0, 0.0]);
+        let torn = |a, b| super::torn(&a, &b, 100);
+        assert!(torn(tick(0.0, 50.0), tick(300.0, 50.0)));
+        // Full speed, a crash into a wall, a respawn far back.
+        assert!(!torn(tick(0.0, 277.0), tick(27.7, 277.0)));
+        assert!(!torn(tick(0.0, 150.0), tick(14.0, 6.0)));
+        assert!(!torn(tick(0.0, 100.0), tick(-800.0, 1.0)));
+    }
 
     #[test]
     fn vehicle_bytes_encode_and_read_back() {

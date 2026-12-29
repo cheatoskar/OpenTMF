@@ -1,0 +1,21 @@
+# the cube onto its plate
+to 520 165 speed 12
+to 497 200 speed 10 within 4
+to 496 266 speed 10 within 4
+# around it and through the gate
+to 516 285 speed 8 within 4
+to 528 320 speed 14 within 4
+to 528 410 speed 18
+to 528 500 speed 20
+# the tunnel
+to 528 545 speed 14 within 4
+to 536 568 speed 12 within 4
+to 544 592 speed 12 within 4
+to 536 616 speed 12 within 4
+to 528 642 speed 12 within 4
+# both portals, and through
+to 539 656 speed 9 within 4
+shoot 1 624 43 928
+shoot 2 528 43 704
+through 528 706 speed 14
+to 624 770
