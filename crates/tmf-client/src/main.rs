@@ -50,6 +50,8 @@ mod menu_gfx;
 mod mesh_gen;
 mod media;
 mod mock;
+#[cfg_attr(not(feature = "mods"), path = "original/mod_ghost.rs")]
+mod mod_ghost;
 #[cfg_attr(not(feature = "mods"), path = "original/mod_play.rs")]
 mod mod_play;
 #[cfg_attr(not(feature = "mods"), path = "original/mod_tape.rs")]
@@ -82,6 +84,8 @@ mod kart_time;
 mod progress;
 #[cfg(all(test, feature = "fv"))]
 mod motion_probe;
+#[cfg(all(test, feature = "fv"))]
+mod skid_check;
 mod bake;
 mod lightmap;
 mod mood;
@@ -766,7 +770,7 @@ impl App {
         }
         let records = RecordStore::new(profiles.records_dir(&profiles.active()));
         #[cfg(feature = "mods")]
-        catalog::give_tracks(&ui.settings.addons, tmf_paths::data_dir().as_deref());
+        catalog::give_tracks(&ui.settings.addons, tmf_paths::data_dir().filter(|_| !args.automated() || ui.settings.addons.any()).as_deref());
         let mut catalog = Catalog::start(packs.clone(), records.clone());
         let original_scores = active_original_scores(&profiles);
         catalog.set_original_scores(original_scores.as_ref());
@@ -1998,48 +2002,52 @@ impl App {
         // other actions (e.g. S = Save replay next to the WASD flight) stay quiet.
         let camera_key = self.camera.mode == CamMode::Free && actions.iter().any(|a| input::flies(*a));
         for action in actions {
-            if camera_key && !input::flies(action) {
-                continue;
+            if !camera_key || input::flies(action) {
+                self.race_action(action);
             }
-            match action {
-                Action::Horn => self.honk(),
-                Action::GiveUp => self.restart_race(),
-                Action::SaveReplay => {
-                    if let Some(m) = self.menu.as_mut().filter(|m| m.ready() && m.error.is_none()) {
-                        m.key_save_replay();
-                    }
+        }
+    }
+
+    fn race_action(&mut self, action: Action) {
+        match action {
+            Action::Screenshot => self.shot_request = Some(screenshot::key_path()),
+            Action::Horn => self.honk(),
+            Action::GiveUp => self.restart_race(),
+            Action::SaveReplay => {
+                if let Some(m) = self.menu.as_mut().filter(|m| m.ready() && m.error.is_none()) {
+                    m.key_save_replay();
                 }
-                Action::Camera(n) => {
-                    if let Some(view) = camera::view_for_key(n) {
-                        self.set_cam_mode(view);
-                    }
-                }
-                Action::CameraNext => self.camera_next(),
-                Action::ToggleGhost => {
-                    let p = &mut self.ui.settings.profile;
-                    p.show_ghosts = !p.show_ghosts;
-                    self.save_active_profile();
-                }
-                Action::ToggleOpponents => {
-                    let g = &mut self.ui.settings.game;
-                    g.opponents = !g.opponents;
-                    self.save_settings();
-                }
-                Action::Chat | Action::ToggleChat | Action::VoteYes | Action::VoteNo => self.talk_key(action),
-                Action::SwitchInterface => self.hud_hidden = !self.hud_hidden,
-                Action::TogglePanels if self.net.is_some() => self.toggle_server_panels(),
-                Action::FreeCamera => self.set_cam_mode(CamMode::Free),
-                Action::ToggleVsync => {
-                    let mut s = self.ui.settings.clone();
-                    s.graphics.vsync = !s.graphics.vsync;
-                    self.ui.settings = s;
-                }
-                Action::ToggleMouseGrab => {
-                    let g = !self.grab_state.wanted();
-                    self.want_grab(g);
-                }
-                _ => {}
             }
+            Action::Camera(n) => {
+                if let Some(view) = camera::view_for_key(n) {
+                    self.set_cam_mode(view);
+                }
+            }
+            Action::CameraNext => self.camera_next(),
+            Action::ToggleGhost => {
+                let p = &mut self.ui.settings.profile;
+                p.show_ghosts = !p.show_ghosts;
+                self.save_active_profile();
+            }
+            Action::ToggleOpponents => {
+                let g = &mut self.ui.settings.game;
+                g.opponents = !g.opponents;
+                self.save_settings();
+            }
+            Action::Chat | Action::ToggleChat | Action::VoteYes | Action::VoteNo => self.talk_key(action),
+            Action::SwitchInterface => self.hud_hidden = !self.hud_hidden,
+            Action::TogglePanels if self.net.is_some() => self.toggle_server_panels(),
+            Action::FreeCamera => self.set_cam_mode(CamMode::Free),
+            Action::ToggleVsync => {
+                let mut s = self.ui.settings.clone();
+                s.graphics.vsync = !s.graphics.vsync;
+                self.ui.settings = s;
+            }
+            Action::ToggleMouseGrab => {
+                let g = !self.grab_state.wanted();
+                self.want_grab(g);
+            }
+            _ => {}
         }
     }
 
@@ -2137,6 +2145,13 @@ impl App {
             match view {
                 Some(v) => self.set_cam_mode(v),
                 None => self.camera_next(),
+            }
+        }
+        self.keys.set_pad_flight(self.pad.flight());
+        for action in self.pad.take_listed() {
+            let shared = split.is_none() || matches!(action, Action::SwitchInterface | Action::Screenshot);
+            if shared && !self.driving_blocked() && matches!(self.phase, Phase::Race(_)) {
+                self.race_action(action);
             }
         }
         let Phase::Race(race) = &self.phase else { return false };
@@ -2444,9 +2459,9 @@ impl App {
         m.set_settings(&self.ui.settings);
         m.set_pad_present(pad_present);
         m.set_plugin_card(self.plugins.can_open_menu(), &self.catalog);
-        // Without an add-on the main menu is the original's.
+        // Without a game mode the main menu is the original's.
         #[cfg(feature = "mods")]
-        let pages = self.ui.settings.interface.start_pages && !self.ui.settings.addons.added.is_empty();
+        let pages = self.ui.settings.interface.start_pages && self.ui.settings.addons.any();
         #[cfg(feature = "mods")]
         m.set_start_pages(pages, &self.catalog);
         if m.capturing_input() {
@@ -2643,8 +2658,10 @@ impl App {
                         record: false,
                         match_run: false,
                     };
+                    // On an ordinary track the best run may be one the campaign's rules do not allow.
+                    let own = Some(&race.track).filter(|t| race.players < 2 && course::brings_modes(t)).and_then(|t| self.catalog.own_best_for(t));
                     self.campaign_next = Some(race);
-                    self.start_with_ghosts(req, Vec::new());
+                    self.start_with_ghosts(req, ghost::with_own_best(Vec::new(), own));
                 }
                 menu::Request::SetGhosts(list) => self.swap_ghosts(el, &list),
                 menu::Request::PlayGhosts(path, ghosts) => {
@@ -3141,7 +3158,7 @@ impl App {
             improved: self.ui.settings.graphics.improved_look,
             author: self.profile_name(),
             lang: tmf_ui::lang::selected(self.packs.as_deref().map(tmf_paths::game_dir_of).as_deref()),
-            objects: if own { tmf_editor_app::placing::Tools::unlocked(|m| self.ui.settings.addons.unlocks(m)) } else { Default::default() },
+            objects: if own { tmf_editor_app::placing::Tools::unlocked(|m| experiment::unlocks(&self.ui.settings.addons, m)) } else { Default::default() },
             host_drives: true,
             volumes: sound::effective_volumes(&self.ui.settings.audio, false, true),
             horn: self.packs.as_deref().and_then(|p| horn_path(&tmf_paths::game_dir_of(p), &self.ui.settings.profile.horn)).filter(|h| h.is_file()),
@@ -3338,7 +3355,7 @@ impl App {
         }
         if self.menu.as_mut().is_some_and(menu::MenuFront::take_own_editor) {
             let added = &self.ui.settings.addons;
-            let modes: Vec<&str> = tmf_ui::addons::ALL.iter().flat_map(|a| a.modes).copied().filter(|m| added.unlocks(m)).collect();
+            let modes: Vec<&str> = tmf_ui::addons::ALL.iter().flat_map(|a| a.modes).copied().filter(|m| experiment::unlocks(added, m)).collect();
             cmd.arg("--opentmf-with").arg(modes.join(","));
         }
         match start {
@@ -4371,9 +4388,6 @@ impl App {
                 let p = race.played.as_ref()?.show.pedals(race.view.curr.snap.tick);
                 Some(tmf_audio::Controls { throttle: f32::from(u8::from(p.gas)), brake: f32::from(u8::from(p.brake)) })
             });
-            // Split screen drives without the recording wrapper, which hides the slip data: skids follow the wheels'
-            // slipping flags as in a recorded solo run (`split::feed_sound` too).
-            snd.set_wheel_slip(race.view.curr.slip.as_ref().filter(|_| race.split.is_none()));
             snd.set_turbo(race.view.curr.turbo, race.view.curr.snap.tick);
             snd.update(&race.view.curr.snap, race.view.curr.ground.as_ref(), controls, start, self.args.countdown_duration());
             if let Some(m) = race.split.as_deref() {
@@ -4555,6 +4569,7 @@ impl App {
         if started && let Some(gfx) = self.gfx.as_mut() {
             race_meshes::ghost_cars(&mut race.gpu, &race.ghost_models, race.ghost.iter().chain(&race.extra_ghosts), &mut gfx.scene);
         }
+        self.sicht.past.clear();
         if let Some(car) = race.gpu.car.as_ref().filter(|_| started && !self.photo.hides_cars()) {
             let (show_first, game) = (self.ui.settings.profile.show_ghosts, &self.ui.settings.game);
             let mut opponent_no = 0;
@@ -4563,6 +4578,9 @@ impl App {
                 opponent_no += usize::from(!g.own);
                 if !ghost::is_drawn_ghost(g.own, opponent_no, show_first, game.opponents, game.max_opponents) {
                     continue;
+                }
+                if g.own || opponent_no == 1 {
+                    self.sicht.past.extend(g.portals_at(f64::from(race_ms)));
                 }
                 // Medal ghosts drive with the track's skins of `Ghosts_SetRandomGhostSkin` (`skin::ghost_cars`), other
                 // opponents with the skin stored in their replay.

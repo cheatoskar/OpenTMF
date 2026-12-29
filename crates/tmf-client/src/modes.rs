@@ -29,6 +29,7 @@ mod devices;
 mod face;
 mod fitted;
 mod gate_look;
+pub mod life;
 pub mod models;
 mod partlog;
 pub(crate) mod keys;
@@ -564,7 +565,7 @@ impl Modes {
         if let Some((text, number)) = note.or_else(|| self.faces.iter().find_map(|(_, f)| f.status(&car))) {
             card(tr(text), number);
         }
-        (v.item, v.football) = (None, None);
+        (v.item, v.football, v.life) = (None, None, None);
         let h = Hud { player: k, now, began: self.began, view: &self.view, tr: &tr, key: &key };
         self.faces.iter().for_each(|(_, f)| f.hud(&h, v));
     }

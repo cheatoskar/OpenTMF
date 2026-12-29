@@ -3704,7 +3704,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-android"
-version = "0.5.0-beta.1"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-client"
-version = "0.5.0-beta.1"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -3830,7 +3830,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-client-mods"
-version = "0.5.0-beta.1"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "egui",
@@ -3976,7 +3976,7 @@ dependencies = [
 
 [[package]]
 name = "tmf-launcher"
-version = "0.5.0-beta.1"
+version = "0.5.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -4157,6 +4157,7 @@ name = "tmf-physics"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "tmf-gbx",
  "tmf-paths",
  "tmf-physics-sys",
  "tmf-scene",

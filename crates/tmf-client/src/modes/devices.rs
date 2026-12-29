@@ -15,7 +15,7 @@ use tmf_modes::items::Walls;
 use tmf_modes::objects::{Course, Object, Spot};
 use tmf_modes::pull::{Pulls, direction};
 use tmf_modes::run::Run;
-use tmf_modes::towers::{AIMS, Aim, EYE, Hit, OUT, RESTS, Tower, Towers, towers};
+use tmf_modes::towers::{AIMS, Aim, EYE, Hit, LIFE, OUT, RESTS, Tower, Towers, towers};
 use tmf_modes::{CarView, Effect, Event, Game, Outcome, PlayerTick, View};
 use tmf_render::{DynamicMaterial, DynamicMeshId, DynamicObject, MaterialClass, SceneRenderer};
 use tmf_scene::{CarMotion, CarState, Mesh, Simulation, Vertex};
@@ -133,12 +133,14 @@ struct Still {
     aims: Vec<Aim>,
     off: i32,
     hit: Option<Hit>,
+    /// Of [`LIFE`].
+    life: u32,
 }
 
 impl Still {
     fn of(yard: Option<(&Yard, &[tmf_modes::cubes::State])>, towers: &Towers) -> Still {
         let cubes = yard.map(|(y, all)| all.iter().map(|s| (Vec3::from_array(y.foot(s)), y.heading(s))).collect());
-        Still { cubes: cubes.unwrap_or_default(), aims: towers.aims().to_vec(), off: (0..towers.aims().len()).fold(0, |b, i| b | i32::from(towers.is_off(i)) << i), hit: towers.hit() }
+        Still { cubes: cubes.unwrap_or_default(), aims: towers.aims().to_vec(), off: (0..towers.aims().len()).fold(0, |b, i| b | i32::from(towers.is_off(i)) << i), hit: towers.hit(), life: towers.life() }
     }
 
     fn between(&self, to: &Still, alpha: f32) -> Still {
@@ -280,7 +282,11 @@ impl Beside for Near {
     }
 
     fn effect(&mut self) -> Option<Effect> {
-        self.towers.take_out().then_some(Effect::Respawn)
+        self.towers.is_out().then(|| {
+            // At the start of a race the car is put back without a respawn.
+            self.towers.respawned();
+            Effect::Respawn
+        })
     }
 
     fn respawned(&mut self) {
@@ -365,12 +371,28 @@ impl Film {
             if let Some(c) = cars.get(self.player).copied().flatten() {
                 let solid = yard.zip(self.game.cubes()).map_or(Vec::new(), |(y, all)| boxes(y, all));
                 self.towers.step(&c.motion, |a, b| clear(faces, &solid, a, b));
+                if self.towers.is_out() {
+                    if goes_back(run, self.player, self.done) { self.towers.respawned() } else { self.towers.drove_on() }
+                }
             }
             self.last.swap(0, 1);
             self.last[1] = Still::of(yard.zip(self.game.cubes()), &self.towers);
             self.done += 1;
         }
     }
+}
+
+/// Whether the car of a recorded race respawns right after `slot` or is at its start then.
+fn goes_back(run: &Run, player: usize, slot: u32) -> bool {
+    /// Ticks until it is there, and how far it may be from the place (m).
+    const SOON: u32 = 10;
+    const NEAR: f32 = 2.0;
+    let Some(p) = run.players.get(player) else { return false };
+    let car = |at: Option<(usize, &[u32])>| at.map(|(part, row)| (part, mod_tape::unpack(row, slot, p).0.snap));
+    let (Some((part, now)), Some((later, then))) = (car(run.row(player, slot)), car(run.row(player, slot + SOON))) else { return false };
+    let start = p.parts.get(part).and_then(|q| car(run.row(player, q.start)));
+    let place = |s: &tmf_scene::SimSnapshot| Vec3::from_array(s.car.position);
+    part == later && (then.respawn_count != now.respawn_count || start.is_some_and(|(_, s)| place(&s).distance(place(&then)) < NEAR))
 }
 
 struct Devices {
@@ -615,6 +637,10 @@ impl Face for Devices {
     }
     fn hud(&self, h: &Hud, v: &mut tmf_menu::screens::RaceHudValues) {
         self.inner.hud(h, v);
+        // Who only watches has no speed on the display and no life either.
+        if !self.towers.is_empty() && !v.speed.is_empty() {
+            v.life = Some(self.still(h.player, 1.0).life as f32 / LIFE as f32);
+        }
     }
     fn board(&self, v: &View, tr: &dyn Fn(&str) -> String) -> Option<Board> {
         self.inner.board(v, tr)
@@ -966,7 +992,8 @@ fn reach(t: &Tower, faces: Option<&Faces>) -> Mesh {
         let corners = [a, b, b + wide, a + wide].map(|p| sight.at(p));
         // Not up a wall.
         let (low, top) = corners.iter().fold((f32::MAX, f32::MIN), |(l, h), c| (l.min(c.0.y), h.max(c.0.y)));
-        if corners.iter().any(|c| c.1 != Seen::Yes) || top - low > 2.0 {
+        // Between two ends that are seen lies the corner of a shadow.
+        if corners.iter().any(|c| c.1 != Seen::Yes) || sight.at(0.5 * (a + b)).1 != Seen::Yes || top - low > 2.0 {
             return;
         }
         let up = Vec3::Y * 0.08;
@@ -1186,7 +1213,7 @@ mod tests {
         assert_eq!(look(hit(1, 1, 1)), (1, Some("|Modes|Hit 1 of 3"), true));
         assert_eq!(look(hit(1, 1, 3)), (0, None, true));
         assert_eq!(look(hit(1, 1, 200)), (0, None, false));
-        assert_eq!(look(hit(2, 0, 1)), (1, None, true), "slowed");
+        assert_eq!(look(hit(2, 0, 1)), (1, None, true), "in an old recording");
         assert_eq!(look(hit(3, 3, 1)).1, Some("|Modes|Hit 3 of 3: you are out"));
         assert_eq!(look(None), (0, None, false), "a new run");
         assert_eq!(look(hit(1, 1, 1)).0, 1);
@@ -1201,16 +1228,16 @@ mod tests {
         assert!(!hit(0.0, 3.5, [-20.0, 20.0]) && !hit(2.0, 1.0, [-20.0, 200.0]) && !hit(0.0, 1.0, [4.0, 20.0]));
     }
 
-    /// A cube before a wall that takes portals. Over it the wall is free, though the portal comes down behind the cube.
+    /// A cube before a wall that takes portals. Just over it the wall is free, and the portal comes down behind the cube.
     #[test]
     fn a_shot_over_a_cube_puts_a_portal_behind_it() {
         use crate::modes::portal;
-        let c = Course::parse("opentmf-mode 2\ncube 0 0 46 0 10 8 3").unwrap();
+        let c = Course::parse("opentmf-mode 2\ncube 0 0 46 0 10 8 2.7").unwrap();
         let d = Devices::new(Box::new(Nothing), &c, None, Arc::new(Trail::new(0)));
         let (world, eye) = (portal::tests::world(), Vec3::new(0.0, 1.2, 30.0));
-        let shot = |height: f32| portal::shot(&world, eye, Vec3::new(0.0, height, 50.0) - eye, 0.0, 100.0).unwrap();
-        let (over, hit) = shot(3.9);
-        assert!((hit.y - 3.9).abs() < 1e-3 && (over.center.y - portal::HALF.y).abs() < 1e-3, "{hit} {}", over.center);
+        let shot = |height: f32| portal::shot(&world, &[], eye, Vec3::new(0.0, height, 50.0) - eye, 0.0, 100.0).map(|s| (s.portal, s.parts[0][1])).unwrap();
+        let (over, hit) = shot(3.5);
+        assert!((hit.y - 3.5).abs() < 1e-3 && (over.center.y - portal::HALF.y).abs() < 1e-3, "{hit} {}", over.center);
         assert!(!d.hides(0, eye, hit), "the way of the shot is free");
         assert!(d.hides(0, eye, over.center), "the middle of the portal is behind the cube");
         assert!(d.hides(0, eye, shot(2.0).1), "a shot at the cube");

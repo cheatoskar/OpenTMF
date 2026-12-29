@@ -48,66 +48,6 @@
       "picture": "addons/coop.jpg"
     },
     {
-      "id": "machines",
-      "name": {
-        "en": "Moving Parts",
-        "de": "Bewegliche Teile"
-      },
-      "text": {
-        "en": "Gates that slide, platforms that carry the car, jump plates and switches. On tracks that have them, alone, in split screen and online.",
-        "de": "Schiebetore, Plattformen, die den Wagen tragen, Sprungplatten und Schalter. Auf Strecken, die sie haben, allein, im Splitscreen und online."
-      },
-      "modes": [
-        "machines"
-      ],
-      "picture": "addons/machines.jpg"
-    },
-    {
-      "id": "firstperson",
-      "name": {
-        "en": "First Person",
-        "de": "First Person"
-      },
-      "text": {
-        "en": "Replaces camera 3 with the view from the driver's seat. Look around with the right stick or the mouse.",
-        "de": "Ersetzt Kamera 3 durch die Sicht vom Fahrersitz. Umsehen mit dem rechten Stick oder der Maus."
-      },
-      "modes": [
-        "firstperson"
-      ],
-      "picture": "addons/firstperson.jpg"
-    },
-    {
-      "id": "track3d",
-      "name": {
-        "en": "3D Tracks",
-        "de": "3D-Strecken"
-      },
-      "text": {
-        "en": "Drive on your own 3D models (.glb) instead of tracks made of blocks.",
-        "de": "Fahr auf eigenen 3D-Modellen (.glb) statt auf Strecken aus Blöcken."
-      },
-      "modes": [
-        "track3d"
-      ],
-      "picture": "addons/track3d.jpg"
-    },
-    {
-      "id": "collision",
-      "name": {
-        "en": "Collisions",
-        "de": "Kollisionen"
-      },
-      "text": {
-        "en": "Cars in split screen touch and push each other. They only start to collide once they have driven apart.",
-        "de": "Die Wagen berühren und schieben sich im Splitscreen. Das beginnt erst, wenn sie einmal auseinandergefahren sind."
-      },
-      "modes": [
-        "collision"
-      ],
-      "picture": "addons/collision.jpg"
-    },
-    {
       "id": "football",
       "name": {
         "en": "Car Football",

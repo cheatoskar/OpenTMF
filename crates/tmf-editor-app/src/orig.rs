@@ -120,7 +120,7 @@ impl OrigUi {
                     atlas.columns = img.width / img.height;
                 }
                 for cell in 0..atlas.columns * atlas.rows {
-                    let icon = style::Icon { cells: [cell, cell, cell, u32::MAX, u32::MAX, u32::MAX], border: 0.0 };
+                    let icon = style::Icon { cells: [cell, cell, cell, u32::MAX, u32::MAX, u32::MAX], border: [0.0; 2] };
                     atlas.icons.insert(format!("#{cell}"), icon);
                 }
                 st.atlas = Some(Arc::new(atlas));
@@ -384,7 +384,7 @@ pub fn icon_defaults(set: &mut MenuSet, root: &Item, rt: &mut Runtime) {
         let Some(mut st) = set.assets.inline_styles.get(&key).map(|s| (**s).clone()) else { continue };
         let Some(mut atlas) = st.atlas.as_deref().cloned() else { continue };
         let name = format!("#{cell}");
-        atlas.icons.entry(name.clone()).or_insert(tmf_menu::style::Icon { cells: [cell, cell, cell, u32::MAX, u32::MAX, u32::MAX], border: 0.0 });
+        atlas.icons.entry(name.clone()).or_insert(tmf_menu::style::Icon { cells: [cell, cell, cell, u32::MAX, u32::MAX, u32::MAX], border: [0.0; 2] });
         st.atlas = Some(Arc::new(atlas));
         set.assets.inline_styles.insert(key, Arc::new(st));
         rt.icons.insert(format!("/{id}"), name);

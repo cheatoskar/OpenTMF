@@ -539,7 +539,7 @@ impl Race {
             }
             Verb::Aim(slot, at) => {
                 let eye = self.eye(k, seat);
-                let clear = self.sicht.would_place(eye, at - eye).is_some_and(|(p, hit)| p.center.distance(at) < 8.0 && !self.hides(k, eye, hit));
+                let clear = self.sicht.would_place(k, eye, at - eye).is_some_and(|s| s.portal.center.distance(at) < 8.0 && s.is_clear(|a, b| self.hides(k, a, b)));
                 if clear {
                     self.shoot(k, slot, at, seat)?;
                 }
@@ -627,7 +627,7 @@ impl Race {
             return Err("the driver cannot look that steeply".into());
         }
         let car = c.now.car.position;
-        let hidden = self.sicht.would_place(eye, dir).is_some_and(|(_, hit)| self.hides(k, eye, hit));
+        let hidden = self.sicht.would_place(k, eye, dir).is_some_and(|s| !s.is_clear(|a, b| self.hides(k, a, b)));
         let p = self.sicht.shoot(k, slot, [eye, dir], car, u64::from(self.tick) * 10, hidden).map_err(|e| format!("{e}, from the seat at {eye:.1} towards {at:.1}"))?;
         let c = &mut self.cars[k];
         c.done.push((self.tick, Deed::Shot(slot, dir)));

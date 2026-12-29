@@ -228,12 +228,12 @@ impl Tracks {
 const MAX_IN_CUPS: usize = 1000;
 
 /// Only these are ranked by time and can be played with others.
-fn is_playable(t: MapType) -> bool {
-    !matches!(t, MapType::Platform | MapType::Stunts)
+fn is_playable(t: MapType, e: Environment) -> bool {
+    e.can_be_raced() && !matches!(t, MapType::Platform | MapType::Stunts)
 }
 
 fn own(maps: &[MapEntry]) -> impl Iterator<Item = Track> + '_ {
-    maps.iter().filter(|m| is_playable(m.map_type)).map(|m| Track::of_map(&m.file.path, &m.uid, &m.name_clean, &m.author, m.environment, m.laps, m.author_ms, m.thumbnail))
+    maps.iter().filter(|m| is_playable(m.map_type, m.environment)).map(|m| Track::of_map(&m.file.path, &m.uid, &m.name_clean, &m.author, m.environment, m.laps, m.author_ms, m.thumbnail))
 }
 
 /// `false`: without the player's own tracks, there is no list of them yet.
@@ -241,7 +241,7 @@ fn read(f: &Folders) -> (Vec<Track>, bool) {
     let mut out: Vec<Track> = f.models.iter().flat_map(|d| tmf_track3d::library::list(d)).filter(|e| e.finished).map(Track::of_model).collect();
     let dirs: Vec<PathBuf> = f.game.iter().cloned().collect();
     let scan = tmf_library::campaigns_whole_in(&dirs, Some(&tmf_library::default_campaign_cache_path()));
-    let campaign = scan.campaigns.iter().flat_map(|c| c.tracks()).filter(|t| is_playable(t.map_type));
+    let campaign = scan.campaigns.iter().flat_map(|c| c.tracks()).filter(|t| is_playable(t.map_type, t.environment));
     out.extend(campaign.map(|t| Track::of_map(&t.path, &t.uid, &t.name_clean, &t.author, t.environment, t.laps, t.author_ms, t.thumbnail)));
     if f.tracks.is_empty() {
         return (out, true);

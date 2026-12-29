@@ -125,6 +125,7 @@ mod real {
         match name {
             "Internal" => Some(crate::camera::CAM3_INTERNAL),
             "Behind" => Some(crate::camera::CAM1_BEHIND),
+            "Close" => Some(crate::camera::CAM2_CLOSE),
             _ => None,
         }
     }
@@ -473,7 +474,7 @@ mod real {
         fn a_zone_switches_to_the_internal_camera_and_back() {
             use tmf_gbx::mediatracker::{Block, Clip, ClipGroup, ClipTrigger, Track};
             let block = |name: &str| Block::CameraGame { start: 0.0, end: 3.0, camera: name.into(), clip_ent_id: -1 };
-            for (name, want) in [("Internal", Some(crate::camera::CAM3_INTERNAL)), ("Behind", Some(crate::camera::CAM1_BEHIND)), ("<Default>", None)] {
+            for (name, want) in [("Internal", Some(crate::camera::CAM3_INTERNAL)), ("Behind", Some(crate::camera::CAM1_BEHIND)), ("Close", Some(crate::camera::CAM2_CLOSE)), ("<Default>", None)] {
                 let clip = Clip {
                     name: String::new(),
                     tracks: vec![Track { name: String::new(), keep_playing: false, blocks: vec![block(name)], extra: [0, 0] }],
@@ -701,6 +702,25 @@ mod real {
             }
             println!("{driven} tracks driven, {shown} with a camera change");
             assert!(shown > 20);
+        }
+
+        /// The loop of IslandC1, a track of the older format: the original goes inside there with camera 1.
+        #[test]
+        #[ignore = "needs the game install"]
+        fn an_older_track_goes_inside_in_its_loop() {
+            let f = Path::new("C:/Program Files (x86)/TmUnitedForever/GameData/Tracks/Campaigns/United/Race/Island/Blue/IslandC1.Challenge.Gbx");
+            let group = tmf_gbx::media_clips(&std::fs::read(f).unwrap()).unwrap().in_game.unwrap();
+            let mut run = MediaRun::load(f, Scope::View).unwrap();
+            let mut seen = Vec::new();
+            for zone in &group.triggers {
+                let c = zone.coords[0];
+                let cell = crate::media::cell_of(Some("Island"));
+                let at: [f32; 3] = std::array::from_fn(|i| (c[i] as f32 + 0.5) * cell[i]);
+                run.update(None, &Tick { car_position: at, zone_position: at, ..driving(0.0, 0.01) });
+                seen.push(run.game_camera());
+            }
+            seen.sort_by_key(Option::is_none);
+            assert_eq!(seen, [Some(crate::camera::CAM3_INTERNAL), None], "the loop, and the empty clip after it");
         }
 
         /// B13 with the real physics: a respawn in the second loop gives the chosen camera back in the same tick, though

@@ -217,6 +217,7 @@ impl HudFeed {
             crosshair: None,
             item: None,
             football: None,
+            life: None,
         }
     }
 

@@ -42,6 +42,12 @@ pub fn brings_modes(track: &Path) -> bool {
     matches!(read(track, tmf_paths::modes_dir().as_deref()), Ok(Some(c)) if c.modes().next().is_some())
 }
 
+/// The modes a track, or that of a replay, asks for and that change its runs.
+pub fn asked(track: &Path) -> Vec<String> {
+    let course = read(track, tmf_paths::modes_dir().as_deref()).unwrap_or_default().unwrap_or_default();
+    course.modes().filter(|m| crate::experiment::changes_runs(m)).map(str::to_string).collect()
+}
+
 /// Whether the track is made for two players or more.
 pub fn is_for_two(track: &Path) -> bool {
     matches!(read(track, tmf_paths::modes_dir().as_deref()), Ok(Some(c)) if c.modes().any(|m| m == "coop"))

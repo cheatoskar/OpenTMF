@@ -54,6 +54,8 @@ const SKIN_LYING: f32 = 0.6;
 /// like the one between kerb and wall.
 const STICKS_OUT: f32 = 0.08;
 const BRIDGED: f32 = 0.9;
+/// How far something may stick out where there is no better place for a portal (m, [`has_surface`]).
+const BUMP: f32 = 0.35;
 
 /// From this speed (m/s) on a car that drives over a portal is taken as a whole ([`Entry::Rolling`]): it would fly over
 /// the hole.
@@ -129,6 +131,13 @@ impl Portal {
         q.x.powi(4) + q.y.powi(4) < 1.0
     }
 
+    /// The hole of the physics (`InOpening` in fv_shim_portal.cpp): below all but a rectangle. Rounded there as well, a
+    /// car on the ground with its middle over the edge zone would neither go in nor find a hole.
+    fn takes(&self, at: Vec2) -> bool {
+        let q = at / HALF;
+        if q.y < 0.0 { q.x.powi(12) + q.y.powi(12) < 1.0 } else { self.contains(at, 1.0) }
+    }
+
     /// Height of `p` over the plane.
     pub fn height(&self, p: Vec3) -> f32 {
         self.local(p).1
@@ -199,7 +208,7 @@ pub fn enters(p: &Portal, prev: &CarMotion, now: &CarMotion, dt: f32) -> Option<
     }
     // The centre's way over the surface in this tick and the next: at 1000 km/h it is 2.8 m per tick.
     let end = c1 + v * dt;
-    (0..=8).any(|i| p.contains(p.local(c0.lerp(end, i as f32 / 8.0)).0, 1.0)).then_some(entry)
+    (0..=8).any(|i| p.takes(p.local(c0.lerp(end, i as f32 / 8.0)).0)).then_some(entry)
 }
 
 /// A car before `p` that will not go through it as through a hole but as a whole ([`enters`]): fast over the floor, or so
@@ -305,19 +314,72 @@ fn drop_out(b: &Portal, now: &CarMotion) -> (CarMotion, Rigid) {
 /// `skip`: distance from the eye at which the ray starts (the outside cameras look over the own car); `reach`: how far
 /// it goes from there.
 pub fn place(world: &World, eye: Vec3, dir: Vec3, skip: f32, reach: f32) -> Option<Portal> {
-    shot(world, eye, dir, skip, reach).map(|s| s.0)
+    shot(world, &[], eye, dir, skip, reach).map(|s| s.portal)
 }
 
-/// [`place`] and the spot that was hit. What stands before that spot is in the way of the shot; the portal itself may move
-/// behind something.
-pub fn shot(world: &World, eye: Vec3, dir: Vec3, skip: f32, reach: f32) -> Option<(Portal, Vec3)> {
-    let dir = dir.try_normalize()?;
-    let (t, n, i) = world.hit(eye + dir * skip, dir, reach)?;
-    let hit = eye + dir * (skip + t);
-    if !world.takes(i, hit) {
+/// Where a shot puts a portal, and how it gets there.
+#[derive(Clone, Debug)]
+pub struct Shot {
+    pub portal: Portal,
+    /// From the eye to the spot that is hit, a part for each side of the portals on the way.
+    pub parts: Vec<[Vec3; 2]>,
+}
+
+impl Shot {
+    /// Whether nothing stands in the way. The portal itself may move behind something.
+    pub fn is_clear(&self, mut hides: impl FnMut(Vec3, Vec3) -> bool) -> bool {
+        !self.parts.iter().any(|[from, to]| hides(*from, *to))
+    }
+}
+
+/// [`place`] through the openings of `pairs`, those the player may use.
+pub fn shot(world: &World, pairs: &[[Gate; 2]], eye: Vec3, dir: Vec3, skip: f32, mut reach: f32) -> Option<Shot> {
+    let mut dir = dir.try_normalize()?;
+    let mut from = eye + dir * skip;
+    let mut parts = Vec::new();
+    let mut exit: Option<Portal> = None;
+    loop {
+        let mut hit = world.hit(from, dir, reach);
+        // What sticks out of the surface the exit hangs on is met from behind.
+        while let (Some((t, n, _)), Some(b)) = (hit, &exit)
+            && n.dot(b.normal) < -0.1
+            && b.height(from + dir * t) < BUMP
+        {
+            let on = t + 1e-3;
+            (from, reach) = (from + dir * on, reach - on);
+            hit = world.hit(from, dir, reach);
+        }
+        let way = pairs.iter().flat_map(|[a, b]| [(a, b), (b, a)]).filter(|_| parts.len() < portals::SHOT_WAYS);
+        let way = way.filter_map(|(a, b)| Some((opening(&(*a).into(), from, dir)?, a, b))).min_by(|x, y| x.0.total_cmp(&y.0));
+        if let Some((t, a, b)) = way
+            && t <= reach
+            // The surface sticks out of the plane a little.
+            && hit.is_none_or(|h| (t - h.0) * -dir.dot(Vec3::from_array(a.normal)) < BUMP)
+        {
+            let to = from + dir * t;
+            parts.push([from, to]);
+            let m = through(&(*a).into(), &(*b).into());
+            (from, dir) = (m.point(to) + Vec3::from_array(b.normal) * 2.0 * STICKS_OUT, (m.rot * dir).normalize());
+            reach -= t;
+            exit = Some((*b).into());
+            continue;
+        }
+        let (t, n, i) = hit?;
+        let to = from + dir * t;
+        parts.push([from, to]);
+        return world.takes(i, to).then(|| fit(world, to, n, dir)).flatten().map(|portal| Shot { portal, parts });
+    }
+}
+
+/// How far a ray goes until it is in the opening of `p`, from the front.
+fn opening(p: &Portal, from: Vec3, dir: Vec3) -> Option<f32> {
+    let (off, d) = ((from - p.center).dot(p.normal), dir.dot(p.normal));
+    if off <= 0.0 || d >= -1e-4 {
         return None;
     }
-    fit(world, hit, n, dir).map(|p| (p, hit))
+    let t = off / -d;
+    let at = from + dir * t - p.center;
+    (Vec2::new(at.dot(p.right), at.dot(p.up)) / HALF).length_squared().lt(&1.0).then_some(t)
 }
 
 /// Where a portal is looked for: the track of a race or the one in the editor.
@@ -356,9 +418,13 @@ pub fn placed(world: &tmf_place::World, hit: tmf_place::Hit, ahead: Vec3) -> Opt
 
 /// A portal at `hit` on a surface with the normal `n`, seen along `dir`, or as near to it as there is room.
 fn fit(world: &impl Walls, hit: Vec3, n: Vec3, dir: Vec3) -> Option<Portal> {
+    // Rooms are looked for from [`LOOK`] before a surface: a wall closer than that would be found from behind.
+    let free = |p: &Portal| world.ray(hit + p.normal * 0.02, p.normal, (p.center - hit).dot(p.normal).max(0.0)).is_none();
     let first = settle(world, hit, n, dir);
-    if first.is_ok() {
-        return first.ok();
+    if let Ok(p) = &first
+        && free(p)
+    {
+        return Some(*p);
     }
     // Narrow or bent surfaces: the nearest place around the hit that has room.
     let p = Portal::new(hit, n, upward(n, dir));
@@ -366,7 +432,7 @@ fn fit(world: &impl Walls, hit: Vec3, n: Vec3, dir: Vec3) -> Option<Portal> {
     let near = around.into_iter().find_map(|(x, y)| {
         let from = p.center + p.right * x + p.up * y + n * LOOK;
         let (d, n) = world.ray(from, -n, 2.0 * LOOK)?;
-        settle(world, from - p.normal * d, n, dir).ok()
+        settle(world, from - p.normal * d, n, dir).ok().filter(free)
     });
     near.or_else(|| first.err().filter(|p| has_surface(world, p)))
 }
@@ -408,9 +474,9 @@ fn level(world: &impl Walls, p: Portal) -> Result<Portal, Portal> {
     if q.normal.dot(p.normal) > 0.6 && fits(world, &q, BRIDGED) { Ok(q) } else { Err(p) }
 }
 
-/// A portal in a wall this little above the ground comes down to it (m): a car can get neither over the step nor under it.
-/// One block is 8 m high, so this is one at the very top of it.
-const STEP: f32 = 2.2;
+/// A portal in a wall this little above the ground comes down to it (m): one aimed at the lower half of a block of 8 m or
+/// at its middle, where a car could not get in. One aimed at the upper half stays up.
+const STEP: f32 = 1.2;
 
 fn stood_on_ground(world: &impl Walls, p: &Portal) -> Option<Portal> {
     if p.normal.y.abs() > 0.5 {
@@ -464,7 +530,7 @@ fn lean(world: &impl Walls, p: &Portal) -> Option<Portal> {
 
 /// There is a surface behind (nearly) all of the opening. Also asked before a stranger's portal is shown.
 pub fn has_surface(world: &impl Walls, p: &Portal) -> bool {
-    ring(0.9).filter(|at| height(world, p, *at).is_some_and(|h| h < 0.35 && h > -BRIDGED - 0.05)).count() >= 6
+    ring(0.9).filter(|at| height(world, p, *at).is_some_and(|h| h < BUMP && h > -BRIDGED - 0.05)).count() >= 6
 }
 
 /// The view of a car that stands in `a`, which leads to `b`: where the line from the car to the camera goes through the
@@ -640,11 +706,15 @@ pub struct Triangles {
 impl Triangles {
     /// Solid surfaces of the track: no water, no backdrop, the finest level of detail.
     pub fn of(scene: &RenderScene) -> Triangles {
-        Triangles::with_portals_on(scene, &Surfaces::default())
+        Triangles::gather(scene, &Surfaces::default(), true)
     }
 
-    /// `surfaces`: the only ones that take portals, if the track names any.
+    /// What a shot can hit; `surfaces`: the only ones that take portals, if the track names any.
     pub fn with_portals_on(scene: &RenderScene, surfaces: &Surfaces) -> Triangles {
+        Triangles::gather(scene, surfaces, false)
+    }
+
+    fn gather(scene: &RenderScene, surfaces: &Surfaces, blades: bool) -> Triangles {
         let mut index = vec![u32::MAX; scene.meshes.len()];
         let mut out = Triangles { meshes: Vec::new(), placed: Vec::new(), grass: Vec::new(), closed: Vec::new(), surfaces: surfaces.clone() };
         for i in &scene.instances {
@@ -653,7 +723,8 @@ impl Triangles {
             let Some(mesh) = scene.meshes.get(i.mesh as usize) else { continue };
             // Signs glued to a block; the block is right behind them.
             let glued = material.is_some_and(|m| panel::name_of(&m.source_path).ends_with(panel::GLUED) || panel::lies_on(m));
-            if !i.visible || i.lod_level != 0 || i.layer != RenderLayer::World || wet || glued || mesh.indices.is_empty() {
+            let passed = !blades && material.is_some_and(panel::is_blades);
+            if !i.visible || i.lod_level != 0 || i.layer != RenderLayer::World || wet || glued || passed || mesh.indices.is_empty() {
                 continue;
             }
             let slot = &mut index[i.mesh as usize];
@@ -795,7 +866,7 @@ pub(super) mod tests {
         assert_eq!([(wall_box, floor), (wall_box, wall), (wall_box, wall + Vec3::X * 12.0), ("portal area 0 0 20 0 8 8 1", floor)].map(|(on, to)| at(on, to)), [false, true, false, true]);
         // The ground still carries what stands on it.
         let w = World::build(Triangles::with_portals_on(&s, &tmf_modes::portals::surfaces(&["portal on wall"])));
-        assert_eq!(place(&w, eye, Vec3::new(0.0, 4.0, 50.0) - eye, 0.0, f32::INFINITY).unwrap().center.y.round(), HALF.y);
+        assert_eq!(place(&w, eye, Vec3::new(0.0, 3.4, 50.0) - eye, 0.0, f32::INFINITY).unwrap().center.y.round(), HALF.y);
     }
 
     fn driving(position: Vec3, yaw: f32, speed: f32) -> CarMotion {
@@ -882,15 +953,17 @@ pub(super) mod tests {
     fn a_portal_just_above_the_ground_comes_down_to_it() {
         let w = world();
         let at = |y: f32| place(&w, Vec3::new(0.0, y, 0.0), Vec3::Z, 0.0, 300.0).unwrap().center.y;
-        for y in [1.0, 3.5, 4.0, 4.9] {
+        for y in [1.0, 3.3, 4.0, HALF.y + STEP - 0.05] {
             assert!((at(y) - HALF.y).abs() < 1e-2, "shot {y} m high: {}", at(y));
         }
-        assert!((at(5.5) - 5.5).abs() < 1e-2, "one in the wall stays there: {}", at(5.5));
+        for y in [HALF.y + STEP + 0.05, 4.5, 4.9, 5.5] {
+            assert!((at(y) - y).abs() < 1e-2, "one in the wall stays there: {y} {}", at(y));
+        }
         // A wall that begins a little above the ground.
         let raised = Mat4::from_translation(Vec3::new(0.0, 4.4, 50.0)) * Mat4::from_scale(Vec3::new(32.0, 8.0, 1.0));
         let ground = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::new(100.0, 200.0, 1.0));
         let w2 = World::build(Triangles::of(&scene(&[ground, raised])));
-        for aim in [4.0, HALF.y + STEP - 0.05] {
+        for aim in [3.3, HALF.y + STEP - 0.05] {
             assert!((place(&w2, Vec3::new(0.0, aim, 0.0), Vec3::Z, 0.0, 300.0).unwrap().center.y - HALF.y).abs() < 1e-2, "{aim}");
         }
         // Where the ground ends before the wall there is nothing to stand on.
@@ -901,13 +974,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_portal_that_does_not_come_down_is_out_of_reach_from_the_ground() {
+        let up = |sill: f32| Portal::new(Vec3::new(0.0, HALF.y + sill, 50.0), Vec3::NEG_Z, Vec3::Y);
+        for speed in [5.0, 60.0, 280.0] {
+            let into = |sill: f32| drive_into(&up(sill), driving(Vec3::new(0.0, 0.0, 20.0), 0.0, speed), 2000).is_some();
+            assert!(into(BOX_CENTER.y - 0.05), "{speed} m/s");
+            assert!(!into(BOX_CENTER.y + 0.05) && !into(STEP + 0.05), "{speed} m/s");
+        }
+    }
+
+    /// One block of 8 m: the opening goes up to its top edge and not down to the ground.
+    #[test]
+    fn a_shot_at_the_upper_part_of_a_block_stays_up() {
+        let wall = Mat4::from_translation(Vec3::new(0.0, 4.0, 50.0)) * Mat4::from_scale(Vec3::new(32.0, 8.0, 1.0));
+        let ground = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::new(100.0, 200.0, 1.0));
+        let w = World::build(Triangles::of(&scene(&[ground, wall])));
+        let eye = Vec3::new(0.0, 1.2, 20.0);
+        for y in [4.3, 5.0, 6.0, 6.8] {
+            let p = place(&w, eye, Vec3::new(0.0, y, 50.0) - eye, 0.0, 300.0).unwrap_or_else(|| panic!("nothing at {y}"));
+            println!("aimed {y} m high: middle at {:.2}", p.center.y);
+            assert!((p.center.y - y).abs() < if y < 5.3 { 1e-2 } else { 2.0 } && p.center.y > 3.9, "{y}: {}", p.center.y);
+        }
+    }
+
+    #[test]
     fn the_editor_hangs_a_portal_where_a_shot_would() {
         let post = Mat4::from_translation(Vec3::new(300.0, 0.0, 50.0)) * Mat4::from_scale(Vec3::new(2.4, 40.0, 1.0));
         let wall = Mat4::from_translation(Vec3::Z * 50.0) * Mat4::from_scale(Vec3::new(100.0, 40.0, 1.0));
         let ground = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::new(1000.0, 200.0, 1.0));
         let s = scene(&[ground, wall, post]);
         let (race, editor) = (World::build(Triangles::of(&s)), tmf_place::World::of_scene(&s));
-        for (x, y, d, room) in [(0.0, 3.5, Vec3::Z, true), (0.0, 5.5, Vec3::Z, true), (49.5, 12.0, Vec3::Z, true), (0.0, 5.0, Vec3::new(0.0, -1.0, 1.0), true), (300.0, 12.0, Vec3::Z, false)] {
+        for (x, y, d, room) in [(0.0, 3.5, Vec3::Z, true), (0.0, 4.5, Vec3::Z, true), (0.0, 5.5, Vec3::Z, true), (49.5, 12.0, Vec3::Z, true), (0.0, 5.0, Vec3::new(0.0, -1.0, 1.0), true), (300.0, 12.0, Vec3::Z, false)] {
             let (eye, d) = (Vec3::new(x, y, 0.0), d.normalize());
             let shot = place(&race, eye, d, 0.0, 300.0).map(|p| p.gate());
             let set = placed(&editor, editor.ray(eye, d, 300.0).unwrap(), d);
@@ -992,9 +1089,106 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_shot_goes_through_an_open_pair() {
+        use tmf_modes::options::PortalOptions;
+        use tmf_modes::portals::{Answer, Board, Change, Refused};
+        let w = world();
+        let on_wall = |x: f32| Portal::new(Vec3::new(x, HALF.y, 50.0), Vec3::NEG_Z, Vec3::Y);
+        let (a, b) = (on_wall(0.0), on_wall(-30.0));
+        let (eye, dir) = (Vec3::new(0.0, 4.0, 30.0), Vec3::new(0.0, -2.0, 20.0));
+        let pair = [[a.gate(), b.gate()]];
+        let s = shot(&w, &pair, eye, dir, 0.0, 100.0).unwrap();
+        assert!(s.portal.normal.y > 0.99 && s.portal.center.distance(Vec3::new(-30.0, 0.0, 30.0)) < 2.0, "{:?}", s.portal);
+        assert!(s.parts.len() == 2 && s.parts[0][1].distance(Vec3::new(0.0, 2.0, 50.0)) < 0.01 && s.parts[1][0].distance(Vec3::new(-30.0, 2.0, 49.84)) < 0.01, "{:?}", s.parts);
+        assert!(shot(&w, &pair, eye, dir, 0.0, 30.0).is_none(), "the reach is that of the whole way");
+        // Something on either side is in the way.
+        assert!(s.is_clear(|_, _| false) && !s.is_clear(|p, _| p.x > -10.0) && !s.is_clear(|p, _| p.x < -10.0));
+        assert_eq!(shot(&w, &pair, eye, Vec3::new(4.0, -2.0, 20.0), 0.0, 100.0).unwrap().parts.len(), 1, "beside it");
+
+        // The second player through the pair of the first one; the server's way of asking.
+        let go = |own_only: bool, both: bool| {
+            let mut board = Board::default().with_options(&PortalOptions { own_only, ..Default::default() });
+            for (slot, p) in [(0, a), (1, b)].into_iter().take(1 + usize::from(both)) {
+                board.apply(&Change { owner: 0, slot, tick: 1, gate: Some(p.gate()) }, None);
+            }
+            let s = shot(&w, &board.pairs_for(1).collect::<Vec<_>>(), eye, dir, 0.0, 100.0).unwrap();
+            match board.ask(&Change { owner: 1, slot: 0, tick: 1, gate: Some(s.portal.gate()) }, eye.to_array(), 0, |_| true) {
+                Answer::All(_) => None,
+                Answer::Owner(_, why) => Some(why),
+            }
+        };
+        assert_eq!([go(false, true), go(false, false), go(true, true)], [None, Some(Refused::Taken), Some(Refused::Taken)]);
+
+        // Between two that face each other it ends at the third.
+        let back = Portal::new(Vec3::new(0.0, HALF.y, 20.0), Vec3::Z, Vec3::Y);
+        let s = shot(&w, &[[a.gate(), back.gate()]], eye, Vec3::new(0.0, -0.01, 1.0), 0.0, f32::INFINITY).unwrap();
+        assert!(s.parts.len() == portals::SHOT_WAYS + 1 && s.portal.gate().overlaps(&a.gate()), "{s:?}");
+    }
+
+    #[test]
+    fn a_bar_on_the_wall_stops_no_shot_through_a_portal() {
+        let ground = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::new(100.0, 200.0, 1.0));
+        let facing = |at: Vec3, size: Vec3| Mat4::from_translation(at) * Mat4::from_rotation_y(std::f32::consts::PI) * Mat4::from_scale(size);
+        let wall = facing(Vec3::new(0.0, 20.0, 50.0), Vec3::new(100.0, 40.0, 1.0));
+        let bar = |x: f32| facing(Vec3::new(x, 2.8, 49.75), Vec3::new(3.0, 0.4, 1.0));
+        let w = World::build(Triangles::of(&scene(&[ground, wall, bar(0.0), bar(-30.0)])));
+        let pair = [[0.0, -30.0].map(|x| Portal::new(Vec3::new(x, HALF.y, 50.0), Vec3::NEG_Z, Vec3::Y).gate())];
+        let s = shot(&w, &pair, Vec3::new(0.0, 3.8, 30.0), Vec3::new(0.0, -1.0, 20.0), 0.0, 200.0).unwrap();
+        assert!(s.parts.len() == 2 && s.portal.normal.y > 0.99 && s.portal.center.distance(Vec3::new(-30.0, 0.0, -6.0)) < 2.0, "{s:?}");
+    }
+
+    #[test]
+    fn a_shot_at_something_small_near_a_wall_never_ends_on_the_back_of_the_wall() {
+        let ground = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::new(100.0, 200.0, 1.0));
+        let facing = |at: Vec3, size: Vec3| Mat4::from_translation(at) * Mat4::from_rotation_y(std::f32::consts::PI) * Mat4::from_scale(size);
+        let wall = facing(Vec3::new(0.0, 20.0, 50.0), Vec3::new(100.0, 40.0, 1.0));
+        for out in [0.2, 0.5, 1.05] {
+            let plate = facing(Vec3::new(-30.0, 2.0, 50.0 - out), Vec3::ONE);
+            let w = World::build(Triangles::of(&scene(&[ground, wall, plate])));
+            // From the wall outwards, as a shot out of a portal comes.
+            let hit = Vec3::new(-30.0, 2.0, 50.0 - out);
+            let found = settle(&w, hit, Vec3::Z, Vec3::NEG_Z);
+            assert!(found.is_ok_and(|p| p.normal.z > 0.99 && p.center.z > 49.9), "the search alone finds the back: {found:?}");
+            let p = fit(&w, hit, Vec3::Z, Vec3::NEG_Z);
+            assert!(p.is_none(), "{out}: {p:?}");
+            if out > BUMP {
+                let pair = [[0.0, -30.0].map(|x| Portal::new(Vec3::new(x, HALF.y, 50.0), Vec3::NEG_Z, Vec3::Y).gate())];
+                let s = shot(&w, &pair, Vec3::new(0.0, 2.0, 30.0), Vec3::Z, 0.0, 200.0);
+                assert!(s.is_none(), "{out}: {s:?}");
+            }
+            // From the front there is room on the side that is seen.
+            let s = shot(&w, &[], Vec3::new(-30.0, 2.0, 30.0), Vec3::Z, 0.0, 200.0).unwrap_or_else(|| panic!("{out}: no room"));
+            assert!(s.portal.normal.z < -0.9 && s.portal.center.distance(Vec3::new(-30.0, HALF.y, 50.0)) < 2.5, "{out}: {s:?}");
+        }
+    }
+
+    #[test]
+    fn a_flat_shot_passes_the_blades_of_the_lawn_but_no_grid() {
+        let ground = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::new(100.0, 200.0, 1.0));
+        let facing = |at: Vec3, size: Vec3| Mat4::from_translation(at) * Mat4::from_rotation_y(std::f32::consts::PI) * Mat4::from_scale(size);
+        let mut quads = vec![ground, facing(Vec3::new(0.0, 20.0, 50.0), Vec3::new(100.0, 40.0, 1.0))];
+        quads.extend((-40..40).map(|z| facing(Vec3::new(0.0, 0.25, z as f32), Vec3::new(100.0, 0.5, 1.0))));
+        let on = |x: f32| Portal::new(Vec3::new(x, HALF.y, 50.0), Vec3::NEG_Z, Vec3::Y).gate();
+        let (eye, flat) = (Vec3::new(0.0, 3.0, 30.0), Vec3::new(0.0, -1.0, 12.0));
+        for (name, passes) in [("StadiumGrassFence", true), ("StadiumRoadGrid", false), ("StadiumGrassOccNoFence", false)] {
+            let mut s = scene(&quads);
+            s.materials = ["StadiumGrass", name].map(|n| tmf_scene::Material { source_path: format!("Stadium\\Media\\Material\\{n}.Material.Gbx"), ..Default::default() }).into();
+            s.instances[2..].iter_mut().for_each(|i| i.material = 1);
+            let w = World::build(Triangles::with_portals_on(&s, &Surfaces::default()));
+            let alone = shot(&w, &[], eye - Vec3::Z * 30.0, flat, 0.0, 100.0);
+            let paired = shot(&w, &[[on(0.0), on(-30.0)]], eye, flat, 0.0, 100.0).filter(|s| s.parts.len() == 2);
+            assert_eq!([&alone, &paired].map(|s| s.as_ref().is_some_and(|s| s.portal.normal.y > 0.99)), [passes; 2], "{name}: {alone:?} {paired:?}");
+            assert!(World::build(Triangles::of(&s)).ray(Vec3::new(0.0, 0.3, 0.5), Vec3::Z, 5.0).is_some(), "what the modes throw still meets it");
+        }
+    }
+
+    #[test]
     fn driving_past_or_beside_a_portal_does_nothing() {
         let a = Portal::new(Vec3::new(0.0, HALF.y, 50.0), Vec3::NEG_Z, Vec3::Y);
         assert!(drive_into(&a, driving(Vec3::new(8.0, 0.0, 20.0), 0.0, 60.0), 45).is_none(), "beside");
+        for (x, goes) in [(1.9, true), (2.05, true), (2.3, false)] {
+            assert_eq!(drive_into(&a, driving(Vec3::new(x, 0.0, 40.0), 0.0, 12.0), 80).is_some(), goes, "its middle {x} m beside that of the opening");
+        }
         assert!(drive_into(&a, driving(Vec3::new(-20.0, 0.0, 48.0), std::f32::consts::FRAC_PI_2, 60.0), 80).is_none(), "along the wall");
         assert!(drive_into(&a, driving(Vec3::new(0.0, 0.0, 80.0), std::f32::consts::PI, 60.0), 40).is_none(), "from behind");
     }

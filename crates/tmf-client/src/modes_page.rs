@@ -1,8 +1,9 @@
 //! Our page of the menu on Insert, "Mods & Graphics": the add-ons of the running race with their settings, the installed
 //! packages and improved visuals. The rows of the modes are those of the checklist before a race (`menu_modes`).
 //!
-//! What only changes the picture works at once. A mode belongs to a race from its first tick (`experiment`), so those
-//! changes are collected and then the race is loaded again, once: without modes it is the ordinary race, with records.
+//! What only changes the picture works at once and stays, as in the settings. A mode belongs to a race from its first tick
+//! (`experiment`), so those changes are collected and then the race is loaded again, once: without modes it is the ordinary
+//! race, with records.
 
 use crate::experiment;
 use crate::input::PadNav;
@@ -240,9 +241,7 @@ fn rows(v: &View, changed: Option<&Picker>, tr: &dyn Fn(&str) -> String) -> Vec<
         Kind::Tile { on, picture }
     };
     let (mut tiles, mut settings) = (Vec::new(), Vec::new());
-    if v.added.unlocks(SEAT) {
-        tiles.push(make(tr("|Modes|First Person"), tile(SEAT, v.seat), Act::Seat));
-    }
+    tiles.push(make(tr("|Modes|First Person"), tile(SEAT, v.seat), Act::Seat));
     if let Place::Fixed(_) = v.place {
         for m in experiment::choices(v.added) {
             let mut t = make(tr(tmf_ui::addons::of_mode(m).map_or(m, |a| a.name)), tile(m, false), Act::None);
@@ -297,11 +296,10 @@ fn rows(v: &View, changed: Option<&Picker>, tr: &dyn Fn(&str) -> String) -> Vec<
             out.push(make(String::new(), Kind::Button(tr("|Modes|Discard")), Act::Discard));
         }
     }
-    let modes = !experiment::choices(v.added).is_empty();
     match v.place {
-        _ if v.added.added.is_empty() && v.place != Place::Server => out.push(note("|Modes|Add-ons are added in the launcher.")),
+        _ if !v.added.any() && v.place != Place::Server => out.push(note("|Modes|Add-ons are added in the launcher.")),
         Place::Server => out.push(note("|Modes|These modes are set by the server.")),
-        Place::Fixed(why) if modes => out.push(note(why)),
+        Place::Fixed(why) => out.push(note(why)),
         _ => {}
     }
 
@@ -521,7 +519,10 @@ impl App {
     }
 
     fn switch_seat(&mut self) {
-        experiment::set_view(SEAT, !sicht::seat_on());
+        let on = !sicht::seat_on();
+        experiment::set_view(SEAT, on);
+        self.ui.settings.addons.set_if_changed(SEAT, on);
+        self.save_settings();
         let others = match &mut self.phase {
             Phase::Race(r) => r.split.as_deref_mut().map(|m| m.riders.iter_mut()),
             _ => None,
@@ -721,7 +722,17 @@ mod tests {
         let modes = ["items", "portal"].map(|m| Act::Line(Line::Mode(m)));
         assert_eq!(acts(&v, None), [Act::Seat].into_iter().chain(modes).chain([Act::Improved, Act::SaveTries, Act::Keys(true)]).collect::<Vec<_>>());
         let none = added(&[]);
-        assert_eq!(acts(&view(&none, Place::Solo, &base), None), [Act::Improved, Act::SaveTries, Act::Keys(true)]);
+        assert_eq!(acts(&view(&none, Place::Solo, &base), None), [Act::Seat, Act::Improved, Act::SaveTries, Act::Keys(true)]);
+    }
+
+    #[test]
+    fn with_nothing_added_there_are_the_camera_and_collisions() {
+        let (none, base) = (added(&[]), RaceModes::default());
+        let split = view(&none, Place::Split(Play::Laps), &base);
+        let first = [Act::Seat, Act::Line(Line::Mode("collision"))];
+        assert!(first.iter().all(|a| acts(&split, None).contains(a)));
+        assert!(!shown(&split, None).iter().any(|(r, a)| *a == first[1] && on(r)), "off by itself");
+        assert!(shown(&split, None).iter().any(|(r, _)| r.label == "Add-ons are added in the launcher."));
     }
 
     #[test]

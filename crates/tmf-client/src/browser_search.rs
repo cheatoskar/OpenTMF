@@ -193,7 +193,7 @@ pub struct TitleText {
     /// Menu x of the text's anchor.
     anchor_x: f32,
     halign: u32,
-    size: f32,
+    size: tmf_menu::style::TextSize,
     bold: bool,
     font: Option<String>,
     max_width: Option<f32>,
@@ -204,7 +204,7 @@ impl TitleText {
     pub fn right_px(&self, assets: &Assets, w: u32, h: u32) -> Option<f32> {
         let font = assets.font_or_main(self.font.as_deref())?;
         let vp = scene::Viewport::new(w, h);
-        let (width, _) = scene::text_width(font, vp, &self.text, self.size, self.bold, self.max_width);
+        let (width, _) = scene::text_width(font, &self.text, self.size, self.bold, self.max_width);
         Some(vp.px(scene::text_start(self.halign, self.anchor_x, width) - width, 0.0)[0])
     }
 }
@@ -229,7 +229,7 @@ fn title_texts(it: &Item, runtime: &Runtime, assets: &Assets, depth: usize, out:
                 out.push(TitleText {
                     anchor_x: scene::text_anchor(align, [it.pos[0], it.pos[1]], c, half)[0],
                     halign: align.h,
-                    size: style.text_size.unwrap_or(0.04),
+                    size: style.letters(),
                     bold: style.normal_text().is_some_and(|t| t.bold()),
                     font: style.font.clone(),
                     max_width: it.field("text_max_width").and_then(|v| v.as_f32()).filter(|w| *w > 0.0),

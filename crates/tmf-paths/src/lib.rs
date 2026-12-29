@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 mod edition;
+pub mod pads;
 pub use edition::{Edition, data_dir_of, edition, set_edition, take_over_data};
 
 /// Folder name of our own data.

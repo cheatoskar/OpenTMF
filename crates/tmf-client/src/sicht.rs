@@ -224,6 +224,8 @@ pub struct Sicht {
     piloted: Arc<Mutex<Vec<Change>>>,
     since: Option<Instant>,
     gun: Option<portal_gun::Shapes>,
+    /// The portals of recorded runs that drive along, for the coming frame.
+    pub past: Vec<portal_view::Door>,
     /// The last portal each player of this screen placed: which of the two, and when.
     shots: [Option<(u8, Instant)>; MAX_PLAYERS],
     /// Set in a network race.
@@ -317,15 +319,15 @@ impl Sicht {
         answer
     }
 
-    /// Where a shot from `eye` puts a portal, and what it hits ([`portal::shot`]). Only on a track where players place them.
+    /// Where a shot of player `k` from `eye` puts a portal. Only on a track where players place them.
     #[cfg(feature = "fv")]
-    pub fn would_place(&self, eye: Vec3, dir: Vec3) -> Option<(Portal, Vec3)> {
+    pub fn would_place(&self, k: usize, eye: Vec3, dir: Vec3) -> Option<portal::Shot> {
         let placing = portal::on() && lock(&self.portals).fixed().is_empty();
-        placing.then(|| portal::shot(self.world.wait(), eye, dir, 0.0, self.reach)).flatten()
+        placing.then(|| portal::shot(self.world.wait(), &self.ways(k), eye, dir, 0.0, self.reach)).flatten()
     }
 
     /// A shot of player `k` along `dir` without anybody who aims (`modes::service`), else as in [`App::update_portals`].
-    /// `hidden`: something solid of a mode is before the spot it hits.
+    /// `hidden`: something solid of a mode is in the way.
     #[cfg(feature = "fv")]
     pub fn shoot(&mut self, k: usize, slot: u8, [eye, dir]: [Vec3; 2], car: [f32; 3], now_ms: u64, hidden: bool) -> Result<Portal, String> {
         if !portal::on() {
@@ -335,7 +337,7 @@ impl Sicht {
         if !lock(&self.portals).fixed().is_empty() {
             return Err("the track has portals of its own, nobody can place others".into());
         }
-        let (at, _) = self.would_place(eye, dir).ok_or("no surface there that takes a portal and has room for it")?;
+        let at = self.would_place(k, eye, dir).ok_or("no surface there that takes a portal and has room for it")?.portal;
         if hidden {
             return Err("a gate, a lift, a cube or a tower is in the way".into());
         }
@@ -343,6 +345,11 @@ impl Sicht {
             Answer::All(_) => Ok(at),
             Answer::Owner(_, why) => Err(format!("refused: {why:?}")),
         }
+    }
+
+    /// The pairs a shot of player `k` goes through.
+    fn ways(&self, k: usize) -> Vec<[Gate; 2]> {
+        lock(&self.portals).pairs_for(self.owner(k)).collect()
     }
 
     /// The owner number of player `k` of this screen.
@@ -515,6 +522,7 @@ impl Sicht {
         PortalFrame {
             on: true,
             doors,
+            past: if shown.is_empty() { Vec::new() } else { self.past.clone() },
             aims: shown.iter().map(|k| self.aims.get(*k).copied().flatten()).collect(),
         }
     }
@@ -665,10 +673,9 @@ impl App {
                 let (eye, rot, _) = cam.eye_pose();
                 // From outside the view passes the car first.
                 let skip = if cam.shown_mode() == CamMode::Race(camera::CAM3_INTERNAL) { 0.0 } else { eye.distance(Vec3::from_array(car.position)) };
-                let (p, hit) = portal::shot(w, eye, rot * Vec3::Z, skip, self.sicht.reach)?;
+                let shot = portal::shot(w, &self.sicht.ways(k), eye, rot * Vec3::Z, skip, self.sicht.reach)?;
                 let modes = [race.modes.as_ref(), split.and_then(|m| m.modes.as_ref()), self.net.as_ref().and_then(|n| n.modes.as_ref())];
-                let from = eye + rot * Vec3::Z * skip;
-                (!modes.into_iter().flatten().any(|m| m.hides(k, from, hit))).then_some(p)
+                shot.is_clear(|from, to| modes.into_iter().flatten().any(|m| m.hides(k, from, to))).then_some(shot.portal)
             });
             if let Some(p) = &aim {
                 let car = car.position;

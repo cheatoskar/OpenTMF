@@ -32,6 +32,8 @@ pub enum PortalLook {
     Closed,
     /// The picture of this number, from [`SceneRenderer::render_portal_view`].
     View(usize),
+    /// Of a run that is only shown: a pale rim and a weak glow over what is there.
+    Faint,
     /// The one a picture looks out of: it only keeps the grass out of the opening.
     Unseen,
 }
@@ -107,7 +109,8 @@ impl PortalWindow {
     }
 
     fn inner(&self, part: &Part, through: &PortalCamera, shrink: u32) -> PortalWindow {
-        let camera = Camera { proj: cut(through.camera.proj, part, self.size, shrink), ..through.camera };
+        // Its own projection: this image may be a part of the screen already.
+        let camera = Camera { proj: cut(self.camera.proj, part, self.size, shrink), ..through.camera };
         PortalWindow { camera, size: part.size, corner: (0, 0), rect: part.scissor, screen: self.screen / (shrink * shrink) as f32 }
     }
 }
@@ -155,7 +158,7 @@ pub(super) fn holes(portals: Option<&Portals>, eye: Vec3) -> ([[f32; 4]; 3 * HOL
 
 fn nearest_holes(quads: &[PortalQuad], eye: Vec3) -> ([[f32; 4]; 3 * HOLES], usize) {
     let mut out = [[0.0; 4]; 3 * HOLES];
-    let mut all: Vec<&PortalQuad> = quads.iter().filter(|q| q.look != PortalLook::Ring && q.right.cross(q.up).y.abs() > 0.5).collect();
+    let mut all: Vec<&PortalQuad> = quads.iter().filter(|q| !matches!(q.look, PortalLook::Ring | PortalLook::Faint) && q.right.cross(q.up).y.abs() > 0.5).collect();
     all.sort_by(|a, b| a.center.distance_squared(eye).total_cmp(&b.center.distance_squared(eye)));
     all.truncate(HOLES);
     for (o, q) in out.chunks_exact_mut(3).zip(&all) {
@@ -317,7 +320,7 @@ impl Portals {
         pass.set_bind_group(0, bind0, &[]);
         pass.set_vertex_buffer(0, self.buf.slice(..));
         for (i, q) in self.quads.iter().enumerate() {
-            if q.look == PortalLook::Unseen {
+            if q.look == PortalLook::Unseen || q.look == PortalLook::Faint && !glow {
                 continue;
             }
             pass.set_bind_group(1, self.picture(q.look).map_or(&self.empty, |p| &p.bind), &[]);
@@ -331,6 +334,7 @@ impl Portals {
 fn instance(q: &PortalQuad, picture: Option<((u32, u32), u32)>) -> [f32; 20] {
     let look = match (q.look, picture) {
         (PortalLook::Ring, _) => 0.0,
+        (PortalLook::Faint, _) => 3.0,
         (PortalLook::View(_), Some(_)) => 2.0,
         _ => 1.0,
     };
@@ -650,6 +654,32 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_in_a_picture_shows_its_part_of_the_screen() {
+        let full = (1600, 1000);
+        let (proj, view) = camera();
+        let viewer = Camera { view, proj, position: Vec3::new(3.0, 2.0, 1.0) };
+        let ahead = |z: f32, side: f32| viewer.position + Vec3::new(0.2, -0.1, 1.0).normalize() * z + Vec3::X * side;
+        let (first, second) = (quad(ahead(12.0, 2.0)), quad(ahead(30.0, 4.0)));
+        // Portals that lead back to where they hang, so that all three images show the same place.
+        let through = |shrink| PortalCamera { camera: viewer, plane: Vec4::ZERO, shrink, plain: true };
+        let screen = PortalWindow { camera: viewer, size: full, corner: (0, 0), rect: [0, 0, full.0, full.1], screen: 1.6e6 };
+        for (a, b) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            let outer = screen.behind(&first, &through(a)).unwrap();
+            let inner = outer.behind(&second, &through(b)).unwrap();
+            let (p, q) = (part(screen.rect(&first).unwrap(), full, a), part(outer.rect(&second).unwrap(), outer.size, b));
+            for world in [ahead(60.0, 8.0), ahead(200.0, 20.0)] {
+                let pixel = |c: &Camera, size: (u32, u32)| {
+                    let v = c.proj * c.view * world.extend(1.0);
+                    Vec2::new((v.x / v.w * 0.5 + 0.5) * size.0 as f32, (0.5 - v.y / v.w * 0.5) * size.1 as f32)
+                };
+                let origin = |p: &Part| Vec2::new(p.origin.0 as f32, p.origin.1 as f32);
+                let there = (pixel(&inner.camera, inner.size) * b as f32 + origin(&q)) * a as f32 + origin(&p);
+                assert!(pixel(&viewer, full).distance(there) < 0.05, "{a} {b}: {} {there}", pixel(&viewer, full));
+            }
+        }
+    }
+
+    #[test]
     fn a_cut_projection_still_takes_the_portals_plane() {
         let (proj, view) = camera();
         let p = part([700, 300, 90, 60], (1600, 1000), 1);
@@ -733,6 +763,28 @@ mod tests {
         assert!(one[0] > 500 && one[1] > 300 && one[2] == 0, "{one:?}");
         let two = seen(inner);
         assert!(two[1] > 300 && two[2] > 50, "{two:?}");
+    }
+
+    /// Over a picture of the sky alone. Needs a GPU, skips without one.
+    #[test]
+    fn a_faint_portal_is_a_weak_rim_and_lets_everything_through() {
+        const W: u32 = 640;
+        const H: u32 = 400;
+        let Some(mut r) = renderer((W, H)) else { return };
+        let q = PortalQuad { color: [1.0, 0.0, 0.0], look: PortalLook::Closed, ..quad(Vec3::new(431.7, 18.3, 512.05)) };
+        let camera = Camera::look_at(q.center - Vec3::Z * 5.0, q.center, 1.1, W as f32 / H as f32, 0.2, 30_000.0);
+        let mut shot = |quads: &[PortalQuad]| {
+            r.set_portals(quads);
+            r.capture(&camera, &[]).unwrap().2
+        };
+        let (none, faint, closed) = (shot(&[]), shot(&[PortalQuad { look: PortalLook::Faint, ..q }]), shot(&[q]));
+        let changed = |v: &[u8]| v.chunks_exact(4).zip(none.chunks_exact(4)).filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 3)).count();
+        assert!(changed(&faint) > 1000 && changed(&faint) * 2 < changed(&closed), "{} of {}", changed(&faint), changed(&closed));
+        let middle = ((H / 2 * W + W / 2) * 4) as usize;
+        assert_eq!(faint[middle..middle + 4], none[middle..middle + 4], "no face");
+        let red = |v: &[u8]| v.chunks_exact(4).zip(none.chunks_exact(4)).map(|(a, b)| u64::from(a[0].saturating_sub(b[0]))).sum::<u64>();
+        // 0.61 measured: a closed one is dark inside, so only its rim and glow add red.
+        assert!(red(&faint) * 10 < red(&closed) * 7, "{} of {}", red(&faint), red(&closed));
     }
 
     /// A ring that half covers a portal, and a portal's own glow, lie in one plane with it. Needs a GPU, skips without one.

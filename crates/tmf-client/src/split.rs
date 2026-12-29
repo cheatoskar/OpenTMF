@@ -364,8 +364,7 @@ pub fn feed_sound(snd: &mut crate::sound::Sound, m: &Match) {
     for (j, r) in m.riders.iter().enumerate() {
         let f = &r.view.curr;
         let pedals = tmf_audio::Controls { throttle: f32::from(u8::from(r.pedals.0)), brake: f32::from(u8::from(r.pedals.1)) };
-        // No slip data: skids follow the slipping flags, as for player 1 and in solo.
-        snd.update_car(j + 1, &f.snap, f.ground.as_ref(), None, Some(pedals));
+        snd.update_car(j + 1, &f.snap, f.ground.as_ref(), Some(pedals));
     }
 }
 

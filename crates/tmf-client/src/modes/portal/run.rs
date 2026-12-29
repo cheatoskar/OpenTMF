@@ -11,7 +11,7 @@ use tmf_modes::portals::{Answer, Change};
 use tmf_scene::{Input, InputAction, SimResult, Simulation};
 
 use super::sim::{Shared, lock};
-use super::{World, place};
+use super::{World, shot};
 
 /// Ticks the car has stood at the start before the first one of a run.
 pub const BEFORE: u32 = 20;
@@ -114,12 +114,14 @@ impl Pilot {
                 Deed::Steer(v) => sim.push_input(Input::Steer(v))?,
                 Deed::Shot(slot, dir) => {
                     let eye = crate::look::seat_pose(&now.car, self.seat, Mat4::IDENTITY).position.into();
-                    let Some(p) = place(self.world.wait(), eye, dir, 0.0, self.reach) else {
+                    let owner = self.driver.load(Ordering::Relaxed);
+                    let ways: Vec<_> = lock(portals).pairs_for(owner).collect();
+                    let Some(p) = shot(self.world.wait(), &ways, eye, dir, 0.0, self.reach).map(|s| s.portal) else {
                         eprintln!("TMF_DRIVE: no room for a portal from {eye} along {dir}");
                         continue;
                     };
                     self.shots += 1;
-                    let c = Change { owner: self.driver.load(Ordering::Relaxed), slot, tick: self.shots, gate: Some(p.gate()) };
+                    let c = Change { owner, slot, tick: self.shots, gate: Some(p.gate()) };
                     if let Answer::All(c) = lock(portals).ask(&c, now.car.position, now.tick * 10, |_| true) {
                         lock(&self.placed).push(c);
                     }

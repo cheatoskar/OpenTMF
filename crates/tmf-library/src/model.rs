@@ -46,6 +46,11 @@ impl Environment {
         }
     }
 
+    /// ForeverValidator rejects every Highlands track (docs/INVENTUR.md): nothing offers them.
+    pub fn can_be_raced(self) -> bool {
+        self != Environment::Highlands
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Environment::Stadium => "Stadium",

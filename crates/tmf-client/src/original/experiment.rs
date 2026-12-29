@@ -20,8 +20,20 @@ pub fn choices(_: &Addons) -> Vec<&'static str> {
     Vec::new()
 }
 
+pub fn unlocks(_: &Addons, _mode: &str) -> bool {
+    false
+}
+
+pub fn asks_alone(_: &Addons) -> bool {
+    false
+}
+
 pub fn on(_: &str) -> bool {
     false
+}
+
+pub fn asked() -> Vec<&'static str> {
+    Vec::new()
 }
 
 pub fn any() -> bool {

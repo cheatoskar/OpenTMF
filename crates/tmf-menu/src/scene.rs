@@ -14,7 +14,7 @@ use crate::classes;
 use crate::draw::{Blend, DrawList, Quad};
 use crate::effect::{self, FocusClock, Since};
 use crate::model::Item;
-use crate::style::{self, Atlas, Shading, Style, StyleSheet, TextState};
+use crate::style::{self, Atlas, Shading, Style, StyleSheet, TextSize, TextState};
 use crate::texture::Textures;
 
 #[path = "font_audit.rs"]
@@ -84,10 +84,6 @@ pub struct Font {
     /// square but the pages store glyphs narrower (`M`: 1536x1536 units, 24x32 px).
     pub aspect: f32,
     pub metrics: FontMetrics,
-    /// Glyphs stretch with the menu space like the controls. Measured for the race HUD's
-    /// `Led.Font` (clock 1.40x wider at 2553x1368, the 4:3 stretch); the menu font keeps the
-    /// page aspect.
-    pub stretched: bool,
 }
 
 /// Vertical metrics of a bitmap font as fractions of the text size (one glyph cell is
@@ -265,7 +261,7 @@ impl Font {
         if let Some(m) = glyphs.get(&('M' as u32)) {
             metrics.cell_shift = (metrics.ascent_ratio - 1.0) - m.yoff / FONT_LINE;
         }
-        Some(Font { glyphs, pages, aspect, metrics, stretched: false })
+        Some(Font { glyphs, pages, aspect, metrics })
     }
 
     pub fn measure(&self, s: &str) -> f32 {
@@ -1032,7 +1028,7 @@ fn draw_list_rows(cx: &mut Ctx, it: &Item, frame: Option<&str>, path: &[usize]) 
                 (false, 0) => LIST_COL1 - 0.02,
                 _ => 0.85,
             };
-            draw_text(cx, font, (z - 0.001, [x, y]), align, text, style.text_size.unwrap_or(0.04), Some(width), &ts, None);
+            draw_text(cx, font, (z - 0.001, [x, y]), align, text, style.letters(), Some(width), &ts, None);
         }
     }
 }
@@ -1227,7 +1223,7 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
     if let Some(c) = cx.runtime.colors.get(&format!("{}/{}", card.unwrap_or(""), it.id.as_deref().unwrap_or(""))) {
         ts.color = *c;
     }
-    let size = style.text_size.unwrap_or(0.04);
+    let size = style.letters();
     let max_width = it.field("text_max_width").and_then(Value::as_f32).filter(|w| *w > 0.0);
     let align = Align::of(it);
     let anchor = text_anchor(align, [it.pos[0], it.pos[1]], c, half);
@@ -1238,14 +1234,14 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
     let max_lines = it.field("text_128").and_then(Value::as_u32).filter(|n| (1..=64).contains(n));
     let (text, marks) = match (font, max_width, max_lines) {
         (Some(f), Some(w), Some(n)) => {
-            let wrapped = wrap_text(f, cx.vp, &text, size, ts.bold(), w, n as usize);
+            let wrapped = wrap_text(f, &text, size, ts.bold(), w, n as usize);
             let marks = marks.map(|m| marks_of(&text, &m, &wrapped));
             (wrapped, marks)
         }
         _ => (text, marks),
     };
     let (text, marks) = match (font, max_width, cx.runtime.tail.get(&key)) {
-        (Some(f), Some(w), Some(n)) => last_lines(&text, &wrap_text(f, cx.vp, &text, size, ts.bold(), w, usize::MAX), marks, *n),
+        (Some(f), Some(w), Some(n)) => last_lines(&text, &wrap_text(f, &text, size, ts.bold(), w, usize::MAX), marks, *n),
         _ => (text, marks),
     };
     let first = cx.out.len();
@@ -1297,8 +1293,8 @@ fn last_lines(text: &str, wrapped: &str, marks: Option<Vec<crate::codes::Mark>>,
 
 /// Breaks `text` at spaces so that each line fits `max_width` (greedy, explicit `\n` kept), at
 /// most `max_lines` lines; a single word wider than the box stays on its own line (squeezed).
-pub fn wrap_text(font: &Font, vp: Viewport, text: &str, size: f32, bold: bool, max_width: f32, max_lines: usize) -> String {
-    let fits = |s: &str| text_width(font, vp, s, size, bold, None).0 <= max_width;
+pub fn wrap_text(font: &Font, text: &str, size: TextSize, bold: bool, max_width: f32, max_lines: usize) -> String {
+    let fits = |s: &str| text_width(font, s, size, bold, None).0 <= max_width;
     let mut lines: Vec<String> = Vec::new();
     for para in text.split('\n') {
         let mut line = String::new();
@@ -1417,9 +1413,11 @@ fn draw_icon(cx: &mut Ctx, z: f32, c: [f32; 2], half: [f32; 2], atlas: &Atlas, n
     } + usize::from(visual == Visual::Selected || cx.chosen);
     let texture = atlas.texture_for(state);
     let first = cx.out.len();
-    if icon.border > 0.0 {
-        let bpx = (icon.border / 1.5 * cx.vp.h).min((rect[2] - rect[0]) * 0.5).min((rect[3] - rect[1]) * 0.5);
-        nine_slice(cx, z, rect, uv, atlas, texture, bpx);
+    if icon.border != [0.0; 2] {
+        // analysis of the original executable: each axis in its own menu units, at most half the box.
+        let bx = (icon.border[0] * 0.5 * cx.vp.w).min((rect[2] - rect[0]) * 0.5);
+        let by = (icon.border[1] / 1.5 * cx.vp.h).min((rect[3] - rect[1]) * 0.5);
+        nine_slice(cx, z, rect, uv, atlas, texture, [bx, by]);
     } else {
         let mut q = atlas_quad(rect, uv, atlas, texture);
         for (c, t) in q.color.iter_mut().zip(atlas.tint_for(state)) {
@@ -1457,14 +1455,16 @@ fn atlas_quad(rect: [f32; 4], uv: [f32; 4], atlas: &Atlas, texture: Option<usize
     q
 }
 
-/// Atlas cell drawn as a 9-slice: the four quadrants of the cell become the corners (`bpx`
-/// pixels), the centre lines stretch.
-fn nine_slice(cx: &mut Ctx, z: f32, r: [f32; 4], uv: [f32; 4], atlas: &Atlas, texture: Option<usize>, bpx: f32) {
-    let (um, vm) = ((uv[0] + uv[2]) * 0.5, (uv[1] + uv[3]) * 0.5);
-    let xs = [r[0], r[0] + bpx, r[2] - bpx, r[2]];
-    let ys = [r[1], r[1] + bpx, r[3] - bpx, r[3]];
-    let us = [uv[0], um, um, uv[2]];
-    let vs = [uv[1], vm, vm, uv[3]];
+/// Atlas cell drawn as a 9-slice: the four quadrants of the cell become the corners (`bx` x `by`
+/// pixels), the centre lines stretch. An axis without a border shows the whole cell (`BgPlayerCard`, `BgButton`: their
+/// split of the picture, the icon's fields before the border, is 0 there and 100 % where a border is).
+fn nine_slice(cx: &mut Ctx, z: f32, r: [f32; 4], uv: [f32; 4], atlas: &Atlas, texture: Option<usize>, [bx, by]: [f32; 2]) {
+    let cuts = |r0: f32, r1: f32, t0: f32, t1: f32, b: f32| {
+        let mid = [t0, t1].map(|t| if b > 0.0 { (t0 + t1) * 0.5 } else { t });
+        ([r0, r0 + b, r1 - b, r1], [t0, mid[0], mid[1], t1])
+    };
+    let (xs, us) = cuts(r[0], r[2], uv[0], uv[2], bx);
+    let (ys, vs) = cuts(r[1], r[3], uv[1], uv[3], by);
     for j in 0..3 {
         for i in 0..3 {
             if xs[i + 1] <= xs[i] || ys[j + 1] <= ys[j] {
@@ -1476,18 +1476,20 @@ fn nine_slice(cx: &mut Ctx, z: f32, r: [f32; 4], uv: [f32; 4], atlas: &Atlas, te
     }
 }
 
-/// Horizontal menu units per font unit for a text of `size`. Glyphs keep the aspect of the font
-/// pages on screen (normal text matches the reference shot at 2555x1367 to 1 %; stretching them
-/// with the menu space would make them 1.4x too wide there). Bold ($o) text is wider: 1.1x the
-/// square metric width instead of the page aspect 0.75 (fitted to "ManiaZones", "Ihre
-/// Freunde", "Entdecken Sie").
-pub fn glyph_scale_x(font: &Font, vp: Viewport, size: f32, bold: bool) -> f32 {
-    let aspect = if bold { BOLD_ASPECT } else { font.aspect };
-    let px_per_unit = if font.stretched { vp.w / 2.0 } else { vp.h / 1.5 };
-    size * font.metrics.cell_scale / FONT_LINE * aspect * px_per_unit / (vp.w / 2.0)
+/// Menu x units per font unit (analysis of the original executable): letters are measured against `FontHeight` and
+/// stretch with the window like the controls; bold ones are wider (analysis of the original executable).
+fn glyph_scale_x(font: &Font, size: TextSize, bold: bool) -> f32 {
+    // `cell_scale` is measured against `FontAscent`.
+    let per_height = font.metrics.cell_scale * font.metrics.ascent_ratio / FONT_LINE;
+    size.height * size.width * if bold { BOLD_WIDTH } else { 1.0 } * per_height
 }
 
-const BOLD_ASPECT: f32 = 1.1;
+const BOLD_WIDTH: f32 = 1.3;
+
+/// Letter width of a line that is not part of a menu page: the letters keep the shape they have on the font's pages.
+fn page_letters(font: &Font, vp: Viewport, height: f32) -> TextSize {
+    TextSize { height, width: font.aspect * (vp.h / 1.5) / (vp.w / 2.0) / font.metrics.ascent_ratio }
+}
 
 /// Colour of the chosen entry's text (difficulty, vehicle, skin). Not in the text styles; the
 /// original colours it in code. Sampled from the reference shots (22, 157, 247).
@@ -1496,8 +1498,8 @@ const SELECTED_TEXT: [f32; 3] = [0.086, 0.616, 0.969];
 
 /// Width of `text` in menu x units and the x scale used. A text wider than `max_width` (the
 /// control's text width = its box width, `FitTextSize`) is squeezed horizontally.
-pub fn text_width(font: &Font, vp: Viewport, text: &str, size: f32, bold: bool, max_width: Option<f32>) -> (f32, f32) {
-    let mut sx = glyph_scale_x(font, vp, size, bold);
+pub fn text_width(font: &Font, text: &str, size: TextSize, bold: bool, max_width: Option<f32>) -> (f32, f32) {
+    let mut sx = glyph_scale_x(font, size, bold);
     let units = font.measure(text);
     if let Some(m) = max_width
         && units * sx > m
@@ -1514,7 +1516,7 @@ fn draw_text(
     (z, anchor): (f32, [f32; 2]),
     align: Align,
     text: &str,
-    size: f32,
+    size: TextSize,
     max_width: Option<f32>,
     ts: &TextState,
     marks: Option<&[crate::codes::Mark]>,
@@ -1524,7 +1526,7 @@ fn draw_text(
         let lines: Vec<&str> = text.split('\n').collect();
         // One text size per line: credits names on the reference shot are 20.3 px apart at
         // 607 px height, TextCredits 0.05 gives 20.2 px.
-        let lh = size;
+        let lh = size.height;
         let span = lh * (lines.len() - 1) as f32;
         let top = anchor[1] + match align.v {
             1 => span * 0.5,
@@ -1538,53 +1540,60 @@ fn draw_text(
         }
         return;
     }
-    let s = size * font.metrics.cell_scale / FONT_LINE;
-    let (width, sx) = text_width(font, cx.vp, text, size, ts.bold(), max_width);
+    let s = size.height * font.metrics.cell_scale / FONT_LINE;
+    let (width, sx) = text_width(font, text, size, ts.bold(), max_width);
     let x0 = text_start(align.h, anchor[0], width);
-    let base_y = baseline(align.v, anchor[1], size, &font.metrics);
-    let px_per_unit = cx.vp.h / 1.5;
-    // Passes: shadow, the letters, an offset copy for bold; a coded text decides per character (`marks`).
-    #[derive(Clone, Copy, PartialEq)]
-    enum Pass {
-        Shadow,
-        Letters,
-        Bold,
-    }
-    let mut passes: Vec<([f32; 2], [f32; 4], Pass)> = Vec::new();
-    let o = (size * 0.05).max(1.5 / px_per_unit);
-    passes.push(([-o, -o], [0.0, 0.0, 0.0, ts.color[3] * 0.8], Pass::Shadow));
-    passes.push(([0.0, 0.0], ts.color, Pass::Letters));
-    passes.push(([-size * 0.035 * (cx.vp.h / 1.5) / (cx.vp.w / 2.0), 0.0], ts.color, Pass::Bold));
-    for (off, base_color, pass) in passes {
-        let mut x = x0 + off[0];
-        for (k, ch) in text.chars().enumerate() {
-            let m = marks.and_then(|m| m.get(k)).copied().unwrap_or_default();
-            let drawn = match pass {
-                Pass::Shadow => ts.shadow() || m.shadow,
-                Pass::Letters => true,
-                Pass::Bold => ts.bold() || m.bold,
-            };
-            let color = match m.color {
-                Some(rgb) if pass != Pass::Shadow => {
-                    [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0, base_color[3]]
-                }
-                _ => base_color,
-            };
-            let skew = if ts.italic() || m.italic { 0.18 * size * px_per_unit } else { 0.0 };
-            let Some(g) = font.glyphs.get(&(ch as u32)) else { continue };
-            let gx = x - g.xoff * sx;
-            let y_bottom = base_y + off[1] + (g.yoff + font.metrics.cell_shift * FONT_LINE) * s;
-            let r0 = cx.vp.px(gx, y_bottom + g.height * s);
-            let r1 = cx.vp.px(gx - g.width * sx, y_bottom);
-            let tex = font.pages.get(g.page).copied().flatten();
-            if tex.is_some() && drawn {
-                let mut q = quad([r0[0], r0[1], r1[0], r1[1]], [g.uv[0], 1.0 - g.uv[1], g.uv[2], 1.0 - g.uv[3]], color, tex);
-                q.skew = skew * (r1[1] - r0[1]) / (size * px_per_unit).max(1.0);
+    let base_y = baseline(align.v, anchor[1], size.height, &font.metrics);
+    let shade = shadow_color(ts.color);
+    let mut x = x0;
+    for (k, ch) in text.chars().enumerate() {
+        let m = marks.and_then(|m| m.get(k)).copied().unwrap_or_default();
+        let color = m.color.map_or(ts.color, |c| {
+            let [r, g, b] = c.map(|v| f32::from(v) / 255.0);
+            [r, g, b, ts.color[3]]
+        });
+        let Some(g) = font.glyphs.get(&(ch as u32)) else { continue };
+        if let Some(tex) = font.pages.get(g.page).copied().flatten() {
+            let y_bottom = base_y + (g.yoff + font.metrics.cell_shift * FONT_LINE) * s;
+            let (left, width) = (x - g.xoff * sx, g.width * sx);
+            let mut copy = |[dx, dy]: [f32; 2], wider: f32, color: [f32; 4]| {
+                let more = width * (wider - 1.0) * 0.5;
+                let r0 = cx.vp.px(left + dx + more, y_bottom + dy + g.height * s);
+                let r1 = cx.vp.px(left + dx - width - more, y_bottom + dy);
+                let mut q = quad([r0[0], r0[1], r1[0], r1[1]], [g.uv[0], 1.0 - g.uv[1], g.uv[2], 1.0 - g.uv[3]], color, Some(tex));
+                q.skew = if ts.italic() || m.italic { ITALIC * size.height * cx.vp.w * 0.5 } else { 0.0 };
                 cx.out.push((z, q));
+            };
+            let shadow = ts.shadow() || m.shadow;
+            if ts.bold() || m.bold {
+                let [ox, low, high] = [BOLD_X * size.height * size.width, -BOLD_LOW * size.height, 2.0 * BOLD_LOW * size.height];
+                copy([ox, low], BOLD_COPY, color);
+                copy([-ox, low], BOLD_COPY, if shadow { shade } else { color });
+                copy([0.0, high], BOLD_COPY, color);
+            } else {
+                if shadow {
+                    copy([-SHADOW * size.height; 2], 1.0, shade);
+                }
+                copy([0.0; 2], 1.0, color);
             }
-            x -= g.advance * sx;
         }
+        x -= g.advance * sx;
     }
+}
+
+// Letters of analysis of the original executable in text sizes. A bold letter is three copies, each a little wider;
+// with a shadow the second one takes its colour.
+const BOLD_X: f32 = 0.015_155_4;
+const BOLD_LOW: f32 = 0.008_75;
+const BOLD_COPY: f32 = 1.075;
+const SHADOW: f32 = 1.0 / 30.0;
+/// The top edge of a letter against its bottom edge.
+const ITALIC: f32 = 0.2;
+
+/// Black behind a light text, white behind a dark one (`CreateVisual`).
+fn shadow_color(text: [f32; 4]) -> [f32; 4] {
+    let v = if text[..3].iter().any(|c| *c >= 0.5) { 0.0 } else { 1.0 };
+    [v, v, v, text[3]]
 }
 
 /// A name tag over an opponent in the race (analysis of the original executable).
@@ -1637,8 +1646,7 @@ pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<
     let visuals = HashMap::new();
     let mut cx = Ctx::new(Viewport::new(w, h), assets, &runtime, &visuals);
     let atlas = assets.styles.get("BgsPlayerCard").and_then(|s| s.atlas.clone());
-    let font = assets.font.as_ref().filter(|_| !tags.is_empty()).map(|f| Font { aspect: f.aspect * TAG_TEXT_STRETCH, ..f.clone() });
-    let font = font.as_ref();
+    let font = assets.font.as_ref();
     let u = cx.vp.h * 0.5;
     let half_w = cx.vp.w * 0.5;
     let to_menu_x = |px: f32| px / half_w;
@@ -1649,9 +1657,12 @@ pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<
         // Later tags in front, all of them behind the HUD.
         let z = 1e6 - k as f32;
         let first = cx.out.len();
-        let size = TAG_TEXT * u / (cx.vp.h / 1.5);
-        let text_w = font.map_or(0.0, |f| text_width(f, cx.vp, &t.text, size, false, Some(to_menu_x(TAG_CLIP_RATIO * TAG_TEXT * u))).0 * cx.vp.w * 0.5);
-        let border = atlas.as_ref().and_then(|a| a.icons.get("BgRacePlayerName")).map_or(0.0, |i| i.border);
+        let mut size = TextSize { height: TAG_TEXT * u / (cx.vp.h / 1.5), width: 1.0 };
+        if let Some(f) = font {
+            size.width = page_letters(f, cx.vp, size.height).width * TAG_TEXT_STRETCH;
+        }
+        let text_w = font.map_or(0.0, |f| text_width(f, &t.text, size, false, Some(to_menu_x(TAG_CLIP_RATIO * TAG_TEXT * u))).0 * cx.vp.w * 0.5);
+        let border = atlas.as_ref().and_then(|a| a.icons.get("BgRacePlayerName")).map_or(0.0, |i| i.border[0]);
         let icon = t.icon.map(|tex| (tex, TAG_TEXT * half_w, TAG_TEXT * 4.0 / 3.0 * u));
         let icon_w = icon.map_or(0.0, |(_, iw, _)| iw * if t.text.is_empty() { 1.0 } else { 1.0 + TAG_ICON_GAP });
         let (bw, bh) = (icon_w + text_w + 2.0 * TAG_PAD * u, (TAG_BOX + border) * u);
@@ -1661,7 +1672,7 @@ pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<
         let cy = bottom - bh * 0.5;
         if let Some(a) = atlas.as_ref() {
             if let Some(cell) = a.icons.get("BgRacePlayerName").and_then(|i| i.cell(0)) {
-                nine_slice(&mut cx, z, rect, a.cell_uv_inset(cell), a, a.texture_for(0), (border * u).min(bw * 0.5).min(bh * 0.5));
+                nine_slice(&mut cx, z, rect, a.cell_uv_inset(cell), a, a.texture_for(0), [(border * u).min(bw * 0.5).min(bh * 0.5); 2]);
             }
             if let Some(cell) = a.icons.get("BgRacePlayerLine").and_then(|i| i.cell(0))
                 && t.anchor[1] > rect[3]
@@ -1693,10 +1704,11 @@ pub fn text_quads(assets: &Assets, w: u32, h: u32, text: &str, anchor: [f32; 2],
     let runtime = Runtime::default();
     let visuals = HashMap::new();
     let mut cx = Ctx::new(Viewport::new(w, h), assets, &runtime, &visuals);
-    let size = size_px / (cx.vp.h / 1.5);
+    let Some(font) = assets.font.as_ref() else { return Vec::new() };
+    let size = page_letters(font, cx.vp, size_px / (cx.vp.h / 1.5));
     let anchor = cx.vp.menu(anchor[0], anchor[1]);
     let ts = TextState { flags: 0, color, format: String::new() };
-    draw_text(&mut cx, assets.font.as_ref(), (0.0, anchor), align, text, size, None, &ts, None);
+    draw_text(&mut cx, Some(font), (0.0, anchor), align, text, size, None, &ts, None);
     cx.out.into_iter().map(|(_, q)| q).collect()
 }
 
@@ -1707,11 +1719,12 @@ pub fn coded_quads(assets: &Assets, w: u32, h: u32, text: &str, anchor: [f32; 2]
     let runtime = Runtime::default();
     let visuals = HashMap::new();
     let mut cx = Ctx::new(Viewport::new(w, h), assets, &runtime, &visuals);
-    let size = size_px / (cx.vp.h / 1.5);
+    let Some(font) = assets.font.as_ref() else { return Vec::new() };
+    let size = page_letters(font, cx.vp, size_px / (cx.vp.h / 1.5));
     let anchor = cx.vp.menu(anchor[0], anchor[1]);
     let ts = TextState { flags: 0, color, format: String::new() };
     let most = most.max(1.0) * 2.0 / cx.vp.w;
-    draw_text(&mut cx, assets.font.as_ref(), (0.0, anchor), align, &text, size, Some(most), &ts, Some(&marks));
+    draw_text(&mut cx, Some(font), (0.0, anchor), align, &text, size, Some(most), &ts, Some(&marks));
     cx.out.into_iter().map(|(_, q)| q).collect()
 }
 
@@ -1723,7 +1736,7 @@ pub fn coded_width_px(assets: &Assets, w: u32, h: u32, text: &str, size_px: f32)
 /// Width in pixels of `text` drawn by [`text_quads`].
 pub fn text_width_px(assets: &Assets, w: u32, h: u32, text: &str, size_px: f32) -> f32 {
     let vp = Viewport::new(w, h);
-    assets.font.as_ref().map_or(0.0, |f| text_width(f, vp, text, size_px / (vp.h / 1.5), false, None).0 * vp.w * 0.5)
+    assets.font.as_ref().map_or(0.0, |f| text_width(f, text, page_letters(f, vp, size_px / (vp.h / 1.5)), false, None).0 * vp.w * 0.5)
 }
 
 #[cfg(test)]
@@ -1732,7 +1745,7 @@ mod tests {
 
     #[test]
     fn style_without_font_path_uses_main_font() {
-        let font = Font { glyphs: HashMap::new(), pages: Vec::new(), aspect: 1.0, metrics: M, stretched: false };
+        let font = Font { glyphs: HashMap::new(), pages: Vec::new(), aspect: 1.0, metrics: M };
         let assets = Assets {
             font: Some(font),
             fonts: HashMap::new(),
@@ -1793,12 +1806,71 @@ mod tests {
     fn wrap_breaks_at_spaces_up_to_max_lines() {
         let g = Glyph { uv: [0.0; 4], width: 100.0, xoff: 0.0, advance: 100.0, yoff: 0.0, height: 100.0, page: 0 };
         let glyphs: HashMap<u32, Glyph> = [('a' as u32, g), (' ' as u32, g)].into_iter().collect();
-        let font = Font { glyphs, pages: Vec::new(), aspect: 1.0, metrics: M, stretched: false };
-        let vp = Viewport::new(800, 600);
-        let w = text_width(&font, vp, "aa aa", 0.04, false, None).0;
-        assert_eq!(wrap_text(&font, vp, "aa aa aa aa", 0.04, false, w, 3), "aa aa\naa aa");
-        assert_eq!(wrap_text(&font, vp, "aa aa aa aa aa", 0.04, false, w * 0.5, 2), "aa\naa");
-        assert_eq!(wrap_text(&font, vp, "aa\n", 0.04, false, w, 3), "aa");
+        let font = Font { glyphs, pages: Vec::new(), aspect: 1.0, metrics: M };
+        let size = TextSize { height: 0.04, width: 0.8 };
+        let w = text_width(&font, "aa aa", size, false, None).0;
+        assert_eq!(wrap_text(&font, "aa aa aa aa", size, false, w, 3), "aa aa\naa aa");
+        assert_eq!(wrap_text(&font, "aa aa aa aa aa", size, false, w * 0.5, 2), "aa\naa");
+        assert_eq!(wrap_text(&font, "aa\n", size, false, w, 3), "aa");
+    }
+
+    #[test]
+    fn letters_are_as_wide_as_in_the_original() {
+        // "Gold-Medaille" of the opponent window: 11456 units of `United`, 209 px in a 2553 px wide window (29.12.2026).
+        let g = Glyph { uv: [0.0; 4], width: 0.0, xoff: 0.0, advance: 11456.0, yoff: 0.0, height: 0.0, page: 0 };
+        let font = Font { glyphs: [('x' as u32, g)].into_iter().collect(), pages: Vec::new(), aspect: 0.75, metrics: FontMetrics::default() };
+        let style = Style { text_size: Some(0.04), text_width: Some(1.0), ..Style::default() };
+        let px = |bold| text_width(&font, "x", style.letters(), bold, None).0 * 2553.0 / 2.0;
+        assert!((px(false) - 209.0).abs() < 2.0, "{}", px(false));
+        assert!((px(true) / px(false) - 1.3).abs() < 1e-5);
+        let own = Style { font: Some("Interface/Media/Font/Led.Font.Gbx".into()), ..style.clone() };
+        assert_eq!((own.letters().width, style.letters().width), (1.0, 0.8));
+        let resource = Style { font: Some("resource:5".into()), ..style };
+        assert_eq!(resource.letters().width, 0.8);
+    }
+
+    #[test]
+    fn an_axis_without_a_border_shows_the_whole_cell() {
+        let atlas = Atlas {
+            name: String::new(),
+            texture: None,
+            columns: 1,
+            rows: 1,
+            uv0: [0.0; 2],
+            uv1: [1.0; 2],
+            icons: HashMap::new(),
+            order: Vec::new(),
+            shading: Shading::Plain,
+            texel: [0.0; 2],
+            states: Vec::new(),
+            tints: Vec::new(),
+        };
+        let assets = Assets {
+            font: None,
+            fonts: HashMap::new(),
+            styles: StyleSheet::default(),
+            inline_styles: HashMap::new(),
+            background: None,
+            background_tint: [1.0; 4],
+            catalog: Catalog::default(),
+        };
+        let (runtime, visuals) = (Runtime::default(), HashMap::new());
+        let quads = |border: [f32; 2]| {
+            let mut cx = Ctx::new(Viewport::new(100, 100), &assets, &runtime, &visuals);
+            nine_slice(&mut cx, 0.0, [0.0, 0.0, 100.0, 20.0], [0.0, 0.0, 1.0, 1.0], &atlas, None, border);
+            cx.out.into_iter().map(|(_, q)| (q.rect, q.uv)).collect::<Vec<_>>()
+        };
+        let card = quads([30.0, 0.0]);
+        assert_eq!(card.len(), 3);
+        assert_eq!(card[0], ([0.0, 0.0, 30.0, 20.0], [0.0, 0.0, 0.5, 1.0]));
+        assert_eq!(card[1], ([30.0, 0.0, 70.0, 20.0], [0.5, 0.0, 0.5, 1.0]));
+        assert_eq!(quads([30.0, 5.0]).len(), 9);
+    }
+
+    #[test]
+    fn the_shadow_stands_out_from_the_text() {
+        assert_eq!(shadow_color([0.2, 0.5, 0.1, 0.7]), [0.0, 0.0, 0.0, 0.7]);
+        assert_eq!(shadow_color([0.2, 0.2, 0.1, 1.0]), [1.0; 4]);
     }
 
     #[test]

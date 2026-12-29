@@ -660,6 +660,12 @@ impl Controls {
         }
     }
 
+    /// Pad buttons that open the menu in a race; Start as long as none is bound.
+    pub fn menu_buttons(&self) -> Vec<GpButton> {
+        let bound: Vec<GpButton> = self.inputs("Menu", BindDevice::Pad).iter().filter_map(|n| GpButton::from_name(n)).collect();
+        if bound.is_empty() { vec![GpButton::Start] } else { bound }
+    }
+
     /// The action an input is bound to (the first entry with this input).
     pub fn binding_owner(&self, device: BindDevice, input: &str) -> Option<&str> {
         self.bindings.iter().find(|b| b.device == device && b.input == input).map(|b| b.action.as_str())
@@ -743,10 +749,10 @@ impl Controls {
     }
 }
 
-/// Marker in the data folder: whether the bindings were taken from the original's profile once (`v3 adopted`) or
-/// are the player's own (`v3 own`, never overwritten by the profile again); read by `tmf-client` `profile_keys`.
+/// Marker in the data folder: whether the bindings follow the original's profile (`... adopted`) or are the player's own
+/// (`... own`, never overwritten by the profile again); read by `tmf-client` `profile_keys`.
 pub const KEYS_MARKER_FILE: &str = "keys-adopted";
-pub const KEYS_MARKER_OWN: &str = "keys-adopted v3 own\n";
+pub const KEYS_MARKER_OWN: &str = "keys-adopted v3 pad own\n";
 
 pub fn keys_marker_path() -> Option<PathBuf> {
     tmf_paths::data_dir().map(|d| d.join(KEYS_MARKER_FILE))
@@ -1057,6 +1063,10 @@ pub fn original_key_label(winit: &str) -> String {
         .map_or_else(|| winit.to_string(), |d| dik_label(d))
 }
 
+/// The buttons of an XInput pad in the order of DirectInput: button `n` of the original.
+pub const PAD_BUTTONS: [&str; 10] =
+    ["South", "East", "West", "North", "LeftTrigger", "RightTrigger", "Select", "Start", "LeftThumb", "RightThumb"];
+
 /// A pad input as DirectInput names the objects of an XInput pad on a Windows with German UI language (as the reference shows
 /// `Taste 9 (Pad 1)`, `X-Achse (Pad 1)`): buttons A, B, X, Y, LB, RB, Back, Start, L3, R3 are 0..9, both triggers
 /// share the Z axis. Client mapping, not from the original.
@@ -1068,10 +1078,7 @@ pub fn original_pad_label(input: &str) -> String {
         "RightStickX" => "X-Rotation".to_string(),
         "RightStickY" => "Y-Rotation".to_string(),
         "DPadUp" | "DPadDown" | "DPadLeft" | "DPadRight" => "POV 1".to_string(),
-        b => match ["South", "East", "West", "North", "LeftTrigger", "RightTrigger", "Select", "Start", "LeftThumb", "RightThumb"]
-            .iter()
-            .position(|n| *n == b)
-        {
+        b => match PAD_BUTTONS.iter().position(|n| *n == b) {
             Some(i) => format!("Taste {i}"),
             None => b.to_string(),
         },
@@ -1343,6 +1350,7 @@ impl Settings {
         if s.game.max_opponents == OLD_MAX_OPPONENTS && by_0_4(text) {
             s.game.max_opponents = MAX_OPPONENTS;
         }
+        s.race_modes.forget_what_was_off(&mut s.addons);
         s.normalize();
         Ok(s)
     }
@@ -1959,6 +1967,14 @@ sensitivity = 99.0
         assert_eq!(original_key_label("KeyX"), "X");
         assert_eq!(original_pad_label("East"), "Taste 1 (Pad 1)");
         assert_eq!(original_pad_label("LeftStickX"), "X-Achse (Pad 1)");
+    }
+
+    #[test]
+    fn the_menu_opens_with_its_button() {
+        let mut c = Controls::default();
+        assert_eq!(c.menu_buttons(), [GpButton::Start]);
+        c.assign("Menu", BindDevice::Pad, "RightThumb");
+        assert_eq!(c.menu_buttons(), [GpButton::RightThumb], "Start is only the horn then");
         for d in KEY_TABLE {
             if let Some(w) = dik_to_winit(d) {
                 assert_eq!(original_key_label(&w), dik_label(d), "{d}");

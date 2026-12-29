@@ -288,12 +288,6 @@ impl Loader<'_> {
 }
 
 impl SoundBank {
-    /// Fade range of the asphalt skid loop (rear axle, else front), for diagnostics.
-    pub fn skid_fade(&self) -> [f32; 4] {
-        let rear = self.surfaces.get(16).and_then(|s| s.skid.as_ref());
-        rear.or(self.skid_front.get(16).and_then(Option::as_ref)).map_or([0.3, 0.9, 2.0, 3.0], |l| l.comp.fade)
-    }
-
     pub fn load(set: &PackSet, environment: &str) -> Result<SoundBank, String> {
         let env = environment.trim();
         let mut files = find_env_files(set, env);

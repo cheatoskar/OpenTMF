@@ -29,7 +29,10 @@ fn no_setting_and_no_track_turns_a_mode_on() {
         assert!(!experiment::any() && experiment::options().is_default());
         assert!(tmf_modes::catalog::MODES.iter().all(|m| !experiment::on(m.name)));
     }
-    assert!(experiment::choices(&s.addons).is_empty());
+    for a in [&s.addons, &Default::default()] {
+        assert!(experiment::choices(a).is_empty() && !experiment::asks_alone(a));
+        assert!(tmf_ui::addons::ALL.iter().flat_map(|a| a.modes).all(|m| !experiment::unlocks(a, m)));
+    }
     assert_eq!(experiment::of_track(Some(&track)), Default::default());
     assert!(!course::brings_modes(&track) && course::file_counts(&track), "driven as the track the game sees, and its times count");
     assert_eq!(*course::current(), Default::default());

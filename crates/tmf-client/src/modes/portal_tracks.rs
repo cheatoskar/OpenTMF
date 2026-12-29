@@ -3,7 +3,7 @@
 //! run goes through the physics here as in a race and has to reach the finish. Tracks for two are in
 //! `assets/campaigns/portal-coop/src`; two cars drive them at once ([`Turns`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,13 +14,13 @@ use tmf_modes::portals::{Answer, Board, Change};
 use tmf_editor::catalog::BlockCatalog;
 use tmf_editor::challenge::{Block as Stone, Dir, flags};
 use tmf_physics::ForeverSimulation;
-use tmf_scene::{Input, InputAction, Mode, SimSnapshot, Simulation};
+use tmf_scene::{CarMotion, Input, InputAction, Mode, SimSnapshot, Simulation};
 use tmf_track3d::pieces::cut::{Cut, Form, Opening};
 use tmf_track3d::pieces::{GameBlock, Ground, ModelFile, Piece, Pieces, Pose, Shape, pack};
 
 use super::portal::run::{BEFORE, Deed, Run};
 use super::portal::sim::{Jumps, PortalSim, Shared, lock};
-use super::portal::{self, Triangles, World};
+use super::portal::{self, Portal, Triangles, World};
 use super::*;
 
 /// Lines of words; what follows a `#` is a remark.
@@ -231,7 +231,7 @@ pub(super) struct Car {
     seat: usize,
     seats: usize,
     turns: Arc<Turns>,
-    sim: PortalSim,
+    sim: Box<dyn Simulation>,
     portals: Shared,
     world: World,
     machines: machines::Machines,
@@ -251,6 +251,8 @@ pub(super) struct Car {
     seen: Vec<[Vec3; 2]>,
     /// Ticks its recorded run lags behind the others.
     behind: u32,
+    /// Where it was after each tick, and how many checkpoints it had.
+    way: Vec<(Vec3, u32)>,
 }
 
 impl Car {
@@ -296,8 +298,8 @@ impl Car {
             let world = World::build(Triangles::with_portals_on(&scene, &tmf_modes::portals::surfaces(course.portals())));
             let back = now.car.position[1];
             Car {
-                seat, seats, turns: turns.clone(), sim, portals: portals.clone(), world, machines, cover, jumps, options: options.clone(), tick: 0, now, done: Vec::new(), steer: 0.0,
-                held: [false; 2], back, trace: 0, seen: Vec::new(), behind: 0,
+                seat, seats, turns: turns.clone(), sim: Box::new(sim), portals: portals.clone(), world, machines, cover, jumps, options: options.clone(), tick: 0, now, done: Vec::new(), steer: 0.0,
+                held: [false; 2], back, trace: 0, seen: Vec::new(), behind: 0, way: Vec::new(),
             }
         }).collect()
     }
@@ -362,6 +364,7 @@ impl Car {
             self.back = self.at().y;
         }
         self.tick += 1;
+        self.way.push((self.at(), self.now.checkpoints_collected));
         if self.trace > 0 && self.tick.is_multiple_of(self.trace) && self.velocity().length() > 0.6 {
             let (p, v, r) = (self.at(), self.velocity(), self.rotation());
             println!(
@@ -383,13 +386,15 @@ impl Car {
                 if forward.normalize().y.asin().abs() > 1.2 {
                     return Err(format!("the driver cannot look that steeply: {forward}"));
                 }
-                let (p, hit) = portal::shot(&self.world, self.eye(), dir, 0.0, self.options.reach()).ok_or_else(|| format!("no room from {} along {dir}", self.eye()))?;
-                if self.machines.hide(self.seat, self.eye(), hit) {
+                let ways: Vec<_> = lock(&self.portals).pairs_for(self.seat as u8).collect();
+                let shot = portal::shot(&self.world, &ways, self.eye(), dir, 0.0, self.options.reach()).ok_or_else(|| format!("no room from {} along {dir}", self.eye()))?;
+                if !shot.is_clear(|a, b| self.machines.hide(self.seat, a, b)) {
                     return Err("a machine is in the way".into());
                 }
-                if self.cover.hides(self.eye(), hit) {
+                if !shot.is_clear(|a, b| self.cover.hides(a, b)) {
                     return Err("a cube or a tower is in the way".into());
                 }
+                let p = shot.portal;
                 let change = Change { owner: self.seat as u8, slot, tick: self.done.len() as u32, gate: Some(p.gate()) };
                 return match lock(&self.portals).ask(&change, self.now.car.position, u64::from(self.tick) * 10, |_| true) {
                     Answer::All(_) => Ok(Some(p)),
@@ -444,6 +449,20 @@ impl Car {
         self.hold(0, v < speed);
         self.hold(1, v > speed + 4.0);
         false
+    }
+
+    /// Out of a portal in a wall on a new race, with its wheels at the lower edge: where it is every 5 ticks for 5 s.
+    fn come_out(&mut self, p: &Portal, (speed, turn): (f32, f32)) -> Vec<Vec3> {
+        self.sim.restart().unwrap();
+        self.sim.step(BEFORE).unwrap();
+        let z = Quat::from_rotation_y(turn) * p.normal.with_y(0.0).normalize();
+        let position = p.center + p.normal * 2.6 - Vec3::Y * (portal::HALF.y - 0.05);
+        let rotation = Quat::from_mat3(&glam::Mat3::from_cols(Vec3::Y.cross(z), Vec3::Y, z));
+        self.sim.set_motion(&CarMotion { position: position.to_array(), rotation: rotation.to_array(), velocity: (z * speed).to_array(), angular_velocity: [0.0; 3] }).unwrap();
+        for pressed in [false, true] {
+            self.sim.push_input(Input::Switch { action: InputAction::Accelerate, pressed }).unwrap();
+        }
+        (0..100).map(|_| self.sim.step(5).unwrap().car.position.into()).collect()
     }
 
     /// Drives by a `.plan`. `Err`: the line at which it went wrong.
@@ -531,8 +550,8 @@ impl Car {
                 let to = vec3(&w[2..]);
                 until(self, &mut |c| {
                     let (eye, dir) = (c.eye(), (to - c.eye()).normalize());
-                    let there = portal::shot(&c.world, eye, dir, 0.0, c.options.reach()).filter(|(p, _)| p.center.distance(to) < 8.0);
-                    there.is_some_and(|(_, hit)| !c.machines.hide(c.seat, eye, hit))
+                    let there = portal::shot(&c.world, &lock(&c.portals).pairs_for(c.seat as u8).collect::<Vec<_>>(), eye, dir, 0.0, c.options.reach()).filter(|s| s.portal.center.distance(to) < 8.0);
+                    there.is_some_and(|s| s.is_clear(|a, b| c.machines.hide(c.seat, a, b)))
                 })?;
                 return self.follow(&["shoot", w[1], w[2], w[3], w[4]]);
             }
@@ -754,6 +773,76 @@ fn the_recorded_runs_reach_the_finish() {
     }
 }
 
+/// The recorded run of a track, kept as a race keeps it, drives along: in the same place in every tick, with its portals
+/// when they were placed, and the car beside it drives as it did alone. `TMF_GHOSTS`: a folder for the replays.
+#[cfg(feature = "fv")]
+#[test]
+#[ignore = "needs the installed game"]
+fn a_recorded_run_drives_along() {
+    use crate::mod_tape::{About, Tape, wrap};
+    use tmf_modes::options::RaceModes;
+    let packs = tmf_paths::find_packs(None).unwrap();
+    let kept = std::env::var_os("TMF_GHOSTS").map(PathBuf::from);
+    let dir = kept.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("tmf-modghost-{}", std::process::id())));
+    std::fs::create_dir_all(&dir).unwrap();
+    for t in recipes().iter().filter(|t| t.players == 1) {
+        let (n, track) = (&t.id, t.shipped());
+        let asked = crate::course::asked(&track);
+        assert!(asked.iter().any(|m| m == "portal"), "{n}: {asked:?}");
+        let run = Run::parse(&t.read("run").unwrap()).unwrap();
+        let first = t.cars(&packs).remove(0);
+        let about = About { names: vec!["Run".into()], modes: RaceModes { modes: asked.clone(), ..Default::default() }, course: tmf_editor::mode_chunk::read(&std::fs::read(&track).unwrap()).unwrap().unwrap(), track: Some(track.clone()), packs: Some(packs.clone()), ..Default::default() };
+        let tape = Tape::new(about, Some(first.portals.clone()), None);
+        let mut first = Car { sim: wrap(&tape, 0, first.sim, first.jumps.clone()), ..first };
+        let finish = first.replay(&run).unwrap();
+        tape.save(dir.clone(), &format!("track-{n}")).join().unwrap();
+        let file = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).find(|f| f.file_name().unwrap().to_string_lossy().starts_with(&format!("track-{n} "))).expect("a replay");
+
+        // In the lists of this track, and in no other.
+        assert_eq!(crate::course::asked(&file), asked);
+        let tmf_library::Record::Replay(entry) = tmf_library::read_record(tmf_library::FileMeta { path: file.to_string_lossy().into_owned(), size: 0, mtime_ns: 0 }) else { panic!("{n}: no replay") };
+        assert_eq!((entry.time_ms, crate::mod_ghost::time(&entry, &asked), crate::mod_ghost::time::<String>(&entry, &[])), (None, finish, None));
+        let replay = tmf_replay::ReplayFile::read_path(&file).unwrap();
+        assert!(crate::mod_ghost::load(&replay, &file, &[]).is_err() && crate::mod_ghost::load(&replay, &file, &["football"]).is_err());
+        let ghost = crate::mod_ghost::load(&replay, &file, &asked.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        assert_eq!((ghost.finish_ms, ghost.splits.len() as u32), (finish, first.now.checkpoints_total + 1));
+
+        let mut second = t.cars(&packs).remove(0);
+        let mut todo = run.0.iter().peekable();
+        let (mut most, mut widest) = (0, 0.0f32);
+        while second.now.finish_time_ms.is_none() {
+            while let Some((_, d)) = todo.next_if(|(t, _)| *t <= second.tick) {
+                second.act(*d).unwrap();
+            }
+            let before = second.at();
+            second.step();
+            let ms = f64::from(second.now.race_time_ms as u32);
+            if finish.is_some_and(|f| ms > f64::from(f)) {
+                break;
+            }
+            let (at, turned) = ghost.pose_at(ms).unwrap();
+            assert_eq!(at, second.at(), "{n}, {ms} ms");
+            assert!(turned.dot(second.rotation()).abs() > 0.99999, "{n}, {ms} ms");
+            // Half a tick earlier it is on one side of a portal or the other.
+            let half = ghost.pose_at(ms - 5.0).unwrap().0;
+            let step = second.velocity().length() * 0.01 + 0.5;
+            assert!(half.distance(before) < step || half.distance(at) < step, "{n}, {ms} ms: {half} between {before} and {at}");
+            widest = widest.max(before.distance(at));
+            let doors = ghost.doors_at(ms);
+            most = most.max(doors.len());
+            // Read from the file its axes are made unit length once more, which may move the last digit.
+            let apart = |a: &portal::Portal, b: &portal::Portal| a.center.distance(b.center) + a.normal.distance(b.normal) + a.up.distance(b.up);
+            let there = portal::view::doors(&lock(&second.portals));
+            assert!(doors.len() == there.len() && doors.iter().zip(&there).all(|(a, b)| apart(&a.at, &b.at) < 1e-4), "{n}, {ms} ms: {:?}", doors.iter().map(|d| d.at).collect::<Vec<_>>());
+        }
+        assert_eq!((second.now.finish_time_ms, second.now.car.position), (finish, first.now.car.position), "{n}");
+        println!("{n}: {finish:?} ms, {} jumps, widest {widest:.1} m, {most} portals at once", first.jumps.count());
+    }
+    if kept.is_none() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// `<n>.falls` goes into the water after the start and after every checkpoint, or takes the key, and still gets to the finish from there,
 /// standing. The other car of two drives on meanwhile.
 /// In a game each car has a simulation of its own, and they are never in quite the same tick. `TMF_APART=<ticks>,...`:
@@ -804,26 +893,29 @@ fn the_third_hit_goes_back_to_the_checkpoint() {
     let packs = tmf_paths::find_packs(None).unwrap();
     let Some(t) = recipes().into_iter().find(|t| t.id == "13") else { return };
     let plan = t.read("plan").unwrap().replace("\r\n", "\n");
-    // Up to the line behind the first checkpoint.
-    let way = plan.split_inclusive('\n').take(6).collect::<String>();
+    let mut probe = t.cars(&packs).remove(0);
+    let way: String = plan.split_inclusive('\n').take_while(|l| probe.drive(l).unwrap().is_none() && probe.now.checkpoints_collected == 0).collect();
     let mut car = t.cars(&packs).remove(0);
     car.drive(&way).unwrap();
-    let (first, hits) = (car.at(), car.cover.hits());
-    assert_eq!((car.now.checkpoints_collected, car.now.respawn_count), (1, 0));
-    let mut last = first;
+    assert_eq!((car.now.checkpoints_collected, car.now.respawn_count), (0, 0));
+    let (mut first, mut last, hits) = (car.at(), car.at(), car.cover.hits());
     for _ in 0..6000 {
+        // Past the cube, into the open before the second tower.
         car.head_for(Vec3::new(404.0, 40.0, 329.0), 20.0, 1.0);
         if car.at().x > 396.0 {
             car.hold(0, false);
         }
         car.step();
+        if car.now.checkpoints_collected == 0 {
+            first = car.at();
+        }
         if car.now.respawn_count > 0 {
             break;
         }
         last = car.at();
     }
     println!("from {last} to {} after {} hits, {:.1} s", car.at(), car.cover.hits() - hits, car.tick as f32 / 100.0);
-    assert_eq!((car.now.respawn_count, car.cover.hits() - hits), (1, 3));
+    assert_eq!((car.now.checkpoints_collected, car.now.respawn_count, car.cover.hits() - hits), (1, 1, 3));
     assert!(car.at().distance(first) < 25.0, "{} is not the checkpoint", car.at());
 }
 
@@ -848,6 +940,155 @@ fn no_way_around_the_portals() {
                 assert!(c.now.finish_time_ms.is_none() && c.now.checkpoints_collected == before, "{n}, cheat {} works:\n{plan}", i + 1);
             }
         }
+    }
+}
+
+/// Portals in a wall that stood on the ground before [`portal`]'s `STEP` went from 2.2 m to 1.2 m:
+/// whether a car that comes out of one gets farther than out of any portal there was before. Asked for all walls seen
+/// from the way of the recorded run, by a real car that comes out at several speeds and keeps its foot down. A lead is
+/// the way of the recorded run between two checkpoints that it cuts off; `TMF_ONLY` as elsewhere.
+#[test]
+#[ignore = "needs the installed game, takes long"]
+fn what_portals_that_stay_up_cut_off() {
+    let packs = tmf_paths::find_packs(None).unwrap();
+    let (todo, opens) = (Mutex::new(recipes()), Mutex::new(()));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some(t) = { let mut l = lock(&todo); l.pop() } {
+                    println!("{}", cut_off(&t, &packs, &opens));
+                }
+            });
+        }
+    });
+}
+
+/// Speeds (m/s) and headings (rad, from straight out of the wall) of a car that comes out.
+const EXITS: [(f32, f32); 6] = [(12.0, 0.0), (22.0, 0.0), (35.0, 0.0), (55.0, 0.0), (30.0, 0.5), (30.0, -0.5)];
+
+fn cut_off(t: &Source, packs: &Path, opens: &Mutex<()>) -> String {
+    use std::fmt::Write;
+    let runs: Vec<Run> = t.runs().iter().map(|f| Run::parse(&std::fs::read_to_string(f).unwrap()).unwrap()).collect();
+    let (mut cars, mut probe) = {
+        let _one = lock(opens);
+        (t.cars(packs), Car::all(packs, &t.shipped(), t.reach, 1).remove(0))
+    };
+    // With a run that does not reach the finish any more: as far as it gets.
+    let ends = together(&mut cars, |c| c.replay(&runs[c.seat]));
+    let mut out = format!("CUT {}: runs {ends:?}\n", t.id);
+    let reach = probe.options.reach().min(400.0);
+    // Portals, each with the leg and the tick from which it is first seen.
+    let (mut old, mut new): (Vec<(Portal, usize, usize)>, Vec<(Portal, usize, usize)>) = Default::default();
+    for (seat, car) in cars.iter().enumerate() {
+        let (mut hits, mut places) = (HashSet::new(), HashSet::new());
+        for i in (0..car.way.len()).step_by(50) {
+            let (at, leg) = car.way[i];
+            let eye = at + Vec3::Y * 1.1;
+            for (yaw, pitch) in (0..72).flat_map(|y| [-4.0f32, 0.0, 4.0, 8.0, 12.0, 16.0, 20.0, 26.0, 34.0].map(|p| (5.0 * y as f32, p))) {
+                let d = Quat::from_rotation_y(yaw.to_radians()) * Quat::from_rotation_x(-pitch.to_radians()) * Vec3::Z;
+                let Some((far, n)) = probe.world.ray(eye, d, reach).filter(|(_, n)| n.y.abs() < 0.1) else { continue };
+                let cell = |p: Vec3, by: f32| (p / by).round().as_ivec3().to_array();
+                if !hits.insert((leg, cell(eye + d * far, 1.5), cell(n, 0.5))) {
+                    continue;
+                }
+                let Some(p) = portal::place(&probe.world, eye, d, 0.0, reach) else { continue };
+                let below = [0.3, 1.5].into_iter().filter_map(|o| probe.world.ray(p.center + p.normal * o, Vec3::NEG_Y, portal::HALF.y + 2.2)).map(|h| h.0).reduce(f32::min);
+                let sill = below.map(|b| b - portal::HALF.y).filter(|s| *s > 0.3);
+                if places.insert((leg, cell(p.center, 3.0), cell(n, 0.5))) {
+                    let entry = (p, seat * 100 + leg as usize, i);
+                    let Some(s) = sill else {
+                        old.push(entry);
+                        continue;
+                    };
+                    new.push(entry);
+                    old.push((Portal { center: p.center - Vec3::Y * s, ..p }, entry.1, i));
+                }
+            }
+        }
+    }
+    // The way of a leg, and the best lead on it so far for each exit.
+    let mut legs: BTreeMap<usize, Vec<Vec3>> = Default::default();
+    let mut begins: HashMap<usize, usize> = HashMap::new();
+    for (seat, car) in cars.iter().enumerate() {
+        for (i, (at, leg)) in car.way.iter().enumerate() {
+            begins.entry(seat * 100 + *leg as usize).or_insert(i);
+            legs.entry(seat * 100 + *leg as usize).or_default().push(*at);
+        }
+    }
+    let mut lead = |p: &Portal, leg: usize, seen: usize, exit: (f32, f32)| -> i32 {
+        let (way, begin) = (&legs[&leg], begins[&leg]);
+        let mut best = 0;
+        for (n, at) in probe.come_out(p, exit).into_iter().enumerate() {
+            // The latest place of the recorded run this one is at.
+            for j in (0..way.len()).rev().step_by(10) {
+                let ahead = (begin + j) as i32 - seen as i32 - 5 * n as i32;
+                if ahead <= best {
+                    break;
+                }
+                let to = way[j] - at;
+                let up = Vec3::Y * 0.8;
+                if to.y.abs() < 1.5 && to.with_y(0.0).length() < 5.0 && (to.length() < 0.5 || probe.world.ray(at + up, to.normalize(), to.length()).is_none()) {
+                    best = ahead;
+                    break;
+                }
+            }
+        }
+        best
+    };
+    let mut best: BTreeMap<(usize, usize), (i32, String)> = Default::default();
+    for (e, exit) in EXITS.into_iter().enumerate() {
+        for (p, leg, seen) in &old {
+            let l = lead(p, *leg, *seen, exit);
+            let b = best.entry((*leg, e)).or_default();
+            if l > b.0 {
+                *b = (l, format!("{:.1}", p.center));
+            }
+        }
+    }
+    let _ = writeln!(out, "CUT {}: {} portals that stay up, {} others and as they stood before, {} legs", t.id, new.len(), old.len() - new.len(), begins.len());
+    for (e, exit) in EXITS.into_iter().enumerate() {
+        for (p, leg, seen) in &new {
+            let l = lead(p, *leg, *seen, exit);
+            let (b, there) = best.get(&(*leg, e)).cloned().unwrap_or_default();
+            if l > b + 50 {
+                let _ = writeln!(
+                    out, "CUT {} NEW: car {} after checkpoint {}, portal at {:.1} facing {:.1}, out at {} m/s {:+.1}: {:.1} s ahead, before {:.1} s at best ({there})",
+                    t.id, leg / 100 + 1, leg % 100, p.center, p.normal, exit.0, exit.1, l as f32 / 100.0, b as f32 / 100.0
+                );
+            }
+        }
+    }
+    for ((leg, e), (l, there)) in best {
+        let _ = writeln!(out, "CUT {} before: car {} after checkpoint {}, out at {} m/s {:+.1}: {:.1} s ahead at {there}", t.id, leg / 100 + 1, leg % 100, EXITS[e].0, EXITS[e].1, l as f32 / 100.0);
+    }
+    out
+}
+
+/// Track 13 by its plan, with its tower that slows as it was and as it is: when it is where.
+#[test]
+#[ignore = "needs the installed game"]
+fn what_the_slowing_tower_costs_on_cover() {
+    let packs = tmf_paths::find_packs(None).unwrap();
+    let cat = catalog(&packs);
+    let Some(t) = recipes().into_iter().find(|t| t.id == "13") else { return };
+    let (text, plan) = (t.read("track").unwrap(), t.read("plan").unwrap().replace("\r\n", "\n"));
+    for (word, line) in [("hardly", "1 slow"), ("before", "9.333333 slow"), ("now", "14 slow")] {
+        assert_eq!(text.matches("14 slow").count(), 1);
+        let recipe = Recipe { preview: std::fs::read(t.path("jpg")).unwrap_or_default(), ..Recipe::parse(&text.replace("14 slow", line)) };
+        let file = std::env::temp_dir().join(format!("opentmf-cover-{word}.Challenge.Gbx"));
+        std::fs::write(&file, recipe.build(&cat)).unwrap();
+        let mut car = Car::new(&packs, &file, t.reach);
+        let end = car.drive(&plan);
+        let (hits, mut struck) = (car.cover.hits(), Vec::new());
+        for i in 1..car.way.len() {
+            let v = |i: usize| car.way[i].0.distance(car.way[i - 1].0) * 360.0;
+            if i > 14 && v(i) < v(i - 12) - 15.0 && struck.last().is_none_or(|(at, ..): &(usize, f32, f32)| i > at + 60) {
+                struck.push((i, v(i - 12), v(i)));
+            }
+        }
+        let gates: Vec<_> = (1..car.way.len()).filter(|i| car.way[*i].1 != car.way[*i - 1].1).map(|i| i as f32 / 100.0).collect();
+        println!("COVER {word}: {end:?}, {hits} hits, checkpoints at {gates:?} s, sudden losses of speed (tick, km/h before, after) {struck:.0?}");
+        std::fs::remove_file(&file).unwrap();
     }
 }
 

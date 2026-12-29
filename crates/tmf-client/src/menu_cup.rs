@@ -298,7 +298,7 @@ impl MenuFront {
             own.sort_by_cached_key(|t| t.title.to_lowercase());
             lists.push((self.translate("My tracks"), own));
         }
-        if self.addons.has("track3d") {
+        if self.addons.unlocks("track3d") {
             let models = tmf_paths::tracks3d_dir().map(|d| tmf_track3d::library::list(&d)).unwrap_or_default();
             lists.insert(0, (self.translate(MODELS_TITLE), models.into_iter().filter(|e| e.finished).map(|e| Track { path: e.file(), title: e.name }).collect()));
         }
@@ -330,7 +330,7 @@ impl MenuFront {
         if path.is_dir() {
             let d = tmf_track3d::library::load_draft(&path).ok().filter(|d| d.start.is_some() && d.finish.is_some())?;
             let e = tmf_track3d::library::Entry { dir: path, name: d.settings.name, credit: None, finished: true };
-            return self.addons.has("track3d").then(|| Track { path: e.file(), title: e.name });
+            return self.addons.unlocks("track3d").then(|| Track { path: e.file(), title: e.name });
         }
         let meta = tmf_library::FileMeta { path: path.to_str()?.into(), size: 0, mtime_ns: 0 };
         let tmf_library::Record::Map(m) = tmf_library::read_record(meta) else { return None };

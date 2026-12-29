@@ -41,10 +41,10 @@ pub struct Section {
 
 /// Where nobody chose a key for an item: the first of these without another job.
 pub const ITEM_KEYS: [&str; 3] = ["KeyQ", "KeyX", "Slash"];
-pub const ITEM_BUTTONS: [GpButton; 3] = [GpButton::LeftTrigger, GpButton::RightTrigger, GpButton::Select];
+pub const ITEM_BUTTONS: [GpButton; 4] = [GpButton::LeftTrigger, GpButton::RightTrigger, GpButton::Select, GpButton::RightTrigger2];
 /// The same for the jump, after the item's. Not the space bar: it opens the chat.
 pub const JUMP_KEYS: [&str; 4] = ["KeyE", "KeyX", "Period", "Slash"];
-pub const JUMP_BUTTONS: [GpButton; 4] = [GpButton::RightTrigger, GpButton::LeftTrigger, GpButton::LeftThumb, GpButton::Select];
+pub const JUMP_BUTTONS: [GpButton; 5] = [GpButton::RightTrigger, GpButton::LeftTrigger, GpButton::LeftThumb, GpButton::Select, GpButton::LeftTrigger2];
 
 /// Keys the client adds to the original's while the action has its default keys; they win over other defaults.
 pub const EXTRA_KEYS: [(&str, &str); 8] = [

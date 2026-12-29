@@ -1,4 +1,4 @@
-//! What the middle of the main menu shows (`screens::front`): the add-ons, each with a way to where it is switched on,
+//! What the middle of the main menu shows (`screens::front`): the game modes, each with a way to where it is switched on,
 //! what is new in this version, and a newer version the launcher has found. Nothing here asks the net.
 
 use std::collections::HashMap;
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tmf_menu::draw::Rgba;
 use tmf_menu::interact::{Input, MenuState};
 use tmf_menu::screens::{self, FrontPage};
-use tmf_ui::addons::{ALL, Addon, Addons};
+use tmf_ui::addons::{self, Addon, Addons};
 
 use super::{MenuFront, Request, SPLIT_FRAME, UiSound, menu_modes};
 use crate::catalog::Catalog;
@@ -19,13 +19,12 @@ const HERE: bool = !cfg!(target_os = "android");
 /// Kept no larger than the launcher keeps them.
 const PICTURE: [u32; 2] = [960, 540];
 
-pub(crate) static PICTURES: [(&str, &[u8]); ALL.len()] = [
+/// Those of the game modes, and of what else has a tile in the menu on Insert (`modes_page`).
+pub(crate) static PICTURES: [(&str, &[u8]); 6] = [
     ("kart", include_bytes!("../../tmf-launcher/assets/addons/kart.jpg")),
     ("portal", include_bytes!("../../tmf-launcher/assets/addons/portal.jpg")),
     ("coop", include_bytes!("../../tmf-launcher/assets/addons/coop.jpg")),
-    ("machines", include_bytes!("../../tmf-launcher/assets/addons/machines.jpg")),
     ("firstperson", include_bytes!("../../tmf-launcher/assets/addons/firstperson.jpg")),
-    ("track3d", include_bytes!("../../tmf-launcher/assets/addons/track3d.jpg")),
     ("collision", include_bytes!("../../tmf-launcher/assets/addons/collision.jpg")),
     ("football", include_bytes!("../../tmf-launcher/assets/addons/football.jpg")),
 ];
@@ -107,10 +106,6 @@ fn short(id: &str) -> &'static str {
         "kart" => "Item boxes on the track: drive through one and use what you get.",
         "portal" => "Place two linked portals and drive through at full speed.",
         "coop" => "Some ways only open when both players do their part.",
-        "machines" => "Gates, platforms and jump plates move on tracks that have them.",
-        "firstperson" => "Camera 3 becomes the view from the driver's seat.",
-        "track3d" => "Drive on your own 3D models instead of tracks made of blocks.",
-        "collision" => "The cars touch and push each other in split screen.",
         "football" => "Two teams, one big ball, two goals, on a track with a pitch.",
         _ => "",
     }
@@ -118,17 +113,11 @@ fn short(id: &str) -> &'static str {
 
 /// What the card of an add-on says.
 fn card(a: &Addon, added: &Addons) -> [&'static str; 2] {
-    match a.id {
-        _ if !added.has(a.id) => ["Add", "Switches the add-on on"],
-        "firstperson" => ["Solo", "Camera 3 in every race"],
-        "track3d" | "machines" => ["Editors", "Build and drive own tracks"],
-        _ => ["Choose", "Party Play, split screen"],
-    }
+    if added.has(a.id) { ["Choose", "Party Play, split screen"] } else { ["Add", "Switches the add-on on"] }
 }
 
 fn addon_slide(a: &'static Addon, added: &Addons, tr: &dyn Fn(&str) -> String) -> Slide {
-    let name = if a.id == "track3d" { tr("|Modes|3D Tracks") } else { tr(a.name) };
-    let title = tr("%1 (preview)").replace("%1", &name);
+    let title = tr("%1 (preview)").replace("%1", &tr(a.name));
     let page = FrontPage { title, picture: None, text: tr(short(a.id)), card: Some(card(a, added).map(tr)), ..Default::default() };
     Slide { page, picture: a.id, addon: Some(a.id) }
 }
@@ -151,7 +140,7 @@ impl MenuFront {
             let (tx, rx) = channel();
             self.pages.loader = Some(rx);
             std::thread::spawn(move || {
-                for (id, file) in std::iter::once(LOGO).chain(PICTURES) {
+                for (id, file) in std::iter::once(LOGO).chain(PICTURES.into_iter().filter(|p| addons::modes().any(|a| a.id == p.0))) {
                     if let Some(img) = screens::front_picture(file, PICTURE)
                         && tx.send((id, img)).is_err()
                     {
@@ -188,7 +177,7 @@ impl MenuFront {
         } else if news.is_empty() {
             news.push(Slide { page: page("OpenTMF %1", version), picture: LOGO.0, addon: None });
         }
-        self.pages.slides = order(news, ALL.iter().map(|a| addon_slide(a, &self.addons, &tr)).collect());
+        self.pages.slides = order(news, addons::modes().map(|a| addon_slide(a, &self.addons, &tr)).collect());
         self.pages.size = self.size;
         self.pages.at = self.pages.at.min(self.pages.slides.len() - 1);
         self.pages.since = Instant::now();
@@ -275,7 +264,7 @@ impl MenuFront {
             _ => {
                 let Some(id) = self.pages.slides.get(self.pages.at).and_then(|s| s.addon) else { return Vec::new() };
                 if self.addons.has(id) {
-                    return self.go_to_addon(id, catalog);
+                    return self.go_to_modes(catalog);
                 }
                 self.ask_for_addon(id);
             }
@@ -304,24 +293,18 @@ impl MenuFront {
         let Some(id) = id.filter(|_| yes) else { return Vec::new() };
         self.addons.set_if_changed(id, true);
         let mut out = vec![Request::AddAddon(id)];
-        out.extend(self.go_to_addon(id, catalog));
+        out.extend(self.go_to_modes(catalog));
         out
     }
 
-    /// Where an added add-on is chosen or used.
-    fn go_to_addon(&mut self, id: &str, catalog: &Catalog) -> Vec<Request> {
-        match id {
-            "firstperson" => self.open_frame("FrameSoloCampaign", catalog),
-            "track3d" | "machines" => self.open_frame("FrameEditors", catalog),
-            _ => {
-                let mut out = self.open_frame("FrameMultiLocal", catalog);
-                out.extend(self.control("FrameMultiLocal", screens::SPLIT_CARD, catalog));
-                if self.nav.current() == SPLIT_FRAME {
-                    self.open_picker(menu_modes::Purpose::Split, catalog);
-                }
-                out
-            }
+    /// Where an added one is chosen.
+    fn go_to_modes(&mut self, catalog: &Catalog) -> Vec<Request> {
+        let mut out = self.open_frame("FrameMultiLocal", catalog);
+        out.extend(self.control("FrameMultiLocal", screens::SPLIT_CARD, catalog));
+        if self.nav.current() == SPLIT_FRAME {
+            self.open_picker(menu_modes::Purpose::Split, catalog);
         }
+        out
     }
 
     fn open_frame(&mut self, frame: &str, catalog: &Catalog) -> Vec<Request> {
@@ -357,13 +340,12 @@ mod tests {
     #[test]
     fn every_add_on_has_a_picture_and_german_words() {
         let mut both = Addons::default();
-        for a in &ALL {
+        for a in addons::modes() {
             assert!(PICTURES.iter().any(|(id, _)| *id == a.id), "{}", a.id);
             let new = card(a, &both);
             both.set(a.id, true);
-            for [name, hint] in [new, card(a, &both)] {
-                assert!(screens::has_own_text("de", hint), "{hint}");
-                assert!(["Solo", "Editors"].contains(&name) || screens::has_own_text("de", name), "{name}");
+            for t in new.into_iter().chain(card(a, &both)) {
+                assert!(screens::has_own_text("de", t), "{t}");
             }
             let text = short(a.id);
             assert!(screens::has_own_text("de", text), "{}", a.id);
@@ -400,6 +382,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(m.error.is_none(), "{:?}", m.error);
+        // The system bar is open from the start of the game: closed, the pages alone are compared.
+        m.bar.leave_start();
+        let end = Instant::now() + Duration::from_secs(10);
+        while m.bar_on {
+            assert!(Instant::now() < end, "the bar closes");
+            m.hud_tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let today = {
             let d = m.data.as_mut().unwrap();
             let mut s = screens::by_name(&mut d.set, &d.packs, &d.game, "main").unwrap();
@@ -421,11 +411,12 @@ mod tests {
             m.tick_start_pages(&catalog);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(m.pages.pictures.len(), ALL.len() + 1);
+        let modes = addons::modes().count();
+        assert_eq!(m.pages.pictures.len(), modes + 1);
         assert_eq!([0, 1].map(|i| m.pages.slides[i].picture), [LOGO.0, "portal"]);
         let textures = m.data.as_ref().unwrap().set.textures.len();
         let n = m.pages.slides.len();
-        assert!(n >= ALL.len() + 2, "{n} pages; are the news those of this version (NEWS_OF)?");
+        assert!(n >= modes + 2, "{n} pages; are the news those of this version (NEWS_OF)?");
         assert!(m.pages.slides.iter().any(|s| s.page.title.contains("99.0.0")));
         for size in [(1920, 1080), (1280, 1024), (3440, 1440)] {
             m.resize(size.0, size.1);
@@ -485,13 +476,8 @@ mod tests {
                     assert!(out.iter().any(|r| matches!(r, Request::AddAddon(x) if *x == id)), "{id}");
                 }
                 assert!(m.addons.has(id));
-                let want = match id {
-                    "firstperson" => "FrameSoloCampaign",
-                    "track3d" | "machines" => "FrameEditors",
-                    _ => SPLIT_FRAME,
-                };
-                assert_eq!(m.nav.current(), want, "{id}");
-                assert_eq!(m.picker.is_some(), want == SPLIT_FRAME, "{id}");
+                assert_eq!(m.nav.current(), SPLIT_FRAME, "{id}");
+                assert!(m.picker.is_some(), "{id}");
                 m.nav.stack.truncate(1);
             }
         }

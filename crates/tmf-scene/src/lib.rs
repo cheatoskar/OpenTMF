@@ -73,6 +73,9 @@ pub struct CarState {
     pub gear: i32,
     pub rpm: f32,
     pub wheel_contact: [bool; 4],
+    /// The car does a burnout (`CSceneVehicleCar` +0x6a0): every wheel on the ground then counts as sliding for
+    /// marks, smoke and skid sound.
+    pub burnout: bool,
 }
 
 /// Collision bodies of the car (placeholder graphics while there is no car model).
@@ -101,7 +104,7 @@ pub struct SimSnapshot {
     pub laps_total: u32,
     /// Respawns to the last checkpoint since the start of the attempt.
     pub respawn_count: u32,
-    /// Stunt points; `None` when the simulation does not compute them.
+    /// Stunt points as the race shows them, less the penalty for the time limit; `None` when the simulation does not compute them.
     pub stunts_score: Option<u32>,
     /// What the race interface announces about the car.
     pub notice: Option<CarNotice>,

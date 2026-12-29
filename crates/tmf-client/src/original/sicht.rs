@@ -15,7 +15,7 @@ use crate::camera::Camera;
 use crate::input::Pad;
 use crate::interp::InterpolatedCar;
 use crate::modes::portal::sim::{Jumps, Shared};
-use crate::modes::portal::view::{Cuts, PortalFrame};
+use crate::modes::portal::view::{Cuts, Door, PortalFrame};
 use crate::sim_thread::SimView;
 use crate::split::{Device, Match};
 
@@ -57,6 +57,8 @@ pub struct Sicht {
     pub me: Sight,
     /// The mouse turns the view.
     pub captured: bool,
+    /// Always empty.
+    pub past: Vec<Door>,
 }
 
 impl Sicht {

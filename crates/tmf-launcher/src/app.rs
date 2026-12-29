@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
 
-use egui::{Align, Align2, Color32, Layout, Pos2, Rect, Stroke, Ui, UiBuilder, pos2, vec2};
+use egui::{Align, Align2, Color32, Layout, Pos2, Rangef, Rect, Stroke, Ui, UiBuilder, pos2, vec2};
 use tmf_ui::player_keys::{self, Owner, PadId, PlayerAction, Seat};
 use tmf_ui::settings::{BindDevice, Graphics, Settings};
 
@@ -20,6 +20,7 @@ use crate::system::{self, GamepadProbe, MonitorInfo, PathsDraft, ShimStatus};
 use crate::theme::{
     ACCENT, ACCENT_LIGHT, BAD, BORDER, BORDER_STRONG, H_REGULAR, H_SMALL, INK, TEXT, TEXT_DIM, TEXT_MUTED, WARN, ty,
 };
+use crate::turning::{self, Turning};
 use crate::update::{InstallState, Phase, Updater};
 use crate::widgets::{self, BtnSize, button, button_width, font, link, r, semi, text, text_field};
 
@@ -206,6 +207,9 @@ pub struct LauncherState {
     pub install_updates: Option<String>,
     restarted: bool,
     pub intro: Option<crate::intro::Intro>,
+    pub turning: Turning,
+    /// Opened once the frame is drawn, so that no page is seen before its way begins; with the details of this mod.
+    then: Option<(Page, Option<ModKey>)>,
 }
 
 fn load_settings(path: &Path, shot: bool) -> (Settings, Option<String>) {
@@ -318,6 +322,8 @@ impl LauncherState {
             install_updates: if shot { None } else { tmf_paths::install_file().and_then(|f| crate::mods::auto::updates_value(&f)) },
             restarted: false,
             intro: if shot { None } else { crate::intro::Intro::new() },
+            turning: Turning::default(),
+            then: None,
         }
     }
 
@@ -741,8 +747,7 @@ impl LauncherState {
             return;
         }
         if notice_line(ui, WARN, SM::ASK_BANNER(), &[(SM::BTN_SHOW(), true)], None).is_some() {
-            self.go(Page::Mods);
-            self.mods_view.open(key);
+            self.then = Some((Page::Mods, Some(key)));
         }
     }
 
@@ -795,17 +800,77 @@ impl LauncherState {
         let full = ui.max_rect();
         ui.painter().rect_filled(full, r(0), INK);
         let head = Rect::from_min_size(full.min, vec2(full.width(), HEADER));
-        self.draw_header(ui, head);
+        let words = self.draw_header(ui, head);
         let rest = Rect::from_min_max(head.left_bottom(), full.max);
+        let shot = self.shot;
+        self.turning.step(ui.ctx(), (self.edition, self.page), rest.height(), || !shot && system::animations_on());
+        if let Some((_, word)) = words.into_iter().find(|w| w.0 == Menu::of_page(self.page)) {
+            ui.painter().hline(self.turning.line(word), head.bottom() - 1.5, Stroke::new(3.0, ACCENT));
+        }
+
+        // A second pass of the same frame has the same input.
+        let first = ui.ctx().current_pass_index() == 0;
+        let now = ui.input(|i| i.time);
+        let turns = if first { turning::turns(ui.ctx()) } else { Vec::new() };
+        if first && self.turning.wheel.begin(now, &turns) {
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        }
+        let to_scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        turning::forget_regions(ui.ctx());
+
+        let (place, clip, start) = self.turning.draw(ui, rest, INK);
         if self.page == Page::Play {
-            ui.scope_builder(UiBuilder::new().id_salt("play-page").max_rect(rest), |ui| pages::play::show(ui, self));
+            ui.scope_builder(UiBuilder::new().id_salt("play-page").max_rect(place), |ui| pages::play::show(ui, self));
         } else {
-            self.draw_page(ui, rest);
+            self.draw_page(ui, place);
+        }
+        self.turning.drawn(ui, clip, start);
+
+        if !turns.is_empty() {
+            // A list that scrolls takes what it uses.
+            let taken = to_scroll != 0.0 && ui.input(|i| i.smooth_scroll_delta.y) == 0.0;
+            self.turn_page(ui.ctx(), now, &turns, taken);
+        }
+        if let Some((page, key)) = self.then.take() {
+            self.go(page);
+            if let Some(key) = key {
+                self.mods_view.open(key);
+            }
+            ui.ctx().request_repaint();
         }
         crate::intro::show(&mut self.intro, ui.ctx(), self.shot);
     }
 
-    fn draw_header(&mut self, ui: &mut Ui, rect: Rect) {
+    /// The wheel at the end of a page: on to the next one, or back.
+    fn turn_page(&mut self, ctx: &egui::Context, now: f64, turns: &[f32], taken: bool) {
+        let menu = Menu::of(self.edition);
+        let at = menu.iter().position(|m| *m == Menu::of_page(self.page)).unwrap_or(0);
+        let to = |step: i32| at.checked_add_signed(step as isize).and_then(|i| menu.get(i)).copied();
+        let busy = taken || self.wheel_is_busy(ctx);
+        let pointer = ctx.pointer_latest_pos();
+        let held = |turn: f32| busy || turning::has_room(ctx, pointer, turn) || turn != 0.0 && to(if turn < 0.0 { 1 } else { -1 }).is_none();
+        let step = self.turning.wheel.end(now, turns, held);
+        if let Some(m) = to(step).filter(|_| step != 0) {
+            self.open_menu(m);
+            ctx.request_repaint();
+        }
+    }
+
+    /// A window, a list, a field or a key in the making is open, or the mouse holds something.
+    fn wheel_is_busy(&self, ctx: &egui::Context) -> bool {
+        let question = self.edition.has_mods() && self.mods.confirm.is_some() && matches!(self.page, Page::Play | Page::Mods);
+        self.intro.is_some()
+            || self.capture.is_some()
+            || self.clash.is_some()
+            || question
+            || self.page == Page::Play && self.play.news_open
+            || ctx.any_popup_open()
+            || ctx.text_edit_focused()
+            || ctx.input(|i| i.pointer.any_down())
+    }
+
+    /// The words of the pages and where they are.
+    fn draw_header(&mut self, ui: &mut Ui, rect: Rect) -> Vec<(Menu, Rangef)> {
         let menu = Menu::of(self.edition);
         let side = margin(rect.width());
         let y = rect.center().y;
@@ -834,12 +899,11 @@ impl LauncherState {
             x = ui.painter().text(pos2(rect.left() + side + 32.0, y), Align2::LEFT_CENTER, APP_NAME, semi(ty::SECTION), Color32::WHITE).right();
         }
         x += gap * 1.45;
+        let mut words = Vec::new();
         for (i, m) in menu.iter().enumerate() {
             let on = Menu::of_page(self.page) == *m;
-            let (right, clicked) = nav_word(ui, pos2(x, y), m.label(), size, ("menu", i), on);
-            if on {
-                ui.painter().hline(x..=right, rect.bottom() - 1.5, Stroke::new(3.0, ACCENT));
-            }
+            let (right, clicked) = nav_word(ui, pos2(x, y), m.label(), size, ("menu", i), on, Color32::WHITE);
+            words.push((*m, Rangef::new(x, right)));
             if clicked {
                 self.open_menu(*m);
             }
@@ -850,9 +914,10 @@ impl LauncherState {
         if let Some(e) = edition_switch(ui, pos2(left, y), switch_w, size - 1.0, self.edition) {
             self.set_edition(e);
         }
-        if nav_word(ui, pos2(quit, y), SA::QUIT(), size, ("menu", 99), false).1 {
+        if nav_word(ui, pos2(quit, y), SA::QUIT(), size, ("menu", 99), false, BAD).1 {
             self.quit = true;
         }
+        words
     }
 
     /// "Original game", or how many mods are on; `room`: also which, if they are few and fit.
@@ -907,7 +972,7 @@ impl LauncherState {
         for (i, page) in Page::SETTINGS.into_iter().enumerate() {
             let at = Rect::from_min_size(rect.min + vec2(0.0, i as f32 * 42.0), vec2(nav_w, 42.0));
             if side_word(ui, at, page.label(), i, self.page == page && self.search.trim().is_empty()) {
-                self.go(page);
+                self.then = Some((page, None));
             }
         }
         let below = Rect::from_min_max(rect.min + vec2(0.0, Page::SETTINGS.len() as f32 * 42.0 + 16.0), pos2(rect.left() + nav_w, rect.bottom()));
@@ -924,6 +989,7 @@ impl LauncherState {
             }
         });
 
+        ui.multiply_opacity(self.turning.shown());
         let query = self.search.trim().to_lowercase();
         let x = rect.left() + nav_w + if small { 28.0 } else { 48.0 };
         let all = Rect::from_min_max(pos2(x, rect.top()), rect.max);
@@ -979,7 +1045,7 @@ impl LauncherState {
             return;
         }
         let right = Rect::from_min_max(pos2(col.right() + 48.0, all.top()), all.max);
-        scrolled(ui, "explanation", right, None, |ui| {
+        scroll_in(ui, "explanation", right, None, |ui| {
             widgets::explanation(ui);
             ui.add_space(20.0);
             let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
@@ -1048,8 +1114,14 @@ pub fn hints(ui: &Ui, at: Pos2, list: &[(Key, &str)]) -> f32 {
     x - 24.0
 }
 
-/// Scrolls in `rect`. The bar, the ring of the focus and what stands out of a row have room on both sides.
+/// The list a page consists of: scrolls in `rect`, and the page is turned only at its end.
 pub fn scrolled(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, rect: Rect, to: Option<f32>, add: impl FnOnce(&mut Ui)) {
+    let out = scroll_in(ui, id, rect, to, add);
+    turning::note(ui, &out);
+}
+
+/// The bar, the ring of the focus and what stands out of a row have room on both sides.
+fn scroll_in(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, rect: Rect, to: Option<f32>, add: impl FnOnce(&mut Ui)) -> egui::scroll_area::ScrollAreaOutput<()> {
     const AIR: f32 = 14.0;
     let outer = Rect::from_min_max(rect.min - vec2(AIR, 4.0), rect.max + vec2(AIR, 0.0));
     ui.scope_builder(UiBuilder::new().id_salt(("scrolled", &id)).max_rect(outer), |ui| {
@@ -1066,7 +1138,9 @@ pub fn scrolled(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, rect: R
             });
         });
         ui.data_mut(|d| d.insert_temp(end, (out.content_size.y - out.inner_rect.height()).max(0.0)));
-    });
+        out
+    })
+    .inner
 }
 
 /// A notice with its buttons on the right, or below the words where there is no room; which one was pressed.
@@ -1108,13 +1182,17 @@ pub fn notice_line(ui: &mut Ui, tint: Color32, msg: &str, buttons: &[(&str, bool
     clicked
 }
 
-/// A word of the header, its middle at `at.y`; its right end and whether it was chosen.
-fn nav_word(ui: &mut Ui, at: Pos2, label: &str, size: f32, id: (&str, usize), on: bool) -> (f32, bool) {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font(size), TEXT);
+/// A word of the header, its middle at `at.y`, in `lit` on a field of it under the pointer; its right end and whether it
+/// was chosen.
+fn nav_word(ui: &mut Ui, at: Pos2, label: &str, size: f32, id: (&str, usize), on: bool, lit: Color32) -> (f32, bool) {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font(size), Color32::PLACEHOLDER);
     let rect = Rect::from_min_size(pos2(at.x, at.y - 18.0), vec2(galley.size().x, 36.0));
     let resp = ui.interact(rect.expand2(vec2(6.0, 0.0)), egui::Id::unique(id), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
-    let color = if on { Color32::WHITE } else if resp.hovered() { TEXT } else { TEXT_DIM };
+    let color = if on { Color32::WHITE } else if resp.hovered() { lit } else { TEXT };
+    if resp.hovered() && !on {
+        ui.painter().rect_filled(Rect::from_center_size(rect.center(), vec2(rect.width() + 12.0, 30.0)), r(4), lit.gamma_multiply(0.14));
+    }
     ui.painter().galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
     widgets::draw_focus_ring(ui.painter(), rect.expand2(vec2(5.0, 0.0)), 4, resp.has_focus());
     (rect.right(), widgets::activated(ui, &resp))
@@ -1266,6 +1344,160 @@ mod tests {
         st.open_menu(Menu::Settings);
         assert_eq!(st.page, Page::Racing, "the settings open where they were left");
         assert_ne!(LauncherState::client_path(Edition::Original), LauncherState::client_path(Edition::Mods));
+    }
+
+    /// One frame at `time` with the pointer at `at` and these turns of the wheel.
+    fn wheel(ctx: &egui::Context, st: &mut LauncherState, time: f64, at: Pos2, turns: &[f32]) {
+        let mut events = vec![egui::Event::PointerMoved(at)];
+        events.extend(turns.iter().map(|y| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, *y),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        }));
+        let raw = egui::RawInput { time: Some(time), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1240.0, 780.0))), ..Default::default() };
+        ctx.run_ui(raw, |ui| st.ui(ui)).textures_delta.clear();
+    }
+
+    #[test]
+    fn the_wheel_leads_through_the_pages_and_stops_at_both_ends() {
+        let (ctx, mut st) = (crate::theme::context(), LauncherState::new(true));
+        st.set_edition(Edition::Mods);
+        let (mut time, at) = (0.0, pos2(620.0, 80.0));
+        let mut turn = |st: &mut LauncherState, y: f32| {
+            for i in 0..40 {
+                time += 0.016;
+                wheel(&ctx, st, time, at, &[y][..usize::from(i == 20)]);
+            }
+            st.page
+        };
+        assert_eq!(turn(&mut st, 1.0), Page::Play, "nothing above the first");
+        assert_eq!(turn(&mut st, -1.0), Page::Tracks);
+        // Beside the list, too, the page is turned only once the list is at its end.
+        assert_eq!((turn(&mut st, -1.0), turn(&mut st, 1.0)), (Page::Tracks, Page::Play));
+        st.go(Page::Mods);
+        assert_eq!(turn(&mut st, -1.0), Page::Graphics, "a page that fits the window has nothing to scroll");
+        st.go(Page::Info);
+        assert_eq!(turn(&mut st, -100.0), Page::Info);
+        assert_eq!(turn(&mut st, -1.0), Page::Info, "nothing below the last, and not round to the first");
+    }
+
+    #[test]
+    fn a_list_scrolls_to_its_end_before_the_page_is_turned() {
+        let (ctx, mut st) = (crate::theme::context(), LauncherState::new(true));
+        st.go(Page::Tracks);
+        let (mut time, at) = (0.0, pos2(620.0, 500.0));
+        let mut frames = |st: &mut LauncherState, n: usize, y: &[f32]| {
+            for _ in 0..n {
+                time += 0.016;
+                wheel(&ctx, st, time, at, y);
+            }
+        };
+        frames(&mut st, 5, &[]);
+        // One movement, far longer than the list.
+        frames(&mut st, 120, &[-3.0]);
+        assert_eq!(st.page, Page::Tracks);
+        frames(&mut st, 40, &[]);
+        assert!(!turning::has_room(&ctx, Some(at), -1.0) && turning::has_room(&ctx, Some(at), 1.0), "at the end");
+        frames(&mut st, 1, &[-1.0]);
+        assert_eq!(st.page, Page::Servers);
+        frames(&mut st, 30, &[-1.0]);
+        assert_eq!(st.page, Page::Servers, "one page for one movement");
+        assert!(!turning::has_room(&ctx, Some(at), 1.0), "and the new one has not scrolled with it");
+    }
+
+    #[test]
+    fn nothing_turns_the_page_while_something_is_open() {
+        type Set = fn(&mut LauncherState);
+        let cases: [(&str, Set); 5] = [
+            ("intro", |st| st.intro = Some(crate::intro::Intro::at(0.0))),
+            ("news", |st| st.play.news_open = true),
+            ("question", |st| st.mods.confirm = Some(crate::mods::Confirm::Enable("random".into()))),
+            ("key", |st| st.capture = Some(CaptureTarget::Player(PlayerAction::Jump, 0))),
+            ("nothing", |_| ()),
+        ];
+        for (name, set) in cases {
+            let (ctx, mut st) = (crate::theme::context(), LauncherState::new(true));
+            st.set_edition(Edition::Mods);
+            pages::mods::sample(&mut st.mods);
+            set(&mut st);
+            for i in 0..30 {
+                wheel(&ctx, &mut st, f64::from(i) * 0.016, pos2(620.0, 80.0), if i == 20 { &[-1.0] } else { &[] });
+            }
+            assert_eq!(st.page, if name == "nothing" { Page::Tracks } else { Page::Play }, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_field_and_a_held_button_keep_the_wheel() {
+        let (ctx, mut st) = (crate::theme::context(), LauncherState::new(true));
+        st.set_edition(Edition::Mods);
+        st.go(Page::Mods);
+        let at = pos2(620.0, 700.0);
+        (0..5).for_each(|i| wheel(&ctx, &mut st, f64::from(i) * 0.016, at, &[]));
+        assert!(!st.wheel_is_busy(&ctx));
+        let button = |ctx: &egui::Context, st: &mut LauncherState, time, pos, pressed| {
+            let e = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let raw = egui::RawInput { time: Some(time), events: vec![egui::Event::PointerMoved(pos), e], screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1240.0, 780.0))), ..Default::default() };
+            ctx.run_ui(raw, |ui| st.ui(ui)).textures_delta.clear();
+        };
+        button(&ctx, &mut st, 0.1, at, true);
+        assert!(st.wheel_is_busy(&ctx), "held");
+        button(&ctx, &mut st, 0.2, at, false);
+        assert!(!st.wheel_is_busy(&ctx));
+        // Down the left side to the search field.
+        let mut time = 1.0;
+        let found = (180..340).step_by(8).any(|y| {
+            for pressed in [true, false] {
+                time += 0.1;
+                button(&ctx, &mut st, time, pos2(110.0, y as f32), pressed);
+            }
+            ctx.text_edit_focused()
+        });
+        assert!(found && st.page == Page::Mods);
+        wheel(&ctx, &mut st, time + 1.0, at, &[-1.0]);
+        assert_eq!(st.page, Page::Mods, "the field has the focus");
+    }
+
+    #[test]
+    fn a_page_on_its_way_can_be_drawn_at_every_point() {
+        let (ctx, mut st) = (crate::theme::context(), LauncherState::new(true));
+        st.set_edition(Edition::Mods);
+        st.turning.shot_t = Some(0.3);
+        for (i, page) in [Page::Play, Page::Mods, Page::Tracks, Page::Racing, Page::Audio, Page::Play].into_iter().enumerate() {
+            st.go(page);
+            (0..3).for_each(|n| wheel(&ctx, &mut st, i as f64 + f64::from(n) * 0.016, pos2(5.0, 5.0), &[]));
+            assert_eq!(st.turning.moves(), i > 0);
+        }
+        st.set_edition(Edition::Original);
+        wheel(&ctx, &mut st, 9.0, pos2(5.0, 5.0), &[]);
+        assert!(!st.turning.moves(), "the other half is there at once");
+    }
+
+    #[test]
+    fn the_keys_begin_at_the_first_track_from_wherever_the_page_came() {
+        for from in [Page::Play, Page::Servers] {
+            let (ctx, mut st) = (crate::theme::context(), LauncherState::new(true));
+            let mut time = 0.0;
+            let mut frames = |st: &mut LauncherState| {
+                for _ in 0..4 {
+                    time += 0.016;
+                    wheel(&ctx, st, time, pos2(620.0, 500.0), &[]);
+                }
+            };
+            st.go(from);
+            frames(&mut st);
+            st.go(Page::Tracks);
+            for t in [0.0, 0.2, 0.6] {
+                st.turning.shot_t = Some(t);
+                frames(&mut st);
+                assert!(ctx.memory(|m| m.focused().is_none()), "{from:?} {t}");
+            }
+            st.turning.shot_t = Some(1.0);
+            frames(&mut st);
+            assert!(ctx.memory(|m| m.focused().is_some()) && !turning::has_room(&ctx, Some(pos2(620.0, 500.0)), 1.0), "{from:?}: not scrolled");
+        }
     }
 
     #[test]

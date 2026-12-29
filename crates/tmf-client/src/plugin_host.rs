@@ -102,7 +102,8 @@ impl PluginHost {
         }
     }
 
-    /// The menu is there with a mod or an add-on switched on, else only if the player wants it (`Interface::mod_menu`).
+    /// The menu is there with a mod, a game mode or First Person switched on, else only if the player wants it
+    /// (`Interface::mod_menu`).
     fn allow_menu(&mut self, always: bool, addons: bool) {
         self.modded = self.modded || addons || self.on && tmf_plugins::packages::any_wanted();
         self.menu_allowed = always || self.modded;
@@ -710,7 +711,7 @@ impl App {
     /// renderer encodes the frame.
     pub(crate) fn plugin_frame(&mut self, now: Instant) {
         let s = &self.ui.settings;
-        self.plugins.allow_menu(s.interface.mod_menu, !s.addons.added.is_empty());
+        self.plugins.allow_menu(s.interface.mod_menu, s.addons.in_menu());
         if !self.plugins.on {
             return;
         }

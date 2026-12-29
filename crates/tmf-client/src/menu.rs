@@ -2993,7 +2993,7 @@ impl MenuFront {
         if let Some(race) = self.own_campaigns.iter().flatten().find_map(|c| crate::campaigns::Race::of(c, &path)).filter(|r| self.shows_campaign(&r.campaign)) {
             return self.start_campaign_track(race, catalog);
         }
-        let ask = crate::experiment::choices(&self.addons).iter().any(|m| tmf_mp::game::clash(tmf_mp::game::Play::Alone, m).is_none())
+        let ask = crate::experiment::asks_alone(&self.addons)
             && track_mode(&path) != "Puzzle"
             && self.entitlement.allows_mode(&track_mode(&path))
             && !crate::course::brings_modes(&path);
@@ -4795,9 +4795,9 @@ impl MenuFront {
     }
 
     /// The rows of a player: first the original's list with its own actions in the original's order, then the pages of the
-    /// halves of the keyboard and of the gamepads. The keys of the added modes show with an add-on that has one.
+    /// halves of the keyboard and of the gamepads. The keys of the game modes show once one is added.
     fn key_rows(&self, seat: &Seat) -> Vec<KeyRow> {
-        let modes = !crate::experiment::choices(&self.addons).is_empty();
+        let modes = self.addons.any();
         let own = |a: &PlayerAction| modes || !a.of_modes();
         match seat {
             Seat::Keyboard => {
@@ -5697,7 +5697,7 @@ impl MenuFront {
                     if !self.entitlement.united() {
                         s.runtime.hide("CardUploadableTrack");
                     }
-                    if self.addons.has("track3d") {
+                    if crate::experiment::unlocks(&self.addons, "track3d") {
                         crate::workshop_page::add_card(&mut s);
                     }
                 }
@@ -5786,7 +5786,7 @@ impl MenuFront {
             .iter()
             .flatten()
             .filter(|(_, groups)| {
-                groups.iter().flatten().all(|m| m.environment != tmf_library::Environment::Highlands && self.entitlement.allows_environment(m.environment.name()))
+                groups.iter().flatten().all(|m| m.environment.can_be_raced() && self.entitlement.allows_environment(m.environment.name()))
             })
             .map(|(f, _)| f.clone())
             .collect()
@@ -6486,6 +6486,9 @@ impl MenuFront {
         if let Some(v) = self.hud.as_ref().and_then(|(_, v)| v.football.as_ref()).filter(|_| self.race.is_none() && hud.is_some() && loading.is_none()) {
             list.quads.append(&mut crate::modes::football::hud::quads(v, &d.set.assets, w, h));
         }
+        if let Some(v) = self.hud.as_ref().and_then(|(_, v)| v.life).filter(|_| self.race.is_none() && hud.is_some() && loading.is_none()) {
+            list.quads.append(&mut crate::modes::life::quads(v, w, h));
+        }
         let free = self.race.as_ref().map_or(hud.is_some(), |r| r.kind == RaceKind::SplitResult);
         if let Some(t) = self.cup_table.as_ref().filter(|_| free && loading.is_none()) {
             list.quads.append(&mut t.quads(&d.set.assets, w, h));
@@ -6541,7 +6544,7 @@ impl MenuFront {
             let player = v.positions.iter().find(|p| p.active).map(|p| p.name.as_str());
             self.profile.avatar = self.profiles.iter().find(|p| Some(p.name.as_str()) == player).map(|p| p.avatar.clone()).unwrap_or_default();
             // Not with the groups that move to the view's edges.
-            self.set_hud(Some(&screens::RaceHudValues { crosshair: None, item: None, football: None, ..v.clone() }));
+            self.set_hud(Some(&screens::RaceHudValues { crosshair: None, item: None, football: None, life: None, ..v.clone() }));
             self.set_name_tags(Vec::new());
             self.dirty = true;
             let Some((mut list, _)) = self.draw() else { continue };
@@ -6568,6 +6571,9 @@ impl MenuFront {
                 let mut q = crate::modes::football::hud::quads(v, &d.set.assets, r[2], r[3]);
                 crate::split::above_the_speed(&list.quads, &mut q, r[3] as f32);
                 list.quads.append(&mut q);
+            }
+            if let Some(v) = v.life {
+                list.quads.append(&mut crate::modes::life::quads(v, r[2], r[3]));
             }
             crate::split::offset_list(&mut list, *r);
             match all.as_mut() {
@@ -6672,8 +6678,7 @@ pub fn not_loaded(replay: bool) -> &'static str {
     if replay { "Could not load replay" } else { "Could not load challenge!" }
 }
 
-/// The original lists Highlands (reference 232817), but its environment cannot be raced here: ForeverValidator
-/// rejects all 50 tracks (docs/INVENTUR.md). Left out until that is decided (open question 4 of the menu findings).
+/// The original lists Highlands (reference 232817), but it cannot be raced here ([`tmf_library::Environment::can_be_raced`]).
 fn playable_campaign(entitlement: &tmf_account::Entitlement, folder: &str) -> bool {
     entitlement.allows_campaign(folder) && !folder.eq_ignore_ascii_case("Highlands")
 }
@@ -6964,6 +6969,67 @@ mod tests {
         assert_eq!((m.nav.current(), m.solo_page), ("FrameSolo", 0));
         assert!(m.solo_pages > 1);
         m
+    }
+
+    /// Set `TMF_SHOTS=<folder>` to look at them.
+    #[cfg(feature = "mods")]
+    #[test]
+    #[ignore = "needs the game's packs"]
+    fn the_life_of_a_car_covers_nothing_of_the_race_display() {
+        use crate::split::{Layout, cells, view_values};
+        use screens::{ItemHud, NetHud, RANK_ROWS, RaceHudValues, RankRow};
+        let mut m = started(&Catalog::empty());
+        let frame = (1920, 1080);
+        let row = |rank| RankRow { rank, name: "Somebody with 24 letters".into(), score: "+10:00.38".into() };
+        let net = NetHud { rank: Some((Some(3), 12)), rows: (1..=RANK_ROWS).map(row).collect(), chat: None, vote: None };
+        let item = ItemHud { picture: Some(0), size: 1.0, name: "Item".into(), key: "Q".into(), ..Default::default() };
+        // Full, after one hit, after two.
+        let drive = |life: f32| RaceHudValues {
+            time: "0:10.50".into(),
+            speed: "254".into(),
+            distance: Some("1234".into()),
+            challenge_name: "Portals 13 - Cover".into(),
+            author: "OpenTMF".into(),
+            best: Some("0:48.69".into()),
+            laps: Some((1, 3)),
+            item: Some(item.clone()),
+            life: Some(life),
+            ..Default::default()
+        };
+        let lives = [1.0, 0.6, 0.2, 0.0];
+        let mut lists = Vec::new();
+        for (name, life, net) in [("voll", 1.0, None), ("ein-treffer", 0.6, None), ("zwei-treffer", 0.2, None), ("im-netz", 0.6, Some(net))] {
+            m.resize(frame.0, frame.1);
+            assert!(m.set_hud(Some(&RaceHudValues { net, ..drive(life) })));
+            m.dirty = true;
+            lists.push((format!("leiste-{name}"), m.draw().map(|(l, t)| (l, t.to_vec())).unwrap(), vec![(life, [0, 0, frame.0, frame.1])]));
+        }
+        for (name, players, layout) in [("nebeneinander", 2, Layout::SideBySide), ("uebereinander", 2, Layout::Stacked), ("vier", 4, Layout::SideBySide)] {
+            let rects = cells(players, layout, frame);
+            let views: Vec<_> = rects.iter().zip(lives).enumerate().map(|(k, (r, life))| (view_values(drive(life), &format!("Player {}", k + 1)), Vec::new(), *r)).collect();
+            let list = m.draw_split_hud(&views, ("Portals 13 - Cover", "OpenTMF"), frame).map(|(l, t)| (l, t.to_vec())).unwrap();
+            lists.push((format!("leiste-{name}"), list, lives.into_iter().zip(rects).collect()));
+        }
+        let mut hidden = Vec::new();
+        for (name, (mut list, textures), views) in lists {
+            for (life, r) in views {
+                let (x, y) = (r[0] as f32, r[1] as f32);
+                let bar: Vec<_> = crate::modes::life::quads(life, r[2], r[3]).iter().map(|q| [q.rect[0] + x, q.rect[1] + y, q.rect[2] + x, q.rect[3] + y]).collect();
+                let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1);
+                assert!(bar.iter().all(|b| list.quads.iter().any(|q| near(q.rect, *b))), "{name}: the bar of {r:?} is missing");
+                let [x0, y0, x1, y1] = bar[0];
+                let others = list.quads.iter().filter(|q| q.color[3] > 0.0 && !bar.iter().any(|b| near(q.rect, *b)));
+                // A bar across the whole view is a ground, and the life is drawn on it.
+                let ground = |q: &tmf_menu::draw::Quad| q.rect[0] <= x && q.rect[2] >= x + r[2] as f32;
+                hidden.extend(others.filter(|q| !ground(q)).filter(|q| q.rect[0] < x1 && q.rect[2] > x0 && q.rect[1] < y1 && q.rect[3] > y0).map(|q| format!("{name} {r:?}: {:?}", q.rect)));
+            }
+            if let Some(to) = std::env::var_os("TMF_SHOTS") {
+                (list.clear, list.textures) = ([0.42, 0.5, 0.56, 1.0], textures);
+                let img = tmf_menu::render::render(&tmf_menu::render::offscreen_gpu().unwrap(), &list).unwrap();
+                tmf_menu::render::save_png(&img, &std::path::Path::new(&to).join(format!("{name}.png"))).unwrap();
+            }
+        }
+        assert!(hidden.is_empty(), "{}", hidden.join("\n"));
     }
 
     #[test]

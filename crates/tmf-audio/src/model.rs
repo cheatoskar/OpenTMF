@@ -70,41 +70,24 @@ pub fn skid_component(c: &Component, slip: f32, contact: f32) -> f32 {
     trapezoid(f, slip) * c.volume * contact
 }
 
-/// Slip ratio (requested / maximum static side force) range over which a sliding wheel fades in: just
-/// past the grip limit it is nearly silent, from the upper edge on it squeals fully.
-pub const SKID_ONSET: [f32; 2] = [1.0, 1.6];
-const SKID_ATTACK_S: f32 = 0.04;
-const SKID_RELEASE_S: f32 = 0.15;
-
-/// Sideways speed (m/s) that corresponds to 1.0 on the axis of the description's skid fade. The data
-/// does not say what the axis is; 10 m/s puts the fade-in (0.3..0.9) at 3..9 m/s.
-pub const SKID_SPEED_UNIT: f32 = 10.0;
-
-/// Loudness of one wheel's skid from the sideways speed of its contact patch in m/s: the description's
-/// fade-in (`fade[0]..fade[1]`); the fade-out tail is ignored like in `skid_component`.
-pub fn skid_loudness(fade: [f32; 4], speed: f32) -> f32 {
-    trapezoid([fade[0], fade[1], f32::MAX, f32::MAX], speed / SKID_SPEED_UNIT)
+/// Where the skid fades of the front and the rear wheel sound are read (analysis of the original executable
+/// analysis of the original executable): the share of the car's four wheels that slide. The front sound counts the front wheels, the rear one
+/// all of them; a sound whose axle does not touch the ground is silent. Order FL, FR, RR, RL.
+pub fn skid_shares(sliding: [bool; 4], contact: [bool; 4]) -> [f32; 2] {
+    let share = |axle: [usize; 2], count: std::ops::Range<usize>| {
+        if axle.iter().any(|&w| contact[w]) { count.filter(|&w| sliding[w] && contact[w]).count() as f32 / 4.0 } else { 0.0 }
+    };
+    [share([0, 1], 0..2), share([2, 3], 0..4)]
 }
 
-/// Per-wheel skid envelope. The ratio gates it (soft onset, so a wheel that only brushes the grip limit
-/// stays quiet and short flag flicker does not chirp), the sideways speed sets the loudness.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WheelSkid {
-    env: f32,
+/// The wheel whose ground an axle's sound takes: the last one that touches it, in the order FL, FR, RR, RL.
+pub fn axle_wheel(axle: usize, contact: [bool; 4]) -> Option<usize> {
+    (2 * axle..2 * axle + 2).rev().find(|&w| contact[w])
 }
 
-impl WheelSkid {
-    /// `dt` seconds since the last call; returns the wheel's skid level 0..1.
-    pub fn step(&mut self, dt: f32, touching: bool, ratio: f32, speed: f32, fade: [f32; 4]) -> f32 {
-        let target = if touching { smoothstep(SKID_ONSET[0], SKID_ONSET[1], ratio) } else { 0.0 };
-        let tau = if target > self.env { SKID_ATTACK_S } else { SKID_RELEASE_S };
-        self.env += (target - self.env) * (1.0 - (-dt / tau).exp());
-        self.env * skid_loudness(fade, speed)
-    }
-
-    pub fn reset(&mut self) {
-        self.env = 0.0;
-    }
+/// Volume and pitch of a skid loop at `share` (analysis of the original executable).
+pub fn skid_level(c: &Component, share: f32) -> (f32, f32) {
+    (trapezoid(c.fade, share) * c.volume, lerp_clamped(c.pitch, c.pitch_range, share))
 }
 
 /// Sideways speed in m/s along the car's `right` axis. Vertical motion (jumps, landings) is not slip.
@@ -176,27 +159,27 @@ mod tests {
     }
 
     #[test]
-    fn wheel_skid_gates_on_ratio_and_scales_with_speed() {
-        let fade = [0.3, 0.9, 2.0, 3.0];
-        let run = |ratio: f32, speed: f32| {
-            let mut w = WheelSkid::default();
-            (0..100).map(|_| w.step(0.01, true, ratio, speed, fade)).last().unwrap()
-        };
-        assert_eq!(run(0.8, 30.0), 0.0);
-        assert!(run(1.1, 30.0) < 0.1);
-        assert!((run(1.6, 30.0) - 1.0).abs() < 1e-4);
-        assert!((run(50.0, 30.0) - 1.0).abs() < 1e-4);
-        assert_eq!(run(5.0, 2.0), 0.0);
-        assert!((run(5.0, 6.0) - 0.5).abs() < 1e-3);
-        // Onset takes a few ticks, release longer than attack, no contact releases.
-        let mut w = WheelSkid::default();
-        let first = w.step(0.01, true, 5.0, 30.0, fade);
-        assert!(first > 0.0 && first < 0.5);
-        for _ in 0..50 {
-            w.step(0.01, true, 5.0, 30.0, fade);
-        }
-        let after = w.step(0.01, false, 5.0, 30.0, fade);
-        assert!(after > 0.8 && after < 1.0);
+    fn skid_axis_is_the_share_of_sliding_wheels() {
+        let all = [true; 4];
+        assert_eq!(skid_shares([false; 4], all), [0.0, 0.0]);
+        assert_eq!(skid_shares([true, true, false, false], all), [0.5, 0.5]);
+        assert_eq!(skid_shares([false, false, true, true], all), [0.0, 0.5]);
+        assert_eq!(skid_shares(all, all), [0.5, 1.0]);
+        // An axle in the air is silent, and its wheels do not count.
+        assert_eq!(skid_shares(all, [true, true, false, false]), [0.5, 0.0]);
+        assert_eq!(skid_shares(all, [false, false, true, true]), [0.0, 0.5]);
+        assert_eq!(skid_shares(all, [false; 4]), [0.0, 0.0]);
+        assert_eq!([axle_wheel(0, all), axle_wheel(1, all)], [Some(1), Some(3)]);
+        assert_eq!([axle_wheel(0, [true, false, true, false]), axle_wheel(1, [true, false, true, false])], [Some(0), Some(2)]);
+        assert_eq!(axle_wheel(1, [true, true, false, false]), None);
+    }
+
+    #[test]
+    fn two_front_wheels_are_a_third_as_loud_as_a_slide() {
+        let c = comp([0.3, 0.9, 2.0, 3.0], [0.9, 1.1], [0.0, 1.0], 0.8);
+        assert_eq!(skid_level(&c, 0.25).0, 0.0);
+        assert!((skid_level(&c, 0.5).0 - 0.8 / 3.0).abs() < 1e-5);
+        assert_eq!(skid_level(&c, 1.0), (0.8, 1.1));
     }
 
     #[test]

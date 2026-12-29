@@ -374,7 +374,7 @@ impl Controls {
                 let has = if b.of_modes() { self.chosen(seat, b).cloned().unwrap_or_default() } else { self.player_inputs(seat, b) };
                 !has.contains(i)
             }) && match seat.device() {
-                BindDevice::Pad => !self.buttons(GameAction::Horn).iter().any(|h| format!("{h:?}") == *i),
+                BindDevice::Pad => self.pad_list_owner(i).is_none(),
                 BindDevice::Keyboard => self.list_owner(i).is_none(),
             }
         };
@@ -383,8 +383,8 @@ impl Controls {
             (BindDevice::Keyboard, Jump) => JUMP_KEYS.iter().map(|k| k.to_string()).collect(),
             (BindDevice::Pad, Item) => ITEM_BUTTONS.iter().map(|b| format!("{b:?}")).collect(),
             (BindDevice::Pad, Jump) => JUMP_BUTTONS.iter().map(|b| format!("{b:?}")).collect(),
-            (BindDevice::Pad, Portal1) => vec!["LeftTrigger".into()],
-            (BindDevice::Pad, Portal2) => vec!["RightTrigger".into()],
+            (BindDevice::Pad, Portal1) => vec!["LeftTrigger".into(), "LeftTrigger2".into()],
+            (BindDevice::Pad, Portal2) => vec!["RightTrigger".into(), "RightTrigger2".into()],
             // The mouse places them.
             _ => Vec::new(),
         };
@@ -395,6 +395,15 @@ impl Controls {
     /// The action of the original's list a key does, the client's additions to it included.
     fn list_owner(&self, key: &str) -> Option<&'static str> {
         INPUT_ACTIONS.iter().map(|(n, _)| *n).find(|n| keys_of(self, n).iter().any(|k| k == key))
+    }
+
+    /// The action of the original's list a button does beside those of a player.
+    fn pad_list_owner(&self, button: &str) -> Option<&'static str> {
+        if self.buttons(GameAction::Horn).iter().any(|b| format!("{b:?}") == button) {
+            return Some("Horn");
+        }
+        let name = self.binding_owner(BindDevice::Pad, button)?;
+        INPUT_ACTIONS.iter().map(|(n, _)| *n).find(|n| *n == name).filter(|n| *n != "Horn" && !PlayerAction::ALL.iter().any(|a| a.listed() == Some(n)))
     }
 
     /// What else `input` does for this player, or for the other one at the same keyboard. A key of the added modes that
@@ -426,7 +435,7 @@ impl Controls {
         let own = a.listed();
         let job = match seat {
             Seat::Keyboard => self.list_owner(input).filter(|n| Some(*n) != own),
-            _ => self.buttons(GameAction::Horn).iter().any(|b| format!("{b:?}") == input).then_some("Horn"),
+            _ => self.pad_list_owner(input),
         };
         match job {
             Some(n) => Some(Owner { reserved: n.starts_with('_'), ..same(Job::Listed(n)) }),
@@ -540,6 +549,19 @@ mod tests {
 
     fn all(c: &Controls, s: &Seat) -> Vec<(PlayerAction, Vec<String>)> {
         PlayerAction::ALL.into_iter().map(|a| (a, c.player_inputs(s, a))).collect()
+    }
+
+    #[test]
+    fn buttons_of_the_binding_list_are_not_given_to_the_modes() {
+        let mut c = Controls::default();
+        assert_eq!(c.player_inputs(&Seat::Pads, Item), ["LeftTrigger"]);
+        for (a, b) in [("Camera key 1", "LeftTrigger"), ("Give up", "RightTrigger"), ("Menu", "Select"), ("Save replay", "LeftThumb"), ("Accelerate", "South"), ("Brake", "East")] {
+            c.clear(a, BindDevice::Pad);
+            c.assign(a, BindDevice::Pad, b);
+        }
+        assert_eq!(c.player_inputs(&Seat::Pads, Item), ["RightTrigger2"]);
+        assert_eq!(c.player_inputs(&Seat::Pads, Jump), ["LeftTrigger2"]);
+        assert_eq!(c.player_owner(&Seat::Pads, Item, "Select", true).map(|o| o.job), Some(Job::Listed("Menu")));
     }
 
     #[test]

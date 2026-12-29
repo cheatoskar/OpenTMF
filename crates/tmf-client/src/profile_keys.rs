@@ -1,4 +1,4 @@
-//! Keyboard bindings of the original game's profile (`Profiles\<login>.Profile.Gbx`), read only.
+//! Bindings of the original game's profile (`Profiles\<login>.Profile.Gbx`), read only.
 //!
 //! The profile holds `CInputBindingsConfig` (chunk 0x13006000): after the chunk id
 //! comes the config name (`Race`), a record count and the records `[object][device][u32][kind][action name]`.
@@ -8,12 +8,16 @@
 //! bindings: Horn 82 = NUMPAD0, Accelerate 127/111 = UP/RSHIFT, Respawn 108/107 = RETURN/RCONTROL, F1..F10 = 37..46).
 //! A profile can hold several `Race` configs; the last is the player's own (the reference screen of the original shows
 //! its Brake `SHIFT, DOWN` and Save replay `X`, which only that one has).
+//!
+//! A pad has a set of records of its own for every DirectInput instance id it ever had. Its objects 0..4 are the axes (1 is
+//! the X axis; the order of the others is not known), 5 and up the buttons.
 
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use tmf_ui::settings::{BindDevice, Binding, Controls, GameAction, INPUT_ACTIONS, KEYS_MARKER_OWN, Settings};
+use tmf_paths::pads::Controller;
+use tmf_ui::settings::{BindDevice, Binding, Controls, GameAction, GpButton, INPUT_ACTIONS, KEYS_MARKER_OWN, PAD_BUTTONS, Settings};
 
 pub(crate) use tmf_ui::settings::KEY_TABLE;
 
@@ -60,21 +64,32 @@ pub(crate) struct Record {
     pub name: String,
 }
 
-/// Records of the config that starts at the count field `at`; the first use of a device (inline string) gets
-/// id 0, which no reference uses.
-fn read_records(body: &[u8], at: usize) -> Option<Vec<Record>> {
+/// Reference id and GUID text of the devices.
+type Devices = Vec<(u32, String)>;
+
+/// Records of the config that starts at the count field `at`. The first use of a device names it inline and takes the next
+/// free reference, which its other records show; without any the device id is 0.
+fn read_records(body: &[u8], at: usize, known: &mut Devices) -> Option<Vec<Record>> {
     let mut r = Reader(body, at);
     let count = r.u32()? as usize;
     if count > 4096 {
         return None;
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out: Vec<Record> = Vec::with_capacity(count);
+    let mut inline: Vec<(usize, String)> = Vec::new();
     for _ in 0..count {
         let object = r.u32()?;
         let mut device = r.u32()?;
         if device & 0x3fff_ffff == 0 {
-            r.string()?;
+            inline.push((out.len(), r.string()?));
             device = 0;
+        } else if !known.iter().any(|(id, _)| *id == device) {
+            let last = inline.len() as u32;
+            for (i, (at, guid)) in inline.drain(..).enumerate() {
+                let id = device.wrapping_sub(last - 1 - i as u32);
+                out[at].device = id;
+                known.push((id, guid));
+            }
         }
         let (_, _kind) = (r.u32()?, r.u32()?);
         let name = r.string()?;
@@ -84,7 +99,11 @@ fn read_records(body: &[u8], at: usize) -> Option<Vec<Record>> {
 }
 
 /// Records of the last `Race` config of a profile body (the player's own), all devices.
-pub(crate) fn last_race_records(body: &[u8]) -> Option<Vec<Record>> {
+fn last_race_records(body: &[u8]) -> Option<Vec<Record>> {
+    race_records(body).map(|(records, _)| records)
+}
+
+fn race_records(body: &[u8]) -> Option<(Vec<Record>, Devices)> {
     let id = 0x1300_6000u32.to_le_bytes();
     let mut configs = Vec::new();
     for i in 0..body.len().saturating_sub(12) {
@@ -95,7 +114,9 @@ pub(crate) fn last_race_records(body: &[u8]) -> Option<Vec<Record>> {
             }
         }
     }
-    configs.iter().rev().find_map(|&at| read_records(body, at))
+    let mut known = Devices::new();
+    let last = configs.into_iter().filter_map(|at| read_records(body, at, &mut known)).last()?;
+    Some((last, known))
 }
 
 /// Device id of the keyboard in `records`: Chat is bound for keyboards only.
@@ -186,15 +207,17 @@ pub fn key_rows(body: Option<&[u8]>) -> Vec<(String, Vec<String>)> {
 /// had taken nothing over, so a marker without this line proves nothing and must not block the import.
 const MARKER_V2: &str = "keys-adopted v2";
 /// Since the inputs page keeps the whole binding list: `v3 adopted` (the profile's list was taken over) or
-/// `v3 own` (the player changed the bindings in our client).
+/// `v3 own` (the player changed the bindings in our client). With `pad` before the last word the pads were looked at too.
 const MARKER_V3: &str = "keys-adopted v3";
+const MARKER_PAD: &str = "keys-adopted v3 pad";
 
 /// If nothing of our own is bound (the table equals the default) and the original profile has a keyboard config, take
-/// its keys over. Returns true when `settings` changed (the caller saves). A marker file in our data folder records
+/// its keys and the buttons of its pad over. Returns true when `settings` changed (the caller saves). A marker file in our data folder records
 /// whether the keys came from the profile (`adopted`: they follow the profile on every start, so a binding changed in
 /// the original later, e.g. the free camera keys, arrives too) or the player changed them in our client or the
 /// launcher (`own`: the profile never overwrites them again). A `v2 adopted` marker (before the page kept the whole
-/// list) takes the keys of the other actions over once more; the client's own driving keys stay as they are.
+/// list) takes the keys of the other actions over once more; the client's own driving keys stay as they are. A player with
+/// bindings of their own from before the pads gets those of the pad once, see [`fill_pad`].
 pub fn adopt(settings: &mut Settings, packs: &Path) -> bool {
     let Some(marker) = tmf_ui::settings::keys_marker_path() else { return false };
     let marker_text = std::fs::read_to_string(&marker).ok();
@@ -202,14 +225,15 @@ pub fn adopt(settings: &mut Settings, packs: &Path) -> bool {
     let user_dirs = tmf_paths::user_dirs_for(Some(packs));
     let Some(profile) = crate::player::newest_profile(&user_dirs) else { return false };
     let body = std::fs::read(&profile).ok().and_then(|b| tmf_replay::gbx::Container::parse(&b).ok()).map(|c| c.body);
-    adopt_from(settings, body.as_deref(), &marker, state)
+    adopt_from(settings, body.as_deref(), &tmf_paths::pads::controllers(), &marker, state)
 }
 
-/// What the marker allows; `None` = the import is done for good (`v3 …` or `v2 own`).
+/// What the marker allows; `None` = the import is done for good (`v3 pad own`).
 fn marker_state(text: Option<&str>) -> Option<Adopt> {
     match text {
+        Some(t) if t.starts_with(MARKER_PAD) => t.trim_end().ends_with("adopted").then_some(Adopt::Follow),
         Some(t) if t.starts_with(MARKER_V3) && t.trim_end().ends_with("adopted") => Some(Adopt::Follow),
-        Some(t) if t.starts_with(MARKER_V3) || t.starts_with(MARKER_V2) && !t.trim_end().ends_with("adopted") => None,
+        Some(t) if t.starts_with(MARKER_V3) || t.starts_with(MARKER_V2) && !t.trim_end().ends_with("adopted") => Some(Adopt::PadOnly),
         Some(t) if t.starts_with(MARKER_V2) => Some(Adopt::ListOnly),
         Some(_) => Some(Adopt::Legacy),
         None => Some(Adopt::Fresh),
@@ -225,6 +249,42 @@ enum Adopt {
     ListOnly,
     /// `v3 adopted`: the list is the profile's; taken again when the profile's list changed.
     Follow,
+    /// The keys are the player's own, the pads of the profile were not looked at yet.
+    PadOnly,
+}
+
+/// The pad part of the list and the camera button beside it are the defaults.
+fn pad_untouched(c: &Controls) -> bool {
+    let def = Controls::default();
+    let part = |c: &Controls| {
+        let mut v: Vec<(String, String)> = c.bindings.iter().filter(|b| b.device == BindDevice::Pad).map(|b| (b.action.clone(), b.input.clone())).collect();
+        v.sort();
+        v
+    };
+    part(c) == part(&def) && c.buttons(GameAction::CameraNext) == def.buttons(GameAction::CameraNext)
+}
+
+/// The profile's buttons instead of what is there.
+fn put_pad(c: &mut Controls, list: &[Binding]) {
+    c.bindings.retain(|b| b.device != BindDevice::Pad);
+    c.bindings.extend(list.iter().cloned());
+    c.gamepad.insert(GameAction::CameraNext, Controls::default().buttons(GameAction::CameraNext).to_vec());
+    free_camera_button(c);
+}
+
+/// The profile's buttons where the player has none: only actions without any, only buttons without a job.
+fn fill_pad(c: &mut Controls, list: &[Binding]) {
+    let on_pad = |c: &Controls, b: &Binding| c.bindings.iter().any(|x| x.device == BindDevice::Pad && (x.action == b.action || x.input == b.input));
+    let new: Vec<Binding> = list.iter().filter(|b| !on_pad(c, b)).cloned().collect();
+    c.bindings.extend(new);
+    free_camera_button(c);
+}
+
+/// "Next camera" is the client's own and gives its button up for an action of the original.
+fn free_camera_button(c: &mut Controls) {
+    c.sync_maps();
+    let bound: Vec<GpButton> = c.bindings.iter().filter(|b| b.device == BindDevice::Pad).filter_map(|b| GpButton::from_name(&b.input)).collect();
+    c.gamepad.entry(GameAction::CameraNext).or_default().retain(|b| !bound.contains(b));
 }
 
 /// Nothing of the player's own: the driving table is a default (also the earlier one with Brake on the left Shift and
@@ -248,13 +308,33 @@ fn untouched(c: &Controls) -> bool {
     (keyboard == def.keyboard || keyboard == old) && rest(&c.bindings) == rest(&def.bindings)
 }
 
-fn adopt_from(settings: &mut Settings, body: Option<&[u8]>, marker: &Path, state: Adopt) -> bool {
+fn adopt_from(settings: &mut Settings, body: Option<&[u8]>, connected: &[Controller], marker: &Path, state: Adopt) -> bool {
     let c = &mut settings.controls;
-    if state == Adopt::Fresh && !untouched(c) {
+    let pad = body.and_then(|b| pad_list(b, connected));
+    if state == Adopt::PadOnly || state == Adopt::Fresh && !untouched(c) {
+        // Everything as delivered is the choice "Default" on the inputs page.
+        let restored = state == Adopt::PadOnly && untouched(c) && pad_untouched(c);
+        let before = c.clone();
+        match pad.filter(|_| !restored) {
+            Some(p) if pad_untouched(c) => {
+                put_pad(c, &p);
+                order_as_shown(c, body.unwrap_or_default(), connected);
+            }
+            Some(p) => fill_pad(c, &p),
+            // Asked again on the next start: the profile may get a pad.
+            None if !restored => {
+                if state == Adopt::Fresh {
+                    let _ = std::fs::write(marker, format!("{MARKER_V3} own\n"));
+                }
+                return false;
+            }
+            None => {}
+        }
         let _ = std::fs::write(marker, KEYS_MARKER_OWN);
-        return false;
+        return *c != before;
     }
     let Some(list) = body.and_then(keyboard_list) else { return false };
+    let followed = std::fs::read_to_string(marker).is_ok_and(|t| t.starts_with(MARKER_PAD));
     let mut next = c.clone();
     let maps = next.keyboard.clone();
     next.bindings.retain(|b| b.device != BindDevice::Keyboard);
@@ -269,12 +349,98 @@ fn adopt_from(settings: &mut Settings, body: Option<&[u8]>, marker: &Path, state
         }
         next.sync_list();
     }
+    if let Some(p) = &pad {
+        if followed || pad_untouched(&next) {
+            put_pad(&mut next, p);
+            order_as_shown(&mut next, body.unwrap_or_default(), connected);
+        } else {
+            fill_pad(&mut next, p);
+        }
+    }
+    let text = match pad {
+        None if !followed => format!("{MARKER_V3} adopted\n"),
+        // Buttons of the player's own do not follow the profile.
+        Some(_) if !followed && !pad_untouched(c) => KEYS_MARKER_OWN.into(),
+        _ => format!("{MARKER_PAD} adopted\n"),
+    };
+    if state != Adopt::Follow || followed != text.starts_with(MARKER_PAD) {
+        let _ = std::fs::write(marker, text);
+    }
     if state == Adopt::Follow && next == *c {
         return false;
     }
     *c = next;
-    let _ = std::fs::write(marker, format!("{MARKER_V3} adopted\n"));
     true
+}
+
+/// The pad of the profile whose bindings count: of the connected controllers' sets the newest (highest id), otherwise the
+/// newest at all. `None` if the controllers that are connected are not XInput ones, because the buttons of the original are
+/// numbers and only those of an XInput pad are known.
+fn choose_pad(records: &[Record], devices: &Devices, connected: &[Controller]) -> Option<u32> {
+    let keyboard = keyboard_device(records)?;
+    let of = |id: u32| {
+        let guid = &devices.iter().find(|(d, _)| *d == id)?.1;
+        connected.iter().find(|c| c.guids.iter().any(|g| g.eq_ignore_ascii_case(guid)))
+    };
+    let pads = || records.iter().map(|r| r.device).filter(|d| *d != keyboard && *d != 0);
+    if let Some(id) = pads().filter(|id| of(*id).is_some()).max() {
+        return of(id).is_some_and(|c| c.xinput).then_some(id);
+    }
+    if !connected.is_empty() && connected.iter().all(|c| !c.xinput) {
+        return None;
+    }
+    pads().max()
+}
+
+/// The pad part of the binding list from the last `Race` config of a profile body, in record order. Axes: only the X axis,
+/// for steering; the client has no analog gas, and which way the shared axis of the triggers counts is not known, so a
+/// profile that uses it keeps the client's triggers.
+fn pad_list(body: &[u8], connected: &[Controller]) -> Option<Vec<Binding>> {
+    const X_AXIS: u32 = 1;
+    const FIRST_BUTTON: u32 = 5;
+    let (records, devices) = race_records(body)?;
+    let pad = choose_pad(&records, &devices, connected)?;
+    let bind = |action: &str, input: &str| Binding { action: action.into(), device: BindDevice::Pad, input: input.into() };
+    let mut list: Vec<Binding> = Vec::new();
+    for r in records.iter().filter(|r| r.device == pad) {
+        let Some((_, analog)) = INPUT_ACTIONS.iter().find(|(n, _)| *n == r.name) else { continue };
+        let button = r.object.checked_sub(FIRST_BUTTON).and_then(|n| PAD_BUTTONS.get(n as usize));
+        match button {
+            Some(b) if !analog => list.push(bind(&r.name, b)),
+            None if r.name == "Steer (analog)" && r.object == X_AXIS => list.push(bind(&r.name, "LeftStickX")),
+            _ => {}
+        }
+    }
+    if !list.iter().any(|b| GpButton::from_name(&b.input).is_some()) {
+        return None;
+    }
+    if records.iter().any(|r| r.device == pad && r.name == "Accelerate (analog)") {
+        list.extend([bind("Accelerate", "RightTrigger2"), bind("Brake", "LeftTrigger2")]);
+    }
+    if !list.iter().any(|b| b.action == "Steer (analog)") {
+        list.push(bind("Steer (analog)", "LeftStickX"));
+    }
+    Some(list)
+}
+
+/// The original's page sorts with the sets of pads that are not connected among the rest, which turns two buttons of one
+/// action around. The list keeps only one pad, so the order is put into it.
+fn order_as_shown(c: &mut Controls, body: &[u8], connected: &[Controller]) {
+    let Some((records, devices)) = race_records(body) else { return };
+    let (keyboard, Some(pad)) = (keyboard_device(&records), choose_pad(&records, &devices, connected)) else { return };
+    for (name, _) in INPUT_ACTIONS {
+        let at: Vec<usize> = (0..c.bindings.len()).filter(|i| c.bindings[*i].device == BindDevice::Pad && c.bindings[*i].action == name).collect();
+        let [a, b] = at[..] else { continue };
+        let mut v: Vec<(&Record, u8)> =
+            records.iter().filter(|r| r.name == name).map(|r| (r, if Some(r.device) == keyboard { 0 } else if r.device == pad { 2 } else { 3 })).collect();
+        tmf_ui::settings::sort_by_device_kind(&mut v);
+        let first = v.iter().find(|(_, k)| *k == 2).and_then(|(r, _)| PAD_BUTTONS.get(r.object.checked_sub(5)? as usize));
+        let shown = c.shown_bindings(name, true).into_iter().find(|b| b.device == BindDevice::Pad).map(|b| b.input.clone());
+        if first.is_some_and(|f| shown.is_some_and(|s| s != *f)) {
+            c.bindings.swap(a, b);
+        }
+    }
+    free_camera_button(c);
 }
 
 /// The keyboard part of the binding list from the last `Race` config of a profile body, in record order; actions
@@ -327,8 +493,10 @@ mod tests {
 
     #[test]
     fn marker_states() {
-        assert_eq!(marker_state(Some("keys-adopted v2 own\n")), None);
-        assert_eq!(marker_state(Some("keys-adopted v3 own\n")), None);
+        assert_eq!(marker_state(Some("keys-adopted v2 own\n")), Some(Adopt::PadOnly));
+        assert_eq!(marker_state(Some("keys-adopted v3 own\n")), Some(Adopt::PadOnly));
+        assert_eq!(marker_state(Some(KEYS_MARKER_OWN)), None);
+        assert_eq!(marker_state(Some("keys-adopted v3 pad adopted\n")), Some(Adopt::Follow));
         assert_eq!(marker_state(Some("keys-adopted v3 adopted\n")), Some(Adopt::Follow));
         assert_eq!(marker_state(Some("keys-adopted v2 adopted\n")), Some(Adopt::ListOnly));
         assert_eq!(marker_state(Some("profile keys looked at\n")), Some(Adopt::Legacy));
@@ -411,6 +579,178 @@ mod tests {
         config("Race", &[(index("SPACE"), KB, 0, "Chat"), (index("W"), KB, 1, "Accelerate"), (index("S"), KB, 1, "Brake")])
     }
 
+    const KB: u32 = 0x8000_000c;
+    const OLD_PAD: u32 = 0x8000_000d;
+    const NEW_PAD: u32 = 0x8000_000e;
+    const OLD_GUID: &str = "11111111-0000-11ef-8001-444553540000";
+    const NEW_GUID: &str = "22222222-0000-11ef-8002-444553540000";
+
+    /// The set of a pad: 0 and 6 gas, 1 brake, 2 respawn, 5 give up, 4 and 3 the cameras, `menu` and 7 the horn.
+    fn pad_records(dev: u32, menu: u32) -> Vec<(u32, u32, u32, &'static str)> {
+        vec![
+            (12, dev, 1, "Horn"),
+            (10, dev, 0, "Give up"),
+            (7, dev, 1, "Respawn"),
+            (5, dev, 1, "Accelerate"),
+            (11, dev, 1, "Accelerate"),
+            (6, dev, 1, "Brake"),
+            (9, dev, 1, "Camera key 1"),
+            (1, dev, 1, "Steer (analog)"),
+            (menu, dev, 0, "Menu"),
+            (8, dev, 1, "Camera Key 3"),
+        ]
+    }
+
+    /// As the game writes it: the first config names the devices, the last one is the player's.
+    fn profile_with(pads: &[(u32, u32, u32, &'static str)]) -> Vec<u8> {
+        let mut body = 0x1300_6000u32.to_le_bytes().repeat(2);
+        body.extend(lp("Race"));
+        body.extend(6u32.to_le_bytes());
+        for (object, dev, guid) in [(35, KB, "6f1d2b61-d5a0-11cf-bfc7-444553540000"), (13, OLD_PAD, OLD_GUID), (13, NEW_PAD, NEW_GUID)] {
+            for inline in [true, false] {
+                body.extend(u32::to_le_bytes(object));
+                body.extend(if inline { 0x8000_0000 } else { dev }.to_le_bytes());
+                if inline {
+                    body.extend(lp(guid));
+                }
+                body.extend([0u8; 8]);
+                body.extend(lp("Menu"));
+            }
+        }
+        let mut last = vec![(index("SPACE"), KB, 0, "Chat"), (index("RSHIFT"), KB, 1, "Accelerate"), (index("UP"), KB, 1, "Accelerate"), (index("DOWN"), KB, 1, "Brake")];
+        last.extend_from_slice(pads);
+        body.extend(config("Race", &last));
+        body
+    }
+
+    fn two_pads() -> Vec<u8> {
+        profile_with(&[pad_records(OLD_PAD, 13), pad_records(NEW_PAD, 14)].concat())
+    }
+
+    fn pad_of(s: &Settings, action: &str) -> Vec<String> {
+        s.controls.inputs(action, BindDevice::Pad)
+    }
+
+    fn connected(xinput: bool, guid: &str) -> Vec<Controller> {
+        vec![Controller { xinput, guids: vec![guid.to_uppercase()] }]
+    }
+
+    #[test]
+    fn the_pad_comes_from_the_profile_and_follows_it() {
+        let m = temp_marker("pad");
+        let mut s = Settings::default();
+        assert!(adopt_from(&mut s, Some(&two_pads()), &[], &m, Adopt::Fresh));
+        assert_eq!(pad_of(&s, "Give up"), ["RightTrigger"]);
+        assert_eq!(pad_of(&s, "Respawn"), ["West"]);
+        assert_eq!(pad_of(&s, "Brake"), ["East"]);
+        assert_eq!(pad_of(&s, "Camera key 1"), ["LeftTrigger"]);
+        assert_eq!(pad_of(&s, "Camera Key 3"), ["North"]);
+        assert_eq!(pad_of(&s, "Horn"), ["Start"]);
+        assert_eq!(pad_of(&s, "Menu"), ["RightThumb"]);
+        assert_eq!(pad_of(&s, "Steer (analog)"), ["LeftStickX"]);
+        assert_eq!(s.controls.buttons(GameAction::Restart), [GpButton::RightTrigger]);
+        assert!(s.controls.buttons(GameAction::CameraNext).is_empty(), "its button is the menu's now");
+        // The row of the reference picture: UP , RIGHT SHIFT , Taste 0 , Taste 6.
+        let rows = key_rows(Some(&two_pads()));
+        let shown = |a: &str| -> Vec<String> {
+            let label = |b: &Binding| if b.device == BindDevice::Pad { tmf_ui::settings::original_pad_label(&b.input) } else { tmf_ui::settings::original_key_label(&b.input) };
+            s.controls.shown_bindings(a, true).into_iter().map(label).collect()
+        };
+        for a in ["Accelerate", "Give up", "Camera Key 3", "Menu"] {
+            assert_eq!(shown(a), rows.iter().find(|(n, _)| n == a).unwrap().1, "{a}");
+        }
+        let state = || marker_state(std::fs::read_to_string(&m).ok().as_deref());
+        assert_eq!(state(), Some(Adopt::Follow));
+        let mut again = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+        assert!(!adopt_from(&mut again, Some(&two_pads()), &[], &m, Adopt::Follow), "nothing new, nothing to save");
+        let mut moved = pad_records(NEW_PAD, 14);
+        moved[1].0 = 13;
+        assert!(adopt_from(&mut again, Some(&profile_with(&moved)), &[], &m, Adopt::Follow));
+        assert_eq!(pad_of(&again, "Give up"), ["LeftThumb"]);
+        assert!(!adopt_from(&mut again, Some(&profile_with(&[])), &[], &m, Adopt::Follow), "a pad missing for once changes nothing");
+        assert_eq!(pad_of(&again, "Give up"), ["LeftThumb"]);
+    }
+
+    #[test]
+    fn the_connected_pad_decides_which_set_counts() {
+        let body = two_pads();
+        let menu = |connected: &[Controller]| pad_list(&body, connected).map(|l| l.into_iter().find(|b| b.action == "Menu").unwrap().input);
+        assert_eq!(menu(&[]).as_deref(), Some("RightThumb"), "the newest");
+        assert_eq!(menu(&connected(true, OLD_GUID)).as_deref(), Some("LeftThumb"));
+        assert_eq!(menu(&connected(true, NEW_GUID)).as_deref(), Some("RightThumb"));
+        assert_eq!(menu(&connected(true, "33333333-0000-11ef-8003-444553540000")).as_deref(), Some("RightThumb"), "a pad the profile does not know");
+        // The buttons of other pads have other numbers.
+        assert_eq!(menu(&connected(false, NEW_GUID)), None);
+        assert_eq!(menu(&connected(false, "33333333-0000-11ef-8003-444553540000")), None);
+    }
+
+    #[test]
+    fn adopted_keys_get_the_pad_later() {
+        let m = temp_marker("pad-later");
+        std::fs::write(&m, "keys-adopted v3 adopted\n").unwrap();
+        let mut s = Settings::default();
+        assert!(adopt_from(&mut s, Some(&two_pads()), &[], &m, Adopt::Follow));
+        assert_eq!(pad_of(&s, "Give up"), ["RightTrigger"]);
+        assert_eq!(std::fs::read_to_string(&m).unwrap(), format!("{MARKER_PAD} adopted\n"));
+    }
+
+    #[test]
+    fn own_keys_get_the_pad_once_and_keep_what_is_theirs() {
+        let state = |m: &Path| marker_state(std::fs::read_to_string(m).ok().as_deref());
+        // Only keys changed: the pad as delivered makes room.
+        let m = temp_marker("pad-own-keys");
+        let mut s = Settings::default();
+        s.controls.assign("Horn", BindDevice::Keyboard, "KeyB");
+        assert!(adopt_from(&mut s, Some(&two_pads()), &[], &m, Adopt::PadOnly));
+        assert_eq!(s.controls.inputs("Horn", BindDevice::Keyboard), ["KeyB", "Numpad0"]);
+        assert_eq!(pad_of(&s, "Accelerate").len(), 2);
+        assert_eq!(pad_of(&s, "Give up"), ["RightTrigger"]);
+        assert_eq!(state(&m), None);
+        // Buttons changed: only actions without one get the profile's.
+        let m = temp_marker("pad-own-buttons");
+        let mut s = Settings::default();
+        s.controls.clear("Accelerate", BindDevice::Pad);
+        s.controls.assign("Accelerate", BindDevice::Pad, "South");
+        s.controls.clear("Brake", BindDevice::Pad);
+        s.controls.assign("Brake", BindDevice::Pad, "East");
+        s.controls.clear("Respawn", BindDevice::Pad);
+        s.controls.assign("Respawn", BindDevice::Pad, "Select");
+        assert!(adopt_from(&mut s, Some(&two_pads()), &[], &m, Adopt::PadOnly));
+        assert_eq!((pad_of(&s, "Accelerate"), pad_of(&s, "Brake"), pad_of(&s, "Respawn")), (vec!["South".into()], vec!["East".into()], vec!["Select".into()]));
+        assert_eq!((pad_of(&s, "Give up"), pad_of(&s, "Camera key 1"), pad_of(&s, "Camera Key 3")), (vec!["RightTrigger".into()], vec!["LeftTrigger".into()], vec!["North".into()]));
+        assert_eq!(state(&m), None, "once");
+        // "Default" on the page is a choice as well.
+        let m = temp_marker("pad-restored");
+        let mut s = Settings::default();
+        assert!(!adopt_from(&mut s, Some(&two_pads()), &[], &m, Adopt::PadOnly));
+        assert_eq!(s, Settings::default());
+        assert_eq!(state(&m), None);
+    }
+
+    #[test]
+    fn a_profile_without_a_pad_leaves_the_buttons() {
+        let m = temp_marker("pad-none");
+        let mut s = Settings::default();
+        assert!(adopt_from(&mut s, Some(&profile_with(&[])), &[], &m, Adopt::Fresh));
+        assert!(pad_untouched(&s.controls));
+        let mut own = Settings::default();
+        own.controls.assign("Horn", BindDevice::Keyboard, "KeyB");
+        std::fs::write(&m, "keys-adopted v3 own\n").unwrap();
+        assert!(!adopt_from(&mut own, Some(&profile_with(&[])), &[], &m, Adopt::PadOnly));
+        assert_eq!(marker_state(std::fs::read_to_string(&m).ok().as_deref()), Some(Adopt::PadOnly), "asked again when the profile has one");
+    }
+
+    #[test]
+    fn axes_nobody_can_name_are_left_out() {
+        let pad = [(5, NEW_PAD, 1, "Accelerate"), (4, NEW_PAD, 1, "Steer (analog)"), (2, NEW_PAD, 1, "Accelerate (analog)"), (30, NEW_PAD, 0, "Menu"), (6, NEW_PAD, 0, "Unknown")];
+        let list = pad_list(&profile_with(&pad), &[]).unwrap();
+        let of = |a: &str| list.iter().filter(|b| b.action == a).map(|b| b.input.as_str()).collect::<Vec<_>>();
+        assert_eq!(of("Accelerate"), ["South", "RightTrigger2"], "the triggers stay where the profile uses their axis");
+        assert_eq!(of("Brake"), ["LeftTrigger2"]);
+        assert_eq!(of("Steer (analog)"), ["LeftStickX"]);
+        assert!(of("Accelerate (analog)").is_empty() && of("Menu").is_empty() && of("Unknown").is_empty());
+    }
+
     fn temp_marker(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("tmf-keys-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -423,7 +763,7 @@ mod tests {
     fn untouched_table_adopts_and_marks() {
         let m = temp_marker("fresh");
         let mut s = Settings::default();
-        assert!(adopt_from(&mut s, Some(&profile_body()), &m, Adopt::Fresh));
+        assert!(adopt_from(&mut s, Some(&profile_body()), &[], &m, Adopt::Fresh));
         assert_eq!(s.controls.keyboard[&GameAction::Accelerate], ["KeyW"]);
         assert!(std::fs::read_to_string(&m).unwrap().starts_with(MARKER_V3));
     }
@@ -433,7 +773,7 @@ mod tests {
         let m = temp_marker("own");
         let mut s = Settings::default();
         s.controls.keyboard.insert(GameAction::Brake, vec!["KeyB".into()]);
-        assert!(!adopt_from(&mut s, Some(&profile_body()), &m, Adopt::Fresh));
+        assert!(!adopt_from(&mut s, Some(&profile_body()), &[], &m, Adopt::Fresh));
         assert_eq!(s.controls.keyboard[&GameAction::Brake], ["KeyB"]);
         assert!(std::fs::read_to_string(&m).unwrap().contains("own"));
     }
@@ -443,7 +783,7 @@ mod tests {
         let m = temp_marker("launcher");
         let mut s = Settings::default();
         s.controls.assign("Camera Key 8", BindDevice::Keyboard, "KeyW");
-        assert!(!adopt_from(&mut s, Some(&profile_body()), &m, Adopt::Fresh));
+        assert!(!adopt_from(&mut s, Some(&profile_body()), &[], &m, Adopt::Fresh));
         assert_eq!(s.controls.inputs("Camera Key 8", BindDevice::Keyboard), ["KeyW", "Digit8"]);
         assert!(std::fs::read_to_string(&m).unwrap().contains("own"));
         let mut old = Settings::default();
@@ -457,15 +797,15 @@ mod tests {
         let m = temp_marker("follow");
         let mut s = Settings::default();
         let old = config("Race", &[(index("SPACE"), KB, 0, "Chat"), (index("S"), KB, 0, "Save replay"), (index("DOWN"), KB, 1, "Brake")]);
-        assert!(adopt_from(&mut s, Some(&old), &m, Adopt::Fresh));
-        assert!(!adopt_from(&mut s, Some(&old), &m, Adopt::Follow), "same list: nothing to save");
+        assert!(adopt_from(&mut s, Some(&old), &[], &m, Adopt::Fresh));
+        assert!(!adopt_from(&mut s, Some(&old), &[], &m, Adopt::Follow), "same list: nothing to save");
         // The player moved Save replay to X and put the free camera's Camera Key 5 on S in the original.
         let new = config(
             "Race",
             &[(index("SPACE"), KB, 0, "Chat"), (index("X"), KB, 0, "Save replay"), (index("S"), KB, 0, "Camera Key 5"), (index("DOWN"), KB, 1, "Brake")],
         );
         assert_eq!(marker_state(std::fs::read_to_string(&m).ok().as_deref()), Some(Adopt::Follow));
-        assert!(adopt_from(&mut s, Some(&new), &m, Adopt::Follow));
+        assert!(adopt_from(&mut s, Some(&new), &[], &m, Adopt::Follow));
         assert_eq!(s.controls.inputs("Camera Key 5", BindDevice::Keyboard), ["KeyS"]);
         assert_eq!(s.controls.inputs("Save replay", BindDevice::Keyboard), ["KeyX"]);
         std::fs::write(&m, KEYS_MARKER_OWN).unwrap();
@@ -476,8 +816,8 @@ mod tests {
     fn nothing_taken_writes_no_marker() {
         let m = temp_marker("none");
         let mut s = Settings::default();
-        assert!(!adopt_from(&mut s, None, &m, Adopt::Fresh));
-        assert!(!adopt_from(&mut s, Some(&[0u8; 64]), &m, Adopt::Legacy));
+        assert!(!adopt_from(&mut s, None, &[], &m, Adopt::Fresh));
+        assert!(!adopt_from(&mut s, Some(&[0u8; 64]), &[], &m, Adopt::Legacy));
         assert!(!m.exists());
     }
 
@@ -487,7 +827,7 @@ mod tests {
         std::fs::write(&m, b"profile keys looked at\n").unwrap();
         let mut s = Settings::default();
         s.controls.keyboard.insert(GameAction::Brake, vec!["ArrowDown".into()]);
-        assert!(adopt_from(&mut s, Some(&profile_body()), &m, Adopt::Legacy));
+        assert!(adopt_from(&mut s, Some(&profile_body()), &[], &m, Adopt::Legacy));
         assert_eq!(s.controls.keyboard[&GameAction::Brake], ["KeyS"]);
         assert!(std::fs::read_to_string(&m).unwrap().starts_with(MARKER_V3));
     }
@@ -501,7 +841,7 @@ mod tests {
         s.controls.sync_list();
         const KB: u32 = 0x8000_000c;
         let body = config("Race", &[(index("SPACE"), KB, 0, "Chat"), (index("S"), KB, 1, "Brake"), (index("X"), KB, 0, "Save replay")]);
-        assert!(adopt_from(&mut s, Some(&body), &m, Adopt::ListOnly));
+        assert!(adopt_from(&mut s, Some(&body), &[], &m, Adopt::ListOnly));
         assert_eq!(s.controls.keyboard[&GameAction::Brake], ["KeyB"]);
         assert_eq!(s.controls.inputs("Brake", BindDevice::Keyboard), ["KeyB"]);
         assert_eq!(s.controls.inputs("Save replay", BindDevice::Keyboard), ["KeyX"]);

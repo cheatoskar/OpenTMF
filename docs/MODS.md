@@ -1,11 +1,13 @@
 # Mods and plugins
 
-Everything here is optional, unfinished and off until you switch it on. This page says what each game mode, shader pack and plugin
+Everything here is optional and unfinished, and nothing changes a race until you choose it. This page says what each game mode, shader pack and plugin
 does, its keys, its settings and its limits.
 
-**Game modes (part of OpenTMF):** [Kart Items](#kart-items) · [Portals](#portals) · [Moving Parts](#moving-parts) ·
-[Car Football](#car-football) · [Co-op](#co-op) · [Fire and Water](#fire-and-water) · [Collisions](#collisions) ·
-[First Person](#first-person) · [3D Tracks](#3d-tracks)
+**Game modes, with a switch in the launcher:** [Kart Items](#kart-items) · [Portals](#portals) · [Car Football](#car-football) ·
+[Co-op](#co-op) · [Fire and Water](#fire-and-water)
+
+**Always part of Mods:** [Moving Parts](#moving-parts) · [Collisions](#collisions) · [3D Tracks](#3d-tracks) ·
+[First Person](#first-person), a camera setting
 
 **Shader pack:** [TM Vibrant Shaders](#tm-vibrant-shaders)
 
@@ -16,10 +18,15 @@ does, its keys, its settings and its limits.
 
 ## Before you start
 
-The game modes are a preview: rules, settings and track formats may still change between versions.
+All of this is a preview: rules, settings and track formats may still change between versions.
 
-**Switching a game mode on.** Everything is off at first. Add a mode on the launcher's *Mods* page; that puts its choices into
-the game. Then:
+![The launcher in Mods, every mode switched off](images/launcher-mods.jpg)
+
+**Plugins and shader packs** come first on the launcher's *Mods* page, those of the TM Horizon hub before those from elsewhere.
+The start page shows them too, with a switch or *Install*.
+
+**Switching a game mode on.** Kart Items, Portals, Co-op and Car Football are off at first. Add one under *Game modes* on the
+launcher's *Mods* page; that puts its choices into the game. Then:
 
 | Where | How |
 |---|---|
@@ -27,6 +34,15 @@ the game. Then:
 | Split screen | *Party Play > Split screen*, field *Add-ons* |
 | Server | When the game is set up, on the launcher's *Servers* page or in the game. The server decides for everybody |
 | Track | A track built for a mode switches it on by itself, even when the mode was not added |
+
+**Always there.** These have no switch in the launcher and change no race by themselves:
+
+| Part | When it is on |
+|---|---|
+| Moving Parts | On tracks that have them |
+| Collisions | When ticked for split screen or on a server. Kart Cup, the server template Portal Co-op and Car Football bring them along |
+| 3D Tracks | On tracks made of a 3D model, under *Editors > 3D Tracks* |
+| First Person | When switched on under *Settings*, *Racing* in the launcher, or in the menu on Insert |
 
 | Mode | Alone | Split-screen | Server |
 |---|---|---|---|
@@ -42,8 +58,8 @@ the game. Then:
 
 Most modes can be combined. Tracks of your own: [CAMPAIGNS.md](CAMPAIGNS.md), new modes: [MODES.md](MODES.md).
 
-**Records.** Races with a game mode never count as records. The exception is First Person, which only changes the view. With all
-modes off, the original physics runs untouched.
+**Records.** Races with a game mode never count as records. The exception is First Person, which only changes the view. With no
+mode chosen, the original physics runs untouched.
 
 **Keys.** The keys below are the defaults. They can be changed for each player and each gamepad, in the game and in the launcher.
 If you gave a default key another job, the mode takes the next free one; the loading picture shows the key that counts. "Left
@@ -122,9 +138,13 @@ Every player places two linked portals on road, walls or ceilings. What drives i
    turns pale where none fits.
 2. You place the first and the second portal. Placing one again moves it.
    Before the start signal none can be placed. A restart removes your portals, a respawn at a checkpoint leaves them.
-3. You see through the pair. A car on its way through is half here and half there, in the picture and for what it touches.
-4. The car keeps its speed and is turned the way it has to come out.
-5. A portal in the floor also swallows a car that stands still or lies on its roof or side.
+3. A shot also goes through an open pair, yours or somebody else's: aim through the opening at the place behind it. The way counts
+   as a whole for the distance, and it goes through two portals at most.
+4. You see through the pair. A car on its way through is half here and half there, in the picture and for what it touches.
+5. The car keeps its speed and is turned the way it has to come out.
+6. A portal in the floor also swallows a car that stands still or lies on its roof or side.
+7. On a portal track your best run and other recorded runs can drive along as opponents. The portals of the first one and of your
+   best run show as pale rings from when they were placed. Your car passes through them, and `O` hides them too.
 
 The opening is 4.4 m wide and 6 m high. A portal low above the ground moves down to it, so that cars can drive in.
 
@@ -152,7 +172,8 @@ At a shared keyboard the mouse belongs to the player on `W A S D`, and `C` does 
 
 By default a portal sticks to every even surface. A track can say where portals may go: on a material, or on a piece of wall,
 ceiling or ground. These surfaces are shown with pale, dark or unobtrusive plates; everything else refuses portals. The *OpenTMF*
-editor places them with a click. The lines behind it are described in [CAMPAIGNS.md](CAMPAIGNS.md#portal-tracks).
+editor places them with a click. Under *Objects*, *Portals are allowed* chooses between *Everywhere*, *On blocks* (click a block, or one
+of its kind for all of them) and *On portal surfaces*. Blocks that are built later are not included. The lines behind it are described in [CAMPAIGNS.md](CAMPAIGNS.md#portal-tracks).
 
 ### The campaign "Portals"
 
@@ -218,7 +239,7 @@ channel. A builder joins the two; the editor draws a line between things that wo
 | Jump plate | Throws the car up or forward |
 | Switch | Asks for up to six conditions: speed, number of cars, a checkpoint, race time, a beat, another channel. It holds while they are met, stays on, or stays on for some seconds |
 | Cube | Is pushed over a level field, counts like a car on plates and switches, and fits through a portal |
-| Tower | Sees cars in its range, warns, then pushes or slows them. Three pushes with less than 10 seconds between them, and the car goes back to the last checkpoint. The line on the ground shows where the tower sees. A channel can switch it off |
+| Tower | Sees cars in its range, warns, then pushes or slows them. A push lifts the car off its wheels for a moment, so it moves a standing car as well. One that slows takes one and a half times its strength from the speed, down to 29 km/h at the lowest. Every hit takes life, shown by a bar at the lower right: a car survives two hits, a third one soon after sends it back to the last checkpoint. After five seconds without a hit the life comes back, after two hits all of it in twelve. The line on the ground shows where the tower sees. A channel can switch it off |
 | Gravity | An area, or the whole track, with weaker, stronger or tilted gravity |
 
 A gate can also have its conditions on itself, without a switch, and can be fitted into an opening cut into a building block.
@@ -227,8 +248,8 @@ A gate can also have its conditions on itself, without a switch, and can be fitt
 
 **Settings:** none for players. The track says how its parts work.
 
-**Where it runs:** alone, in split screen, and on servers that allow moving parts. With the add-on an example track with one of
-everything is among your own tracks.
+**Where it runs:** alone, in split screen, and on servers that allow moving parts. There is nothing to switch on: a track that
+has moving parts brings them. An example track with one of everything is among your own tracks.
 
 **Limits**
 
@@ -354,7 +375,8 @@ nobody is stuck there. From then on a hit pushes both cars and turns them.
 | Bounce | none, normal, strong (server: 0 to 100 %) | normal (25 %) |
 | Spin | none, normal, strong (server: 0 to 100 %) | normal (35 %) |
 
-**Where it runs:** split screen and servers.
+**Where it runs:** split screen and servers. Off until you tick it: in split screen in the field *Add-ons*, on a server when the
+game is set up. Nothing has to be added in the launcher.
 
 **Limits:** it needs a second car, so it does nothing alone.
 
@@ -366,8 +388,9 @@ nobody is stuck there. From then on a hit pushes both cars and turns them.
 
 Camera 3 becomes the view from the driver's seat, and you can turn your head.
 
-**How it works.** Once added, it is on in every race; there is nothing to choose before the start. When you let go, the view returns to
-the front. It changes only what you see, so records count.
+**How it works.** Off at first. Switch it on in the launcher under *Settings*, *Racing* (*First person as camera 3*) or in the
+OpenTMF menu (Insert). It is then on in every race until you switch it off. When you let go, the view returns to the front. It
+changes only what you see, so records count.
 
 **Controls**
 
@@ -388,7 +411,7 @@ the front. It changes only what you see, so records count.
 
 ![3D Tracks: two cars at the start of a kart circuit loaded from a 3D model](images/mod-3d-tracks.jpg)
 
-Turns a 3D model (`.glb`) into a race track, instead of a track made of blocks.
+Turns a 3D model (`.glb`) into a race track, instead of a track made of blocks. The card is always in the *Editors* menu of Mods.
 
 **How it works**
 

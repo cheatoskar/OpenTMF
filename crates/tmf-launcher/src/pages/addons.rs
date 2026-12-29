@@ -72,17 +72,17 @@ fn texture(ctx: &Context, kind: &str, files: &[(&str, &[u8])], id: &str, fit: [u
 mod tests {
     use super::*;
     use crate::strings::addon as SD;
-    use tmf_ui::addons::ALL;
+    use tmf_ui::addons::{ALL, modes};
 
     #[test]
-    fn every_addon_has_a_page_with_the_settings_of_the_game() {
-        for a in &ALL {
+    fn every_mode_has_a_page_with_the_settings_of_the_game() {
+        for a in modes() {
             let p = SD::page(a.id).unwrap_or_else(|| panic!("{} has no page", a.id));
             assert!(!p.does.is_empty() && !p.turn_on.is_empty(), "{}", a.id);
             assert_eq!(p.places.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [SD::ALONE(), SD::SPLIT(), SD::SERVER()], "{}", a.id);
-            assert_eq!(p.does.contains(&SD::NO_RECORD()), !a.view_only && a.id != "track3d", "{}", a.id);
+            assert!(p.does.contains(&SD::NO_RECORD()), "{}", a.id);
         }
-        assert!(SD::page("later").is_none());
+        assert!(SD::page("later").is_none() && SD::page("collision").is_none());
         // Defaults the texts name.
         let o = tmf_modes::options::Options::default();
         assert_eq!((o.items.box_seconds, o.items.checkpoints, o.portal.distance, o.portal.own_only, o.coop.help_after), (5, 1, 0, false, 3));
@@ -115,8 +115,8 @@ mod tests {
         let list: serde_json::Value = serde_json::from_str(include_str!("../../assets/addons/addons.json")).unwrap();
         assert_eq!(list["schema"], 1);
         let list = list["addons"].as_array().unwrap();
-        assert_eq!(list.len(), tmf_ui::addons::ALL.len());
-        for (l, a) in list.iter().zip(&tmf_ui::addons::ALL) {
+        assert_eq!(list.len(), modes().count());
+        for (l, a) in list.iter().zip(modes()) {
             assert_eq!((&l["id"], &l["name"]["en"], &l["text"]["en"]), (&a.id.into(), &a.name.into(), &a.text.into()));
             assert_eq!(l["modes"], serde_json::json!(a.modes));
             assert_eq!(l["picture"], format!("addons/{}.jpg", a.id));

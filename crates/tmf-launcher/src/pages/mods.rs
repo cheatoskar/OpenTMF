@@ -1,4 +1,4 @@
-//! Mods page: tiles of the built-in add-ons and of everything installed or on offer, which gather into a list beside the
+//! Mods page: tiles of everything installed or on offer and of the built-in game modes, which gather into a list beside the
 //! details of the one that was clicked (`mod_details.rs`); sources and ZIP behind "Manage" (`mod_manage.rs`).
 //! docs/PLUGIN-API.md 11.3. Own feature of OpenTMF, no counterpart in the original.
 
@@ -223,10 +223,19 @@ pub(super) fn apply(st: &mut LauncherState, a: Action) {
     }
 }
 
-/// What OpenTMF itself brings.
-pub(super) fn own(st: &LauncherState) -> Vec<Entry> {
-    let [own, ..] = entries(st, Shown::All, "");
-    own
+/// For the start page. Plugins first: those that are on, the other installed ones, those the hub offers for this version.
+/// Then the game modes: those that are on, those that were, the others.
+pub(super) fn plugins_first(st: &LauncherState) -> Vec<Entry> {
+    let [horizon, external, mut own] = entries(st, Shown::All, "");
+    let hub = horizon.into_iter().filter(|e| !matches!(e.end, End::Install(Err(_))));
+    let mut all: Vec<Entry> = hub.chain(external.into_iter().filter(|e| !matches!(e.end, End::Install(_)))).collect();
+    all.sort_by_key(|e| match e.end {
+        End::Install(_) => 2,
+        _ => u8::from(!e.on() || e.held),
+    });
+    own.sort_by_key(|e| (!e.on(), !matches!(e.key, ModKey::Addon(id) if st.settings.addons.was_used(id))));
+    all.extend(own);
+    all
 }
 
 /// The names of what the next start of the game has.
@@ -248,10 +257,10 @@ fn notices(ui: &mut Ui, m: &ModsState, act: &mut Vec<Action>) {
     }
 }
 
-/// The next start of the game has a mod or an add-on, and with it the menu on Insert (`PluginHost::allow_menu`). Without
-/// one the start page says nothing of mods.
+/// The next start of the game has a mod, a game mode or First Person, and with it the menu on Insert
+/// (`PluginHost::allow_menu`).
 pub(super) fn any_on(st: &LauncherState) -> bool {
-    !st.settings.addons.added.is_empty() || !st.mods.profile.safe_mode() && st.mods.packages.iter().any(|p| st.mods.is_enabled(p))
+    st.settings.addons.in_menu() || !st.mods.profile.safe_mode() && st.mods.packages.iter().any(|p| st.mods.is_enabled(p))
 }
 
 /// The line above both views: what is new, the switch, "Update all" and "Manage".
@@ -355,17 +364,7 @@ impl Entry {
     }
 }
 
-/// What the player uses, in the sections of the page: installed packages, and of the built-in add-ons those that were on
-/// at some time.
-pub(super) fn in_use(st: &LauncherState) -> [Vec<Entry>; 3] {
-    let used = |e: &Entry| match &e.key {
-        ModKey::Addon(id) => st.settings.addons.was_used(id),
-        ModKey::Mod(_) => !matches!(e.end, End::Install(_)),
-    };
-    entries(st, Shown::All, "").map(|s| s.into_iter().filter(used).collect())
-}
-
-/// The three sections: built in, from the TM Horizon hub, from anywhere else.
+/// The three sections: from the TM Horizon hub, from anywhere else, the game modes of OpenTMF.
 fn entries(st: &LauncherState, shown: Shown, query: &str) -> [Vec<Entry>; 3] {
     let m = &st.mods;
     let query = query.trim().to_lowercase();
@@ -378,7 +377,7 @@ fn entries(st: &LauncherState, shown: Shown, query: &str) -> [Vec<Entry>; 3] {
         };
         by_state && e.name.to_lowercase().contains(&query)
     };
-    let own = tmf_ui::addons::ALL.iter().map(|a| Entry {
+    let own = tmf_ui::addons::modes().map(|a| Entry {
         key: ModKey::Addon(a.id),
         name: a.name.into(),
         face: Face::Addon(a.id),
@@ -414,7 +413,7 @@ fn entries(st: &LauncherState, shown: Shown, query: &str) -> [Vec<Entry>; 3] {
         held: false,
     });
     let [horizon, external] = [true, false].map(|hub| installed(hub).chain(offered(hub)).filter(&fits).collect());
-    [own.filter(&fits).collect(), horizon, external]
+    [horizon, external, own.filter(&fits).collect()]
 }
 
 /// Places of the entries of all sections, of their headings and of the line that stands for an empty one, from the top left corner of the scrolled content.
@@ -495,6 +494,7 @@ fn views(ui: &mut Ui, body: Rect, st: &LauncherState, v: &mut ModsView, act: &mu
 
     if v.t > 0.0 && v.t < 1.0 {
         moving(ui, body, st, v, &all, (&grid, grid_area), (&list, list_area), details);
+        crate::turning::hold(ui);
         return;
     }
     let (at, area, target_y, id) = if open { (&list, list_area, v.list_y, "mods-list") } else { (&grid, grid_area, v.grid_y, "mods-grid") };
@@ -524,6 +524,7 @@ fn views(ui: &mut Ui, body: Rect, st: &LauncherState, v: &mut ModsView, act: &mu
             })
         })
         .inner;
+    crate::turning::note(ui, &out);
     if open {
         v.list_y = out.state.clamped_offset().y;
         let area = UiBuilder::new().id_salt("mod-details").max_rect(details);
@@ -577,16 +578,16 @@ fn cell_id(key: &ModKey) -> Id {
 fn heads(ui: &Ui, min: Pos2, at: &Places, list: bool, m: &ModsState) {
     let p = ui.painter();
     let off = m.profile.safe_mode();
-    let notes = [(S::PREVIEW(), ACCENT_LIGHT), ("", TEXT_DIM), (S::UNCHECKED(), TEXT_DIM)];
-    for (i, (y, name)) in at.heads.iter().zip([S::SEC_OWN(), S::SEC_HORIZON(), S::SEC_EXTERNAL()]).enumerate() {
+    let notes = [(S::HORIZON_SUB(), TEXT_DIM), (S::UNCHECKED(), TEXT_DIM), (S::ADDON_SUB(), ACCENT_LIGHT)];
+    for (i, (y, name)) in at.heads.iter().zip([S::SEC_HORIZON(), S::SEC_EXTERNAL(), S::SEC_OWN()]).enumerate() {
         let Some(y) = y else { continue };
         let (look, color, x) = if list { (font(ty::SMALL), TEXT_MUTED, 8.0) } else { (semi(ty::BODY), TEXT, 0.0) };
         let pos = min + vec2(x, y + 4.0);
         let name = p.text(pos, Align2::LEFT_TOP, name, look, color);
-        let (note, tint) = if off && i > 0 { (S::ALL_OFF(), WARN) } else { notes[i] };
+        let (note, tint) = if off && i < 2 { (S::ALL_OFF(), WARN) } else { notes[i] };
         p.text(pos2(name.right() + 8.0, name.center().y), Align2::LEFT_CENTER, note, font(ty::SMALL), tint);
     }
-    for (y, line) in at.lines.iter().zip(["", empty_hub(m), S::EMPTY_EXTERNAL()]) {
+    for (y, line) in at.lines.iter().zip([empty_hub(m), S::EMPTY_EXTERNAL(), ""]) {
         if let Some(y) = y {
             p.text(min + vec2(0.0, *y), Align2::LEFT_TOP, line, font(ty::CONTROL), TEXT_MUTED);
         }
@@ -973,22 +974,54 @@ mod tests {
         let mut st = LauncherState::new(true);
         sample(&mut st.mods);
         let names = |st: &LauncherState, shown, q: &str| entries(st, shown, q).map(|s| s.into_iter().map(|e| e.name).collect::<Vec<_>>());
-        let [own, horizon, external] = names(&st, Shown::All, "");
-        assert_eq!(own.len(), tmf_ui::addons::ALL.len());
+        let [horizon, external, own] = names(&st, Shown::All, "");
+        assert_eq!(own, ["Kart Items", "Portals", "Co-op", "Car Football"]);
         assert_eq!(horizon, ["Input View", "Checkpoint Splits and Best Times", "Evening Look", "Track Map"], "not installed ones last");
         assert_eq!(external, ["Random Tracks", "Old Plugin", "Wet Road"]);
-        assert_eq!(names(&st, Shown::Updates, ""), [vec![], vec!["Input View".to_string(), "Checkpoint Splits and Best Times".into()], vec![]]);
-        assert_eq!(names(&st, Shown::All, " track "), [vec!["3D Tracks".to_string()], vec!["Track Map".into()], vec!["Random Tracks".into()]]);
+        assert_eq!(names(&st, Shown::Updates, ""), [vec!["Input View".to_string(), "Checkpoint Splits and Best Times".into()], vec![], vec![]]);
+        assert_eq!(names(&st, Shown::All, " track "), [vec!["Track Map".to_string()], vec!["Random Tracks".into()], vec![]]);
+        assert_eq!(names(&st, Shown::All, "portal")[2], ["Portals"]);
         st.settings.addons.set("coop", true);
-        assert_eq!(names(&st, Shown::On, "")[0], ["Co-op"]);
-        assert_eq!(names(&st, Shown::Off, "")[2], ["Random Tracks"]);
+        assert_eq!(names(&st, Shown::On, "")[2], ["Co-op"]);
+        assert_eq!(names(&st, Shown::Off, "")[1], ["Random Tracks"]);
         // Switched off together they keep their choices; the built-in ones go on.
         let choices = |st: &LauncherState| entries(st, Shown::On, "").map(|s| s.into_iter().map(|e| (e.name, e.held)).collect::<Vec<_>>());
         let before = choices(&st);
         st.mods.profile.set_safe_mode(true);
         let after = choices(&st);
-        assert_eq!(after[0], before[0]);
-        assert_eq!(after[1], before[1].iter().map(|(name, _)| (name.clone(), true)).collect::<Vec<_>>());
+        assert_eq!(after[2], before[2]);
+        assert_eq!(after[0], before[0].iter().map(|(name, _)| (name.clone(), true)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_start_page_has_plugins_first_and_only_modes_after_them() {
+        let mut st = LauncherState::new(true);
+        let names = |st: &LauncherState| plugins_first(st).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(&st), ["Kart Items", "Portals", "Co-op", "Car Football"], "no plugins at all");
+        st.settings.addons.set("portal", true);
+        st.settings.addons.set("portal", false);
+        st.settings.addons.set("football", true);
+        let modes = ["Car Football", "Portals", "Kart Items", "Co-op"];
+        assert_eq!(names(&st), modes);
+        sample(&mut st.mods);
+        let plugins = ["Input View", "Checkpoint Splits and Best Times", "Evening Look", "Random Tracks", "Old Plugin", "Track Map"];
+        assert_eq!(names(&st), [&plugins[..], &modes].concat(), "on, off or failed, then what only the hub has");
+        st.mods.offers.iter_mut().for_each(|o| o.min_host = Version::parse("99.0.0"));
+        assert!(!names(&st).iter().any(|n| n == "Track Map"), "nothing that needs a newer OpenTMF");
+        st.mods.packages.clear();
+        assert_eq!(names(&st), modes);
+    }
+
+    #[test]
+    fn only_mods_and_game_modes_are_counted() {
+        let mut st = LauncherState::new(true);
+        for id in ["machines", "track3d", "collision", "firstperson"] {
+            st.settings.addons.set(id, true);
+        }
+        assert!(names_on(&st).is_empty());
+        st.settings.addons.set("kart", true);
+        sample(&mut st.mods);
+        assert_eq!(names_on(&st), ["Input View", "Checkpoint Splits and Best Times", "Evening Look", "Kart Items"]);
     }
 
     #[test]
@@ -1028,6 +1061,9 @@ mod tests {
             p.st.mods_view.open(key);
             p.frames(2);
         }
+        p.st.mods_view.open(ModKey::Mod("old".into()));
+        p.frames(2);
+        assert!(p.st.mods_view.open.is_some());
         p.st.mods.packages.clear();
         p.st.mods.offers.clear();
         p.frames(2);

@@ -10,6 +10,7 @@ use std::sync::{Arc, mpsc};
 
 use glam::{Mat4, Vec3};
 use tmf_modes::items::ItemSet;
+use tmf_modes::portals::{Area, Places};
 use tmf_modes::objects::{Course, GateKind, MAX_GATES, Object, Spot};
 use tmf_place::{Boxes, History, Look, Placer, Plan, Problem, Text, Tool, Wants, World, stands};
 use tmf_scene::{Ground, Mesh};
@@ -143,6 +144,21 @@ impl Tile {
     }
 }
 
+/// What a click with the tool for portal surfaces takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pick {
+    /// A rectangle.
+    #[default]
+    Free,
+    Block,
+    /// All blocks on the track that are like the one.
+    Kind,
+}
+
+impl Pick {
+    pub const ALL: [Pick; 3] = [Pick::Free, Pick::Block, Pick::Kind];
+}
+
 /// A click in the panel, done after the frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
@@ -162,6 +178,8 @@ pub enum Act {
     Allow(ItemSet),
     Collide(bool),
     PortalsForAll(bool),
+    PortalPlaces(Places),
+    Pick(Pick),
     Players(usize),
     Drive,
     /// Look at a thing.
@@ -213,6 +231,7 @@ pub struct Placing {
     pub allowed: ItemSet,
     pub needs: Vec<&'static str>,
     pub players: usize,
+    pub pick: Pick,
     pub problems: Option<Vec<Problem>>,
     pub notice: Option<Notice>,
     ground: Ground,
@@ -280,6 +299,7 @@ impl Placing {
             allowed: state.allowed,
             needs: state.needs.clone(),
             players: 1,
+            pick: Pick::Free,
             problems: None,
             notice: (locked && tools.any()).then(|| Notice::Say(Text::new(unreadable))),
             ground: state.ground,
@@ -572,6 +592,24 @@ impl Placing {
     /// Whether the drivers can place portals of their own: the track asks for it, or has portals or surfaces for them.
     pub fn portals_for_all(&self) -> bool {
         self.placer.plan.finished().course(&self.needs).is_ok_and(|c| c.needs("portal"))
+    }
+
+    /// `None`: the drivers place none. The tool for it is in the hand then.
+    pub fn set_portal_places(&mut self, places: Option<Places>) {
+        self.placer.plan.set_portal_places(places);
+        self.pick = if places == Some(Places::Blocks) { Pick::Block } else { Pick::Free };
+        if matches!(places, Some(Places::Blocks | Places::Surfaces)) {
+            self.placer.set_tool(Tool::Surface);
+        }
+        self.set_need("portal", places.is_some());
+    }
+
+    /// The boxes of blocks that were clicked.
+    pub fn toggle_areas(&mut self, all: &[Area]) {
+        match self.placer.plan.toggle_areas(all) {
+            Ok(_) => self.commit(),
+            Err(why) => self.say(why),
+        }
     }
 
     /// A mode the track asks for by name.

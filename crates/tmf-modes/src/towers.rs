@@ -1,5 +1,5 @@
-//! Towers that look for cars: whoever stays in sight for a moment is pushed away or slowed down. Who is hit [`OUT`] times
-//! by those that push goes back to the last checkpoint.
+//! Towers that look for cars: whoever stays in sight for a moment is pushed away or slowed down. Every hit takes some of
+//! the car's life, which comes back slowly. Who has none left goes back to the last checkpoint: at the third of three hits.
 //!
 //! Beside every simulation ([`Towers`]), as only that sees its car in every tick. The rules just say which of them are
 //! switched off ([`Watched`]), on the network as a lift no track has.
@@ -23,14 +23,21 @@ const ACTS: u32 = 12;
 pub const RESTS: u32 = 150;
 /// For a car that starts or comes back.
 const SPARED: u32 = 150;
+/// A push lifts the car off its tyres (m/s): on the ground 14 m/s from the side move one that stands by 0.2 m.
+const HOPS: f32 = 4.0;
+/// One that slows takes so many times its strength: on the ground the engine soon makes up for it.
+pub const BRAKES: f32 = 1.5;
 /// Slower than this no tower makes a car (m/s).
 const SLOWEST: f32 = 8.0;
 /// Farther in one tick no car drives (m): it was put there.
 const JUMPED: f32 = 10.0;
 /// The hit that sends a car back.
 pub const OUT: u32 = 3;
-/// Ticks without a hit after which the ones before are forgotten.
-const FORGETS: u32 = 1000;
+/// Life of a car. A hit takes [`HURTS`] of it, a tick gives back one once there was no hit for [`WAITS`] ticks. That is
+/// longer than a tower needs from one hit to the next ([`AIMS`] + [`RESTS`]), so its third one always comes in time.
+pub const LIFE: u32 = 1500;
+pub const HURTS: u32 = 600;
+const WAITS: u32 = 500;
 /// Over the position of a car: where it is looked for.
 const MIDDLE: f32 = 0.4;
 const LINE: u8 = LIFTS_BESIDE as u8;
@@ -136,7 +143,7 @@ pub struct Hit {
     pub ago: u32,
     /// Counts the hits of a run.
     pub number: u32,
-    /// Of [`OUT`]; 0 from a tower that slows.
+    /// Of [`OUT`]: so many are missing until the car is out.
     pub count: u32,
 }
 
@@ -149,16 +156,15 @@ pub struct Towers {
     before: Option<V3>,
     spared: u32,
     hit: Option<Hit>,
-    /// Hits that count, and ticks since the last of them.
-    count: u32,
+    /// Of [`LIFE`], and ticks since the last hit.
+    life: u32,
     quiet: u32,
-    out: bool,
 }
 
 impl Towers {
     pub fn new(objects: &Objects) -> Towers {
         let list: Vec<_> = towers(objects).collect();
-        Towers { aims: vec![Aim::default(); list.len()], list, spared: SPARED, ..Towers::default() }
+        Towers { aims: vec![Aim::default(); list.len()], list, spared: SPARED, life: LIFE, ..Towers::default() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -173,16 +179,27 @@ impl Towers {
         self.hit
     }
 
-    /// Whether the car has to go back to its last checkpoint; says so once.
-    pub fn take_out(&mut self) -> bool {
-        std::mem::take(&mut self.out)
+    /// Of [`LIFE`].
+    pub fn life(&self) -> u32 {
+        self.life
+    }
+
+    /// Whether the car has to go back to its last checkpoint. Then [`Towers::respawned`] is next.
+    pub fn is_out(&self) -> bool {
+        self.life == 0 && !self.is_empty()
     }
 
     /// The car is somewhere else: nobody aims at it, and its hits are forgotten.
     pub fn respawned(&mut self) {
         self.spared = SPARED;
         self.aims.fill(Aim::default());
-        self.count = 0;
+        self.life = LIFE;
+    }
+
+    /// For a recorded race in which the car drove on: its hits were counted otherwise then.
+    pub fn drove_on(&mut self) {
+        self.life = LIFE;
+        self.hit.iter_mut().for_each(|h| h.count = 0);
     }
 
     pub fn is_off(&self, i: usize) -> bool {
@@ -190,7 +207,7 @@ impl Towers {
     }
 
     pub fn restart(&mut self) {
-        *self = Towers { list: std::mem::take(&mut self.list), aims: vec![Aim::default(); self.aims.len()], spared: SPARED, ..Towers::default() };
+        *self = Towers { list: std::mem::take(&mut self.list), aims: vec![Aim::default(); self.aims.len()], spared: SPARED, life: LIFE, ..Towers::default() };
     }
 
     pub fn start(&mut self, e: &Effect) {
@@ -203,15 +220,15 @@ impl Towers {
     pub fn step(&mut self, car: &CarMotion, mut clear: impl FnMut(V3, V3) -> bool) -> Option<V3> {
         let p = middle(car.position);
         if self.before.replace(p).is_none_or(|b| !(math::distance(b, p) < JUMPED)) {
-            // Through a portal the hits stay.
+            // Through a portal the life stays as it is.
             self.spared = SPARED;
             self.aims.fill(Aim::default());
         }
         self.spared = self.spared.saturating_sub(1);
         self.hit.iter_mut().for_each(|h| h.ago += 1);
         self.quiet += 1;
-        if self.quiet >= FORGETS {
-            self.count = 0;
+        if self.quiet > WAITS && self.life > 0 {
+            self.life = (self.life + 1).min(LIFE);
         }
         let mut v = car.velocity;
         for (i, (t, a)) in self.list.iter().zip(&mut self.aims).enumerate() {
@@ -221,7 +238,7 @@ impl Towers {
                     v = math::add(v, a.push);
                     if t.slows {
                         let l = math::length(v);
-                        let step = (t.strength / ACTS as f32).min(l - SLOWEST);
+                        let step = (BRAKES * t.strength / ACTS as f32).min(l - SLOWEST);
                         if step > 0.0 {
                             v = math::scale(v, (l - step) / l);
                         }
@@ -235,19 +252,13 @@ impl Towers {
             if a.sees >= AIMS {
                 let away = math::sub(p, t.eye());
                 let l = (away[0] * away[0] + away[2] * away[2]).sqrt().max(0.1);
-                let push = if t.slows { [0.0; 3] } else { math::scale([away[0] / l, 0.0, away[2] / l], t.strength / ACTS as f32) };
+                let push = if t.slows { [0.0; 3] } else { math::scale([away[0] / l * t.strength, HOPS, away[2] / l * t.strength], 1.0 / ACTS as f32) };
                 *a = Aim { sees: 0, rests: RESTS, push };
-                if !t.slows {
-                    self.count = (self.count + 1).min(OUT);
-                    self.quiet = 0;
-                }
+                self.life = self.life.saturating_sub(HURTS);
+                self.quiet = 0;
                 let number = self.hit.map_or(0, |h| h.number) + 1;
-                self.hit = Some(Hit { tower: i, at: p, ago: 0, number, count: if t.slows { 0 } else { self.count } });
+                self.hit = Some(Hit { tower: i, at: p, ago: 0, number, count: OUT - self.life.div_ceil(HURTS) });
             }
-        }
-        if self.count >= OUT {
-            self.respawned();
-            self.out = true;
         }
         (v != car.velocity).then_some(v)
     }
@@ -285,7 +296,7 @@ mod tests {
         assert_eq!(drive(&mut t, &mut m, SPARED + AIMS - 2, |_, _| true), [0.0; 3], "at the start it is spared, then warned");
         assert!(t.aims()[0].sees >= AIMS - 1);
         let d = drive(&mut t, &mut m, 1 + ACTS, |_, _| true);
-        assert!((d[0] - 12.0).abs() < 1e-3 && d[1] == 0.0 && d[2] == 0.0, "{d:?}");
+        assert!((d[0] - 12.0).abs() < 1e-3 && (d[1] - HOPS).abs() < 1e-3 && d[2] == 0.0, "{d:?}");
         m.velocity = [0.0; 3];
         assert_eq!(drive(&mut t, &mut m, RESTS - ACTS + AIMS - 1, |_, _| true), [0.0; 3]);
         assert_ne!(drive(&mut t, &mut m, 3, |_, _| true), [0.0; 3]);
@@ -295,6 +306,9 @@ mod tests {
     fn counts(t: &mut Towers, ticks: u32) -> Vec<u32> {
         let (mut seen, mut number) = (Vec::new(), t.hit().map_or(0, |h| h.number));
         for _ in 0..ticks {
+            if t.is_out() {
+                t.respawned();
+            }
             t.step(&car(20.0, 0.0, 0.0), |_, _| true);
             if let Some(h) = t.hit().filter(|h| h.number > number) {
                 number = h.number;
@@ -306,41 +320,50 @@ mod tests {
 
     #[test]
     fn the_third_hit_sends_back() {
-        // Together two towers are as bad as one.
-        for (course, needs) in [(course("tower 0 0 0 90 40 90 12 push"), 3), (course("tower 0 0 0 90 40 90 12 push\ntower 0 0 0 90 40 90 12 push"), 2)] {
-            let mut t = Towers::new(&course.objects);
+        // Together two towers are as bad as one, and those that slow as bad as those that push.
+        let (push, slow) = ("tower 0 0 0 90 40 90 12 push", "tower 0 0 0 90 40 90 12 slow");
+        for (text, needs) in [(push.to_string(), 3), (slow.to_string(), 3), (format!("{push}\n{slow}"), 2)] {
+            let mut t = Towers::new(&course(&text).objects);
             let until = SPARED + needs * (AIMS + RESTS) - RESTS;
-            assert!(counts(&mut t, until - 2).len() < 3 && !t.take_out());
-            counts(&mut t, 2);
-            assert!(t.take_out() && !t.take_out(), "once");
-            assert_eq!(t.hit().unwrap().count, OUT);
+            assert!(counts(&mut t, until - 2).len() < 3 && !t.is_out() && t.life() > 0);
+            // The one tick of the hit: `counts` puts a car that is out back before the next.
+            counts(&mut t, 1);
+            assert!(t.is_out(), "{text}");
+            assert_eq!((t.hit().unwrap().count, t.life()), (OUT, 0));
             assert!(counts(&mut t, SPARED + AIMS - 4).is_empty(), "spared again");
             assert!(counts(&mut t, 4)[0] < OUT, "from the beginning");
         }
     }
 
     #[test]
-    fn hits_are_forgotten_and_slowing_does_not_count() {
+    fn life_comes_back_slowly_and_the_third_hit_in_time_is_the_last() {
+        const { assert!(AIMS + RESTS < WAITS && 2 * HURTS < LIFE && 3 * HURTS >= LIFE) };
         let c = course("tower 0 0 0 90 40 90 12 push");
         let (until, away) = (SPARED + AIMS + 1, car(-20.0, 0.0, 0.0));
         let rest = |t: &mut Towers, ticks: u32| (0..ticks).for_each(|_| drop(t.step(&CarMotion { position: [20.0, 0.5, 100.0], ..away }, |_, _| true)));
-        for (ticks, next) in [(FORGETS - SPARED - 120, 2), (FORGETS, 1)] {
+        for (ticks, hits) in [(0, [1, 2, 3]), (WAITS + LIFE, [1, 1, 1])] {
             let mut t = Towers::new(&c.objects);
-            assert_eq!(counts(&mut t, until), [1]);
-            rest(&mut t, ticks);
-            assert_eq!(counts(&mut t, until), [next], "after {ticks} ticks");
+            for hit in hits {
+                assert_eq!(counts(&mut t, until), [hit], "{ticks} ticks between");
+                rest(&mut t, ticks);
+            }
         }
         let mut t = Towers::new(&c.objects);
+        assert_eq!(t.life(), LIFE);
+        counts(&mut t, until);
+        let quiet = t.quiet;
+        for (ticks, life) in [(WAITS - quiet, LIFE - HURTS), (100, LIFE - HURTS + 100), (HURTS, LIFE)] {
+            rest(&mut t, ticks);
+            assert_eq!(t.life(), life, "{ticks} ticks more");
+        }
         counts(&mut t, until);
         t.respawned();
+        assert_eq!(t.life(), LIFE);
         assert_eq!(counts(&mut t, until), [1], "after a respawn");
         counts(&mut t, RESTS + AIMS);
         t.restart();
-        assert!(t.hit().is_none());
+        assert!(t.hit().is_none() && t.life() == LIFE);
         assert_eq!(counts(&mut t, until), [1], "after a restart");
-        let mut t = Towers::new(&course("tower 0 0 0 90 40 90 12 slow").objects);
-        assert_eq!(counts(&mut t, SPARED + 5 * (AIMS + RESTS)), [0; 5]);
-        assert!(!t.take_out());
     }
 
     #[test]
@@ -361,8 +384,8 @@ mod tests {
     #[test]
     fn it_slows_but_never_stops() {
         let c = course("tower 0 0 0 0 120 360 15 slow");
-        for (from, to) in [(30.0, 15.0), (18.0, SLOWEST), (5.0, 5.0)] {
-            let (mut t, mut m) = (Towers::new(&c.objects), car(5.0, -60.0, from));
+        for (from, to) in [(40.0, 40.0 - BRAKES * 15.0), (18.0, SLOWEST), (5.0, 5.0)] {
+            let (mut t, mut m) = (Towers::new(&c.objects), car(5.0, -80.0, from));
             drive(&mut t, &mut m, SPARED + AIMS + ACTS + 1, |_, _| true);
             assert!((m.velocity[2] - to).abs() < 1e-3, "{from}: {}", m.velocity[2]);
         }

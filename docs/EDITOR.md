@@ -12,7 +12,8 @@
 - **Larger maps:** 64x64 and 128x128 cells on open ground without the stadium.
 - **Validating and test drives** run with everything on the track.
 
-*Objects* and *Own building blocks* appear once at least one mod is ticked on the launcher's *Mods* page.
+Gates, platforms and the other moving parts are always among the *Objects*. Item boxes, portals, meeting points and the football pitch
+appear once their game mode is switched on on the launcher's *Mods* page.
 
 The larger maps only load in OpenTMF, and the additions only work there.
 

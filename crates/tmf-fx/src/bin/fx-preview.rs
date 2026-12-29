@@ -143,7 +143,7 @@ fn main() {
                 rotation: rot,
                 velocity: vel,
                 wheels,
-                sliding: slide,
+                burnout: false,
                 lights_on: false,
             });
             last_pos = pos;

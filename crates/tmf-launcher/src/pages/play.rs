@@ -16,7 +16,7 @@ use crate::app::{Key, LauncherState, Page, RecentTab, fmt_time, hints, margin, n
 use crate::hero;
 use crate::medals::Medals;
 use crate::servers::Tab;
-use crate::strings::{app as SA, play as S};
+use crate::strings::{app as SA, mods as SM, play as S};
 use crate::theme::{
     ACCENT, ACCENT_LIGHT, BORDER, H_REGULAR, R_ROW, SURFACE_ROW, TEXT, TEXT_DIM, TEXT_MUTED, WARN, ty,
 };
@@ -43,6 +43,8 @@ pub struct PlayView {
     /// Typed while no game is found; `None`: nothing yet.
     folder: Option<String>,
     folder_wrong: bool,
+    /// A plugin was installed from here: what went wrong is said here too.
+    installs: bool,
 }
 
 enum Do {
@@ -179,6 +181,11 @@ fn carry_out(st: &mut LauncherState, a: Do) {
                 st.go(Page::Mods);
                 st.mods_view.jump(key);
             } else {
+                st.play.installs = match a {
+                    Action::Install(_) => true,
+                    Action::CloseMessage => false,
+                    _ => st.play.installs,
+                };
                 mods::apply(st, a);
             }
         }
@@ -226,6 +233,12 @@ fn trouble(ui: &mut Ui, st: &LauncherState, act: &mut Vec<Do>) {
         && notice_line(ui, WARN, msg, &[(S::CLOSE(), false)], None).is_some()
     {
         act.push(Do::CloseStatus);
+    }
+    if st.play.installs
+        && let Some((false, msg)) = &st.mods.message
+        && notice_line(ui, WARN, msg, &[(S::CLOSE(), false)], None).is_some()
+    {
+        act.push(Do::Mod(Action::CloseMessage));
     }
 }
 
@@ -547,7 +560,7 @@ fn head(ui: &mut Ui, area: Rect, title: &str, more: Option<(&str, &str)>) -> (f3
     (area.top() + 40.0, clicked)
 }
 
-/// The mods in use with their switches, those that are on first; the y of its end.
+/// Plugins, then game modes, with their switches or "Install" ([`mods::plugins_first`]); the y of its end.
 fn mods_list(ui: &mut Ui, area: Rect, small: bool, st: &LauncherState, act: &mut Vec<Do>) -> f32 {
     let (mut y, all) = head(ui, area, S::MODS(), Some((S::ALL_MODS(), "all-mods")));
     if all {
@@ -558,30 +571,40 @@ fn mods_list(ui: &mut Ui, area: Rect, small: bool, st: &LauncherState, act: &mut
         y += g.size().y + 6.0;
         ui.painter().galley(pos2(area.left(), y - g.size().y - 6.0), g, WARN);
     }
-    let mut list: Vec<_> = mods::in_use(st).into_iter().flatten().collect();
-    if list.is_empty() {
-        // Nothing was ever switched on: what there is to try.
-        list = mods::own(st);
-    }
-    list.sort_by_key(|e| !e.on() || e.held);
+    let list = mods::plugins_first(st);
     let (line, most) = if small { (40.0, 3) } else { (45.0, 5) };
     for e in list.iter().take(most) {
         let rect = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), line));
         y += line;
         ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, BORDER));
         let resp = ui.interact(rect, Id::unique(("play-mod", &e.key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, e.on(), &e.name));
         let switches = matches!(e.end, End::Switch(_));
+        resp.widget_info(|| match switches {
+            true => egui::WidgetInfo::selected(egui::Role::Switch, true, e.on(), &e.name),
+            false => egui::WidgetInfo::labeled(egui::Role::Button, true, &e.name),
+        });
         let place = Rect::from_center_size(pos2(rect.right() - crate::widgets::TOGGLE.x / 2.0, rect.center().y), crate::widgets::TOGGLE);
         let mut end = rect.right();
         if switches {
             paint_toggle(ui.painter(), place, e.on() && !e.held, resp.hovered(), false);
             end = place.left() - 10.0;
         }
+        let mut note = e.note;
+        if let End::Install(Ok(offer)) = &e.end {
+            let can = st.mods.can_install() && !st.mods.busy();
+            let (left, install) = link_at(ui, rect.right_center(), SM::BTN_INSTALL(), ty::CONTROL, ("play-install", &e.key), can);
+            if install {
+                act.push(Do::Mod(Action::Install(offer.clone())));
+            }
+            end = left - 10.0;
+            if st.mods.job.as_ref() == Some(&e.name) {
+                note = Some((S::INSTALLING(), ACCENT_LIGHT));
+            }
+        }
         let room = (end - rect.left()).max(30.0);
         let color = if e.held { TEXT_DIM } else { TEXT };
-        let name = elided(ui, &e.name, if e.note.is_some() { ty::CONTROL } else { ty::BODY }, color, room);
-        let note = e.note.map(|(s, tint)| (elided(ui, s, ty::MICRO, tint, room), tint));
+        let name = elided(ui, &e.name, if note.is_some() { ty::CONTROL } else { ty::BODY }, color, room);
+        let note = note.map(|(s, tint)| (elided(ui, s, ty::MICRO, tint, room), tint));
         let mut top = rect.center().y - (name.size().y + note.as_ref().map_or(0.0, |(g, _)| g.size().y)) / 2.0;
         let h = name.size().y;
         ui.painter().galley(pos2(rect.left(), top), name, color);
@@ -772,5 +795,25 @@ mod tests {
         assert!(st.settings.addons.has("kart") && st.page == Page::Play);
         click(&mut st, mods::ModKey::Mod("random".into()));
         assert_eq!(st.mods.confirm, Some(crate::mods::Confirm::Enable("random".into())));
+    }
+
+    #[test]
+    fn a_plugin_of_the_hub_has_install_and_opens_its_details() {
+        let (ctx, mut st) = half(Edition::Mods);
+        mods::sample(&mut st.mods);
+        st.mods.packages.clear();
+        let size = vec2(1300.0, 800.0);
+        (0..2).for_each(|_| _ = frame_of(&ctx, &mut st, size, Vec::new()));
+        let words = frame_of(&ctx, &mut st, size, Vec::new());
+        // "Input View", the splits and the map; that of another index is only on the page of the mods.
+        assert_eq!(words.iter().filter(|w| *w == SM::BTN_INSTALL()).count(), 3, "{words:?}");
+        let at = |name: &str| words.iter().rposition(|w| w == name).unwrap_or_else(|| panic!("{name}: {words:?}"));
+        assert!(at("Track Map") < at("Portals") && !words.iter().any(|w| w == "Wet Road" || w == "Collisions" || w == "First Person"));
+        let pos = ctx.read_response(Id::unique(("play-mod", &mods::ModKey::Mod("map".into())))).expect("shown").rect.left_center() + vec2(20.0, 0.0);
+        let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for e in [egui::Event::PointerMoved(pos), press(true), press(false)] {
+            frame_of(&ctx, &mut st, size, vec![e]);
+        }
+        assert_eq!((st.page, &st.mods_view.open), (Page::Mods, &Some(mods::ModKey::Mod("map".into()))));
     }
 }

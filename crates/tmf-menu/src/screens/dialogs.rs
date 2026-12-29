@@ -83,13 +83,14 @@ fn grey(s: &mut Screen, button: &str) {
     s.runtime.colors.insert(format!("{button}/EntryStrInt1"), [0.72, 0.72, 0.72, 1.0]);
 }
 
-/// Sets the medal symbol of `<card>/QuadIcon`; `medal` 0..=3 is bronze to the author medal.
-fn card_medal(s: &mut Screen, card: &str, medal: Option<usize>) {
+/// Sets the medal of `<card>/QuadIcon`; `medal` counts like `EMedal`: 0 none, 1 finished, 2 bronze .. 5 author. The pictures
+/// are the ones of `ListItemMedal` (analysis of the original executable), not the atlas `MedalsBig`.
+fn card_medal(s: &mut Screen, set: &MenuSet, card: &str, medal: Option<usize>) {
     let icon = format!("{card}/QuadIcon");
-    match medal.and_then(|m| POSITION_MEDALS.get(m)) {
-        Some(name) => {
-            s.runtime.styles.insert(icon.clone(), "MedalsBig".into());
-            s.runtime.icons.insert(icon, (*name).into());
+    let atlas = set.assets.styles.get("ListItemMedal").and_then(|s| s.atlas.as_ref());
+    match medal.and_then(|m| atlas?.states.get(m).copied().flatten()) {
+        Some(picture) => {
+            s.runtime.images.insert(icon, picture);
         }
         None => s.runtime.hide(&icon),
     }
@@ -128,7 +129,7 @@ pub fn quick_choose_ghosts(base: Option<Screen>, set: &MenuSet, cards: &[GhostCa
     for ((id, c), m) in QUICK_CARDS.iter().zip(cards).zip(medal_of) {
         s.runtime.set(&format!("{id}/EntryStrInt1"), &c.name);
         s.runtime.set(&format!("{id}/EntryStrInt2"), &c.time);
-        card_medal(&mut s, id, c.medal.or(Some(m)));
+        card_medal(&mut s, set, id, Some(c.medal.unwrap_or(m) + 2));
         s.hide(&[&format!("{id}/BaseNod1"), &format!("{id}/BaseNod2")]);
         // `DialogQuickChooseGhostOpponents` (analysis of the original executable, Nations exe map) never greys a card: all five are shown and
         // only `CardNadeo` is hidden when `IsNadeoGhostAvailable` says no.
@@ -141,9 +142,7 @@ pub fn quick_choose_ghosts(base: Option<Screen>, set: &MenuSet, cards: &[GhostCa
         // The original keeps `QuadIcon` visible on all five cards and fills `CardNone` from `ListItemMedal` entry 0
         // (analysis of the original executable): the empty medal slot. The time bar stays empty.
         s.hide(&[&format!("{id}/BaseNod1"), &format!("{id}/BaseNod2")]);
-        let icon = format!("{id}/QuadIcon");
-        s.runtime.styles.insert(icon.clone(), "MedalsBig".into());
-        s.runtime.icons.insert(icon, "MedalSlot".into());
+        card_medal(&mut s, set, id, Some(0));
     }
     Some(place(base, s))
 }
@@ -242,7 +241,7 @@ pub fn next_ghost(base: Option<Screen>, set: &MenuSet, beaten: &str, next: &str,
     buttons(&mut s, &[("ButtonOk", "Yes"), ("ButtonCancel", "No")]);
     s.runtime.set("CardOpponent/EntryStrInt1", &card.name);
     s.runtime.set("CardOpponent/EntryStrInt2", &card.time);
-    card_medal(&mut s, "CardOpponent", card.medal);
+    card_medal(&mut s, set, "CardOpponent", card.medal.map(|m| m + 2));
     s.hide(&["CardOpponent/BaseNod1", "CardOpponent/BaseNod2", "CardOpponent/ButtonSelection"]);
     Some(place(base, s))
 }

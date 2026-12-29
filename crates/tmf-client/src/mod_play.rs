@@ -57,8 +57,13 @@ pub fn current(file: Option<&Path>) -> Option<Arc<Show>> {
 
 #[cfg(feature = "fv")]
 fn read(file: &Path) -> Option<Result<Run, String>> {
-    let f = tmf_replay::ReplayFile::read_path(file).ok()?;
-    let record = tmf_replay::mod_run::record(&f)?;
+    record(&tmf_replay::ReplayFile::read_path(file).ok()?)
+}
+
+/// The record in a replay; `None`: an ordinary one.
+#[cfg(feature = "fv")]
+pub fn record(f: &tmf_replay::ReplayFile) -> Option<Result<Run, String>> {
+    let record = tmf_replay::mod_run::record(f)?;
     Some(record.map_err(|e| e.to_string()).and_then(|b| Run::from_bytes(&b)).and_then(|r| {
         // Later versions may append words, never leave some out.
         if r.words < crate::mod_tape::MIN_WORDS { Err("the record of the race is damaged".into()) } else { Ok(r) }

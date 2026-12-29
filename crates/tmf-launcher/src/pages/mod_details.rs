@@ -29,7 +29,7 @@ pub(super) fn show(ui: &mut Ui, st: &LauncherState, key: &ModKey, act: &mut Vec<
         if let Some(y) = st.shot_scroll {
             scroll = scroll.vertical_scroll_offset(y);
         }
-        scroll.show(ui, |ui| {
+        let out = scroll.show(ui, |ui| {
             ui.set_width(ui.available_width() - 10.0);
             match key {
                 ModKey::Addon(id) => addon(ui, st, *id, act),
@@ -39,6 +39,7 @@ pub(super) fn show(ui: &mut Ui, st: &LauncherState, key: &ModKey, act: &mut Vec<
                 },
             }
         });
+        crate::turning::note(ui, &out);
     });
 }
 

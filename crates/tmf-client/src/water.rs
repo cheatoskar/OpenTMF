@@ -1,121 +1,14 @@
-//! The camera that keeps above the water.
-//!
-//! Sources (Nations exe with its map file): analysis of the original executable,
-//! analysis of the original executable.
+//! The camera that keeps above the water, on real tracks.
 
-use glam::{Mat3, Quat, Vec3};
-use tmf_scene::CameraPose;
+pub use tmf_render::water::{Water, WaterCamera};
 
-pub use tmf_render::water::Water;
-
-/// The camera counts as below the surface from this far above it on (`OverrideCamVal`: 0.5 to switch the water camera
-/// on, 2.0 to switch it off again); the picture and the sound switch at the surface itself (analysis of the original executable).
-const ENTER: f32 = 0.5;
-const LEAVE: f32 = 2.0;
-/// Height of the water camera above the surface, its distance from the car on the plane, its field of view.
-const ABOVE: f64 = 4.0;
-const MIN_DIST: f32 = 4.5;
-const MAX_DIST: f32 = 6.5;
-const FOV: f32 = 75.0;
-
-/// The camera that takes over from "Behind" and "Close" near the water.
-#[derive(Clone, Debug, Default)]
-pub struct WaterCamera {
-    on: bool,
-    /// Its last position: it is dragged behind the car as on a rope, also from where it was the last time.
-    at: Vec3,
-}
-
-impl WaterCamera {
-    pub fn off(&mut self) {
-        self.on = false;
-    }
-
-    /// The pose in place of the race camera's at `eye`, `None` while that one is dry.
-    pub fn pose(&mut self, water: &Water, eye: Vec3, car: Vec3, rot: Quat) -> Option<CameraPose> {
-        let level = water.over(eye, if self.on { LEAVE } else { ENTER });
-        self.on = level.is_some();
-        let origin = Vec3::new(car.x, (f64::from(level?) + ABOVE) as f32, car.z);
-        let f = rot * Vec3::Z;
-        let ahead = Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::Z);
-        let mut away = self.at - origin;
-        away.y = 0.0;
-        if away.length_squared() <= 1e-10 {
-            away = -ahead * MIN_DIST;
-        }
-        self.at = origin + away.normalize() * away.length().clamp(MIN_DIST, MAX_DIST);
-        let to = car - self.at;
-        let look = Vec3::new(to.x, 0.5 * to.y, to.z).normalize();
-        let side = Vec3::Y.cross(look).normalize();
-        let up = look.cross(side);
-        Some(CameraPose {
-            position: self.at.to_array(),
-            rotation: Quat::from_mat3(&Mat3::from_cols(side, up, look)).to_array(),
-            forward: look.to_array(),
-            up: up.to_array(),
-            fov_deg: FOV,
-            near: None,
-            far: None,
-        })
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "fv"))]
 mod tests {
     use super::*;
-    use glam::Mat4;
-    use tmf_scene::{Instance, Material, Mesh, RenderLayer, RenderScene, Vertex};
-
-    /// Water at 5 m over the cell from (32, 32) to (64, 64), and what `add` puts there.
-    fn pool() -> RenderScene {
-        let v = |x: f32, z: f32| Vertex { position: [x, 0.0, z], normal: [0.0, 1.0, 0.0], color: [1.0; 4], uv0: [0.0; 2] };
-        let mut place = Mat4::from_translation(Vec3::new(32.0, 5.0, 32.0)).to_cols_array_2d();
-        place[3][3] = 1.0;
-        RenderScene {
-            meshes: vec![Mesh { vertices: vec![v(0.0, 0.0), v(0.0, 32.0), v(32.0, 32.0), v(32.0, 0.0)], indices: vec![0, 1, 2, 0, 2, 3] }],
-            materials: vec![Material { water: true, ..Default::default() }],
-            instances: vec![Instance { mesh: 0, material: 0, transform: place, layer: RenderLayer::World, visible: true, lod_level: 0, lod_far_distance: 0.0 }],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn the_water_camera_switches_with_a_margin_and_stays_above() {
-        let w = Water::of(&pool(), "Stadium", |m| m == 0);
-        let mut c = WaterCamera::default();
-        let car = Vec3::new(45.0, 1.0, 45.0);
-        let at = |c: &mut WaterCamera, y: f32| c.pose(&w, Vec3::new(45.0, y, 40.0), car, Quat::IDENTITY).map(|p| Vec3::from_array(p.position));
-        assert_eq!(at(&mut c, 5.6), None);
-        let p = at(&mut c, 5.4).expect("on");
-        assert_eq!(p.y, 9.0);
-        assert!((Vec3::new(p.x, car.y, p.z).distance(car) - MAX_DIST).abs() < 1e-3);
-        assert!(at(&mut c, 6.9).is_some(), "on until 2 m above the water");
-        assert_eq!(at(&mut c, 7.1), None);
-        assert_eq!(at(&mut c, 6.9), None, "and on again only at 0.5 m");
-    }
-
-    #[test]
-    fn the_water_camera_is_dragged_along() {
-        let w = Water::of(&pool(), "Stadium", |m| m == 0);
-        let mut c = WaterCamera { on: true, at: Vec3::new(45.0, 9.0, 40.0) };
-        let eye = Vec3::new(45.0, 3.0, 40.0);
-        let pose = c.pose(&w, eye, Vec3::new(45.0, 1.0, 45.0), Quat::IDENTITY).unwrap();
-        assert!(Vec3::from_array(pose.position).distance(Vec3::new(45.0, 9.0, 40.0)) < 1e-4, "5 m lie between 4.5 and 6.5");
-        // Half the drop to the car: (0, -4, 5).
-        assert!(Vec3::from_array(pose.forward).distance(Vec3::new(0.0, -4.0, 5.0).normalize()) < 1e-5);
-        assert!((Quat::from_array(pose.rotation) * Vec3::Z).distance(Vec3::from_array(pose.forward)) < 1e-5);
-        c.pose(&w, eye, Vec3::new(45.0, 1.0, 50.0), Quat::IDENTITY);
-        assert!((c.at.z - 43.5).abs() < 1e-3, "pulled at 6.5 m");
-        c.pose(&w, eye, Vec3::new(45.0, 1.0, 46.0), Quat::IDENTITY);
-        assert!((c.at.z - 41.5).abs() < 1e-3, "pushed at 4.5 m");
-        // The car right below it: behind the car.
-        let above = Vec3::new(45.0, 1.0, c.at.z);
-        c.pose(&w, eye, above, Quat::IDENTITY);
-        assert!((c.at.z - (above.z - MIN_DIST)).abs() < 1e-3);
-    }
+    use glam::{Quat, Vec3};
+    use tmf_scene::RenderLayer;
 
     /// `TMF_WATER_TRACKS=<a.Gbx;b.Gbx>`: the water of real tracks (diagnosis).
-    #[cfg(feature = "fv")]
     #[test]
     #[ignore = "needs the game data and the shim"]
     fn water_of_real_tracks() {
@@ -133,5 +26,78 @@ mod tests {
             let car = tmf_scene::Simulation::snapshot(&sim).unwrap().car.position;
             println!("{t} | {env} | tops in cm {tops:?} | x {:?} z {:?} | open {} at {:?} | lowest part {ground} | car {car:?}", range(0), range(1), w.open.len(), w.open.first().map(|t| t[0]));
         }
+    }
+
+    /// Real cars driven into the pools of campaign tracks: full throttle, steering from a moment on, until one is below
+    /// the surface. "Behind" and "Close" have to stay above it from the first tick to the last. `TMF_WATER_REPLAYS`: a
+    /// folder for the replays of these drives.
+    #[test]
+    #[ignore = "needs the game data and the shim"]
+    fn cameras_stay_dry_when_a_car_drives_into_a_pool() {
+        use crate::camera::{CAM1_BEHIND, CAM2_CLOSE, CamMode, Camera};
+        use tmf_scene::{Input, InputAction, Mode, Simulation};
+        let kept_in = std::env::var_os("TMF_WATER_REPLAYS").map(std::path::PathBuf::from);
+        let packs = tmf_paths::find_packs(None).expect("Packs");
+        let dir = packs.parent().unwrap().join("GameData/Tracks/Campaigns/Nations");
+        let mut tracks: Vec<std::path::PathBuf> = Vec::new();
+        for folder in std::fs::read_dir(&dir).unwrap() {
+            tracks.extend(std::fs::read_dir(folder.unwrap().path()).into_iter().flatten().map(|e| e.unwrap().path()));
+        }
+        tracks.retain(|p| p.to_string_lossy().ends_with(".Challenge.Gbx"));
+        tracks.sort();
+        let (mut dips, mut kept) = (0, 0);
+        for track in &tracks {
+            let mut sim = tmf_physics::ForeverSimulation::open(&packs, track, Mode::Live).unwrap();
+            let scene = sim.render_scene().unwrap();
+            let water = std::sync::Arc::new(Water::of(&scene, "Stadium", |m| scene.materials[m].water || scene.materials[m].surface_id == 13));
+            if water.is_empty() {
+                continue;
+            }
+            let name = track.file_name().unwrap().to_string_lossy().into_owned();
+            'runs: for from in (0..700).step_by(70) {
+                for side in [InputAction::SteerLeft, InputAction::SteerRight] {
+                    sim.restart().unwrap();
+                    sim.push_input(Input::Switch { action: InputAction::Accelerate, pressed: true }).unwrap();
+                    let mut cams = [CAM1_BEHIND, CAM2_CLOSE].map(|c| {
+                        let mut cam = Camera::new();
+                        cam.water = water.clone();
+                        cam.set_mode(CamMode::Race(c));
+                        (c, cam)
+                    });
+                    let mut rec = kept_in.as_ref().map(|dir| {
+                        tmf_replay::RunRecorder::new(tmf_replay::ReplayStore::new(dir.clone()), tmf_replay::Player::default(), track).unwrap()
+                    });
+                    let mut wet = 0;
+                    for tick in 0..1500 {
+                        if tick == from {
+                            sim.push_input(Input::Switch { action: side, pressed: true }).unwrap();
+                        }
+                        let snap = sim.step(1).unwrap();
+                        if let Some(r) = &mut rec {
+                            r.observe(&snap);
+                        }
+                        let (car, rot) = (Vec3::from_array(snap.car.position), Quat::from_array(snap.car.rotation));
+                        wet += usize::from(water.over(car, 0.0).is_some());
+                        for (which, cam) in &mut cams {
+                            let raw = sim.race_camera(*which).unwrap();
+                            cam.set_race_pose(&raw);
+                            cam.keep_above_water(car, rot);
+                            kept += usize::from(water.over(Vec3::from_array(raw.position), 0.0).is_some());
+                            assert!(water.over(cam.pos, 0.0).is_none(), "{name}, {which:?}, tick {tick}: {:?}, car {car:?}", cam.pos);
+                        }
+                        if wet == 150 {
+                            println!("{name}: steering {side:?} from {from}, below the surface since tick {}, car {car:?}, cameras {:?} {:?}", tick - 150, cams[0].1.pos, cams[1].1.pos);
+                            dips += 1;
+                            if let Some(r) = &rec {
+                                println!("{}", r.save_as(&sim, &name.replace(".Challenge.Gbx", "")).unwrap().display());
+                            }
+                            break 'runs;
+                        }
+                    }
+                }
+            }
+        }
+        println!("{dips} cars in the water on {} tracks, {kept} poses would have been below", tracks.len());
+        assert!(dips > 0 && kept > 0);
     }
 }

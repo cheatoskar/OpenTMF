@@ -322,6 +322,14 @@ pub mod football {
     }
 }
 
+pub mod life {
+    use tmf_menu::draw::Quad;
+
+    pub fn quads(_: f32, _w: u32, _h: u32) -> Vec<Quad> {
+        Vec::new()
+    }
+}
+
 pub mod portal {
     pub mod sim {
         #[derive(Clone, Default)]
@@ -336,6 +344,8 @@ pub mod portal {
 
         use super::sim::Shared;
         use crate::gfx::Gfx;
+
+        pub enum Door {}
 
         #[derive(Default)]
         pub struct PortalFrame;

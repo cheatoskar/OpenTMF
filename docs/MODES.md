@@ -56,7 +56,7 @@ one that is missing.
 | You want | Add |
 |---|---|
 | Menu, launcher, server page: title and settings | an `Info` in `crates/tmf-modes/src/catalog.rs`, a field in `options.rs` for each setting |
-| An add-on that players switch on | an `Addon` in `crates/tmf-ui/src/addons.rs`, its picture and texts in the launcher |
+| An add-on that players switch on | an `Addon` of `Kind::Mode` in `crates/tmf-ui/src/addons.rs`, its picture and texts in the launcher |
 | Tracks that ask for it | the name in `MODES`, new objects as text lines, both in `crates/tmf-modes/src/objects.rs` |
 | Network races | move the rules to `crates/tmf-modes/src/<name>.rs`; a name at the **end** of `modes!` in `crates/tmf-mp/src/game.rs`; a `Def` in `crates/tmf-mp/src/modes.rs`; `merge` in your `ModeEntry` |
 | Something new in the picture that others and recordings see | a field in `View` (`crates/tmf-modes/src/lib.rs`), its `News` in `crates/tmf-mp/src/modes/rules.rs`, its place in `crates/tmf-modes/src/run.rs` |

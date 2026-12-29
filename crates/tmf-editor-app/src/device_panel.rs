@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 use egui::Ui;
 use tmf_modes::objects::{CUBE_SIZES, GRAVITIES, TILTS, TOWER_ANGLES, TOWER_RANGES, TOWER_STRENGTHS};
 use tmf_modes::portals::{AREA_SIZES, Look};
+use tmf_modes::towers::BRAKES;
 use tmf_place::{Sizes, Tool};
 
 use crate::panel::Kit;
@@ -31,6 +32,15 @@ const GERMAN: &[(&str, &str)] = &[
     ("|Place|Unobtrusive", "Unauffällig"),
     ("|Place|Dark plates", "Dunkle Platten"),
     ("|Place|Depth", "Tiefe"),
+    ("|Place|Portals are allowed", "Portale sind erlaubt"),
+    ("|Place|Everywhere", "Überall"),
+    ("|Place|On blocks", "Auf Blöcken"),
+    ("|Place|On portal surfaces", "Auf Portalflächen"),
+    ("|Place|Rectangle", "Rechteck"),
+    ("|Place|One block", "Ein Block"),
+    ("There is no block here.", "Hier ist kein Block."),
+    ("|Place|All of its kind", "Alle dieser Art"),
+    ("Click a block to allow portals on it, click it again to forbid them. Blocks that are built later are not included.", "Klick auf einen Block erlaubt dort Portale, ein zweiter Klick verbietet sie wieder. Später gebaute Blöcke sind nicht dabei."),
     ("|Place|Whole track", "Ganze Strecke"),
     ("|Place|Times the usual", "Mal so stark"),
     ("|Place|Tilt", "Neigung"),
@@ -55,7 +65,14 @@ pub fn options(kit: &mut Kit, ui: &mut Ui, tool: Tool, s: &mut Sizes, picked: bo
         Tool::Tower => {
             number(kit, ui, "|Place|Range", &mut s.range, TOWER_RANGES, 0.5, " m");
             number(kit, ui, "|Place|Angle of view", &mut s.angle, TOWER_ANGLES, 1.0, "°");
-            number(kit, ui, "|Place|Strength", &mut s.strength, TOWER_STRENGTHS, 0.2, " m/s");
+            // What the car feels; the file keeps the strength.
+            let times = if s.slows { BRAKES } else { 1.0 };
+            let was = s.strength * times;
+            let mut feels = was;
+            number(kit, ui, "|Place|Strength", &mut feels, TOWER_STRENGTHS.start() * times..=TOWER_STRENGTHS.end() * times, 0.2, " m/s");
+            if feels != was {
+                s.strength = (feels / times).clamp(*TOWER_STRENGTHS.start(), *TOWER_STRENGTHS.end());
+            }
             if let Some(i) = kit.row(ui, &["|Place|Pushes", "|Place|Slows"], |i| (i == 1) == s.slows) {
                 s.slows = i == 1;
             }

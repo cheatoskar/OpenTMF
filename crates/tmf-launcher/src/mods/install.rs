@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use tmf_net::budget::{Budget, Lane, Permit};
 use tmf_update::Version;
 use tmf_update::net::Client;
-pub use tmf_update::packages::{previous_name, remove_path};
+#[cfg(test)]
+pub use tmf_update::packages::previous_name;
+pub use tmf_update::packages::remove_path;
 use tmf_update::packages::{swap_in, waiting_name};
 use tmf_update::release::Source;
 use tmf_update::sums;

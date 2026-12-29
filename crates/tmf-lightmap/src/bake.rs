@@ -2140,7 +2140,8 @@ mod tests {
         extras.mesh_uv_sets = vec![sets([[0.0, 0.0], [7.0, 7.0]], [[0.0, 0.0], [1.0, 1.0]]), Vec::new()];
         let mut p = BakeParams::base("Stadium", "Sunset", [0.0, 1.0, 0.0]);
         p.size = 128;
-        scene.meshes.push(quad(-50.0, 10.0, false));
+        // In the place of the plate: the shadow maps span all receivers, one elsewhere would shift every texel.
+        scene.meshes.push(quad(0.0, 10.0, false));
         extras.mesh_uv_sets.push(sets([[0.5, 0.6], [0.55, 0.95]], [[1.2, 0.1], [1.9, 0.9]]));
         scene.instances.push(Instance { mesh: 2, material: 1, ..scene.instances[0].clone() });
         extras.instance_corpus.push(None);
@@ -2154,11 +2155,14 @@ mod tests {
         for y in px(r[3])..px(r[3] + r[1]) {
             for x in px(r[2])..px(r[2] + 2.0 * r[0]) {
                 let o = (y * 128 + x) * 4;
-                let differs = usize::from(before.atlas.mips[0][o..o + 3] != after.atlas.mips[0][o..o + 3]);
+                // One step is the rounding of the graphics card.
+                let differs = usize::from((o..o + 3).any(|k| before.atlas.mips[0][k].abs_diff(after.atlas.mips[0][k]) > 1));
                 *(if x < px(r[2] + r[0]) { &mut plate } else { &mut strip }) += differs;
             }
         }
-        assert!(plate == 0 && strip > 0, "{plate} texels of the plate changed, {strip} beside it");
+        let far = before.atlas.mips[0].iter().zip(&after.atlas.mips[0]).map(|(a, b)| a.abs_diff(*b)).max();
+        let gpu = (before.stats.gpu_atlas, after.stats.gpu_atlas);
+        assert!(plate == 0 && strip > 0, "{plate} texels of the plate changed, {strip} beside it, up to {far:?}, on the graphics card: {gpu:?}");
     }
 
     /// The outside block holds the islands of the shell's grass, grown a little, and black.

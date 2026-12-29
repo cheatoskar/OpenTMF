@@ -8,7 +8,7 @@ struct QIn {
     @location(0) center: vec4<f32>,
     @location(1) right: vec4<f32>,
     @location(2) up: vec4<f32>,
-    // w: 0 ring, 1 closed, 2 view
+    // w: 0 ring, 1 closed, 2 view, 3 faint (glow only)
     @location(3) color: vec4<f32>,
     // x: rim (0 plain, 1 the pair's other end, 2 dashed), y: number of marks
     @location(4) rim: vec4<f32>,
@@ -157,6 +157,10 @@ fn fs_glow(i: QOut) -> QFrag {
     var k = into * (0.42 * out * out * (0.5 + heat) + 0.5 * tight);
     if (i.color.w == 0.0) {
         k *= 0.4;
+    }
+    if (i.color.w == 3.0) {
+        let inner = 0.955 - 0.085 * heat;
+        k = 0.3 * k + 0.45 * smoothstep(inner - 0.03, inner + 0.01, r) * smoothstep(1.01, 0.99, r);
     }
     if (k < 0.004) {
         discard;

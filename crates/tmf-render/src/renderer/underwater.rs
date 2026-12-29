@@ -15,7 +15,8 @@ const SIDE: u32 = 512;
 /// The camera's near plane reaches below the water.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Under {
-    /// Height of the near plane above the water at the middle of the picture, and what it gains per NDC x and y.
+    /// Height of the near plane above the water at the middle of the picture, and what it gains per NDC x and y. Only its
+    /// sign counts.
     pub plane: Vec3,
     /// All of it is below.
     pub whole: bool,
@@ -73,12 +74,18 @@ impl SceneRenderer {
             return None;
         }
         let inv = (cam.proj * cam.view).inverse();
-        let near = |x: f32, y: f32| inv.project_point3(Vec3::new(x, y, 0.0));
-        let mid = near(0.0, 0.0);
-        let (x, y) = (near(1.0, 0.0).y - mid.y, near(0.0, 1.0).y - mid.y);
-        let reach = x.abs() + y.abs();
-        let top = self.water.over(mid, reach)?;
-        Some(Under { plane: Vec3::new(mid.y - top, x, y), whole: mid.y + reach < top })
+        let near = |x: f32, y: f32| inv * Vec4::new(x, y, 0.0, 1.0);
+        let (mid, right, up) = (near(0.0, 0.0), near(1.0, 0.0), near(0.0, 1.0));
+        let y = |p: Vec4| p.y / p.w;
+        let reach = (y(right) - y(mid)).abs() + (y(up) - y(mid)).abs();
+        // The near plane of the picture in a portal is the wall it hangs on, which stands between two cells.
+        let ahead = self.nested.map_or(Vec3::ZERO, |n| n.plane.truncate().normalize_or_zero() * 0.5);
+        let top = self.water.over(mid.truncate() / mid.w + ahead, reach)?;
+        // Times w: across a slanting near plane the height itself is not linear.
+        let height = |p: Vec4| (p.y - top * p.w) / mid.w;
+        let plane = Vec3::new(height(mid), height(right) - height(mid), height(up) - height(mid));
+        let reach = plane.y.abs() + plane.z.abs();
+        (plane.x < reach).then_some(Under { plane, whole: plane.x + reach < 0.0 })
     }
 
     pub(super) fn sea_globals(&self) -> [f32; 4] {

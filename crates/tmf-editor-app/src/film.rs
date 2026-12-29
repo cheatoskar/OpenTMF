@@ -200,7 +200,7 @@ fn sound_of(packs: &std::path::Path, replay: &std::path::Path, clip: &tmf_gbx::m
     while !stop.load(Ordering::Relaxed) {
         let s = sim.step(1).map_err(|e| e.to_string())?;
         let over = s.race_completed || ticks.len() as f64 * 0.01 > range.0 + range.1;
-        ticks.push(tmf_render::video_audio::AudioTick::new(s, sim.wheel_ground(), sim.wheel_slip(), sim.turbo_type()));
+        ticks.push(tmf_render::video_audio::AudioTick::new(s, sim.wheel_ground(), sim.turbo_type()));
         if over {
             break;
         }

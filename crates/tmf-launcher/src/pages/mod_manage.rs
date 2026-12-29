@@ -22,12 +22,13 @@ pub(super) fn show(ui: &mut Ui, m: &mut ModsState, shot_scroll: Option<f32>, act
     if let Some(y) = shot_scroll {
         scroll = scroll.vertical_scroll_offset(y);
     }
-    scroll.show(ui, |ui| {
+    let out = scroll.show(ui, |ui| {
         ui.set_width(ui.available_width() - 10.0);
         sources_card(ui, m, act);
         #[cfg(not(target_os = "android"))]
         zip_card(ui, m, act);
     });
+    crate::turning::note(ui, &out);
 }
 
 fn sources_card(ui: &mut Ui, m: &mut ModsState, act: &mut Vec<Action>) {

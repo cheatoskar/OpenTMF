@@ -1,4 +1,4 @@
-//! The large picture of the start page with mods: the built-in mods one after another, with their name and a sentence.
+//! The large picture of the start page with mods: the game modes one after another, with their name and a sentence.
 
 use egui::epaint::CornerRadius;
 use egui::{Color32, Painter, Rect, Sense, Ui, pos2, vec2};
@@ -12,7 +12,7 @@ use crate::widgets::{Icon, activated, draw_focus_ring, font, icon, semi};
 
 const STAY: f64 = 6.0;
 const FADE: f64 = 0.7;
-const ORDER: [&str; 8] = ["football", "portal", "kart", "track3d", "machines", "coop", "collision", "firstperson"];
+const ORDER: [&str; 4] = ["football", "portal", "kart", "coop"];
 const DOT: egui::Vec2 = vec2(16.0, 24.0);
 const ARROW: f32 = 34.0;
 
@@ -158,11 +158,11 @@ mod tests {
 
     #[test]
     fn every_mod_has_its_turn() {
-        for a in &tmf_ui::addons::ALL {
+        for a in tmf_ui::addons::modes() {
             assert!(ORDER.contains(&a.id), "{}", a.id);
             assert!(sentence(a.text).len() <= 110 && sentence(a.text).ends_with('.'), "{}", sentence(a.text));
         }
-        assert_eq!(ORDER.len(), tmf_ui::addons::ALL.len());
+        assert_eq!(ORDER.len(), tmf_ui::addons::modes().count());
     }
 
     /// Time that passes without a pointer brings the next one, a click on the picture opens its mod.

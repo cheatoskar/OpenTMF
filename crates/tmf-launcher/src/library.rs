@@ -199,6 +199,8 @@ impl TrackLibrary {
 
     /// Pictures of the pages only: names and pictures of these tracks for the made-up ones.
     pub fn dress(&mut self, with: &[(String, Source)]) {
+        // These tracks are races.
+        self.all = sample_of(|_| tmf_rules::GameMode::Race);
         for (e, (name, picture)) in self.all.iter_mut().zip(with) {
             (e.name, e.picture) = (name.clone(), Some(picture.clone()));
         }
@@ -287,7 +289,8 @@ fn read() -> Read {
     let scan = tmf_library::campaigns_whole_in(&dirs, Some(&tmf_library::default_campaign_cache_path()));
     let campaigns = scan.campaigns.iter().flat_map(|c| c.tracks()).map(|t| of_campaign(t, &own));
     // The index may still name files that are gone.
-    let mut all = once(campaigns.chain(lib.maps().iter().filter(|m| m.file.path().is_file()).map(|m| of_map(m, &own))));
+    let mine = lib.maps().iter().filter(|m| m.file.path().is_file()).map(|m| of_map(m, &own));
+    let mut all = once(campaigns.chain(mine).filter(|t| t.environment.can_be_raced()));
     let mut names: Vec<&mut String> = all.iter_mut().flat_map(|e| [&mut e.name, &mut e.author]).collect();
     let fonts = Extra::for_names(&mut names);
     Read { all, fonts }
@@ -303,10 +306,15 @@ fn once(tracks: impl Iterator<Item = Entry>) -> Vec<Entry> {
 
 /// Made-up tracks for pictures of the page and for tests.
 fn sample() -> Vec<Entry> {
+    use tmf_rules::GameMode::{Platform, Race, Stunts};
+    sample_of(|i| [Race, Race, Race, Platform, Stunts][i as usize % 5])
+}
+
+fn sample_of(mode: impl Fn(u32) -> tmf_rules::GameMode) -> Vec<Entry> {
     use tmf_rules::GameMode;
     let entry = |i: u32| {
         let environment = [Environment::Stadium, Environment::Island, Environment::Coast][i as usize % 3];
-        let mode = [GameMode::Race, GameMode::Race, GameMode::Race, GameMode::Platform, GameMode::Stunts][i as usize % 5];
+        let mode = mode(i);
         let limits = match mode {
             GameMode::Platform => MedalTargets::from_header(mode, [Some(10), Some(3), Some(0)], Some(60_000), Some(0)),
             GameMode::Stunts => MedalTargets::from_header(mode, [Some(100), Some(200), Some(300)], Some(60_000), Some(400)),

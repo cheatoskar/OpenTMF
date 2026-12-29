@@ -166,19 +166,19 @@ impl AudioControl {
     }
 
     /// Per wheel (FL, FR, RR, RL, the order of `tmf_scene::WHEEL_NAMES`): the ground material and the
-    /// slipping flag of the physics (`Simulation::wheel_ground`) and the contact flags of the snapshot.
-    /// With it the skid loops follow the game's own per-wheel slip decision instead of the sideways-speed
+    /// sliding flag of the physics (`Simulation::wheel_ground`), contact and burnout of the snapshot.
+    /// With it the skid loops follow the game's own rule ([`model::skid_shares`]) instead of the sideways-speed
     /// estimate; call it once per frame before `update`.
-    pub fn set_wheels(&mut self, ground: &[(u16, bool); 4], contact: &[bool; 4]) {
-        self.set_car_wheels(0, ground, contact);
+    pub fn set_wheels(&mut self, ground: &[(u16, bool); 4], car: &tmf_scene::CarState) {
+        self.set_car_wheels(0, ground, car);
     }
 
-    pub fn set_car_wheels(&mut self, k: usize, ground: &[(u16, bool); 4], contact: &[bool; 4]) {
+    pub fn set_car_wheels(&mut self, k: usize, ground: &[(u16, bool); 4], car: &tmf_scene::CarState) {
         let Some(s) = self.shared.car.get(k) else { return };
         let mut bits = 0u32;
         for i in 0..4 {
-            let touching = contact[i] && ground[i].0 != u16::MAX;
-            bits |= u32::from(ground[i].1 && touching) << i | u32::from(touching) << (4 + i);
+            let touching = car.wheel_contact[i] && ground[i].0 != u16::MAX;
+            bits |= u32::from((ground[i].1 || car.burnout) && touching) << i | u32::from(touching) << (4 + i);
             s.wheel_surface[i].store(u32::from(ground[i].0.min(255)), Ordering::Relaxed);
         }
         s.wheel_bits.store(bits, Ordering::Relaxed);
@@ -193,29 +193,6 @@ impl AudioControl {
     pub fn clear_car_wheels(&mut self, k: usize) {
         if let Some(c) = self.shared.car.get(k) {
             c.wheels_known.store(false, Ordering::Relaxed);
-            c.slip_known.store(false, Ordering::Relaxed);
-        }
-    }
-
-    /// Per wheel slip of the physics (`Simulation::wheel_slip`, same order as `set_wheels`). With it a
-    /// wheel's skid fades in with the slip ratio past the grip limit and its loudness follows the sideways
-    /// speed of the contact patch, instead of switching with the flag. Call together with `set_wheels`.
-    pub fn set_wheel_slip(&mut self, slip: &[tmf_scene::WheelSlip; 4]) {
-        self.set_car_wheel_slip(0, Some(slip));
-    }
-
-    /// [`AudioControl::set_wheel_slip`] for car `k`; `None` clears it as [`AudioControl::clear_wheel_slip`] does.
-    pub fn set_car_wheel_slip(&mut self, k: usize, slip: Option<&[tmf_scene::WheelSlip; 4]>) {
-        let Some(s) = self.shared.car.get(k) else { return };
-        match slip {
-            Some(slip) => {
-                for (i, w) in slip.iter().enumerate() {
-                    s.wheel_ratio[i].set(w.ratio);
-                    s.wheel_speed[i].set(w.speed);
-                }
-                s.slip_known.store(true, Ordering::Relaxed);
-            }
-            None => s.slip_known.store(false, Ordering::Relaxed),
         }
     }
 
@@ -257,11 +234,6 @@ impl AudioControl {
     pub(crate) fn load_weather(&mut self) -> Result<(), String> {
         self.shared.weather.bank.post(weather::WeatherBank::shared()?);
         Ok(())
-    }
-
-    /// Without slip data a flagged wheel is fully audible again (`set_wheels` alone).
-    pub fn clear_wheel_slip(&mut self) {
-        self.set_car_wheel_slip(0, None);
     }
 
     /// Which checkpoint sound the next checkpoint plays, see [`Standing`]. Stays set until changed.

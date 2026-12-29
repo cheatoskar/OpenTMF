@@ -28,6 +28,8 @@ struct Studio {
     sight: Sight,
     camera: Camera,
     view: SimView,
+    world: World,
+    aim: Option<portal_view::Aim>,
     dir: std::path::PathBuf,
 }
 
@@ -79,7 +81,7 @@ impl Studio {
     }
 
     fn frame(&self, players: usize) -> PortalFrame {
-        PortalFrame { on: true, doors: portal_view::doors(&lock(&self.portals)), aims: vec![None; players] }
+        PortalFrame { on: true, doors: portal_view::doors(&lock(&self.portals)), aims: vec![self.aim; players], past: Vec::new() }
     }
 
     /// `from` and `to`: a view from there; else the race camera, which looks through the portal.
@@ -252,11 +254,15 @@ fn studio(file: &std::path::Path, dir: std::path::PathBuf) -> (Studio, Vec<Porta
     let set = tmf_pak::PackSet::open(&packs).unwrap();
     let mood = tmf_mood::read::read_mood_for_file(&set, &std::fs::read(file).unwrap()).map(|m| m.1).ok();
     let physics = tmf_physics::ForeverSimulation::open(&packs, file, Mode::Live).unwrap();
-    let (track, extras, model) = (physics.render_scene().unwrap(), physics.render_scene_extras().unwrap(), physics.car_model().unwrap());
+    let text = tmf_editor::mode_chunk::read(&std::fs::read(file).unwrap()).ok().flatten();
+    let course = text.and_then(|t| tmf_modes::objects::Course::parse(&t).ok()).unwrap_or_default();
+    let surfaces = tmf_modes::portals::surfaces(course.portals());
+    let (mut track, extras, model) = (physics.render_scene().unwrap(), physics.render_scene_extras().unwrap(), physics.car_model().unwrap());
+    portal::panel::lay(&mut track, &surfaces);
     let cell = crate::session::start_textures(Some(packs));
     let textures = loop {
         match cell.get() {
-            Some(t) => break t.clone(),
+            Some(t) => break crate::track3d::with_panels(t.clone()),
             None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     };
@@ -279,8 +285,9 @@ fn studio(file: &std::path::Path, dir: std::path::PathBuf) -> (Studio, Vec<Porta
     let first = Arc::new(Frame::capture(&sim, s));
     std::fs::create_dir_all(&dir).unwrap();
     let sight = Sight::new(Vec3::ZERO, jumps, portals.clone());
-    let st = Studio { device, queue, scene, car: gpu.car.unwrap(), portals, sim, sight, camera: Camera::new(), view: SimView::still(first), dir };
-    let (walls, floors) = places(&World::build(Triangles::of(&track)), start);
+    let world = World::build(Triangles::with_portals_on(&track, &surfaces));
+    let (walls, floors) = places(&world, start);
+    let st = Studio { device, queue, scene, car: gpu.car.unwrap(), portals, sim, sight, camera: Camera::new(), view: SimView::still(first), world, aim: None, dir };
     println!("SHOT start {start}, walls {walls:?}, floors {floors:?}");
     (st, walls, floors)
 }
@@ -331,6 +338,83 @@ fn pictures_of_a_car_in_portals() {
     st.shoot("boden-nase-wand", Some(beside(&a, 5.0, 5.0, 2.0)));
 }
 
+fn campaigns() -> std::path::PathBuf {
+    tmf_paths::game_dir_of(&tmf_paths::find_packs(None).expect("installed game")).join("GameData/Tracks/Campaigns")
+}
+
+/// How much of each drawn material a car can touch, by the triangles the physics has.
+#[test]
+#[ignore = "needs the installed game"]
+fn cars_drive_through_the_blades_of_the_lawn() {
+    let packs = tmf_paths::find_packs(None).expect("installed game");
+    let other = ["Bay", "Coast", "Desert", "Island", "Rally", "Snow"].map(|e| format!("StarTrack/{e}/White/Star{e}A1.Challenge.Gbx"));
+    let stadium = ["Nations/White/A01-Race", "Nations/White/A04-Acrobatic", "Nations/Blue/C12-Obstacle"].map(|t| format!("{t}.Challenge.Gbx"));
+    let c15 = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/C15-Speed_4869.Replay.Gbx");
+    let mut lawns = 0;
+    for file in stadium.iter().chain(&other).map(|t| campaigns().join(t)).chain([c15.clone()]) {
+        let sim = tmf_physics::ForeverSimulation::open(&packs, &file, Mode::Live).unwrap_or_else(|e| panic!("{}: {e:?}", file.display()));
+        let scene = sim.render_scene().unwrap();
+        let solid = tmf_place::World::new(sim.collision_triangles().unwrap().into_iter().map(|t| (t.corners.map(Vec3::from_array), 0)));
+        let mut seen: std::collections::BTreeMap<u32, [usize; 2]> = Default::default();
+        for i in scene.instances.iter().filter(|i| i.visible && i.lod_level == 0 && i.layer == tmf_scene::RenderLayer::World) {
+            let (mesh, place) = (&scene.meshes[i.mesh as usize], glam::Mat4::from_cols_array_2d(&i.transform));
+            let at = |k: u32| place.transform_point3(Vec3::from_array(mesh.vertices[k as usize].position));
+            for t in mesh.indices.chunks_exact(3).step_by((mesh.indices.len() / 3 / 12).max(1)) {
+                let [a, b, c] = [at(t[0]), at(t[1]), at(t[2])];
+                let Some(n) = (b - a).cross(c - a).try_normalize() else { continue };
+                let touched = solid.ray((a + b + c) / 3.0 + n * 0.2, -n, 0.4).is_some_and(|h| h.normal.dot(n).abs() > 0.9);
+                let count = seen.entry(i.material).or_default();
+                *count = [count[0] + 1, count[1] + usize::from(touched)];
+            }
+        }
+        for (m, [all, touched]) in seen {
+            let m = &scene.materials[m as usize];
+            println!("SOLID {} | {} | {touched} of {all}", file.file_name().unwrap().to_string_lossy(), portal::panel::name_of(&m.source_path));
+            if portal::panel::is_blades(m) {
+                lawns += 1;
+                // Few stand right at a wall.
+                assert!(touched * 50 <= all, "{touched} of {all} blades are solid");
+            }
+        }
+        if file == c15 {
+            // Flat over the lawn, as the shots behind the pair of `pictures_of_portals_behind_portals` go.
+            let (drawn, aimed) = (tmf_place::World::of_scene(&scene), World::build(Triangles::with_portals_on(&scene, &Default::default())));
+            for (y, side, down) in [(10.25, 0.0, -0.111), (9.65, -0.111, -0.178), (10.85, 0.0, -0.0444)] {
+                let (o, d) = (Vec3::new(640.16, y, 173.2), Vec3::new(1.0, down, side).normalize());
+                let hit = drawn.ray(o, d, 400.0).unwrap();
+                let name = portal::panel::name_of(&scene.materials[hit.tag as usize].source_path);
+                let p = portal::place(&aimed, o, d, 0.0, 400.0);
+                println!("SOLID from {o} along {d}: first {name} at {}, portal {p:?}", hit.point);
+                assert!(name == "stadiumgrassfence" && p.is_some_and(|p| p.normal.y > 0.99), "{name}");
+            }
+        }
+    }
+    assert!(lawns >= 4);
+}
+
+/// A wall of 8 m on track 13, aimed at low, in the middle and near its top edge: `TMF_SHOTS=<folder>`.
+#[test]
+#[ignore = "needs a GPU, the installed game and TMF_SHOTS"]
+fn pictures_of_a_portal_high_on_a_wall() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tmf-client/assets/campaigns/portal/13.Challenge.Gbx");
+    let (mut st, _, _) = studio(&file, std::env::var_os("TMF_SHOTS").expect("TMF_SHOTS is not set").into());
+    let (eye, ground) = (Vec3::new(474.0, 42.0, 464.0), 40.0);
+    let [low, middle, high] = [(456.0, 1.5), (464.0, 4.5), (472.0, 6.6)].map(|(z, up)| {
+        let p = portal::place(&st.world, eye, Vec3::new(448.0, ground + up, z) - eye, 0.0, 300.0).unwrap_or_else(|| panic!("nothing {up} m high"));
+        println!("SHOT aimed {up:.1} m high: from {:.2} to {:.2} m", p.center.y - portal::HALF.y - ground, p.center.y + portal::HALF.y - ground);
+        p
+    });
+    let look = (eye, Vec3::new(448.0, 43.0, 464.0));
+    st.pair(low, middle);
+    st.aim = Some(portal_view::Aim { at: high, color: portal_view::player_look(0).0[1], taken: false });
+    st.shoot("wand-oben-gezielt", Some(look));
+    st.aim = None;
+    st.pair(high, middle);
+    st.shoot("wand-oben-gesetzt", Some(look));
+    let sill = |p: &Portal| p.center.y - portal::HALF.y - ground;
+    assert!(sill(&low).abs() < 0.3 && (sill(&middle) - 1.5).abs() < 0.1 && sill(&high) > 1.5);
+}
+
 /// Portals seen through portals, and what they cost: `TMF_SHOTS=<folder>`, `TMF_SHOT_TRACK=<replay or track>`.
 #[test]
 #[ignore = "needs a GPU, the installed game, TMF_SHOTS and TMF_SHOT_TRACK"]
@@ -353,6 +437,30 @@ fn pictures_of_portals_behind_portals() {
     st.measure("without portals", close, false);
     st.measure("opposite, close", close, true);
 
+    // Aimed through a pair at what lies behind it and has room, and the second portal placed there.
+    let b = walls[1];
+    let eye = from(0.0, 9.0, 2.2);
+    st.pair(a, b);
+    let aims: Vec<_> = [1.2, 0.6, 1.8, 2.4, 3.0, 3.6].into_iter().flat_map(|up| [0.0, -1.0, 1.0, -1.5, 1.5].map(|side| from(side, 0.0, up) - eye)).collect();
+    let shot = aims.iter().filter_map(|d| portal::shot(&st.world, &[[a.gate(), b.gate()]], eye, *d, 0.0, 400.0)).find(|s| s.parts.len() == 2).expect("no room anywhere behind the pair");
+    println!("SHOT through {:?} to {:?}", shot.parts, shot.portal);
+    let behind = (from(-1.6, 11.0, 3.0), from(0.0, 0.0, 1.8));
+    st.aim = Some(portal_view::Aim { at: shot.portal, color: portal_view::player_look(0).0[1], taken: false });
+    st.shoot("schuss-gezielt", Some(behind));
+    st.aim = None;
+    st.pair(a, shot.portal);
+    st.shoot("schuss-gesetzt", Some(behind));
+    // The same without a portal between: from where the view behind it begins, and what the new one shows.
+    let there = portal::through(&a, &b);
+    let ahead = |eye: Vec3, to: Vec3, out: &Portal| {
+        let t = out.height(eye) / (out.height(eye) - out.height(to));
+        (eye + (to - eye) * (t + 0.01), to + (to - eye))
+    };
+    *lock(&st.portals) = Board::default();
+    st.shoot("schuss-ziel-ohne-portal", Some(ahead(there.point(behind.0), there.point(behind.1), &b)));
+    let there = portal::through(&a, &shot.portal);
+    st.shoot("schuss-gesetzt-ohne-portal", Some(ahead(there.point(behind.0), there.point(behind.1), &shot.portal)));
+
     let beside = Portal::new(a.center + a.right * 7.0, a.normal, Vec3::Y);
     st.pair(a, beside);
     let both = (from(3.5, 12.0, 3.2), from(3.5, 0.0, 2.2));
@@ -371,4 +479,59 @@ fn pictures_of_portals_behind_portals() {
     st.put(from(0.0, 0.4, 0.0), -a.normal, 0.0);
     st.step(300);
     st.shoot("halb-durch", Some((from(-3.0, 10.0, 3.0), from(0.0, 0.0, 1.5))));
+}
+
+/// Below the water of a track with a pool, in a portal, out of one and beside a dry view of a split screen:
+/// `TMF_SHOTS=<folder>`, `TMF_SHOT_POOL=<replay or track>` if not A04.
+#[test]
+#[ignore = "needs a GPU, the installed game and TMF_SHOTS"]
+fn pictures_below_the_water() {
+    let to = std::env::var_os("TMF_SHOTS").expect("TMF_SHOTS is not set");
+    let track = std::env::var_os("TMF_SHOT_POOL").map_or_else(|| campaigns().join("Nations/White/A04-Acrobatic.Challenge.Gbx"), Into::into);
+    let (mut st, walls, _) = studio(&track, to.into());
+    let water = st.scene.water().clone();
+    let mut pools: Vec<(f32, Vec3)> = Vec::new();
+    for (c, &top) in &water.cells {
+        let p = Vec3::new(c[0] as f32 * 32.0 + 16.0, top - 0.1, c[1] as f32 * 32.0 + 16.0);
+        pools.extend(st.world.ray(p, Vec3::NEG_Y, 60.0).map(|(d, _)| (d, p)));
+    }
+    pools.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.x.total_cmp(&b.1.x)).then(a.1.z.total_cmp(&b.1.z)));
+    println!("SHOT {} cells of water, {:?}", water.cells.len(), pools.iter().take(6).collect::<Vec<_>>());
+    let (depth, p) = pools[0];
+    let sides = [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z];
+    let open = |d: Vec3| st.world.ray(p - Vec3::Y * 0.5 * depth, d, 200.0).map_or(200.0, |h| h.0);
+    let ahead = sides.into_iter().max_by(|a, b| open(*a).total_cmp(&open(*b))).unwrap();
+    let wet_eye = p - Vec3::Y * (0.4 * depth);
+    let wet = (wet_eye, wet_eye + ahead * 10.0 - Vec3::Y * 0.5);
+    let a = walls[0];
+    let foot = a.center - Vec3::Y * (portal::HALF.y - 0.05);
+    let dry = (foot + a.normal * 9.0 + a.right * 2.0 + Vec3::Y * 2.6, a.center);
+    println!("SHOT eye below the water {:?} to {:?}", wet.0, wet.1);
+
+    // Standing in the pool; its middle is above the water, its lower part below.
+    let exit = Portal::new(p + Vec3::Y * 0.1 - ahead * 2.0, ahead, Vec3::Y);
+    let bottom = Portal::new(p - Vec3::Y * (depth - 0.1), Vec3::Y, ahead);
+    let side = Vec3::Y.cross(ahead);
+    for (name, b) in [("wand", exit), ("grund", bottom)] {
+        st.pair(a, b);
+        st.shoot(&format!("wasser-hinein-{name}"), Some(dry));
+        st.shoot(&format!("wasser-hinein-{name}-schraeg"), Some((foot + a.normal * 6.0 - a.right * 4.5 + Vec3::Y * 2.4, a.center)));
+        st.shoot(&format!("wasser-heraus-{name}"), Some((b.center + ahead * 5.0 + side * 2.0 + b.normal * 2.0 - Vec3::Y * (b.center.y - wet_eye.y), b.center)));
+        st.shoot(&format!("wasser-ueber-{name}"), Some((b.center + ahead * 9.0 + side * 3.0 + Vec3::Y * 5.0, b.center)));
+    }
+
+    // Each half of the split screen is what its view is alone.
+    st.pair(a, exit);
+    st.shoot("wasser-allein", Some(wet));
+    st.shoot_split("wasser-geteilt", &[wet, dry]);
+    st.shoot_split("wasser-geteilt-anders", &[dry, wet]);
+    let half = |st: &Studio, name: &str, k: u32| {
+        let all = image::open(st.dir.join(format!("{name}.png"))).unwrap().to_rgba8();
+        image::imageops::crop_imm(&all, k * SIZE.0 / 2, 0, SIZE.0 / 2, SIZE.1).to_image()
+    };
+    for (what, k) in [("below", 0), ("above", 1)] {
+        let (one, other) = (half(&st, "wasser-geteilt", k), half(&st, "wasser-geteilt-anders", 1 - k));
+        let differ = one.pixels().zip(other.pixels()).filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 2)).count();
+        println!("SHOT split, the view {what} the water: {differ} pixels differ with the order of the views");
+    }
 }

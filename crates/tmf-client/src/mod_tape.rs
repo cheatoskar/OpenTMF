@@ -88,6 +88,7 @@ const COMPLETED: u32 = 27;
 const HAS_STUNTS: u32 = 28;
 /// The car stands in a portal. Never set in recordings of versions in which it went through as a whole.
 const IN_PORTAL: u32 = 29;
+const BURNOUT: u32 = 30;
 
 pub fn pack(f: &Frame, p: Pedals) -> [u32; WORDS] {
     let (s, c) = (&f.snap, &f.snap.car);
@@ -105,7 +106,7 @@ pub fn pack(f: &Frame, p: Pedals) -> [u32; WORDS] {
         set(HAS_NEAR + i as u32, cam.is_some_and(|c| c.near.is_some()));
         set(HAS_FAR + i as u32, cam.is_some_and(|c| c.far.is_some()));
     }
-    for (bit, on) in [(GAS, p.gas), (BRAKE, p.brake), (HORN, p.horn), (COMPLETED, s.race_completed), (HAS_STUNTS, s.stunts_score.is_some()), (HAS_TURBO, f.turbo.is_some()), (IN_PORTAL, f.in_portal)] {
+    for (bit, on) in [(GAS, p.gas), (BRAKE, p.brake), (HORN, p.horn), (COMPLETED, s.race_completed), (HAS_STUNTS, s.stunts_score.is_some()), (HAS_TURBO, f.turbo.is_some()), (IN_PORTAL, f.in_portal), (BURNOUT, c.burnout)] {
         set(bit, on);
     }
     bits |= u32::from(f.turbo.unwrap_or(0).min(3)) << TURBO;
@@ -160,6 +161,7 @@ pub fn unpack(row: &[u32], slot: u32, player: &run::Player) -> (Frame, Pedals) {
     [c.signed_speed, c.rpm] = r.floats();
     c.gear = r.word() as i32;
     c.wheel_contact = std::array::from_fn(|i| on(i as u32));
+    c.burnout = on(BURNOUT);
     let wheels = std::array::from_fn(|_| {
         let [spin, steer, suspension] = r.floats();
         WheelState { spin, steer, suspension }

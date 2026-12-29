@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.5.0-beta.1 - 2026-12-29
+## v0.5.0 - 2026-12-29
 
 - Two programs in one download: *Original* is the game with comfort and without any mods, *Mods* is the same game with modes,
   plugins, shader packs, campaigns and servers of your own. A switch in the launcher chooses; settings and records are kept
@@ -20,10 +20,14 @@
   stand there. Validating and test drives run with all objects of the track. Portals find their room as they do for a shot.
   Number fields follow the arrow keys and the wheel, the wheel sets the height, and an area takes its objects along.
 - Moving parts for tracks: sliding, rolling and iris gates, platforms that lift or carry cars, jump plates, and switches that
-  ask for speed, cars, checkpoints or time. Placed in the "OpenTMF" editor; an example track comes with the add-on. Older
+  ask for speed, cars, checkpoints or time. Placed in the "OpenTMF" editor; an example track is among your own tracks. Older
   versions do not load such tracks.
+- Moving parts, 3D tracks and collisions are always part of Mods and no longer have a switch in the launcher. None is on by itself:
+  collisions are ticked for split screen or a server. First Person is a camera setting under *Settings*, *Racing*.
+- The pages of the launcher slide into one another, and the mouse wheel leads on to the next one at the end of a page.
+- The launcher shows plugins before game modes, on the *Mods* page and on the start page, where those of the hub can be installed.
 - Cubes to push onto plates or through portals, towers that push away or slow down whoever they see, and areas with more or less gravity.
-  Three hits by towers that push send a car back to the last checkpoint.
+  Every hit takes life from the car, a bar at the lower right shows how much is left. It survives two hits, a third one soon after sends it back to the last checkpoint. After five seconds without a hit the life slowly comes back.
 - Tunnels and openings through one block or several, straight or around a bend, with a gate in them if you like.
 - Splits against your own best run, a counter of attempts (both off by default), up to eight opponents at once, replays dropped
   onto the window race along, and a *Tracks* page in the launcher with your best results and medals.
@@ -59,13 +63,15 @@
   Both portal campaigns appear in *Solo* once the add-on is on.
 - The campaign "Portals Co-op": two tracks that only two drivers can finish together. They open the split screen page by themselves.
   Campaigns of your own can ask for several players too (`players`).
+- Track editor: *Portals are allowed* everywhere, on chosen blocks or kinds of blocks, or only on portal surfaces.
 - Surfaces for portals: a track says where drivers may place portals, for a material or for a piece of wall, ceiling or ground, with
   pale, dark or unobtrusive plates. The "OpenTMF" editor places them with a click, and other things that work together, such as a plate
   and its gate, are joined by a line there.
 - Portals: a car on its way through one is half here and half there, in the picture and for what it touches.
-  Through a portal one sees the other portals, and through those once more.
+  Through a portal one sees the other portals, and through those once more. Portals can be placed through portals, also through those of others.
   A restart removes the own portals, a respawn at a checkpoint leaves them, and before the start signal nobody can place any.
   A shot past the edge of a cube, gate, lift or tower counts by what it hits, also where the portal then stands partly behind it.
+  On portal tracks recorded runs drive along as opponents, with the portals they had.
 - The springs of the car turn the driver's helmet, as in the original, and a turbo lifts the nose of the car.
 - Servers: a public list for those who want to be in it, comment, players and tracks before joining, a race can be started
   again for all, a management page with an overview, short commands on the machine.

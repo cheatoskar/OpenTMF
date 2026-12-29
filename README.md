@@ -1,6 +1,6 @@
 # OpenTMF
 
-**TrackMania Nations & United Forever in a new engine: made to look, drive and time like the original, at 8 to 10 times the frame rate. Open source, written in Rust, for Windows, with Android, Linux and macOS on the way.**
+**TrackMania Nations & United Forever in a new engine: made to look, drive and time like the original, at 8 to 10 times the frame rate. Open source, written in Rust, for Windows and Android, with experimental packages for Linux and macOS.**
 
 [![Latest release](https://img.shields.io/github/v/release/cheatoskar/OpenTMF?label=download)](https://github.com/cheatoskar/OpenTMF/releases/latest)
 ![Game](https://img.shields.io/badge/game-TMNF%20%7C%20TMUF-orange)
@@ -34,11 +34,11 @@ A fresh install starts as **Original**. OpenTMF is a replacement for the origina
 | | |
 |---|---|
 | **The original game, not a remake** | Menus, HUD, tracks, cars, skins and translations come from your install. Nothing is redrawn. |
-| **Bit-exact physics** | 208 of the 212 official Nations Forever and StarTrack campaign replays, in all seven environments, finish on their original time to the millisecond. The other four are [replays OpenTMF cannot read or follow yet](https://github.com/cheatoskar/OpenTMF/issues/20). The replays OpenTMF saves are in the original format. |
+| **Bit-exact physics** | All 380 replays that come with the campaigns of Nations, United and StarTrack open and finish on their original time to the millisecond. 263 are driven again from their inputs, 113 are shown from their recording because they are older than the current physics or hold no inputs, and four leave their recording by a rounding step and [follow it from there](https://github.com/cheatoskar/OpenTMF/issues/20). The replays OpenTMF saves are in the original format. |
 | **8 to 10 times the frame rate** | ~750 FPS at 1440p on C15-Speed at full settings, over 1000 at 1080p, where the original manages 81 to 97 on the same PC ([details](#compared-with-the-original)). |
 | **Multithreaded** | The original engine runs its main loop on one CPU thread. Here physics runs on its own thread at a fixed 100 Hz whatever the frame rate; track loading, sound and lightmaps have theirs. |
 | **Quick to start** | No installer. The main menu is there in about two seconds (measured on a Ryzen 7 5700X; the very first start prepares shaders and takes longer). |
-| **Windows, Android, Linux, macOS** | One code base on Vulkan, Direct3D 12 and Metal. Windows is the main platform; the Android app follows with the final 0.5. Linux and macOS are experimental: they build in CI and ran in virtual machines; [testers with real hardware are wanted](https://github.com/cheatoskar/OpenTMF/issues/7). |
+| **Windows, Android, Linux, macOS** | One code base on Vulkan, Direct3D 12 and Metal. Windows is the main platform, and the Android app plays the same game. Linux and macOS are experimental: their packages are built in CI and ran in virtual machines; [testers with real hardware are wanted](https://github.com/cheatoskar/OpenTMF/issues/7). |
 | **On your phone** | The full game on Android: touch controls, gamepads over USB or Bluetooth, tracks, replays and TMX links open straight from other apps. ~100 FPS on C15-Speed on a Snapdragon 8 Gen 3. |
 
 ![The original main menu with the 3D globe, loaded from the game's own menu files](docs/images/menu-main.jpg)
@@ -61,7 +61,7 @@ Needs a graphics card with Direct3D 12 or Vulkan. The Visual C++ runtime is incl
 
 <img src="docs/images/android-race.jpg" alt="OpenTMF on an Android phone: Stadium start with touch buttons for steering, gas, brake, respawn and restart" width="100%">
 
-1. **The app of 0.5 comes with the final 0.5 release**, not with the beta. Until then, download **`opentmf.apk`** from [v0.4.0](https://github.com/cheatoskar/OpenTMF/releases/tag/v0.4.0), the newest version with an app; it has none of the game modes and servers. Install it (allow "Install unknown apps" for your browser or file manager). Start it once, then close it.
+1. Download **`opentmf.apk`** from the [latest release](https://github.com/cheatoskar/OpenTMF/releases/latest) and install it (allow "Install unknown apps" for your browser or file manager). Start it once, then close it.
 2. Copy your game files to the phone. The easy way: connect the phone by USB with USB debugging on and double-click **`Copy-to-Phone.cmd`** in the unpacked Windows zip. It finds your installs, lets you pick one (or type a path), checks it and copies `Packs` and `GameData` to `Android/data/opentmf.app/files/`. Put `opentmf.apk` next to it or in Downloads and it offers to install the app too. USB tethering is not needed; if `adb` is missing, it asks before downloading Google's platform tools.
 3. Start OpenTMF.
 
@@ -71,7 +71,7 @@ Android 9 or newer, Vulkan or OpenGL ES 3. Other ways to copy, the controls and 
 
 ## Install (Linux and macOS, experimental)
 
-Both build in CI and ran in a virtual machine, not yet on real hardware. If the [latest release](https://github.com/cheatoskar/OpenTMF/releases/latest) has a package for your system, unpack it anywhere; otherwise [build from source](#build-from-source). The Linux package needs glibc 2.39 (Ubuntu 24.04 or newer). Your game is looked for in Wine, Lutris, Bottles, CrossOver and Steam/Proton prefixes, see [Finding your game](#finding-your-game). [Reports from real hardware](https://github.com/cheatoskar/OpenTMF/issues/7) are welcome.
+Both build in CI and ran in a virtual machine, not yet on real hardware. Download **`opentmf-linux-x64.tar.gz`** (Intel/AMD) or **`opentmf-macos-arm64.tar.gz`** (Apple Silicon) from the [latest release](https://github.com/cheatoskar/OpenTMF/releases/latest) and unpack it anywhere, or [build from source](#build-from-source). The Linux package needs glibc 2.39 (Ubuntu 24.04 or newer). Your game is looked for in Wine, Lutris, Bottles, CrossOver and Steam/Proton prefixes, see [Finding your game](#finding-your-game). [Reports from real hardware](https://github.com/cheatoskar/OpenTMF/issues/7) are welcome.
 
 ---
 
@@ -101,7 +101,7 @@ Both build in CI and ran in a virtual machine, not yet on real hardware. If the 
 | **Graphics** | Direct3D 9, one CPU thread submits the draws | Vulkan, Direct3D 12 or Metal, instanced rendering. The original look; improved visuals and shader packs only in Mods. Outside Stadium the light still differs in places |
 | **Frame rate, C15-Speed** | 81–97 FPS, 1% low 55–64 | ~750 FPS at 1440p, over 1000 at 1080p (benchmark, full settings); somewhat lower in the full client |
 | **Menus** | Original | The same menus, read from your install, with search and sorting in the lists; a launcher for settings, mods and servers |
-| **Replays and ghosts** | `.Replay.Gbx`; four opponents at once | Same format, TMX's replay validator reads them; up to eight opponents at once, splits against your own best, every attempt kept if you like. 112 official United replays of version 0.1.9 do not open yet |
+| **Replays and ghosts** | `.Replay.Gbx`; four opponents at once | Same format, TMX's replay validator reads them; up to eight opponents at once, splits against your own best, every attempt kept if you like. |
 | **Official records** | Replays count for official leaderboards | No: saved replays carry no signature of the original executable |
 | **Competition Patch** | Available for TMNF | Not supported |
 | **Editor** | Simple and Advanced, puzzle editor, car painter | The same; Mods has a third one with own 3D models, free placing, areas, larger maps and moving parts. These additions only work in OpenTMF |
@@ -110,7 +110,7 @@ Both build in CI and ran in a virtual machine, not yet on real hardware. If the 
 | **Online and servers** | Official servers, community servers, player accounts | OpenTMF servers only, up to 32 players, no account. No connection to Nadeo or to servers of the original |
 | **Input** | Keyboard, gamepad | Keyboard, gamepad, touch on Android; own keys for each player and each gamepad |
 | **Mods** | Track mods and skins; others only by changing the running game | Track mods and skins too; everything else in a program of its own, through an open interface with declared rights |
-| **Platforms** | Windows (Linux through Wine) | Windows; Android (0.5 with the final release); Linux and macOS experimental |
+| **Platforms** | Windows (Linux through Wine) | Windows, Android; Linux and macOS experimental |
 | **TMX** | "Play" button through Nadeo's ManiaLink service | Paste or share the page link, `tmtp://` links, or the [TMX Browser](docs/MODS.md#tmx-browser) in the game. Some tracks made with TMUnlimiter do not load |
 
 Frame rates: same PC for both columns, Ryzen 7 5700X, GTX 1080 Ti.
@@ -149,14 +149,14 @@ Splits, attempts and autosaves are set in the launcher under *Settings*, *Racing
 - **No connection to the official servers**, no Nadeo login: online races run on [OpenTMF servers](docs/SERVER.md) you or your friends host. Saved replays carry no signature of the original executable and are not meant for official leaderboards.
 - No support for the Competition Patch.
 - Servers are a preview, and so are all [optional extras](#optional-extras).
-- Android: no 0.5 app yet, it comes with the final 0.5. Tested on one phone.
+- Android: tested on one phone.
 - MediaTracker: all cars have the standard paint, in its videos too, and only the car of the replay is heard.
 - Track editor: freshly painted water has fine dark dots at its far edge.
 - Servers: tested in local networks; opening the port on the router only against simulated routers.
 - Outside Stadium the lighting still differs from the original in places (mainly night scenes and some lamp shadows).
 - Tracks the original game never lit (for example downloaded tracks) use OpenTMF's own lightmap; at sunset it is still brighter than the original.
 - Some tracks made with TMUnlimiter do not load.
-- 112 of the official United race replays, recorded with game version 0.1.9, do not open yet.
+- Highlands cannot be driven yet. Its campaign and tracks are not listed.
 - Linux and macOS are experimental: physics bit-identical to Windows; the client was tested in a Linux and a macOS virtual machine, not yet on real hardware. The Linux package needs glibc 2.39 (Ubuntu 24.04 or newer).
 
 Most gaps have an [issue](https://github.com/cheatoskar/OpenTMF/issues?q=label%3A%22known+gap%22); reports with screenshots are welcome.

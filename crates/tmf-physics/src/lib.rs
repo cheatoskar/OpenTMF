@@ -20,6 +20,7 @@
 //! [`ForeverSimulation::visual_errors`].
 
 pub mod addition;
+mod overtime;
 pub mod sandbox;
 pub mod static_mesh;
 pub mod stunts;
@@ -146,6 +147,7 @@ pub struct ForeverSimulation {
     /// Velocities of the lifts of this tick.
     lifts: Vec<[f32; 3]>,
     state: FvStateView,
+    overtime: overtime::Overtime,
     /// Live: inputs not yet fed in (they take effect from the next tick).
     pending: Vec<FvInputEvent>,
     held: HeldInputs,
@@ -201,6 +203,10 @@ impl ForeverSimulation {
             .map_err(|e| visual_errors.push(format!("Cameras: {e}")))
             .ok();
 
+        let counts_stunts = state.has_stunts_score != 0;
+        let limit = counts_stunts.then(|| tmf_gbx::scenario_parameters(&bytes).ok().flatten()).flatten();
+        let limit = limit.map_or(overtime::DEFAULT_LIMIT_MS, |p| p.time_limit_ms);
+
         let mut sim = ForeverSimulation {
             sandbox,
             addition,
@@ -212,6 +218,7 @@ impl ForeverSimulation {
             lifts: Vec::new(),
             horizon_ms: state.duration_ms as u32,
             state,
+            overtime: overtime::Overtime::new(limit),
             pending: Vec::new(),
             held: HeldInputs::default(),
             reissue_at: None,
@@ -272,6 +279,7 @@ impl ForeverSimulation {
     /// as after a step. `suspension`: travel per wheel as the game's ghost samples store it.
     pub fn show_state(&mut self, state: FvStateView, suspension: [f32; 4]) -> SimResult<SimSnapshot> {
         self.state = state;
+        self.note_overtime();
         self.wheels.tick(&self.state, [0.0; 3], self.wheel_setup.as_ref());
         self.wheels.set_suspension(Some(sys::FvWheelSuspension {
             damper_absorb: suspension.map(|v| -v),
@@ -367,6 +375,7 @@ impl ForeverSimulation {
                 gear: car.gear,
                 rpm: car.rpm,
                 wheel_contact: car.wheel_contact.map(|c| c != 0),
+                burnout: car.burning != 0,
             },
             car_ellipsoids: self
                 .car_ellipsoids
@@ -384,9 +393,15 @@ impl ForeverSimulation {
             laps_completed: s.completed_laps,
             laps_total: s.total_laps,
             respawn_count: s.respawn_count,
-            stunts_score: (s.has_stunts_score != 0).then_some(s.stunts_score),
+            stunts_score: (s.has_stunts_score != 0).then(|| self.overtime.score(s.time_ms, s.stunts_score)),
             notice: car_notice(car),
         }
+    }
+
+    fn note_overtime(&mut self) {
+        let s = &self.state;
+        let finish = (s.race_completed != 0).then(|| game_finish_time_ms(s).unwrap_or(s.time_ms as u32));
+        self.overtime.tick(s.time_ms, s.stunts_score, finish);
     }
 
     /// Feeds pending live inputs (they take effect from the next tick).
@@ -582,6 +597,7 @@ impl Simulation for ForeverSimulation {
             self.stats.busy += t.elapsed();
             self.stats.ticks += 1;
             self.state = state;
+            self.note_overtime();
             let ground = if self.lifts.is_empty() { None } else { self.lift_under().and_then(|i| self.lifts.get(i).copied()) };
             self.wheels.tick(&self.state, ground.unwrap_or_default(), self.wheel_setup.as_ref());
             self.read_suspension();
@@ -639,6 +655,7 @@ impl Simulation for ForeverSimulation {
         self.held = HeldInputs::default();
         let state = self.sandbox.restore(&self.start)?;
         self.state = state;
+        self.overtime.reset();
         if self.mode == Mode::Live && self.horizon_ms != LIVE_HORIZON_CHUNK_MS {
             // Back to the small horizon so inputs are cheap again.
             self.state = self.sandbox.set_horizon(LIVE_HORIZON_CHUNK_MS)?;

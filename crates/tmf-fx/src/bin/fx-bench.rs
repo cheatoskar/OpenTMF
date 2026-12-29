@@ -3,7 +3,7 @@
 //! Usage: `fx-bench <input.txt> [--packs <dir>] [--env <name>] [--repeat <n>] [--gap-ms <ms>]`; the gap
 //! keeps this thread busy between frames like a render loop does (idle workers fall asleep). The input holds one line
 //! `cam px py pz fx fy fz`, then one line per tick:
-//! `time_ms pos(3) rot(4) vel(3) {contact_pos(3) contact surface sliding}×4 car_sliding`.
+//! `time_ms pos(3) rot(4) vel(3) {contact_pos(3) contact surface sliding}×4 burnout`.
 //! Prints update and frame times plus a checksum of the frame (identical output ⇔ identical checksum).
 
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ fn parse(path: &str) -> (FxCamera, Vec<VehicleInput>) {
                     let b = 11 + 6 * k;
                     WheelInput { contact_pos: v3(b), contact: v[b + 3] != 0.0, surface: v[b + 4] as u16, sliding: v[b + 5] != 0.0 }
                 }),
-                sliding: v[35] != 0.0,
+                burnout: v[35] != 0.0,
                 lights_on: false,
             }
         })

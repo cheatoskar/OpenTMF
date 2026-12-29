@@ -13,6 +13,10 @@ pub fn brings_modes(_: &Path) -> bool {
     false
 }
 
+pub fn asked(_: &Path) -> Vec<String> {
+    Vec::new()
+}
+
 pub fn is_for_two(_: &Path) -> bool {
     false
 }

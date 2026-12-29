@@ -33,6 +33,7 @@ pub fn lerp_car(a: &CarState, b: &CarState, t: f32) -> CarState {
         gear: b.gear,
         rpm: a.rpm + (b.rpm - a.rpm) * t,
         wheel_contact: b.wheel_contact,
+        burnout: b.burnout,
     }
 }
 

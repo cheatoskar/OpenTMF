@@ -396,6 +396,7 @@ pub mod play {
         ALL_TRACKS = "All tracks";
         MODS = "Mods";
         MORE = "+{n} more";
+        INSTALLING = "Installing…";
         OFF_FOR_NOW = "Horizon and external mods are switched off.";
         NEW_IN = "New in {version}";
         WHATS_NEW = "What's new";
@@ -872,9 +873,10 @@ pub mod news {
 
 pub mod mods {
     text! {
-        SEC_OWN = "OpenTMF";
+        SEC_OWN = "Game modes";
         SEC_HORIZON = "Horizon";
         SEC_EXTERNAL = "External mods";
+        HORIZON_SUB = "Plugins and shader packs";
         UNCHECKED = "Not checked";
         FROM_HUB = "From the TM Horizon hub.";
         FROM_ZIP = "From a ZIP file. Nobody checked it for you: keep it only if you trust its author.";
@@ -884,7 +886,6 @@ pub mod mods {
         EMPTY_HUB_OFF = "The TM Horizon hub is switched off. Switch it on under \"Manage\".";
         EMPTY_HUB = "The hub has no mods for this system yet.";
         EMPTY_EXTERNAL = "None. ZIP files and other sources are added under \"Manage\".";
-        PREVIEW = "Preview";
         ADDON_SUB = "Comes with OpenTMF  ·  Preview";
         SEARCH_HINT = "Find a mod";
         SHOW_ALL = "All";
@@ -1026,7 +1027,7 @@ pub mod mods {
     }
 }
 
-/// The page of each add-on (`tmf_ui::addons`): what the client does, as its code says it.
+/// The page of each game mode (`tmf_ui::addons::modes`): what the client does, as its code says it.
 pub mod agent {
     text! {
         SECTION = "Map-MCP (beta)";
@@ -1109,37 +1110,6 @@ pub mod addon {
         COOP_HELP = "Way opens after";
         COOP_HELP_TEXT = "After 1, 3, 5 or 10 respawns without getting on, or never. At first 3.";
 
-        MOVE_1 = "Tracks with sliding, rolling and iris gates, platforms that lift or carry the car, jump plates, and switches that ask for speed, cars, checkpoints or time.";
-        MOVE_2 = "The OpenTMF editor has the tools to build such tracks.";
-        MOVE_ON = "Add it with the switch above. An example track with one of everything is then among your own tracks.";
-        MOVE_SERVER = "Yes, if the server allows moving parts.";
-
-        SEAT_1 = "Camera 3 shows the race from the driver's seat, and you can turn your head. When you let go, the view returns to the front.";
-        SEAT_ON = "Add it with the switch above. It is then on in every race; there is nothing to choose before the start. It changes only the view, so records count.";
-        SEAT_KEYBOARD = "3 switches to camera 3.";
-        SEAT_MOUSE = "Move it to look around.";
-        SEAT_PAD = "Look around with the right stick. Press it to go through the cameras, unless you changed that button.";
-        SEAT_SPLIT = "Yes. The mouse belongs to the player on the keyboard, on a shared one to W A S D; the other one there needs a controller to look around.";
-
-        MODEL_1 = "Turn a 3D model (.glb) into a race track: import it, set its size and surfaces and place start, checkpoints and finish. Tracks others shared with you (.otm3d) can be imported too.";
-        MODEL_PLACE = "Game";
-        MODEL_ON = "In the game open Editors, 3D Tracks. There you import, change, race and share your tracks.";
-        MODEL_CAMERA = "Camera in the editor";
-        MODEL_CAMERA_TEXT = "W A S D or the arrows move, the right mouse button turns, Alt and the left button drag the track, the wheel zooms. Esc goes back.";
-        MODEL_ALONE = "Yes. Best time and ghost are kept apart from the records of the game.";
-        MODEL_SPLIT = "Yes, for up to four players: set the number under Players in 3D Tracks. Also in a cup.";
-        MODEL_SERVER = "Yes, if the server allows 3D tracks.";
-        MODEL_PLAYERS = "Players";
-        MODEL_PLAYERS_TEXT = "1 to 4, for races started in 3D Tracks.";
-        MODEL_TRACK = "For each track";
-        MODEL_TRACK_TEXT = "Scale, surfaces, laps, which items come out of its boxes and whether cars hit each other.";
-
-        HIT_1 = "Cars touch and push each other instead of driving through one another. That begins once they have driven apart after the start.";
-        HIT_ALONE = "No, it needs a second car.";
-        HIT_BOUNCE = "Bounce";
-        HIT_BOUNCE_TEXT = "How hard cars bounce off each other: none, normal or strong. At first normal.";
-        HIT_SPIN = "Spin";
-        HIT_SPIN_TEXT = "How much a hit turns the car: none, normal or strong. At first normal.";
 
         BALL_1 = "Push the big ball into the goal of the others. Players 1 and 3 are blue, 2 and 4 orange.";
         BALL_2 = "It needs a track with a pitch. Two come with it: a small arena for up to 3 against 3 and a large one for 5 against 5. In the OpenTMF editor one click places either on level ground.";
@@ -1200,34 +1170,6 @@ pub mod addon {
                 keys: Vec::new(),
                 places: vec![(ALONE(), COOP_ALONE()), (SPLIT(), YES()), (SERVER(), COOP_SERVER())],
                 settings: vec![(COOP_FIRE(), COOP_FIRE_TEXT()), (COOP_HELP(), COOP_HELP_TEXT())],
-            },
-            "machines" => Page {
-                does: vec![MOVE_1(), MOVE_2(), NO_RECORD()],
-                turn_on: vec![(IN_LAUNCHER(), MOVE_ON()), track],
-                keys: Vec::new(),
-                places: vec![(ALONE(), YES()), (SPLIT(), YES()), (SERVER(), MOVE_SERVER())],
-                settings: Vec::new(),
-            },
-            "firstperson" => Page {
-                does: vec![SEAT_1()],
-                turn_on: vec![(IN_LAUNCHER(), SEAT_ON())],
-                keys: vec![(KEYBOARD(), SEAT_KEYBOARD()), (MOUSE(), SEAT_MOUSE()), (CONTROLLER(), SEAT_PAD())],
-                places: vec![(ALONE(), YES()), (SPLIT(), SEAT_SPLIT()), (SERVER(), YES())],
-                settings: Vec::new(),
-            },
-            "track3d" => Page {
-                does: vec![MODEL_1()],
-                turn_on: vec![launcher, (MODEL_PLACE(), MODEL_ON())],
-                keys: vec![(MODEL_CAMERA(), MODEL_CAMERA_TEXT())],
-                places: vec![(ALONE(), MODEL_ALONE()), (SPLIT(), MODEL_SPLIT()), (SERVER(), MODEL_SERVER())],
-                settings: vec![(MODEL_PLAYERS(), MODEL_PLAYERS_TEXT()), (MODEL_TRACK(), MODEL_TRACK_TEXT())],
-            },
-            "collision" => Page {
-                does: vec![HIT_1(), NO_RECORD()],
-                turn_on: vec![launcher, split, server, track],
-                keys: Vec::new(),
-                places: vec![(ALONE(), HIT_ALONE()), (SPLIT(), YES()), (SERVER(), YES())],
-                settings: vec![(HIT_BOUNCE(), HIT_BOUNCE_TEXT()), (HIT_SPIN(), HIT_SPIN_TEXT())],
             },
             "football" => Page {
                 does: vec![BALL_1(), BALL_2(), BALL_3(), BALL_4(), BALL_5(), NO_RECORD()],

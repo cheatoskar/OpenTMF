@@ -345,8 +345,23 @@ fn the_third_hit_puts_a_real_car_back() {
             .collect();
         let player = tmf_modes::run::Player { parts: vec![tmf_modes::run::Part { start: 0, rows }], ..Default::default() };
         let run = tmf_modes::run::Run { words: crate::mod_tape::WORDS, players: vec![player], ..Default::default() };
-        let film = devices::filmed_hit(&Course::parse(&format!("opentmf-mode 2\n{text}")).unwrap(), &run, 699).unwrap();
-        assert_eq!((film.number, film.count), if what == "push" { (3, 3) } else { (3, 0) }, "the same in the replay");
+        let course = Course::parse(&format!("opentmf-mode 2\n{text}")).unwrap();
+        let film = devices::filmed_hit(&course, &run, 699).unwrap();
+        assert_eq!((film.number, film.count), (3, 3), "the same in the replay");
+        // Before slowing counted the car drove on after such a hit.
+        let mut old = run.clone();
+        let (words, part) = (old.words, &mut old.players[0].parts[0]);
+        let last = part.rows.len() / words - 1;
+        let third = (0..=last as u32).find(|s| devices::filmed_hit(&course, &run, *s).is_some_and(|h| h.number == 3)).unwrap() as usize;
+        let shift = |row: &mut [u32]| {
+            let (mut f, pedals) = crate::mod_tape::unpack(row, 0, &Default::default());
+            f.snap.car.position[2] += 9.0;
+            f.snap.respawn_count = 0;
+            row.copy_from_slice(&crate::mod_tape::pack(&f, pedals));
+        };
+        part.rows.chunks_exact_mut(words).skip(third - 5).for_each(shift);
+        let film = devices::filmed_hit(&course, &old, third as u32 + 3).unwrap();
+        assert_eq!((film.number, film.count), (3, 0), "as it looked then");
         println!("{what}: {:?}", all.iter().step_by(40).map(|p| p.x).collect::<Vec<_>>());
         Some(all.windows(2).position(|w| w[0].distance(all[0]) > 0.5 && w[1].distance(all[0]) < 0.2))
     };
@@ -354,19 +369,56 @@ fn the_third_hit_puts_a_real_car_back() {
     println!("back after {push:?}");
     // 150 ticks spared, 70 aiming, 150 between two.
     assert!(push.is_some_and(|t| (640..680).contains(&t)), "{push:?}");
+    // One that slows does not move a car that stands: it is out, and at its start already.
     assert_eq!(drive("slow"), Some(None));
+}
+
+/// One hit of a tower that slows, against the same drive without: `before` is what the same strength took before it was
+/// made stronger.
+#[test]
+fn what_a_hit_of_a_slowing_tower_costs() {
+    use tmf_modes::towers::BRAKES;
+    for speed in [12.0, 15.0, 20.0, 30.0, 40.0, 50.0f32] {
+        let drive = |strength: Option<f32>| {
+            // In its sight long enough for one hit and not for two, while the car gains speed.
+            let range = 0.5 * speed + 10.0;
+            let tower = strength.map_or("jump 90 0 0 0 8 8 0 9 0".to_string(), |s| format!("tower -4 0 {} 0 {range} 360 {s} slow", range + 5.0));
+            let mut y = Yard::new(1, &tower)?;
+            (0..160).for_each(|_| drop(y.tick()));
+            y.gas(0, true);
+            y.push(0, speed);
+            Some((0..600).map(|_| y.tick().remove(0)).map(|s| (at(&s).z, 3.6 * Vec3::from_array(s.car.linear_velocity).length())).collect::<Vec<_>>())
+        };
+        let Some(free) = drive(None) else { return };
+        let [before, now] = [14.0 / BRAKES, 14.0].map(|s| {
+            let way = drive(Some(s)).unwrap();
+            let end = way.last().unwrap().0;
+            let lost = way.len() - 1 - free.iter().position(|p| p.0 >= end).unwrap();
+            let least = way.iter().zip(&free).map(|(a, b)| a.1 - b.1).fold(0.0, f32::min);
+            (lost as f32 / 100.0, least)
+        });
+        println!("COST at {:.0} km/h: before {:.0} km/h and {:.2} s, now {:.0} km/h and {:.2} s", 3.6 * speed, before.1, before.0, now.1, now.0);
+        assert!(now.0 >= before.0 && now.1 < -5.0, "{before:?} {now:?}");
+    }
 }
 
 #[test]
 fn a_standing_a_slow_and_a_fast_car_feel_a_hit() {
+    let mut missed = Vec::new();
     for (what, strength) in [("push", 14), ("push", 40), ("slow", 14)] {
         for speed in [0.0, 5.0, 15.0, 40.0] {
             for (place, x, z) in [("side", -25, speed as i32), ("ahead", 0, 45 + speed as i32)] {
                 let Some((way, change)) = hit(&format!("tower {x} 0 {z} 0 90 360 {strength} {what}"), speed) else { return };
                 println!("{what} {strength} from {place} at {speed} m/s: {way:.2} m, {change:.2} m/s");
+                // At least a car's width. One that slows leaves a car alone that is slower than 8 m/s.
+                let felt = if what == "slow" && speed < 8.0 { way == 0.0 && change == 0.0 } else { way > 2.0 && change > 0.6 * strength as f32 };
+                if !felt {
+                    missed.push((what, strength, place, speed, way, change));
+                }
             }
         }
     }
+    assert!(missed.is_empty(), "{missed:?}");
 }
 
 /// `TMF_SHOTS=<folder>`, `TMF_SHOT_TRACK=<replay or track>`, `TMF_SHOT_ONLY=<beginnings>`.

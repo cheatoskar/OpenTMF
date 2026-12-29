@@ -412,25 +412,56 @@ fn layout_grid(cx: &mut Ctx, item: &mut Item, node: &Node, substs: &[Subst]) {
     }
     let Some(e) = item.children.first().and_then(Item::extent) else { return };
     let own = item.children.first().and_then(|c| c.field("base_node_23")).and_then(Value::as_node).filter(|n| *n != u32::MAX);
-    let pad = own
+    let (pad, shift) = own
         .and_then(|n| resolve(cx.lib, &item.children[0].node.archive, n))
         .or_else(|| node.node("07015_001_0").and_then(|n| resolve(cx.lib, &item.node.archive, n)))
         .and_then(|r| r.node().map(layout_padding))
-        .unwrap_or([0.0; 2]);
+        .unwrap_or_default();
     let cell = [e[2] - e[0] + 2.0 * pad[0], e[3] - e[1] + 2.0 * pad[1]];
     item.grid = Some(Grid { rows, cols, cell });
     for c in &mut item.children {
         let (gx, gy) = (c.pos[0] - origin[0], c.pos[1] - origin[1]);
         let (col, row) = (gx.abs().round(), gy.abs().round());
-        c.translate(-col * cell[0] - gx - pad[0], -row * cell[1] - gy - pad[1]);
+        c.translate(-col * cell[0] - gx - shift[0], -row * cell[1] - gy - shift[1]);
     }
 }
 
 /// Padding (x, y) of a `CControlLayout` (chunk 0700c000/001: +0x1c x, +0x20 y). analysis of the original executable
 /// grows each child's half size by it (analysis of the original executable) before it sizes the cells; a child
 /// without its own layout (+0x8c) takes the grid's (chunk 07015001, +0x180), else none (analysis of the original executable).
-fn layout_padding(n: &Node) -> [f32; 2] {
+/// The second value is the child's distance from the left and top edge of its cell: `ApplyFormat` aligns the
+/// box without padding (+0x18 horizontal, +0x14 vertical).
+fn layout_padding(n: &Node) -> ([f32; 2], [f32; 2]) {
     let x = n.f32("0700c_001_3").or_else(|| n.f32("0700c_000_3")).unwrap_or(0.0);
     let y = n.f32("0700c_001_2").or_else(|| n.f32("0700c_000_2")).unwrap_or(0.0);
-    [x, y]
+    let from_edge = |code: Option<u32>, pad: f32| match code {
+        Some(0) => 0.0,
+        Some(2) => 2.0 * pad,
+        _ => pad,
+    };
+    let h = n.u32("0700c_001_1").or_else(|| n.u32("0700c_000_1"));
+    let v = n.u32("0700c_001_0").or_else(|| n.u32("0700c_000_0"));
+    ([x, y], [from_edge(h, x), from_edge(v, y)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grid_child_stands_at_the_edge_its_layout_names() {
+        let at = |v: u32, h: u32| {
+            let fields = vec![
+                ("0700c_001_0", Value::U32(v)),
+                ("0700c_001_1", Value::U32(h)),
+                ("0700c_001_2", Value::F32(0.5)),
+                ("0700c_001_3", Value::F32(0.25)),
+            ];
+            layout_padding(&Node { index: 0, class: 0, fields, chunks: Vec::new() })
+        };
+        // `GridMedalsCards` of the opponent window: centred between the rows, at the left edge.
+        assert_eq!(at(1, 0), ([0.25, 0.5], [0.0, 0.5]));
+        assert_eq!(at(0, 1), ([0.25, 0.5], [0.25, 0.0]));
+        assert_eq!(at(2, 2), ([0.25, 0.5], [0.5, 1.0]));
+    }
 }

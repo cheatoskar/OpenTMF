@@ -98,7 +98,7 @@ fn pictures_for_the_bar() {
         portal::view::Door { at: portal::Portal::new(at, Vec3::new(-0.53, 0.0, -0.85).normalize(), Vec3::Y), to: None, color, rim: tmf_render::PortalRim::Plain, marks: 0 }
     };
     let [one, two] = portal::view::player_look(0).0;
-    let doors = portal::view::PortalFrame { on: true, doors: vec![door(-3.2, one), door(3.2, two)], aims: vec![None] };
+    let doors = portal::view::PortalFrame { on: true, doors: vec![door(-3.2, one), door(3.2, two)], aims: vec![None], past: Vec::new() };
 
     let to = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tmf-editor-app/assets/objects");
     std::fs::create_dir_all(&to).unwrap();

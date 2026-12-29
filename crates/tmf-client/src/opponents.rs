@@ -33,7 +33,10 @@ impl ListEntry {
     pub fn of_file(path: &Path) -> Option<ListEntry> {
         let meta = tmf_library::FileMeta { path: path.to_string_lossy().into_owned(), size: 0, mtime_ns: 0 };
         match tmf_library::read_record(meta) {
-            tmf_library::Record::Replay(r) => Some(ListEntry { source: ghost::GhostSource::from(path.to_path_buf()), name: r.player_raw, time_ms: r.time_ms? }),
+            tmf_library::Record::Replay(r) => {
+                let time_ms = crate::mod_ghost::time(&r, &crate::course::asked(path))?;
+                Some(ListEntry { source: ghost::GhostSource::from(path.to_path_buf()), name: r.player_raw, time_ms })
+            }
             _ => None,
         }
     }

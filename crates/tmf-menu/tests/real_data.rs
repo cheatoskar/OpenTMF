@@ -877,7 +877,8 @@ fn network_pages() {
     assert!(create.root.find("EntryRoundPoints").is_none(), "the point limit belongs to rounds");
     assert!(create.root.find("EntryNetPublic").is_none(), "there is no list to put it on");
     let create = screens::network_create(&set, &screens::CreateValues { limit: screens::Limit::Time("5:00".into()), public: Some("No".into()), ..Default::default() }).unwrap();
-    ids(&create, &["EntryNetModels", "EntryNetPublic", "CardOk"]);
+    ids(&create, &["EntryNetPublic", "CardOk"]);
+    assert!(create.root.find("EntryNetModels").is_none(), "without mods there are no 3D tracks to host");
     let join = screens::network_join(lan.clone(), &set, &screens::JoinValues { name: "Wohnzimmer".into(), players: (3, 8), ..Default::default() }).unwrap();
     ids(&join, &["ButtonJoin", "ButtonCancel"]);
     ids(&screens::network_password(lan.clone(), &set, 3, true).unwrap(), &["ButtonOk", "ButtonCancel"]);
@@ -1122,5 +1123,40 @@ fn letters_are_as_wide_as_their_pictures() {
     };
     for c in ('A'..='Z').chain('a'..='z').chain('0'..='9').chain("ÄÖÜäöüßîï".chars()) {
         assert!((scale(c) / scale('H') - 1.0).abs() < 0.01, "{c}: {}", scale(c) / scale('H'));
+    }
+}
+
+/// Lines that break at the width of the window count too: the buttons stay below the text in every language.
+#[test]
+#[ignore]
+fn the_buttons_of_a_question_stay_below_its_text() {
+    use tmf_menu::{scene, screens, set::MenuSet};
+
+    let dir = tmf_paths::find_packs(None).expect("Packs folder");
+    let packs = tmf_pak::PackSet::open(&dir).expect("packs");
+    for lang in ["en", "de", "fr", "ru"] {
+        let set = MenuSet::load(&packs, &tmf_paths::game_dir_of(&dir), lang).expect("menu set");
+        let long = "A question of many words that is written in one line and has to break at the width of the window, once more and again.";
+        for (w, h) in [(1920, 1080), (2560, 1440), (1280, 1024)] {
+            let page = screens::Screen::new(&set, "FrameNetworkLan").unwrap();
+            let key = screens::network_key(page, &set).unwrap();
+            for (name, s) in [("key", key), ("long", screens::ask_yes_no(&set, long).unwrap()), ("short", screens::ask_yes_no(&set, "Quit?").unwrap())] {
+                let quads = |hidden: &[&str]| {
+                    let mut r = s.runtime.clone();
+                    hidden.iter().for_each(|i| r.hide(i));
+                    scene::draw(&s.root, &set.assets, &r, w, h).quads.iter().map(|q| (format!("{q:?}"), q.rect)).collect::<Vec<_>>()
+                };
+                let only = |all: &[(String, [f32; 4])], less: &[(String, [f32; 4])]| -> Vec<[f32; 4]> {
+                    all.iter().filter(|q| !less.iter().any(|o| o.0 == q.0)).map(|q| q.1).collect()
+                };
+                let (all, no_text) = (quads(&[]), quads(&["LabelMessage"]));
+                let text = only(&all, &no_text);
+                let buttons = only(&no_text, &quads(&["LabelMessage", "ButtonYes", "ButtonNo"]));
+                assert!(!text.is_empty() && !buttons.is_empty(), "{lang} {name}");
+                let bottom = text.iter().map(|r| r[3]).fold(f32::MIN, f32::max);
+                let top = buttons.iter().map(|r| r[1]).fold(f32::MAX, f32::min);
+                assert!(bottom <= top, "{lang} {name} {w}x{h}: text to {bottom}, buttons from {top}");
+            }
+        }
     }
 }

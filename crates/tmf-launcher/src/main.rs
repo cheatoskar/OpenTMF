@@ -28,6 +28,7 @@ mod system;
 mod theme;
 mod thumbs;
 mod tracks;
+mod turning;
 mod update;
 mod widgets;
 
@@ -255,7 +256,9 @@ impl ApplicationHandler for App {
                 };
                 let state = &mut self.state;
                 let repaint = g.drv.frame(|ui| state.ui(ui));
-                self.next_frame = Instant::now() + repaint.clamp(ANIMATION_FRAME, IDLE_FRAME);
+                // A page on its way follows the screen, which then sets the pace.
+                let least = if state.turning.moves() { Duration::ZERO } else { ANIMATION_FRAME };
+                self.next_frame = Instant::now() + repaint.clamp(least, IDLE_FRAME);
                 state.flush(&g.drv.ctx);
                 let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("launcher") });
@@ -350,7 +353,7 @@ impl Shots<'_> {
 fn installed_tracks() -> Vec<(String, thumbs::Source)> {
     let dirs: Vec<PathBuf> = tmf_paths::campaigns_dir().into_iter().collect();
     let scan = tmf_library::campaigns_whole_in(&dirs, None);
-    let named = scan.campaigns.iter().flat_map(|c| c.tracks()).filter(|t| !t.name_clean.starts_with("Base")).filter_map(|t| {
+    let named = scan.campaigns.iter().flat_map(|c| c.tracks()).filter(|t| t.environment.can_be_raced() && !t.name_clean.starts_with("Base")).filter_map(|t| {
         let p = t.thumbnail?;
         Some((t.name_clean.clone(), thumbs::Source::Track { path: PathBuf::from(&t.path), offset: p.offset, len: p.len }))
     });
@@ -383,6 +386,7 @@ fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
             pages::servers::sample(&mut state.servers);
         }
         play_shots(&mut out, &mut state)?;
+        turning_shots(&mut out, &mut state)?;
         page_shots(&mut out, &mut state)?;
         if e.has_mods() {
             servers_shots(&mut out, &mut state)?;
@@ -403,6 +407,9 @@ fn play_shots(out: &mut Shots, state: &mut LauncherState) -> Result<(), String> 
     if state.edition.has_mods() {
         out.of(state, "play-no-mods")?;
         pages::mods::sample(&mut state.mods);
+        let installed = std::mem::take(&mut state.mods.packages);
+        out.of(state, "play-hub")?;
+        state.mods.packages = installed;
         state.servers.last_joined = "192.0.2.10:2350".into();
         state.servers.favourites = vec![tmf_mp::favourites::Favourite { name: "Sample server".into(), address: "192.0.2.11:2350".into() }];
     }
@@ -413,6 +420,22 @@ fn play_shots(out: &mut Shots, state: &mut LauncherState) -> Result<(), String> 
     state.play.news_open = true;
     out.of(state, "play-news")?;
     state.play.news_open = false;
+    Ok(())
+}
+
+/// On the way from one page to the next.
+fn turning_shots(out: &mut Shots, state: &mut LauncherState) -> Result<(), String> {
+    for (name, from, to, t) in [("early", Page::Play, Page::Tracks, 0.12), ("late", Page::Play, Page::Tracks, 0.4), ("up", Page::Servers, Page::Tracks, 0.2), ("fade", Page::Graphics, Page::Racing, 0.2)] {
+        state.go(from);
+        settle(&mut out.drv, state);
+        state.go(to);
+        state.turning.shot_t = Some(t);
+        out.of(state, &format!("turning-{name}"))?;
+        state.turning.shot_t = Some(1.0);
+        settle(&mut out.drv, state);
+        state.turning.shot_t = None;
+    }
+    state.go(Page::Play);
     Ok(())
 }
 
@@ -499,7 +522,7 @@ fn mods_shots(out: &mut Shots, state: &mut LauncherState) -> Result<(), String> 
         out.of(state, &format!("mods-change-{:03}", (t * 100.0) as u32))?;
     }
     state.mods_view.shot_t = None;
-    for a in &tmf_ui::addons::ALL {
+    for a in tmf_ui::addons::modes() {
         state.mods_view.jump(ModKey::Addon(a.id));
         out.of(state, &format!("mods-addon-{}", a.id))?;
     }

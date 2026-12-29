@@ -1113,6 +1113,17 @@ fn skip_inline_ghost(r: &mut Reader<'_>) -> Result<Vec<u8>, Error> {
     Err(Error::Truncated(r.c.pos))
 }
 
+/// Older blocks hold the camera's place in the car's list instead of its name; the exe puts the name in once the car is
+/// there and takes the first camera for a place the list does not have. The lists of StadiumCar and CoastCar.
+fn numbered_camera(place: i32) -> &'static str {
+    match place {
+        -1 => "<Default>",
+        1 => "Close",
+        2 => "Internal",
+        _ => "Behind",
+    }
+}
+
 fn read_block_body(r: &mut Reader<'_>, class: u32) -> Result<Block, Error> {
     let mut block = None;
     let mut text_color = [1.0; 3];
@@ -1124,11 +1135,9 @@ fn read_block_body(r: &mut Reader<'_>, class: u32) -> Result<Block, Error> {
             (0x0308_4000, 0x0308_4003) => {
                 Block::CameraGame { start: r.f32()?, end: r.f32()?, camera: r.id()?, clip_ent_id: r.i32()? }
             }
-            // A number instead of the camera's name, which nothing in the exe reads: the block keeps the name of a new one.
             (0x0308_4000, 0x0308_4001) => {
                 let (start, end) = (r.f32()?, r.f32()?);
-                r.u32()?;
-                Block::CameraGame { start, end, camera: "<Default>".into(), clip_ent_id: r.i32()? }
+                Block::CameraGame { start, end, camera: numbered_camera(r.i32()?).into(), clip_ent_id: r.i32()? }
             }
             (0x030A_B000, 0x030A_B000) => Block::Fade {
                 keys: r.list(8, |r| Ok(FadeKey { time: r.f32()?, opacity: r.f32()? }))?,
@@ -1332,12 +1341,12 @@ mod tests {
     #[test]
     fn decodes_a_clip_group_of_an_old_track() {
         let mut b = Vec::new();
-        // As in PlatformC1: no intro, a group of one clip with one camera track, no clip at the end.
+        // As in IslandC1: no intro, a group of one clip with one camera track, no clip at the end.
         for x in [0x2400_3021, u32::MAX, 3, 0x2407_7000, 0x2407_7002, 10, 1, 4, 0x2407_6000, 0x2407_6003, 10, 1, 5, 0x2406_1000, 0x2406_1001, 1] {
             w(&mut b, x);
         }
         b.push(b'T');
-        for x in [10, 1, 6, 0x2406_D000, 0x2406_D001, 0, 3f32.to_bits(), 1, 7, crate::gbx::FACADE, 0x2406_9000] {
+        for x in [10, 1, 6, 0x2406_D000, 0x2406_D001, 0, 3f32.to_bits(), 2, 7, crate::gbx::FACADE, 0x2406_9000] {
             w(&mut b, x);
         }
         for x in [0x2406_1002, 1, 0x2406_1003, 2, crate::gbx::FACADE, 4] {
@@ -1356,7 +1365,8 @@ mod tests {
         assert_eq!(g.triggers, [ClipTrigger { coords: vec![[10, 5, 11], [10, 5, 12]], unknown: [9, 9, 9, 0], ..Default::default() }]);
         let t = &g.clips[0].tracks[0];
         assert_eq!((g.clips[0].name.as_str(), t.name.as_str(), t.keep_playing, t.extra[1]), ("Clip", "T", true, 2));
-        assert_eq!(t.blocks, [Block::CameraGame { start: 0.0, end: 3.0, camera: "<Default>".into(), clip_ent_id: 7 }]);
+        assert_eq!(t.blocks, [Block::CameraGame { start: 0.0, end: 3.0, camera: "Internal".into(), clip_ent_id: 7 }]);
+        assert_eq!([-1, 0, 1, 2, 3].map(numbered_camera), ["<Default>", "Behind", "Close", "Internal", "Behind"]);
     }
 
     #[test]

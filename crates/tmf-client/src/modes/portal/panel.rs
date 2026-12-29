@@ -39,6 +39,11 @@ fn look_of(path: &str) -> Option<Look> {
 /// Ending of the names of what is stuck on a surface.
 pub const GLUED: &str = "notcollidable";
 
+/// The blades that stand on the lawn of the Stadium. A car drives through them (`cars_drive_through_the_blades_of_the_lawn`).
+pub fn is_blades(material: &Material) -> bool {
+    name_of(&material.source_path) == "stadiumgrassfence"
+}
+
 /// Name of a material without folder and ending, in lower case.
 pub fn name_of(source_path: &str) -> String {
     let file = source_path.rsplit(['\\', '/']).next().unwrap_or_default();

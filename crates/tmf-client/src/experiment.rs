@@ -1,7 +1,8 @@
 //! Which game modes run in the current race (docs/MODI-AUFTRAG.md, `tmf_ui::addons`). A mode is on if
 //! - `TMF_EXPERIMENT=<name>,<name>` names it (for tests, in every race), or
 //! - the track asks for it, whether or not the player has the add-on, or
-//! - the player has the add-on and chose the mode for this race; an add-on that only changes the view needs no choice.
+//! - the player has the add-on, or it is a part that is always there, and chose the mode for this race; First Person, which
+//!   only changes the view, needs no choice.
 //!
 //! With none of these the client behaves as released.
 
@@ -11,35 +12,31 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use tmf_modes::catalog;
 use tmf_modes::options::{Options, RaceModes};
 use tmf_mp::game::{Play, clash};
-use tmf_ui::addons::{self, Addons};
+use tmf_ui::addons::{self, Addons, Kind};
 
 static NAMES: LazyLock<Vec<String>> = LazyLock::new(|| parse(&std::env::var("TMF_EXPERIMENT").unwrap_or_default()));
 /// The simulation threads read it every tick.
-static NOW: Race = Race { bits: AtomicU32::new(0), track: AtomicU32::new(0), hidden: AtomicU32::new(0) };
+static NOW: Race = Race { bits: AtomicU32::new(0), track: AtomicU32::new(0) };
 
 /// The modes of the current race, a bit for each of [`all_modes`].
 struct Race {
     bits: AtomicU32,
     /// Those of them the track asked for.
     track: AtomicU32,
-    /// Modes that only change the view and that the player switched off in the game, until it is closed.
-    hidden: AtomicU32,
 }
 
 impl Race {
     fn begin(&self, added: &Addons, track: &[&str], chosen: &RaceModes, play: Play) {
         let bits = race_bits(added, track, &picked(added, chosen, play));
-        self.bits.store(bits & !self.hidden.load(Ordering::Relaxed), Ordering::Release);
+        self.bits.store(bits, Ordering::Release);
         self.track.store(track.iter().fold(0, |b, m| b | bit(m)), Ordering::Relaxed);
     }
 
     fn set_view(&self, mode: &str, on: bool) {
         let b = bit(mode) & !run_bits();
         if on {
-            self.hidden.fetch_and(!b, Ordering::Relaxed);
             self.bits.fetch_or(b, Ordering::AcqRel);
         } else {
-            self.hidden.fetch_or(b, Ordering::Relaxed);
             self.bits.fetch_and(!b, Ordering::AcqRel);
         }
     }
@@ -62,7 +59,7 @@ fn parse(list: &str) -> Vec<String> {
 
 /// Every mode with whether it only changes the view.
 fn all_modes() -> impl Iterator<Item = (&'static str, bool)> {
-    addons::ALL.iter().flat_map(|a| a.modes.iter().map(move |m| (*m, a.view_only)))
+    addons::ALL.iter().flat_map(|a| a.modes.iter().map(move |m| (*m, a.kind == Kind::View)))
 }
 
 fn bit(mode: &str) -> u32 {
@@ -93,8 +90,18 @@ pub fn of_the_track(mode: &str) -> bool {
     NOW.track.load(Ordering::Relaxed) & bit(mode) != 0
 }
 
-/// Switches a mode that only changes the view, at once and for the races to come. Others belong to a race from its
-/// first tick to its last and are left alone.
+/// The modes the track of the current race asked for that change its runs.
+pub fn asked() -> Vec<&'static str> {
+    let bits = NOW.track.load(Ordering::Relaxed) & run_bits();
+    all_modes().map(|(m, _)| m).filter(|m| bits & bit(m) != 0).collect()
+}
+
+pub fn changes_runs(mode: &str) -> bool {
+    bit(mode) & run_bits() != 0
+}
+
+/// Switches a mode that only changes the view, at once; the races to come follow the settings. Others belong to a race from
+/// its first tick to its last and are left alone.
 pub fn set_view(mode: &str, on: bool) {
     NOW.set_view(mode, on);
 }
@@ -132,6 +139,16 @@ pub const CHOICES: [&str; catalog::MODES.len()] = {
     }
     names
 };
+
+/// Whether the player has what this mode needs.
+pub fn unlocks(added: &Addons, mode: &str) -> bool {
+    added.unlocks(mode)
+}
+
+/// Something of the checklist goes with a race alone, so the player is asked before it.
+pub fn asks_alone(added: &Addons) -> bool {
+    choices(added).into_iter().any(|m| clash(Play::Alone, m).is_none())
+}
 
 /// The checklist with these add-ons. Not everything in it goes with every race, see [`clash`].
 pub fn choices(added: &Addons) -> Vec<&'static str> {
@@ -226,7 +243,7 @@ mod tests {
     fn a_race_keeps_its_modes_until_the_next_one() {
         let all = added(&["portal", "collision", "firstperson"]);
         let none = RaceModes::default();
-        let r = Race { bits: AtomicU32::new(0), track: AtomicU32::new(0), hidden: AtomicU32::new(0) };
+        let r = Race { bits: AtomicU32::new(0), track: AtomicU32::new(0) };
         r.begin(&all, &NONE, &none, Play::Race);
         assert!(!r.changes_the_run() && r.on("firstperson"), "an ordinary run");
         // Nothing but a new race brings a mode that changes the run, or takes it away.
@@ -234,8 +251,8 @@ mod tests {
         r.set_view("firstperson", false);
         assert!(!r.changes_the_run() && !r.on("portal") && !r.on("firstperson"));
 
-        r.begin(&all, &NONE, &chosen(&["portal"]), Play::Race);
-        assert!(r.changes_the_run() && r.on("portal") && !r.on("firstperson"), "the view stays as the player left it");
+        r.begin(&added(&["portal", "collision"]), &NONE, &chosen(&["portal"]), Play::Race);
+        assert!(r.changes_the_run() && r.on("portal") && !r.on("firstperson"), "the view is what the settings say");
         r.set_view("portal", false);
         assert!(r.changes_the_run() && r.on("portal"), "this run counts for no record any more");
 
@@ -282,7 +299,32 @@ mod tests {
     fn what_was_taken_off_in_the_launcher_does_not_count() {
         let c = chosen(&["items", "portal"]);
         assert_eq!(picked(&added(&["portal"]), &c, Play::Race), ["portal"]);
-        assert!(picked(&added(&[]), &c, Play::Race).is_empty() && choices(&added(&[])).is_empty());
+        assert!(picked(&added(&[]), &c, Play::Race).is_empty());
+    }
+
+    #[test]
+    fn with_nothing_added_a_race_is_the_original_and_nobody_is_asked() {
+        // What a file from before may hold changes nothing.
+        for a in [added(&[]), added(&["machines", "track3d", "collision", "firstperson"])] {
+            assert!(!asks_alone(&a));
+            for play in Play::ALL {
+                let r = Race { bits: AtomicU32::new(0), track: AtomicU32::new(0) };
+                r.begin(&a, &NONE, &RaceModes::default(), play);
+                assert!(!r.changes_the_run(), "{play:?}");
+            }
+        }
+        for id in ["kart", "portal", "football"] {
+            assert!(asks_alone(&added(&[id])), "{id}");
+        }
+    }
+
+    #[test]
+    fn collisions_can_be_ticked_without_an_addon() {
+        let (none, c) = (added(&[]), chosen(&["collision", "items"]));
+        assert_eq!(choices(&none), ["collision"]);
+        assert_eq!(picked(&none, &c, Play::Race), ["collision"]);
+        assert!(picked(&none, &c, Play::Alone).is_empty(), "alone there is nobody to hit");
+        assert_eq!(presets(&none, Play::Cup).into_iter().map(|(n, _)| n).collect::<Vec<_>>(), ["Cup with collisions"]);
     }
 
     #[test]
@@ -301,7 +343,7 @@ mod tests {
 
     #[test]
     fn presets_need_their_addons_and_are_found_by_their_modes() {
-        let a = added(&["kart", "collision"]);
+        let a = added(&["kart"]);
         let names: Vec<_> = presets(&a, Play::Cup).into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["Kart Cup", "Kart Cup without collisions", "Cup with collisions"]);
         assert_eq!(preset_of(&a, Play::Cup, &["collision", "items"]).as_deref(), Some("Kart Cup"));
@@ -311,6 +353,6 @@ mod tests {
     #[test]
     fn a_choice_needs_the_addon() {
         assert_eq!(race_bits::<&str>(&added(&[]), &[], &[]), 0);
-        assert_eq!(race_bits(&added(&["kart"]), &[], &["items", "collision"]), bit("items"));
+        assert_eq!(race_bits(&added(&["kart"]), &[], &["items", "portal"]), bit("items"));
     }
 }

@@ -13,6 +13,14 @@ default = ["physics"]
 physics = ["dep:tmf-physics", "dep:tmf-physics-sys", "dep:tmf-paths"]
 
 [[test]]
+name = "campaigns"
+required-features = ["physics"]
+
+[[test]]
+name = "stunts"
+required-features = ["physics"]
+
+[[test]]
 name = "real_data"
 required-features = ["physics"]
 

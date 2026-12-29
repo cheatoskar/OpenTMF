@@ -1,13 +1,14 @@
-//! Where a track has water.
+//! Where a track has water, and the camera that keeps above it.
 //!
 //! Sources (Nations exe with its map file): analysis of the original executable,
 //! analysis of the original executable; the collection's values from `Collections\*.TMCollection.Gbx`,
-//! chunk 0x0303301e.
+//! chunk 0x0303301e. The camera: analysis of the original executable,
+//! analysis of the original executable.
 
 use std::collections::HashMap;
 
-use glam::{Mat4, Vec3};
-use tmf_scene::{RenderLayer, RenderScene};
+use glam::{Mat3, Mat4, Quat, Vec3};
+use tmf_scene::{CameraPose, RenderLayer, RenderScene};
 
 /// Horizontal size of a block cell; the original's water map has one entry per cell.
 const CELL: f32 = 32.0;
@@ -86,6 +87,58 @@ impl Water {
     }
 }
 
+/// The camera counts as below the surface from this far above it on (`OverrideCamVal`: 0.5 to switch the water camera
+/// on, 2.0 to switch it off again); the picture and the sound switch at the surface itself (analysis of the original executable).
+const ENTER: f32 = 0.5;
+const LEAVE: f32 = 2.0;
+/// Height of the water camera above the surface, its distance from the car on the plane, its field of view.
+const ABOVE: f64 = 4.0;
+const MIN_DIST: f32 = 4.5;
+const MAX_DIST: f32 = 6.5;
+const FOV: f32 = 75.0;
+
+/// The camera that takes over from "Behind" and "Close" near the water.
+#[derive(Clone, Debug, Default)]
+pub struct WaterCamera {
+    on: bool,
+    /// Its last position: it is dragged behind the car as on a rope, also from where it was the last time.
+    at: Vec3,
+}
+
+impl WaterCamera {
+    pub fn off(&mut self) {
+        self.on = false;
+    }
+
+    /// The pose in place of the race camera's at `eye`, `None` while that one is dry.
+    pub fn pose(&mut self, water: &Water, eye: Vec3, car: Vec3, rot: Quat) -> Option<CameraPose> {
+        let level = water.over(eye, if self.on { LEAVE } else { ENTER });
+        self.on = level.is_some();
+        let origin = Vec3::new(car.x, (f64::from(level?) + ABOVE) as f32, car.z);
+        let f = rot * Vec3::Z;
+        let ahead = Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::Z);
+        let mut away = self.at - origin;
+        away.y = 0.0;
+        if away.length_squared() <= 1e-10 {
+            away = -ahead * MIN_DIST;
+        }
+        self.at = origin + away.normalize() * away.length().clamp(MIN_DIST, MAX_DIST);
+        let to = car - self.at;
+        let look = Vec3::new(to.x, 0.5 * to.y, to.z).normalize();
+        let side = Vec3::Y.cross(look).normalize();
+        let up = look.cross(side);
+        Some(CameraPose {
+            position: self.at.to_array(),
+            rotation: Quat::from_mat3(&Mat3::from_cols(side, up, look)).to_array(),
+            forward: look.to_array(),
+            up: up.to_array(),
+            fov_deg: FOV,
+            near: None,
+            far: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +169,40 @@ mod tests {
         let coast = Water::of(&pool(), "Coast", |m| m == 0);
         assert_eq!(coast.over(Vec3::new(40.0, -0.4, 40.0), 0.5), Some(5.0));
         assert_eq!(coast.over(Vec3::new(40.0, -0.6, 40.0), 0.5), None, "below the water of the collection");
+    }
+
+    #[test]
+    fn the_water_camera_switches_with_a_margin_and_stays_above() {
+        let w = Water::of(&pool(), "Stadium", |m| m == 0);
+        let mut c = WaterCamera::default();
+        let car = Vec3::new(45.0, 1.0, 45.0);
+        let at = |c: &mut WaterCamera, y: f32| c.pose(&w, Vec3::new(45.0, y, 40.0), car, Quat::IDENTITY).map(|p| Vec3::from_array(p.position));
+        assert_eq!(at(&mut c, 5.6), None);
+        let p = at(&mut c, 5.4).expect("on");
+        assert_eq!(p.y, 9.0);
+        assert!((Vec3::new(p.x, car.y, p.z).distance(car) - MAX_DIST).abs() < 1e-3);
+        assert!(at(&mut c, 6.9).is_some(), "on until 2 m above the water");
+        assert_eq!(at(&mut c, 7.1), None);
+        assert_eq!(at(&mut c, 6.9), None, "and on again only at 0.5 m");
+    }
+
+    #[test]
+    fn the_water_camera_is_dragged_along() {
+        let w = Water::of(&pool(), "Stadium", |m| m == 0);
+        let mut c = WaterCamera { on: true, at: Vec3::new(45.0, 9.0, 40.0) };
+        let eye = Vec3::new(45.0, 3.0, 40.0);
+        let pose = c.pose(&w, eye, Vec3::new(45.0, 1.0, 45.0), Quat::IDENTITY).unwrap();
+        assert!(Vec3::from_array(pose.position).distance(Vec3::new(45.0, 9.0, 40.0)) < 1e-4, "5 m lie between 4.5 and 6.5");
+        // Half the drop to the car: (0, -4, 5).
+        assert!(Vec3::from_array(pose.forward).distance(Vec3::new(0.0, -4.0, 5.0).normalize()) < 1e-5);
+        assert!((Quat::from_array(pose.rotation) * Vec3::Z).distance(Vec3::from_array(pose.forward)) < 1e-5);
+        c.pose(&w, eye, Vec3::new(45.0, 1.0, 50.0), Quat::IDENTITY);
+        assert!((c.at.z - 43.5).abs() < 1e-3, "pulled at 6.5 m");
+        c.pose(&w, eye, Vec3::new(45.0, 1.0, 46.0), Quat::IDENTITY);
+        assert!((c.at.z - 41.5).abs() < 1e-3, "pushed at 4.5 m");
+        // The car right below it: behind the car.
+        let above = Vec3::new(45.0, 1.0, c.at.z);
+        c.pose(&w, eye, above, Quat::IDENTITY);
+        assert!((c.at.z - (above.z - MIN_DIST)).abs() < 1e-3);
     }
 }

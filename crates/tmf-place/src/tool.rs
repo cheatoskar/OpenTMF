@@ -314,6 +314,11 @@ impl Placer {
         self.tool
     }
 
+    /// The face under the pointer.
+    pub fn pointer(&self) -> Option<Hit> {
+        self.pointer
+    }
+
     pub fn set_tool(&mut self, tool: Tool) {
         self.cancel();
         self.tool = tool;

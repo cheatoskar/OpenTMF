@@ -429,7 +429,7 @@ fn special(r: &mut Reader, f: &mut F, c: u32) -> Result<bool, String> {
                 run(r, f, c, "u32")?;
             }
             if c == 0x0702_b002 {
-                run(r, f, c, "u32 icon_border=f32 f32")?;
+                run(r, f, c, "u32 icon_border=f32 icon_border_y=f32")?;
             }
         }
         0x0701_0000..=0x0701_0005 => {

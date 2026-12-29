@@ -2,12 +2,13 @@
 
 use egui::{Color32, Rect, Ui, vec2};
 use tmf_modes::objects::Object;
+use tmf_modes::portals::Places;
 use tmf_place::{Item, Text, Tool};
 use winit::keyboard::KeyCode;
 
 use crate::keys::Key;
 use crate::panel::{self, Kit, WIDTH};
-use crate::placing::{Act, Notice, Placing};
+use crate::placing::{Act, Notice, Pick, Placing};
 use crate::symbols::Sym;
 use crate::toolbox::{Cell, cell, cells};
 
@@ -61,6 +62,15 @@ pub fn tools(ui: &mut Ui, p: &mut Placing, kit: &mut Kit, acts: &mut Vec<Act>) {
             acts.push(Act::Grid);
         }
     }
+    if tool == Tool::Surface {
+        if let Some(i) = kit.row(ui, &["|Place|Rectangle", "|Place|One block", "|Place|All of its kind"], |i| Pick::ALL[i] == p.pick) {
+            acts.push(Act::Pick(Pick::ALL[i]));
+        }
+        if p.pick != Pick::Free {
+            kit.hint(ui, "Click a block to allow portals on it, click it again to forbid them. Blocks that are built later are not included.");
+        }
+        places(ui, p, kit, acts);
+    }
     // One step back for the whole drag of a number.
     if p.placer.edited && !ui.input(|i| i.pointer.any_down()) {
         p.placer.edited = false;
@@ -80,6 +90,9 @@ pub fn tools(ui: &mut Ui, p: &mut Placing, kit: &mut Kit, acts: &mut Vec<Act>) {
         if p.tools.portals && kit.button(ui, "Drivers place portals", p.portals_for_all(), WIDTH) {
             acts.push(Act::PortalsForAll(!p.portals_for_all()));
         }
+        if p.tools.portals && p.portals_for_all() {
+            places(ui, p, kit, acts);
+        }
         if let Some(i) = kit.row(ui, &["|Place|Test drive", "|Place|Check"], |_| false) {
             acts.push(if i == 0 { Act::Drive } else { Act::Check });
         }
@@ -96,6 +109,15 @@ pub fn tools(ui: &mut Ui, p: &mut Placing, kit: &mut Kit, acts: &mut Vec<Act>) {
         acts.push(Act::Show(i));
     }
     debug_assert!(tool != Tool::Start, "blocks bring the start");
+}
+
+/// Where the drivers may place portals.
+fn places(ui: &mut Ui, p: &Placing, kit: &mut Kit, acts: &mut Vec<Act>) {
+    kit.hint(ui, "|Place|Portals are allowed");
+    let now = p.placer.plan.portal_places();
+    if let Some(i) = kit.row(ui, &["|Place|Everywhere", "|Place|On blocks", "|Place|On portal surfaces"], |i| Places::ALL[i] == now) {
+        acts.push(Act::PortalPlaces(Places::ALL[i]));
+    }
 }
 
 /// Turning, width, order and removal, each only where the thing has it.

@@ -92,6 +92,8 @@ pub struct Aim {
 pub struct PortalFrame {
     pub on: bool,
     pub doors: Vec<Door>,
+    /// Those of recorded runs: drawn faintly, and nothing goes through them.
+    pub past: Vec<Door>,
     /// By view.
     pub aims: Vec<Option<Aim>>,
 }
@@ -104,6 +106,10 @@ impl Door {
     fn quad(&self) -> PortalQuad {
         quad(&self.at, self.color, self.rim, self.marks, PortalLook::Closed)
     }
+
+    fn faint(&self) -> PortalQuad {
+        PortalQuad { look: PortalLook::Faint, ..self.quad() }
+    }
 }
 
 /// The viewer's camera on the far side of `a`, looking out of `b`. What it shows first is where the quad of `a` hangs, or
@@ -114,12 +120,12 @@ fn far_side(a: &Portal, b: &Portal, cam: &Camera, v: &View) -> PortalCamera {
     PortalCamera { camera, plane: b.normal.extend(-b.normal.dot(b.center) - CLIP), shrink: v.shrink, plain: v.plain }
 }
 
-/// The doors as seen out of `exit`. That itself, and what else does not rise above its surface, is not in the picture: it
-/// would hang right in front of the camera.
-fn seen_out_of(exit: &Portal, doors: &[Door]) -> Vec<PortalQuad> {
+/// The doors as seen out of `exit`, behind them those of `past` and where the viewer aims. The exit itself, and what else does
+/// not rise above its surface, is not in the picture: it would hang right in front of the camera.
+fn seen_out_of(exit: &Portal, doors: &[Door], past: &[Door], aim: Option<PortalQuad>) -> Vec<PortalQuad> {
     let plane = front_of(exit);
     let rises = |q: &PortalQuad| [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].iter().any(|(x, y)| plane.dot((q.center + q.right * (q.half.x * x) + q.up * (q.half.y * y)).extend(1.0)) > 2.0 * LIFT);
-    doors.iter().map(Door::quad).map(|q| PortalQuad { look: if rises(&q) { q.look } else { PortalLook::Unseen }, ..q }).collect()
+    doors.iter().map(Door::quad).chain(past.iter().map(Door::faint)).chain(aim).map(|q| PortalQuad { look: if rises(&q) { q.look } else { PortalLook::Unseen }, ..q }).collect()
 }
 
 /// Entries of a view's objects and the plane they are drawn in front of ([`tmf_render::SceneRenderer::set_cuts`]).
@@ -244,6 +250,7 @@ pub(crate) fn draw(scene: &mut SceneRenderer, portals: &PortalFrame, of: usize, 
     let doors = &portals.doors;
     let shares: Vec<f32> = doors.iter().map(|d| share(d, cam)).collect();
     let views = plan(&shares, portals.aims.len());
+    let aim = portals.aims.get(of).copied().flatten().map(|a| quad(&a.at, a.color, if a.taken { PortalRim::Dashed } else { PortalRim::Plain }, 0, PortalLook::Ring));
     let window = scene.portal_window(cam);
     let mut quads: Vec<PortalQuad> = doors.iter().map(Door::quad).collect();
     // What each view shows: its image, the way there and the doors in it.
@@ -252,7 +259,7 @@ pub(crate) fn draw(scene: &mut SceneRenderer, portals: &PortalFrame, of: usize, 
         let Some(to) = doors[v.door].to else { continue };
         let far = far_side(&doors[v.door].at, &to, cam, &v);
         if let Some(w) = window.behind(&quads[v.door], &far) {
-            shown.push((v, far, w, seen_out_of(&to, doors)));
+            shown.push((v, far, w, seen_out_of(&to, doors, &portals.past, aim)));
         }
     }
     let mut seen = Vec::new();
@@ -265,7 +272,7 @@ pub(crate) fn draw(scene: &mut SceneRenderer, portals: &PortalFrame, of: usize, 
         for Inner { view, .. } in inner.iter().filter(|i| i.outer == k) {
             let Some(to) = doors[view.door].to else { continue };
             let farther = far_side(&doors[view.door].at, &to, &far.camera, view);
-            if let Some(look) = scene.render_portal_view(of, view.slot, &w, &inside[view.door], &farther, &seen_out_of(&to, doors), dynamic) {
+            if let Some(look) = scene.render_portal_view(of, view.slot, &w, &inside[view.door], &farther, &seen_out_of(&to, doors, &portals.past, aim), dynamic) {
                 inside[view.door].look = look;
             }
         }
@@ -273,10 +280,8 @@ pub(crate) fn draw(scene: &mut SceneRenderer, portals: &PortalFrame, of: usize, 
             quads[v.door].look = look;
         }
     }
-    if let Some(a) = portals.aims.get(of).copied().flatten() {
-        let rim = if a.taken { PortalRim::Dashed } else { PortalRim::Plain };
-        quads.push(quad(&a.at, a.color, rim, 0, PortalLook::Ring));
-    }
+    quads.extend(portals.past.iter().map(Door::faint));
+    quads.extend(aim);
     scene.set_portals(&quads);
 }
 
@@ -385,8 +390,8 @@ mod tests {
         let b = Portal::new(Vec3::new(0.0, 2.5, 30.0), Vec3::NEG_Z, Vec3::Y);
         let beside = Portal::new(b.center + Vec3::X * 6.0, b.normal, Vec3::Y);
         let floor = Portal::new(Vec3::new(0.0, 0.0, 15.0), Vec3::Y, Vec3::Z);
-        let looks: Vec<_> = seen_out_of(&b, &[door(a, b), door(b, a), door(beside, a), door(floor, a)]).iter().map(|q| q.look).collect();
-        assert_eq!(looks, [PortalLook::Closed, PortalLook::Unseen, PortalLook::Unseen, PortalLook::Closed]);
+        let looks: Vec<_> = seen_out_of(&b, &[door(a, b), door(b, a), door(beside, a), door(floor, a)], &[door(floor, a), door(b, a)], None).iter().map(|q| q.look).collect();
+        assert_eq!(looks, [PortalLook::Closed, PortalLook::Unseen, PortalLook::Unseen, PortalLook::Closed, PortalLook::Faint, PortalLook::Unseen]);
         // The second time through, the camera is as far behind again.
         let cam = camera(Vec3::new(0.0, 2.5, 10.0), Vec3::NEG_Z);
         let v = View { door: 0, slot: 0, shrink: 1, plain: true };

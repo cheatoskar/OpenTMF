@@ -1037,7 +1037,7 @@ fn load_fv(a: &Args) -> Result<Loaded, String> {
             let mut last = None;
             for _ in 0..2 {
                 let s = sim.step(1).map_err(|e| e.to_string())?;
-                audio_ticks.push(tmf_render::video_audio::AudioTick::new(s.clone(), sim.wheel_ground(), sim.wheel_slip(), sim.turbo_type()));
+                audio_ticks.push(tmf_render::video_audio::AudioTick::new(s.clone(), sim.wheel_ground(), sim.turbo_type()));
                 last = Some(s);
             }
             last.expect("two ticks")
@@ -2178,10 +2178,17 @@ fn export_video(a: &Args, out: &std::path::Path, r: &mut SceneRenderer, loaded: 
         return Err("cancelled".into());
     }
     let path = &loaded.path;
+    let water = r.water().clone();
+    let mut water_cam = tmf_render::water::WaterCamera::default();
     let scene_at = move |t: f64| match path {
         Path::Car { .. } => {
             let pose = path.blended(t);
-            (Path::chase_camera(&pose.car, aspect), Path::pose_objects(&pose, dynset))
+            let mut cam = Path::chase_camera(&pose.car, aspect);
+            if let Some(p) = water_cam.pose(&water, cam.position, Vec3::from_array(pose.car.position), Quat::from_array(pose.car.rotation)) {
+                let eye = Vec3::from_array(p.position);
+                cam = Camera::look_at(eye, eye + Vec3::from_array(p.forward), p.fov_deg.to_radians(), aspect, 0.3, 6000.0);
+            }
+            (cam, Path::pose_objects(&pose, dynset))
         }
         _ => {
             let at = path.at_seconds(t as f32);

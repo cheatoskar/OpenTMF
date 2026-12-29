@@ -66,7 +66,10 @@ By default a portal sticks to every even surface. A track can name the materials
 portal on StadiumCircuit StadiumRoadTurbo
 ```
 
-These surfaces then look the same on the whole track: pale panels with an oval the size of a portal. Everything else keeps the
+`portal area` lines name single places instead. `portal on everywhere` allows portals everywhere again and leaves the areas their look;
+with `portal on surfaces` only the areas count.
+
+Surfaces of a named material look the same on the whole track: pale panels with an oval the size of a portal. Everything else keeps the
 look of its block and refuses portals. Give the player a panel wherever a portal helps, and nothing where it would skip the
 track. Useful to know:
 

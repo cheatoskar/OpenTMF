@@ -24,6 +24,27 @@ pub fn challenge_parameters(bytes: &[u8]) -> Result<Option<ChallengeParameters>,
     Ok(find_parameters(&gbx.body))
 }
 
+/// Chunk 0x03093002 of a replay, the track it was driven on, and its id in files from before United.
+const REPLAY_TRACK_CHUNKS: [u32; 2] = [0x0309_3002, 0x2403_F002];
+
+/// Like [`challenge_parameters`], also for a replay: those of the track inside it.
+pub fn scenario_parameters(bytes: &[u8]) -> Result<Option<ChallengeParameters>, Error> {
+    let gbx = Gbx::parse(bytes)?;
+    match embedded_track(&gbx.body) {
+        Some(track) => challenge_parameters(track),
+        None => Ok(find_parameters(&gbx.body)),
+    }
+}
+
+/// The track is the first chunk of a replay body.
+fn embedded_track(body: &[u8]) -> Option<&[u8]> {
+    let word = |at: usize| body.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if !REPLAY_TRACK_CHUNKS.contains(&word(0)?) {
+        return None;
+    }
+    body.get(8..)?.get(..word(4)? as usize)
+}
+
 /// The parameters node sits inline in the non-skippable chunk 0x03043011 behind a collector list whose
 /// length is only known from the class, so the chunk is located by its signature: the times chunk (…004)
 /// followed shortly after by …008. Legacy files put 005/006 between them, newer ones none.
@@ -156,6 +177,17 @@ mod tests {
         w(&mut body, 1234);
         w(&mut body, 0xFACA_DE01);
         assert_eq!(find_parameters(&body), Some(ChallengeParameters { time_limit_ms: 45_000, author_score: 1234 }));
+    }
+
+    #[test]
+    fn a_replay_begins_with_its_track() {
+        let mut body = Vec::new();
+        w(&mut body, 0x0309_3002);
+        w(&mut body, 3);
+        body.extend(b"GBXrest");
+        assert_eq!(embedded_track(&body), Some(&b"GBX"[..]));
+        assert_eq!(embedded_track(&body[..9]), None, "cut off");
+        assert_eq!(embedded_track(&[1; 16]), None, "a track itself");
     }
 
     #[test]

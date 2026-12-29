@@ -233,6 +233,8 @@ mod tests {
     #[ignore = "needs the installed game and TMF_DATA_DIR, where the campaign is written"]
     fn a_campaign_is_driven_from_its_card_to_its_last_track() {
         assert!(std::env::var_os("TMF_DATA_DIR").is_some());
+        // Left by a run that failed.
+        let _ = std::fs::remove_dir_all(records().dir().unwrap().join("campaigns"));
         let mut catalog = Catalog::empty();
         catalog.set_records(records());
         let mut m = started(&catalog);
@@ -296,10 +298,10 @@ mod tests {
             };
         }
         // A medal of the campaign counts on its own page and nowhere else.
-        let result = tmf_rules::RunResult { mode: tmf_rules::GameMode::Race, finish_time_ms: Some(20_000), respawns: 0, stunts_score: None, laps: Vec::new(), splits: Vec::new() };
+        let first = track_files_of(&[c.tracks[0].file.clone()]).swap_remove(0);
+        let result = tmf_rules::RunResult { mode: tmf_rules::GameMode::Race, finish_time_ms: first.gold_ms, respawns: 0, stunts_score: None, laps: Vec::new(), splits: Vec::new() };
         let gold = tmf_rules::PersonalBest { best: Some(result), medal: tmf_rules::Medal::Gold, best_lap_ms: None };
-        let uid = track_files_of(&[c.tracks[0].file.clone()])[0].uid.clone();
-        crate::campaigns::records(&records(), &c.id).save(&uid, &gold).unwrap();
+        crate::campaigns::records(&records(), &c.id).save(&first.uid, &gold).unwrap();
         m.close_race_menu();
         let before = text(&m, "/EntryMedals");
         m.race_left(&catalog);

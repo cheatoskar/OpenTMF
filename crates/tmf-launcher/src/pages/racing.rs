@@ -13,7 +13,7 @@ use crate::widgets::section_card;
 pub fn show(ui: &mut Ui, st: &mut LauncherState, f: &mut Filter) {
     let with_mods = st.edition.has_mods();
     let s = &mut st.settings;
-    // An add-on: the same switch as its card on the Mods page.
+    // Kept among the add-ons, as its tile in the menu on Insert.
     let seat_row = with_mods.then_some((S::CAM3_SEAT(), Some(S::CAM3_SEAT_HINT())));
     let rows = [S::CAM_VIEW(), S::CAM_FOV(), S::CAM_DISTANCE(), S::CAM_HEIGHT(), S::CAM_SMOOTHING(), S::CAM_SHAKE()].map(|l| (l, None));
     if f.any(&rows.into_iter().chain(seat_row).collect::<Vec<_>>()) {

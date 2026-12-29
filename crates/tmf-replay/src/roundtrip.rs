@@ -55,7 +55,7 @@ fn outcome(sim: &ForeverSimulation, snap: &SimSnapshot, splits: SplitRecorder) -
         finish_ms: snap.finish_time_ms.filter(|_| snap.race_completed),
         checkpoints: splits.times,
         respawns: raw.respawn_count,
-        stunts: (raw.has_stunts_score != 0).then_some(raw.stunts_score),
+        stunts: snap.stunts_score,
         end_tick: raw.tick,
         end_ms: raw.time_ms,
         car: raw.car,

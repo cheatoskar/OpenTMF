@@ -364,6 +364,7 @@ impl KeyMap {
 pub struct KeyState {
     map: KeyMap,
     held: HashSet<KeyCode>,
+    pad_flight: Vec<Action>,
 }
 
 impl Default for KeyState {
@@ -374,7 +375,7 @@ impl Default for KeyState {
 
 impl KeyState {
     pub fn new(layout: Layout) -> KeyState {
-        KeyState { map: KeyMap::new(layout), held: HashSet::new() }
+        KeyState { map: KeyMap::new(layout), held: HashSet::new(), pad_flight: Vec::new() }
     }
 
     pub fn map(&self) -> &KeyMap {
@@ -393,12 +394,18 @@ impl KeyState {
         }
     }
 
+    /// [`Pad::flight`] of this picture.
+    pub fn set_pad_flight(&mut self, held: Vec<Action>) {
+        self.pad_flight = held;
+    }
+
     pub fn is_held(&self, code: KeyCode) -> bool {
         self.held.contains(&code)
     }
 
     pub fn release_all(&mut self) {
         self.held.clear();
+        self.pad_flight.clear();
     }
 
     fn down(&self, action: Action, free_cam: bool) -> bool {
@@ -425,7 +432,7 @@ impl KeyState {
 
     /// [`Self::free_move`] on the keys `usable` lets through.
     pub fn free_move_with(&self, spectator: bool, usable: impl std::ops::Fn(KeyCode) -> bool) -> FreeMove {
-        let held = |a: Action| self.map.keys(a).any(|k| self.is_held(k) && usable(k));
+        let held = |a: Action| self.map.keys(a).any(|k| self.is_held(k) && usable(k)) || self.pad_flight.contains(&a);
         let [f, b, l, r] = FREE_CAM_SECONDARY;
         let key = |secondary: Action, primary: Action| held(secondary) || (spectator && held(primary));
         let (fwd, back, left, right) = (key(f, Accelerate), key(b, Brake), key(l, SteerLeft), key(r, SteerRight));
@@ -601,13 +608,26 @@ struct PadKeys {
     horn: Vec<Button>,
     /// Axes of "Steer (analog)" in the binding list (default the left stick X).
     steer: Vec<Axis>,
+    /// The other actions of the binding list. The menu is not among them: `UiLayer::gamepad_button` opens it.
+    listed: Vec<(Action, Button)>,
 }
 
 impl PadKeys {
     fn new(c: &UiControls, seat: &Seat) -> PadKeys {
         let button = |n: String| GpButton::from_name(&n).map(gilrs_button);
+        let does: Vec<(PlayerAction, Button)> =
+            PlayerAction::ALL.into_iter().flat_map(|a| c.player_inputs(seat, a).into_iter().filter_map(button).map(move |b| (a, b))).collect();
+        let own = |name: &str| ["Menu", "Horn"].contains(&name) || PlayerAction::ALL.iter().any(|a| a.listed() == Some(name));
+        let listed = c
+            .bindings
+            .iter()
+            .filter(|b| b.device == BindDevice::Pad && !own(&b.action))
+            .filter_map(|b| Some((action_named(&b.action)?, button(b.input.clone())?)))
+            .filter(|(_, b)| !does.iter().any(|(_, x)| x == b))
+            .collect();
         PadKeys {
-            does: PlayerAction::ALL.into_iter().flat_map(|a| c.player_inputs(seat, a).into_iter().filter_map(button).map(move |b| (a, b))).collect(),
+            does,
+            listed,
             horn: c.player_horn(seat).into_iter().map(gilrs_button).collect(),
             steer: c.inputs("Steer (analog)", BindDevice::Pad).iter().filter_map(|n| gilrs_axis(n)).collect(),
         }
@@ -615,6 +635,10 @@ impl PadKeys {
 
     fn actions(&self, b: Button) -> impl Iterator<Item = PlayerAction> + '_ {
         self.does.iter().filter(move |(_, x)| *x == b).map(|(a, _)| *a)
+    }
+
+    fn listed(&self, b: Button) -> impl Iterator<Item = Action> + '_ {
+        self.listed.iter().filter(move |(_, x)| *x == b).map(|(a, _)| *a)
     }
 
     fn buttons(&self, a: PlayerAction) -> impl Iterator<Item = Button> + '_ {
@@ -662,6 +686,8 @@ pub struct Pad {
     held: HashSet<(Option<usize>, Button)>,
     /// Actions pressed since they were last asked for.
     edges: HashSet<PlayerAction>,
+    /// The same for [`PadKeys::listed`], in the order of the presses.
+    listed: Vec<Action>,
     horn: bool,
     /// Any button went down since the last [`Pad::take_any_press`] (the loading screen's "press any key").
     any_press: bool,
@@ -751,6 +777,7 @@ impl Pad {
             bindings: PadBindings::from_settings(&UiControls::default()),
             held: HashSet::new(),
             edges: HashSet::new(),
+            listed: Vec::new(),
             horn: false,
             any_press: false,
             nav: Vec::new(),
@@ -926,7 +953,9 @@ impl Pad {
             }
             let keys = self.keys_of(pad);
             let (does, horn): (Vec<PlayerAction>, bool) = (keys.actions(b).collect(), keys.horn.contains(&b));
+            let listed: Vec<Action> = keys.listed(b).collect();
             self.edges.extend(does);
+            self.listed.extend(listed);
             self.horn |= horn;
         }
     }
@@ -1018,6 +1047,7 @@ impl Pad {
         }
         self.nav.clear();
         self.any_press = false;
+        self.listed.clear();
         PORTALS.iter().for_each(|a| _ = self.edges.remove(a));
     }
 
@@ -1087,6 +1117,16 @@ impl Pad {
             out = (out.0 || held(PlayerAction::Item), out.1 || held(PlayerAction::Jump), if d.state.tilt != 0.0 { d.state.tilt } else { out.2 });
         }
         out
+    }
+
+    /// Actions of the binding list pressed since the last call, without those of [`PlayerAction`], the horn and the menu.
+    pub fn take_listed(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.listed)
+    }
+
+    /// Actions that move the free camera, while their buttons are held ([`KeyState::set_pad_flight`]).
+    pub fn flight(&self) -> Vec<Action> {
+        self.held.iter().flat_map(|(pad, b)| self.keys_of(*pad).listed(*b)).filter(|a| flies(*a)).collect()
     }
 
     /// True once per press of the give-up button.
@@ -1603,6 +1643,55 @@ mod tests {
         assert!(!p.take_horn() && !p.take_give_up(), "edges fire once");
         feed(&mut p, &[PadEv::Pressed(Button::RightThumb)]);
         assert!(p.take_camera());
+    }
+
+    #[test]
+    fn every_action_of_the_inputs_page_works_from_a_button() {
+        for (name, analog) in tmf_ui::settings::page_actions() {
+            let button = [Button::West];
+            if analog || name == "Menu" {
+                continue; // `UiLayer` opens the menu, see `Controls::menu_buttons`.
+            }
+            let mut p = pad_with(|c| {
+                c.clear(name, BindDevice::Pad);
+                c.assign(name, BindDevice::Pad, "West");
+            });
+            p.handle_device(0, PadEv::Pressed(button[0]));
+            feed(&mut p, &[PadEv::Pressed(button[0])]);
+            let numbered = |v: Option<u8>| v.map(Camera);
+            let action = action_named(name).unwrap();
+            let solo = match action {
+                Accelerate => p.state.gas,
+                Brake => p.state.brake,
+                SteerLeft => p.state.left,
+                SteerRight => p.state.right,
+                Respawn => p.state.respawn,
+                GiveUp => p.take_give_up(),
+                Horn => p.take_horn(),
+                Camera(1..=3) => numbered(p.take_view()) == Some(action),
+                _ => p.take_listed() == [action] && p.flight() == [action].into_iter().filter(|a| flies(*a)).collect::<Vec<_>>(),
+            };
+            assert!(solo, "{name}");
+            let d = p.device(0).unwrap();
+            let split = match action {
+                GiveUp => d.take(PlayerAction::Restart),
+                Camera(1..=3) => numbered(d.take_view()) == Some(action),
+                _ => true,
+            };
+            assert!(split, "{name} in split screen");
+        }
+    }
+
+    #[test]
+    fn pad_buttons_fly_the_free_camera() {
+        let mut p = pad_with(|c| c.assign("Camera Key 8", BindDevice::Pad, "DPadUp"));
+        let mut k = KeyState::new(Layout::Original);
+        feed(&mut p, &[PadEv::Pressed(Button::DPadUp)]);
+        k.set_pad_flight(p.flight());
+        assert_eq!(k.free_move(false).forward, 1.0);
+        feed(&mut p, &[PadEv::Released(Button::DPadUp)]);
+        k.set_pad_flight(p.flight());
+        assert!(!k.free_move(false).held);
     }
 
     #[test]

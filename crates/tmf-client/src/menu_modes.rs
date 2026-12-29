@@ -9,7 +9,7 @@ use tmf_modes::catalog::{self, Unit};
 use tmf_modes::items::{Item, ItemSet};
 use tmf_mp::game::{Clash, Play, clash};
 use tmf_modes::options::RaceModes;
-use tmf_ui::addons::Addons;
+use tmf_ui::addons::{self, Addons, Kind};
 
 /// Longest text the field on the split-screen page has room for.
 const FIELD_CHARS: usize = 22;
@@ -48,10 +48,12 @@ pub(crate) enum Line {
 }
 
 impl Purpose {
-    /// The modes in the list. What a server allows says the server.
+    /// The modes in the list. What a server allows says the server. Alone a part that needs others is left out: nobody added it.
     fn offers(&self, added: &Addons) -> Vec<&'static str> {
+        let own = |m: &&str| addons::of_mode(m).is_some_and(|a| a.kind != Kind::Part) || clash(Play::Alone, m).is_none();
         match self {
-            Purpose::Split | Purpose::Solo(_) => experiment::choices(added),
+            Purpose::Split => experiment::choices(added),
+            Purpose::Solo(_) => experiment::choices(added).into_iter().filter(own).collect(),
             Purpose::Server => experiment::CHOICES.to_vec(),
         }
     }
@@ -493,7 +495,18 @@ mod tests {
         p.chosen = "coop";
         assert_eq!(lines(&p, &a)[left.len()..], [Line::FireWater, Line::Knob("coop", "help_after")]);
         assert_eq!(Picker::new(Purpose::Split, Play::Cup, p.draft.clone(), &a).chosen, "portal", "opens on what is on");
-        assert_eq!(lines(&picker(Purpose::Split), &added(&["portal"])), [Line::Preset, Line::Mode("portal")]);
+        assert_eq!(lines(&picker(Purpose::Split), &added(&["portal"])), [Line::Preset, Line::Mode("portal"), Line::Mode("collision")]);
+        assert_eq!(lines(&picker(Purpose::Solo(PathBuf::new())), &added(&["portal"])), [Line::Mode("portal")]);
+    }
+
+    #[test]
+    fn with_nothing_added_split_screen_offers_collisions_which_are_off() {
+        let none = added(&[]);
+        let mut p = Picker::new(Purpose::Split, Play::Race, RaceModes::default(), &none);
+        assert_eq!((lines(&p, &none), p.chosen, p.on("collision")), (vec![Line::Preset, Line::Mode("collision")], "collision", false));
+        turn(&mut p, Line::Mode("collision"), &none);
+        assert_eq!(experiment::picked(&none, &p.draft, Play::Race), ["collision"]);
+        assert!(lines(&p, &none).contains(&Line::Knob("collision", "bounce")));
     }
 
     #[test]
@@ -507,8 +520,11 @@ mod tests {
                     p.draft.set(m, true);
                 }
                 let w = window(&p, &a, &tr);
-                assert_eq!(w.picks.len(), experiment::CHOICES.len(), "none is hidden");
-                for (m, shown) in experiment::CHOICES.into_iter().zip(&w.picks) {
+                let offers = p.purpose.offers(&a);
+                let hidden: Vec<_> = experiment::CHOICES.into_iter().filter(|m| !offers.contains(m)).collect();
+                assert_eq!(hidden, if matches!(p.purpose, Purpose::Solo(_)) { &["collision"][..] } else { &[] });
+                assert_eq!(w.picks.len(), offers.len());
+                for (m, shown) in offers.into_iter().zip(&w.picks) {
                     let why = clash(play, m).map(|c| reason(c).to_string());
                     assert_eq!((shown.on, &shown.why), (why.is_none(), &why), "{play:?} {m}");
                     turn(&mut p, Line::Mode(m), &a);
@@ -527,7 +543,8 @@ mod tests {
         for m in experiment::CHOICES {
             let a = tmf_ui::addons::of_mode(m).unwrap();
             for (lang, text) in [("en", a.text), ("de", german(a.text).unwrap())] {
-                assert!(list.contains(&format!("\"{lang}\": \"{text}\"")), "{m} {lang}");
+                // The list has only what a launcher switches on.
+                assert_eq!(list.contains(&format!("\"{lang}\": \"{text}\"")), a.kind == Kind::Mode, "{m} {lang}");
             }
         }
     }

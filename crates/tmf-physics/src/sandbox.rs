@@ -7,6 +7,7 @@ use std::ptr;
 use tmf_physics_sys as sys;
 use tmf_scene::{SimError, SimResult};
 
+pub use sys::{FV_ACTION_ACCELERATE, FV_ACTION_STEER, FV_ANALOG_SCALE, FV_SWITCH_PRESSED, FV_VALUE_ANALOG, FV_VALUE_SWITCH};
 pub use sys::{FvCameraPose, FvEllipsoid, FvInputEvent, FvRenderVertex, FvStateView, FvVehicleVisualTuning};
 
 /// ForeverValidator backend. Only the CPU backends are built into the shim.

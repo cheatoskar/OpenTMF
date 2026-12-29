@@ -8,6 +8,7 @@ description = "ForeverValidator physics behind the trait tmf_scene::Simulation"
 
 [dependencies]
 tmf-scene = { path = "../tmf-scene" }
+tmf-gbx = { path = "../tmf-gbx" }
 tmf-paths = { path = "../tmf-paths" }
 tmf-physics-sys = { path = "../tmf-physics-sys" }
 

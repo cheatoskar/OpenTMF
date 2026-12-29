@@ -1,6 +1,7 @@
 //! Track and replay index for the menus (tmf-library), read-only on the user's files.
 //! The cached index is shown at once; a background scan replaces it when done.
 
+use crate::mod_ghost;
 use crate::records::RecordStore;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -39,7 +40,7 @@ pub fn editor_tracks_dir() -> Option<PathBuf> {
     tmf_paths::editor_tracks_dir()
 }
 
-/// The tracks that come with add-ons, for want of others: id of the add-on, mark of the track, name of the file, content.
+/// The tracks that come with add-ons, for want of others: the mode, mark of the track, name of the file, content.
 #[cfg(feature = "mods")]
 fn given() -> [(&'static str, &'static str, &'static str, &'static [u8]); 3] {
     use tmf_modes::football::arena::Size;
@@ -82,7 +83,7 @@ pub fn give_tracks(addons: &tmf_ui::addons::Addons, data: Option<&Path>) -> bool
     // Where 0.4 put them, which the player sees as well.
     let before = editor_tracks_dir().filter(|d| tmf_paths::edition() == tmf_paths::Edition::Mods && *d != dir);
     let mut new = false;
-    for (_, mark, name, track) in given().iter().filter(|t| addons.has(t.0)) {
+    for (_, mark, name, track) in given().iter().filter(|t| addons.unlocks(t.0)) {
         let given = dir.join(format!(".{mark}"));
         if !given.exists() && !before.as_ref().is_some_and(|d| d.join(format!(".{mark}")).exists()) && std::fs::create_dir_all(&dir).is_ok() {
             new |= std::fs::write(dir.join(format!("{name}.Challenge.Gbx")), track).is_ok() && std::fs::write(given, b"").is_ok();
@@ -310,18 +311,22 @@ impl Catalog {
         }
     }
 
-    /// UID of the track and time of a replay, wherever it lies; none for a run with game modes.
+    /// UID of the track and time of a replay, wherever it lies; none for a run with game modes its track does not ask for.
     pub fn replay_info(&self, path: &Path) -> Option<(String, Option<u32>)> {
         let meta = tmf_library::FileMeta { path: path.to_string_lossy().into_owned(), size: 0, mtime_ns: 0 };
         match tmf_library::read_record(meta) {
-            tmf_library::Record::Replay(r) if r.mods.is_none() => Some((r.map_uid, r.time_ms)),
+            tmf_library::Record::Replay(r) => match &r.mods {
+                None => Some((r.map_uid, r.time_ms)),
+                Some(m) if mod_ghost::fits(m.modes.split(' '), &crate::course::asked(path)) => Some((r.map_uid, m.time_ms)),
+                Some(_) => None,
+            },
             _ => None,
         }
     }
 
     pub fn replays_for(&self, track: &Path) -> Vec<ReplayEntry> {
         let Some(uid) = self.uid_of(track) else { return Vec::new() };
-        let own_root = own_replays_root();
+        let (own_root, asked) = (own_replays_root(), crate::course::asked(track));
         let mut out: Vec<ReplayEntry> = self
             .lib
             .replays_for_map(&uid)
@@ -329,7 +334,7 @@ impl Catalog {
             .filter_map(|r| {
                 Some(ReplayEntry {
                     player: r.player_raw.clone(),
-                    time_ms: r.time_ms?,
+                    time_ms: mod_ghost::time(r, &asked)?,
                     date: date(r.file.mtime_ns),
                     path: r.file.path().to_path_buf(),
                     own: is_own_replay(r.autosave, r.file.path(), own_root.as_deref()) && !is_a_guests(r.file.path()),
@@ -348,13 +353,14 @@ impl Catalog {
     /// The player's own fastest run of a track (the autosave), which drives along as the best-run ghost.
     pub fn own_best_for(&self, track: &Path) -> Option<PathBuf> {
         let uid = self.uid_of(track)?;
-        let own_root = own_replays_root();
+        let (own_root, asked) = (own_replays_root(), crate::course::asked(track));
         self.lib
             .replays_for_map(&uid)
             .into_iter()
-            .filter(|r| r.time_ms.is_some() && is_own_replay(r.autosave, r.file.path(), own_root.as_deref()) && !is_a_guests(r.file.path()))
-            .min_by_key(|r| r.time_ms)
-            .map(|r| r.file.path().to_path_buf())
+            .filter(|r| is_own_replay(r.autosave, r.file.path(), own_root.as_deref()) && !is_a_guests(r.file.path()))
+            .filter_map(|r| Some((mod_ghost::time(r, &asked)?, r)))
+            .min_by_key(|(time, _)| *time)
+            .map(|(_, r)| r.file.path().to_path_buf())
     }
 
     /// Medals of maps that need not be in the index (campaign tracks under GameData), by UID.
@@ -422,9 +428,9 @@ mod tests {
         let data = std::env::temp_dir().join(format!("tmf-give-{}", std::process::id()));
         let mut a = tmf_ui::addons::Addons::default();
         a.set("coop", true);
-        assert!(!give_tracks(&a, Some(&data)) && !data.exists(), "nothing without the add-on");
-        for id in ["football", "machines"] {
-            a.set(id, true);
+        for id in ["machines", "football"] {
+            // Moving parts are always there.
+            a.set("football", id == "football");
             assert!(!give_tracks(&a, None));
             assert!(give_tracks(&a, Some(&data)));
             for (_, _, name, _) in given().iter().filter(|t| t.0 == id) {
@@ -434,6 +440,8 @@ mod tests {
                 std::fs::remove_file(&file).unwrap();
                 assert!(!give_tracks(&a, Some(&data)) && !file.exists(), "deleted stays deleted");
             }
+            let pitches = data.join("editor/Tracks/.arena-small").exists();
+            assert_eq!(pitches, id == "football", "nothing without the add-on");
         }
         std::fs::remove_dir_all(&data).unwrap();
     }

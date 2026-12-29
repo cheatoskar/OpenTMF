@@ -131,8 +131,12 @@ jobs:
       - name: Install system libraries (macOS)
         if: runner.os == 'macOS'
         run: brew install openssl@3
+      # Not together: built in one call, the features of the mods hold for the original too.
       - name: cargo test
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test --workspace --exclude tmf-client --features tmf-client-mods/fv --locked --no-fail-fast
+      - name: cargo test, the original
+        if: ${{ !cancelled() }}
+        run: cargo test -p tmf-client --features fv --locked --no-fail-fast
 
   # 4. Experimental, unsigned release binaries for Linux x86_64 and macOS arm64 as workflow artifacts
   #    (opentmf-linux-x64, opentmf-macos-arm64). Only on version tags and by hand; nothing is published.

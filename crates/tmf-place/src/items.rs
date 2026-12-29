@@ -2,7 +2,7 @@
 
 use glam::Vec3;
 use tmf_modes::objects::{BOWL_PITCH, CUBE_ROOM, Call, Course, GATE_SIZES, LIFT_SIZES, Object, PITCH_SIZES, Spot};
-use tmf_modes::portals::{self, AREA_SIZES, Area, Gate};
+use tmf_modes::portals::{self, AREA_SIZES, Area, Gate, Places};
 
 use crate::text::Text;
 
@@ -287,6 +287,36 @@ impl Plan {
         self.items.iter().filter_map(|i| if let Item::Area(a) = i { Some(*a) } else { None })
     }
 
+    /// Where the drivers may place portals.
+    pub fn portal_places(&self) -> Places {
+        portals::surfaces(&self.materials.iter().cloned().chain(self.areas().map(|a| a.line())).collect::<Vec<_>>()).places()
+    }
+
+    /// `None`: as the areas and materials say. With the surfaces alone no material takes portals any more.
+    pub fn set_portal_places(&mut self, places: Option<Places>) {
+        let names: Vec<String> = portals::surfaces(&self.materials).materials.into_iter().filter(|m| Places::read(m).is_none()).collect();
+        self.materials.retain(|l| l.split_whitespace().nth(1) != Some("on"));
+        if places != Some(Places::Surfaces) {
+            self.materials.extend(names.iter().map(|n| format!("portal on {n}")));
+        }
+        self.materials.extend(places.map(|p| format!("portal on {}", p.word())));
+    }
+
+    /// Lets portals on all these boxes, or, if they are all there, no longer; `true`: on.
+    pub fn toggle_areas(&mut self, all: &[Area]) -> Result<bool, Text> {
+        let there = |items: &[Item], a: &Area| items.iter().position(|i| matches!(i, Item::Area(o) if (o.spot, o.size) == (a.spot, a.size)));
+        if all.iter().all(|a| there(&self.items, a).is_some()) {
+            self.items.retain(|i| !matches!(i, Item::Area(o) if all.iter().any(|a| (o.spot, o.size) == (a.spot, a.size))));
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        for a in all.iter().filter(|a| there(&self.items, a).is_none()) {
+            next.add(Item::Area(*a))?;
+        }
+        *self = next;
+        Ok(true)
+    }
+
     /// The gate a further portal of this number needs: the number of the first one without partner, else a free one.
     pub fn next_portal(&self) -> u16 {
         let count = |n: u16| self.items.iter().filter(|i| matches!(i, Item::Portal(m, _) if *m == n)).count();
@@ -431,6 +461,32 @@ mod tests {
         assert!(p.course(&["wings"]).is_err());
         p.add(Item::Portal(p.next_portal(), gate(9.0))).unwrap();
         assert!(p.course(&[]).is_err() && p.finished().course(&["collision"]).unwrap() == c);
+    }
+
+    #[test]
+    fn the_author_says_where_portals_go() {
+        let mut p = Plan::default();
+        assert_eq!(p.portal_places(), Places::Everywhere);
+        let area = |x: f32| Area { spot: Spot { ground: [x, 9.0, 0.0], heading: 0.0 }, size: [32.0, 32.0, 8.0], look: Default::default() };
+        assert_eq!(p.toggle_areas(&[area(0.0), area(32.0)]), Ok(true));
+        assert_eq!((p.areas().count(), p.portal_places()), (2, Places::Surfaces));
+        for w in Places::ALL {
+            p.set_portal_places(Some(w));
+            let mut back = Plan::default();
+            back.add_course(&p.course(&["portal"]).unwrap()).unwrap();
+            assert_eq!((back.portal_places(), back.areas().count()), (w, 2));
+        }
+        p.set_portal_places(None);
+        assert_eq!((p.portal_places(), p.materials.len()), (Places::Surfaces, 0));
+        assert_eq!(p.toggle_areas(&[area(0.0), area(64.0)]), Ok(true), "one was missing");
+        assert_eq!((p.areas().count(), p.toggle_areas(&[area(0.0), area(64.0)]), p.areas().count()), (3, Ok(false), 1), "all there: both go, the third stays");
+        let mut old = Plan::default();
+        old.add_course(&Course::parse("opentmf-mode 1\nportal on StadiumPlatform other\nportal look dark\n").unwrap()).unwrap();
+        old.set_portal_places(Some(Places::Everywhere));
+        old.set_portal_places(Some(Places::Blocks));
+        assert_eq!(old.materials, ["portal look dark", "portal on stadiumplatform", "portal on other", "portal on blocks"]);
+        old.set_portal_places(Some(Places::Surfaces));
+        assert_eq!(old.materials, ["portal look dark", "portal on surfaces"]);
     }
 
     #[test]

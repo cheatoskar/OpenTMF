@@ -5,9 +5,10 @@
 # javac and d8 build classes.dex directly, Gradle would only add an AGP/download dependency.
 #
 # Usage (Git Bash or Linux):  bash scripts/build-apk.sh [--abi arm64-v8a|x86_64]... [--out DIR] [--name FILE.apk]
-#                             [--release] [--icon PNG] [--label NAME]
+#                             [--release [--unsigned]] [--icon PNG] [--label NAME]
 # --release: no debuggable flag; signs with TMF_KEYSTORE (required), password from TMF_KEYSTORE_PASS_FILE,
 #            and key alias TMF_KEY_ALIAS (both required).
+# --unsigned: with --release, stops before the signature, for a build on a computer without the key.
 #            Without --release the APK is debuggable and signed with the SDK debug key.
 # --icon: launcher icon for a private build (square PNG, e.g. extracted from the player's own game install);
 #         never commit such an image. Without it the APK uses assets/brand/opentmf-icon-192.png.
@@ -27,6 +28,7 @@ abis=()
 out=""
 name=""
 release=0
+unsigned=0
 icon=""
 label=""
 while [ $# -gt 0 ]; do
@@ -35,6 +37,7 @@ while [ $# -gt 0 ]; do
         --out) out="${2:?}"; shift ;;
         --name) name="${2:?}"; shift ;;
         --release) release=1 ;;
+        --unsigned) unsigned=1 ;;
         --icon) icon="${2:?}"; shift ;;
         --label) label="${2:?}"; shift ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
@@ -44,7 +47,7 @@ while [ $# -gt 0 ]; do
 done
 [ ${#abis[@]} -gt 0 ] || abis=(arm64-v8a x86_64)
 
-if [ "$release" = 1 ]; then
+if [ "$release" = 1 ] && [ "$unsigned" = 0 ]; then
     : "${TMF_KEYSTORE:?--release needs TMF_KEYSTORE}"
     : "${TMF_KEYSTORE_PASS_FILE:?--release needs TMF_KEYSTORE_PASS_FILE}"
     : "${TMF_KEY_ALIAS:?--release needs TMF_KEY_ALIAS}"
@@ -137,6 +140,11 @@ with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
 EOF
 "$bt/zipalign$exe" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
 
+if [ "$release$unsigned" = 11 ]; then
+    cp "$work/aligned.apk" "$out/${name:-opentmf-unsigned.apk}"
+    ls -l "$out/${name:-opentmf-unsigned.apk}"
+    exit 0
+fi
 apksigner="$bt/apksigner"
 [ -f "$apksigner.bat" ] && apksigner="$apksigner.bat"
 if [ "$release" = 1 ]; then

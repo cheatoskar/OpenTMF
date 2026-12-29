@@ -23,8 +23,8 @@
 //! 48  q8      front wheel steer angle (rad, -pi..pi; rear wheels are 0)
 //! 49  per wheel: q8 suspension (m, -2..2), u8 ground surface id (0 = none)
 //! 57  u8      bits 0-2, 3-4, 5-6: car state values (2, 1, 1 at the start); bit 7 turbo active
-//! 58  bit 6/7: wheel 0 flag / ground contact; 59: bits 0-5 the same for wheels 1..3, bits 6/7 car flags
-//! 60  q8      skid intensity (0..1)
+//! 58  bit 6/7: wheel 0 flag / ground contact; 59: bits 0-5 the same for wheels 1..3, bit 6 car flag, bit 7 burnout
+//! 60  q8      car state value (0..1), unknown; no slip: it also moves on a straight and in the air
 //! ```
 //! Sample `i` is the state at race time `100 * i - 10` ms (sample 0: start state, written as
 //! [`VehicleBytes::default`]).
@@ -81,6 +81,7 @@ pub struct VehicleInputs {
     pub surface: [u16; 4],
     pub contact: [bool; 4],
     pub sliding: [bool; 4],
+    pub burnout: bool,
     pub turbo: bool,
 }
 
@@ -102,7 +103,7 @@ fn dq8(q: u8, lo: f32, hi: f32) -> f32 {
 
 impl VehicleBytes {
     /// Bytes the simulation cannot provide (event flags, the feedback springs, turbo ramp,
-    /// the car state bits, skid intensity) keep their start values.
+    /// the car state bits, the last byte) keep their start values.
     pub fn encode(v: &VehicleInputs) -> VehicleBytes {
         let mut b = VEHICLE_AT_START;
         b[0..4].copy_from_slice(&encode_vector(v.angular_velocity));
@@ -125,7 +126,7 @@ impl VehicleBytes {
         }
         b[35] = (b[35] & 0x7F) | if v.turbo { 0x80 } else { 0 };
         b[36] = flags as u8;
-        b[37] = (flags >> 8) as u8;
+        b[37] = (flags >> 8) as u8 | u8::from(v.burnout) << 7;
         VehicleBytes(b)
     }
 
@@ -169,6 +170,9 @@ impl VehicleBytes {
     }
     pub fn sliding(&self, wheel: usize) -> bool {
         self.flags() >> (6 + 2 * wheel) & 1 != 0
+    }
+    pub fn burnout(&self) -> bool {
+        self.flags() >> 15 != 0
     }
     /// Feedback springs of the car, longitudinal then lateral (-1..1, 0 at rest).
     pub fn springs(&self) -> [f32; 2] {
@@ -310,6 +314,7 @@ mod tests {
             surface: [2, 6, 0, 300],
             contact: [true, true, false, true],
             sliding: [false, true, false, false],
+            burnout: true,
             turbo: true,
         };
         let b = VehicleBytes::encode(&v);
@@ -326,7 +331,8 @@ mod tests {
         assert!((b.suspension(1) - 0.2).abs() < 0.02);
         assert_eq!([b.surface(0), b.surface(1), b.surface(2), b.surface(3)], [2, 6, 0, 255]);
         assert_eq!((0..4).map(|k| b.contact(k)).collect::<Vec<_>>(), [true, true, false, true]);
-        assert_eq!([b.0[36], b.0[37]], [0x80, 0x23], "wheel 0 contact; wheel 1 sliding + contact; wheel 3 contact");
+        assert_eq!([b.0[36], b.0[37]], [0x80, 0xA3], "wheel 0 contact; wheel 1 sliding + contact; wheel 3 contact; burnout");
+        assert!(b.burnout() && !VehicleBytes::default().burnout());
         assert!(b.turbo());
         assert_eq!(b.0[35] & 0x7F, 40, "car state bits keep their start values");
     }

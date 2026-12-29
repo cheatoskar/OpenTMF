@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use tmf_audio::model::{engine_component, surface_slot, trapezoid};
+use tmf_audio::model::{engine_component, skid_level, surface_slot, trapezoid};
 use tmf_audio::pcm::Pcm;
 use tmf_audio::{Controls, OfflineEngine, SoundBank, Standing, Volumes};
 use tmf_pak::PackSet;
@@ -81,7 +81,7 @@ fn loop_rms(bank: SoundBank, kmh: f32, controls: Option<Controls>, wheels: Optio
     let mut out = Vec::new();
     for s in steady(kmh, 450) {
         match wheels {
-            Some(w) => e.set_wheels(&w, &s.car.wheel_contact),
+            Some(w) => e.set_wheels(&w, &s.car),
             None => e.clear_wheels(),
         }
         e.update_with_controls(&s, controls);
@@ -199,7 +199,7 @@ pub fn run(set: &PackSet, bank: SoundBank) {
     if let Some(r) = rear {
         let mut b = only_loops(&bank);
         b.surfaces[asphalt].skid = Some(r.clone());
-        let g = r.comp.volume * bank.levels.wheels;
+        let g = skid_level(&r.comp, 0.5).0 * bank.levels.wheels;
         let m = loop_rms(b, 100.0, None, Some([(16, false), (16, false), (16, true), (16, true)]));
         row("Skid rear axle slipping (2 wheels)", g, rms(&r.pcm), rms(&r.pcm) * g * SCALE, m);
     }
@@ -207,7 +207,7 @@ pub fn run(set: &PackSet, bank: SoundBank) {
         let mut b = only_loops(&bank);
         b.skid_front = vec![None; 31];
         b.skid_front[asphalt] = Some(f.clone());
-        let g = f.comp.volume * bank.levels.wheels_front;
+        let g = skid_level(&f.comp, 0.5).0 * bank.levels.wheels_front;
         let m = loop_rms(b, 100.0, None, Some([(16, true), (16, true), (16, false), (16, false)]));
         row("Skid front axle slipping (2 wheels)", g, rms(&f.pcm), rms(&f.pcm) * g * SCALE, m);
     }
@@ -216,8 +216,8 @@ pub fn run(set: &PackSet, bank: SoundBank) {
         b.skid_front = vec![None; 31];
         b.skid_front[asphalt] = Some(f.clone());
         b.surfaces[asphalt].skid = Some(r.clone());
-        let gf = f.comp.volume * bank.levels.wheels_front;
-        let gr = r.comp.volume * bank.levels.wheels;
+        let gf = skid_level(&f.comp, 0.5).0 * bank.levels.wheels_front;
+        let gr = skid_level(&r.comp, 1.0).0 * bank.levels.wheels;
         let m = loop_rms(b, 100.0, None, Some(all));
         let ex = (rms(&f.pcm).powi(2) * gf * gf + rms(&r.pcm).powi(2) * gr * gr).sqrt() * SCALE;
         row("Skid all four wheels slipping", gf + gr, rms(&r.pcm), ex, m);

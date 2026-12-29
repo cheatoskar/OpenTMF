@@ -26,7 +26,7 @@ licensed under CC BY 4.0 (http://creativecommons.org/licenses/by/4.0/). \
 Changed: start, checkpoints, item boxes and surfaces added; scaled.";
 
 /// Add-ons whose card names the track.
-pub const CARDS: [&str; 2] = ["kart", "track3d"];
+pub const CARDS: [&str; 1] = ["kart"];
 
 #[derive(Default)]
 pub enum Example {

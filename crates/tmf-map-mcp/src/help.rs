@@ -45,6 +45,7 @@ world; heading in degrees, 0 = +z, 90 = +x; width is across the heading, depth a
 PORTALS (`needs portal`: players shoot their own; a car goes through and keeps its speed, turned with the portal)
   portal on StadiumCircuit         only surfaces of these materials take portals
   portal area 528 9 200 0 32 1 8 panel   and every surface in this box: middle of its foot, heading, width, depth, height, look panel|quiet|dark
+  portal on everywhere             every surface takes portals, also with areas. `portal on surfaces`: only the areas do
                                    without any such line every surface takes portals. An opening is 4.4 m x 6 m.
   portal 1 528 12 200 0 0 -1 0 1 0       a fixed portal: number, x y z, direction off the surface, up; two of each number.
                                    With fixed portals nobody can place others.

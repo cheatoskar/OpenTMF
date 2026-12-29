@@ -1441,6 +1441,8 @@ pub struct RaceHudValues {
     pub item: Option<ItemHud>,
     /// The same.
     pub football: Option<FootballHud>,
+    /// The same: life of the car on a track with towers, 0 to 1.
+    pub life: Option<f32>,
 }
 
 /// The tank and the points of a player in car football.
@@ -2242,16 +2244,10 @@ pub fn own_texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("Item boxes on the track: drive through one and use what you get.", "Item-Boxen auf der Strecke: Fahr durch eine und setz ein, was du bekommst."),
             ("Place two linked portals and drive through at full speed.", "Setz zwei verbundene Portale und fahr mit vollem Tempo hindurch."),
             ("Some ways only open when both players do their part.", "Manche Wege öffnen sich nur, wenn beide mithelfen."),
-            ("Gates, platforms and jump plates move on tracks that have them.", "Tore, Plattformen und Sprungplatten bewegen sich auf Strecken, die sie haben."),
-            ("Camera 3 becomes the view from the driver's seat.", "Kamera 3 wird zur Sicht vom Fahrersitz."),
-            ("Drive on your own 3D models instead of tracks made of blocks.", "Fahr auf eigenen 3D-Modellen statt auf Strecken aus Blöcken."),
-            ("The cars touch and push each other in split screen.", "Im Splitscreen berühren und schieben sich die Wagen."),
             ("Add", "Hinzufügen"),
             ("Add %1?", "%1 hinzufügen?"),
             ("Choose", "Auswählen"),
             ("Switches the add-on on", "Schaltet die Erweiterung ein"),
-            ("Camera 3 in every race", "Kamera 3 in jedem Rennen"),
-            ("Build and drive own tracks", "Eigene Strecken bauen und fahren"),
             ("Party Play, split screen", "Party-Spiel, Splitscreen"),
             ("%1 (preview)", "%1 (Vorschau)"),
             ("New in %1", "Neu in %1"),
@@ -2622,12 +2618,26 @@ impl Screen {
     /// window to its text; line pitch of `TextStaticSmall` as we draw it). Returns the extra height.
     fn fit_lines(&mut self, set: &MenuSet, frame: &str, message: &str, fits: usize) -> f32 {
         const LINE: f32 = 0.0475;
-        let lines = set.assets.catalog.tr(message).lines().count();
+        let lines = self.message_lines(set, set.assets.catalog.tr(message));
         let extra = lines.saturating_sub(fits) as f32 * LINE;
         if extra > 0.0 {
             self.runtime.grow.insert(format!("{frame}>QuadBg"), extra);
         }
         extra
+    }
+
+    /// Lines of `text` in `LabelMessage`, those counted that break at its width.
+    fn message_lines(&self, set: &MenuSet, text: &str) -> usize {
+        let written = text.lines().count();
+        let label = self.root.find("LabelMessage");
+        let number = |k: &str| label.and_then(|l| l.field(k));
+        let style = set.assets.styles.get("TextStaticSmall");
+        let (Some(width), Some(most), Some(style)) = (number("text_max_width").and_then(Value::as_f32), number("text_128").and_then(Value::as_u32), style) else {
+            return written;
+        };
+        let Some(font) = set.assets.font_or_main(style.font.as_deref()).filter(|_| width > 0.0 && (1..=64).contains(&most)) else { return written };
+        let bold = style.normal_text().is_some_and(|t| t.bold());
+        crate::scene::wrap_text(font, text, style.letters(), bold, width, most as usize).split('\n').count()
     }
 
     /// A player's picture centred at `at` (menu x runs right to left) on the avatar label `id`, two thirds of the label's height (measured on

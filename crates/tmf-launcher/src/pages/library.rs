@@ -180,6 +180,8 @@ fn tiles(ui: &mut Ui, st: &mut LauncherState, n: usize) -> Option<std::path::Pat
     let first = (((view.top() - area.top()) / step.y).floor().max(1.0) as usize - 1) * columns;
     let last = (((view.bottom() - area.top()) / step.y).ceil().max(0.0) as usize + 1) * columns;
     let can = st.child.is_none() && (st.shot || st.client_exists) && (st.shot || st.packs.is_some());
+    // On its way in, the page is partly out of sight, which says nothing about the list.
+    let rests = !st.turning.moves();
     let (mut clicked, mut whole) = (None, None);
     ui.scope_builder(UiBuilder::new().id_salt("library-tiles").max_rect(area), |ui| {
         for i in first..last.min(n) {
@@ -193,7 +195,7 @@ fn tiles(ui: &mut Ui, st: &mut LauncherState, n: usize) -> Option<std::path::Pat
             if track(ui, rect, ("library", i), &tile, tex, &st.medals, can) {
                 clicked = Some(e.path.clone());
             }
-            if focus && ui.input(|x| !x.pointer.any_down()) && !view.contains_rect(rect) {
+            if focus && rests && ui.input(|x| !x.pointer.any_down()) && !view.contains_rect(rect) {
                 ui.scroll_to_rect(rect.expand2(vec2(0.0, BETWEEN)), None);
             }
             if whole.is_none() && rect.top() >= view.top() - 1.0 {
@@ -202,7 +204,7 @@ fn tiles(ui: &mut Ui, st: &mut LauncherState, n: usize) -> Option<std::path::Pat
         }
     });
     // The keys begin at the first one in sight. After the tiles, so that the Enter that ended a search starts nothing.
-    if can && ui.memory(|m| m.focused().is_none())
+    if can && rests && ui.memory(|m| m.focused().is_none())
         && let Some(i) = whole
     {
         ui.memory_mut(|m| m.request_focus(track_id(("library", i))));

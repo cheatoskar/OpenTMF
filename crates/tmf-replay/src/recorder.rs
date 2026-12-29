@@ -309,8 +309,10 @@ impl RunRecorder {
         &self.options
     }
 
+    /// What the race shows; only Stunts tracks have that. In the other modes the game counts too, unseen, and writes it
+    /// into the file, which FV does not do: there our own count.
     pub fn stunt_score(&self) -> u32 {
-        self.stunts.score()
+        self.last.as_ref().and_then(|s| s.stunts_score).unwrap_or_else(|| self.stunts.score())
     }
 
     pub fn checkpoint_stunts(&self) -> &[u32] {
@@ -369,7 +371,7 @@ impl RunRecorder {
         }
         let cp = self.observe_with_laps(s, Some(laps));
         while self.checkpoint_stunts.len() < self.splits.times.len() {
-            self.checkpoint_stunts.push(self.stunts.score());
+            self.checkpoint_stunts.push(self.stunt_score());
         }
         if fresh && let Some(t) = self.ticks.last_mut() {
             t.vehicle = VehicleBytes::encode(&sim_vehicle(s, sim, &mut self.air_ticks));
@@ -487,7 +489,7 @@ impl RunRecorder {
             end_ms,
             checkpoints: self.splits.times.clone(),
             respawns: sim.raw_state().respawn_count,
-            stunt_score: self.stunts.score(),
+            stunt_score: self.stunt_score(),
             samples: self.file_samples(end_ms),
         })
     }
@@ -642,6 +644,7 @@ fn sim_vehicle(s: &SimSnapshot, sim: &ForeverSimulation, air_ticks: &mut [u32; 4
     v.surface = c.wheel_surface;
     v.contact = c.wheel_contact.map(|x| x != 0);
     v.sliding = c.wheel_sliding.map(|x| x != 0);
+    v.burnout = c.burning != 0;
     v.turbo = c.turbo > 0.0;
     // FV does not export the suspension travel: on the ground the game mostly stores the rest value,
     // in the air the wheel extends to about SUSPENSION_IN_AIR.

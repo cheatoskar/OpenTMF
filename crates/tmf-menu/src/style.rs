@@ -45,11 +45,11 @@ fn has_code(f: &str, c: char) -> bool {
 }
 
 /// One named icon of an atlas: a cell per control state (`u32::MAX` = none) and the 9-slice
-/// border in menu units.
+/// border (x, y) in menu units.
 #[derive(Debug, Clone)]
 pub struct Icon {
     pub cells: [u32; 6],
-    pub border: f32,
+    pub border: [f32; 2],
 }
 
 impl Icon {
@@ -156,7 +156,25 @@ impl Style {
     pub fn normal_text(&self) -> Option<&TextState> {
         self.text.get(2).or_else(|| self.text.first())
     }
+
+    pub fn letters(&self) -> TextSize {
+        let own = self.font.as_deref().is_some_and(|f| !f.starts_with("resource:"));
+        let width = self.text_width.unwrap_or(1.0) * if own { 1.0 } else { MASTER_TEXT_WIDTH };
+        TextSize { height: self.text_size.unwrap_or(0.04), width }
+    }
 }
+
+/// Height of a text in menu units and the width of its letters relative to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextSize {
+    pub height: f32,
+    pub width: f32,
+}
+
+/// `text_width` of `Menu\Media\ControlStyle\United\MasterStyle.ControlStyle.Gbx`: a style without a font file of its own takes
+/// the master's font and multiplies its sizes by the master's (analysis of the original executable; the
+/// master's `text_size` is 1).
+const MASTER_TEXT_WIDTH: f32 = 0.8;
 
 #[derive(Default)]
 pub struct StyleSheet {
@@ -268,7 +286,7 @@ pub fn load_style(lib: &mut Library, tex: &mut Textures, r: &NodeRef) -> Style {
         && let Some(t) = material_texture(tex, &mr.archive)
     {
         let mut icons = HashMap::new();
-        icons.insert(String::new(), Icon { cells: [0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX], border: 0.0 });
+        icons.insert(String::new(), Icon { cells: [0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX], border: [0.0; 2] });
         st.atlas = Some(Arc::new(Atlas {
             name: st.name.clone(),
             texture: Some(t),
@@ -361,7 +379,7 @@ fn read_icon_index(a: &Archive, atlas: &mut Atlas) {
         for (d, s) in c.iter_mut().zip(&cells) {
             *d = *s;
         }
-        atlas.icons.insert(id.to_string(), Icon { cells: c, border: n.f32("icon_border").unwrap_or(0.0) });
+        atlas.icons.insert(id.to_string(), Icon { cells: c, border: ["icon_border", "icon_border_y"].map(|k| n.f32(k).unwrap_or(0.0)) });
         atlas.order.push(id.to_string());
     }
 }

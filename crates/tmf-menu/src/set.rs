@@ -126,8 +126,7 @@ impl MenuSet {
                 continue;
             }
             match Font::load(&mut lib, &mut tex, &p) {
-                Some(mut f) => {
-                    f.stretched = true;
+                Some(f) => {
                     fonts.insert(key, f);
                 }
                 None => warnings.push(format!("font {p} not loaded")),

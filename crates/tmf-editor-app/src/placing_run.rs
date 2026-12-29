@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 use tmf_modes::objects::Spot;
+use tmf_modes::portals::Area;
 use tmf_place::{Text, Tool, heading_of};
 use tmf_render::DynamicObject;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::KeyCode;
 
 use crate::pieces::OwnBlocks;
-use crate::placing::{Act, BarTile, Placing};
+use crate::placing::{Act, BarTile, Pick, Placing};
 use crate::toolbox::Tab;
 use crate::ui::UiAction;
 use crate::{App, preview, view};
@@ -135,6 +136,52 @@ impl App {
         }
     }
 
+    /// Allows or forbids portals on the block under the pointer, or on all of its kind; `false`: the tool is another one.
+    fn pick_blocks(&mut self) -> bool {
+        let Some(p) = self.placing.as_ref().filter(|p| p.placer.tool() == Tool::Surface && p.pick != Pick::Free) else { return false };
+        let (kind, look) = (p.pick == Pick::Kind, p.placer.sizes.look);
+        let Some(hit) = p.placer.pointer() else { return true };
+        let all = self.block_boxes(hit.point, hit.normal, kind, look);
+        let Some(p) = self.placing.as_mut() else { return true };
+        if all.is_empty() {
+            p.say(Text::new("There is no block here."));
+        } else {
+            p.toggle_areas(&all);
+        }
+        true
+    }
+
+    /// A box around each of the blocks. A face belongs to the cell behind it, but a road lies on the floor of its own: on
+    /// the border of two cells the upper one comes first.
+    fn block_boxes(&self, at: Vec3, normal: Vec3, kind: bool, look: tmf_modes::portals::Look) -> Vec<Area> {
+        let g = &self.state.map.grid;
+        let size = Vec3::new(g.square_size, g.square_height, g.square_size);
+        let cell = |p: Vec3| ((p - Vec3::Y * view::GROUND_LIFT) / size).floor().as_ivec3().to_array();
+        let floor = normal.y > 0.7 && ((at.y - view::GROUND_LIFT) / size.y + 0.05).rem_euclid(1.0) < 0.1;
+        let Some(i) = (if floor { [0.5, -0.5] } else { [-0.5, 0.5] }).into_iter().find_map(|d| self.state.block_at(cell(at + normal * d))) else { return Vec::new() };
+        let blocks = self.state.map.blocks();
+        let mut out: Vec<Area> = Vec::new();
+        for b in blocks.iter().enumerate().filter(|(k, b)| *k == i || kind && b.name == blocks[i].name).map(|(_, b)| b) {
+            let cells = self.state.footprint(b);
+            let bounds = |all: &[[i32; 3]]| {
+                let (lo, hi) = all.iter().fold(([i32::MAX; 3], [i32::MIN; 3]), |(lo, hi), c| (std::array::from_fn(|a| lo[a].min(c[a])), std::array::from_fn(|a| hi[a].max(c[a] + 1))));
+                let (lo, hi) = (Vec3::from_array(lo.map(|v| v as f32)) * size, Vec3::from_array(hi.map(|v| v as f32)) * size);
+                let foot = Vec3::new((lo.x + hi.x) * 0.5, lo.y + view::GROUND_LIFT, (lo.z + hi.z) * 0.5);
+                Area { spot: Spot { ground: foot.to_array(), heading: 0.0 }, size: (hi - lo).to_array(), look }
+            };
+            if cells.is_empty() {
+                continue;
+            }
+            let whole = bounds(&cells);
+            let [x, y, z] = whole.size;
+            let full = (x * y * z / size.element_product()).round() as usize == cells.len();
+            // Across, along, up.
+            let turned = |a: Area| Area { size: [a.size[0], a.size[2], a.size[1]], ..a };
+            if full { out.push(turned(whole)) } else { out.extend(cells.iter().map(|c| turned(bounds(&[*c])))) }
+        }
+        out
+    }
+
     /// `true`: the event was for the objects.
     pub(crate) fn placing_event(&mut self, event: &WindowEvent, over_ui: bool) -> bool {
         if !self.placing_open() {
@@ -144,6 +191,9 @@ impl App {
         // The pointer may have moved since the last picture.
         if !over_ui && matches!(event, WindowEvent::MouseInput { .. }) {
             self.aim_placing();
+        }
+        if !over_ui && !alt && matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. }) && self.pick_blocks() {
+            return true;
         }
         let Some(p) = self.placing.as_mut() else { return false };
         match event {
@@ -273,7 +323,10 @@ impl App {
                 p.commit();
             }
             Act::Collide(on) => p.set_need("collision", on),
-            Act::PortalsForAll(on) => p.set_need("portal", on),
+            Act::PortalsForAll(true) => p.set_need("portal", true),
+            Act::PortalsForAll(false) => p.set_portal_places(None),
+            Act::PortalPlaces(w) => p.set_portal_places(Some(w)),
+            Act::Pick(k) => p.pick = k,
             Act::Players(n) => p.players = n,
             // Several players only drive in the host, also without added rules on the track.
             Act::Drive if self.args.host_drives && p.players > 1 => {
@@ -492,6 +545,31 @@ mod tests {
         app.handle_action(UiAction::Objects(Act::PortalsForAll(true)));
         app.handle_action(UiAction::Validate);
         assert!(app.take_drive_ask().is_none() && !app.drive_requested && app.placing.as_ref().unwrap().notice.is_some(), "nobody here can drive it as it is");
+    }
+
+    #[test]
+    #[ignore = "needs the game packs"]
+    fn portals_only_on_blocks_that_were_clicked() {
+        use tmf_modes::portals::{Places, surfaces};
+        let mut app = straight(false);
+        app.handle_action(UiAction::Objects(Act::PortalPlaces(Places::Blocks)));
+        // On the road of the block at 16, 9, seen from above; the start and the finish are other kinds.
+        let at = Vec3::new(16.5 * 32.0, 9.02, 9.5 * 32.0);
+        let one = app.block_boxes(at, Vec3::Y, false, Default::default());
+        assert_eq!(one.iter().map(|a| (a.spot.ground, a.size)).collect::<Vec<_>>(), [([528.0, 9.0, 304.0], [32.0, 32.0, 8.0])]);
+        let roads = app.state.map.blocks().iter().filter(|b| b.name == "StadiumRoadMain").count();
+        let all = app.block_boxes(at, Vec3::Y, true, Default::default());
+        assert!(all.len() == roads && all.contains(&one[0]));
+        let p = app.placing.as_mut().unwrap();
+        p.toggle_areas(&all);
+        assert!(p.portals_for_all() && p.placer.tool() == Tool::Surface);
+        app.sync_objects();
+        let text = app.state.map.challenge.mode_text().unwrap().unwrap().to_string();
+        let s = surfaces(tmf_modes::objects::Course::parse(&text).unwrap().portals());
+        assert!(s.places() == Places::Blocks && s.area_at(at.to_array()).is_some() && s.area_at([528.0, 9.02, 700.0]).is_none(), "{text}");
+        app.handle_action(UiAction::Objects(Act::PortalPlaces(Places::Everywhere)));
+        app.handle_action(UiAction::Objects(Act::PortalsForAll(false)));
+        assert_eq!(app.placing.as_ref().unwrap().placer.plan.portal_places(), Places::Surfaces, "the boxes are still there");
     }
 
     #[test]

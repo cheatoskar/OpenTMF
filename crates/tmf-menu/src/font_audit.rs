@@ -348,7 +348,7 @@ mod tests {
         let mut glyphs = HashMap::new();
         glyphs.insert('A' as u32, Glyph { uv: [0.0; 4], width: 10.0, xoff: 0.0, advance: 10.0, yoff: 0.0, height: 10.0, page: 0 });
         glyphs.insert('B' as u32, Glyph { uv: [0.0; 4], width: 10.0, xoff: 0.0, advance: 10.0, yoff: 0.0, height: 10.0, page: 1 });
-        let font = Font { glyphs, pages: vec![Some(0), None], aspect: 1.0, metrics: FontMetrics::default(), stretched: false };
+        let font = Font { glyphs, pages: vec![Some(0), None], aspect: 1.0, metrics: FontMetrics::default() };
         let (mg, mp) = missing_chars(&font, "ABä\nB");
         assert_eq!(mg, "'ä'(U+00E4)");
         assert_eq!(mp, "'B'(page 1)");

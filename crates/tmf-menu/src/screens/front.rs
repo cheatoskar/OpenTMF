@@ -5,7 +5,7 @@ use super::Screen;
 use crate::archive::Value;
 use crate::draw::Rgba;
 use crate::model::Item;
-use crate::scene::{self, Viewport};
+use crate::scene;
 use crate::set::MenuSet;
 
 /// Ids of the page's controls that react.
@@ -149,11 +149,11 @@ pub fn front_contains(p: [f32; 2]) -> bool {
 }
 
 /// The lines of a text on a page, `None` without the style.
-fn lines(set: &MenuSet, text: &str, [w, h]: [u32; 2]) -> Option<Vec<String>> {
+fn lines(set: &MenuSet, text: &str) -> Option<Vec<String>> {
     let st = set.assets.styles.get(STYLE)?;
     let font = set.assets.font_or_main(st.font.as_deref())?;
     let bold = st.normal_text().is_some_and(|t| t.bold());
-    let text = scene::wrap_text(font, Viewport::new(w, h), text, st.text_size.unwrap_or(0.04), bold, 2.0 * HALF, 1000);
+    let text = scene::wrap_text(font, text, st.letters(), bold, 2.0 * HALF, 1000);
     Some(text.split('\n').map(String::from).collect())
 }
 
@@ -165,7 +165,7 @@ fn room(set: &MenuSet, page: &FrontPage, [w, h]: [u32; 2]) -> usize {
 
 /// Whether the text fits its place on the page.
 pub fn front_fits(set: &MenuSet, page: &FrontPage, size: [u32; 2]) -> bool {
-    [&page.text, &page.heads].iter().all(|t| lines(set, t, size).is_some_and(|l| l.len() <= room(set, page, size)))
+    [&page.text, &page.heads].iter().all(|t| lines(set, t).is_some_and(|l| l.len() <= room(set, page, size)))
 }
 
 /// Spreads points (heading and text) over as many pages like `page` as they need; one too long for a page loses its end.
@@ -173,7 +173,7 @@ pub fn front_pages(set: &MenuSet, page: &FrontPage, points: &[(String, String)],
     let room = room(set, page, size);
     let mut out: Vec<Vec<(bool, String)>> = Vec::new();
     for (head, text) in points {
-        let (Some(h), Some(t)) = (lines(set, head, size), lines(set, text, size)) else { continue };
+        let (Some(h), Some(t)) = (lines(set, head), lines(set, text)) else { continue };
         let point = h.into_iter().map(|l| (true, l)).chain(t.into_iter().map(|l| (false, l))).take(room);
         let point: Vec<_> = point.collect();
         match out.last_mut() {

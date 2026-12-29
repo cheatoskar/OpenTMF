@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use tmf_audio::music::{self, MusicTrack};
 use tmf_audio::{OfflineEngine, SoundBank, Volumes};
-use tmf_scene::{SimSnapshot, WheelSlip};
+use tmf_scene::SimSnapshot;
 use tmf_video::AudioTrack;
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -22,15 +22,14 @@ const STEP_S: f64 = 0.01;
 pub struct AudioTick {
     pub snap: SimSnapshot,
     pub ground: Option<[(u16, bool); 4]>,
-    pub slip: Option<[WheelSlip; 4]>,
     pub turbo: Option<u8>,
 }
 
 impl AudioTick {
-    pub fn new(mut snap: SimSnapshot, ground: Option<[(u16, bool); 4]>, slip: Option<[WheelSlip; 4]>, turbo: Option<u8>) -> Self {
+    pub fn new(mut snap: SimSnapshot, ground: Option<[(u16, bool); 4]>, turbo: Option<u8>) -> Self {
         // Only the sound needs the snapshot, and it never reads the collision bodies.
         snap.car_ellipsoids = Vec::new();
-        Self { snap, ground, slip, turbo }
+        Self { snap, ground, turbo }
     }
 }
 
@@ -160,16 +159,12 @@ pub fn mix(plan: &AudioPlan<'_>, start_s: f64, duration_s: f64) -> Result<AudioT
             let tick = &plan.ticks[k];
             match &tick.ground {
                 Some(g) => {
-                    c.set_wheels(g, &tick.snap.car.wheel_contact);
+                    c.set_wheels(g, &tick.snap.car);
                     if let Some(id) = dominant_surface(g, &tick.snap.car.wheel_contact) {
                         c.set_surface(id);
                     }
                 }
                 None => c.clear_wheels(),
-            }
-            match &tick.slip {
-                Some(s) => c.set_wheel_slip(s),
-                None => c.clear_wheel_slip(),
             }
             let now = tick.turbo.unwrap_or(0);
             if turbo_starts(prev_turbo, now) {

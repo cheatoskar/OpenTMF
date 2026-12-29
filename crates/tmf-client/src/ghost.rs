@@ -153,6 +153,9 @@ pub struct Ghost {
     track: tmf_replay::GhostTrack,
     #[cfg(feature = "fv")]
     splits: tmf_replay::SplitComparer,
+    /// A run with game modes: its poses and portals.
+    #[cfg(feature = "fv")]
+    past: Option<crate::mod_ghost::Past>,
     pub player: String,
     /// The replay file it comes from (plugin host: `get_ghost`).
     pub source: PathBuf,
@@ -163,12 +166,15 @@ impl Ghost {
     /// From the replay's recorded samples (~1 ms, 100 ms resolution; enough for display and splits).
     #[cfg(feature = "fv")]
     pub fn load(src: &GhostSource) -> Result<Ghost, String> {
-        if tmf_replay::ReplayFile::read_path(&src.path).is_ok_and(|f| tmf_replay::mod_run::is_mod_run(&f)) {
-            return Err("a run with game modes is no opponent".into());
+        let file = tmf_replay::ReplayFile::read_path(&src.path).ok();
+        let modded = file.filter(tmf_replay::mod_run::is_mod_run);
+        let past = modded.map(|f| crate::mod_ghost::load(&f, &src.path, &crate::experiment::asked())).transpose()?;
+        let mut track = tmf_replay::GhostTrack::from_recorded_samples_nth(&src.path, src.nth).map_err(|e| e.to_string())?;
+        if let Some(p) = &past {
+            (track.checkpoint_ms, track.finish_ms) = (p.splits.clone(), p.finish_ms);
         }
-        let track = tmf_replay::GhostTrack::from_recorded_samples_nth(&src.path, src.nth).map_err(|e| e.to_string())?;
         let splits = tmf_replay::SplitComparer::new(&track);
-        Ok(Ghost { medal: src.medal, own: src.own, car_slot: src.medal.filter(|_| !src.own).map(ghost_slot), player: track.player.clone(), source: src.path.clone(), track, splits })
+        Ok(Ghost { medal: src.medal, own: src.own, car_slot: src.medal.filter(|_| !src.own).map(ghost_slot), player: track.player.clone(), source: src.path.clone(), track, splits, past })
     }
 
     /// A run of this session, driven by `player` with the car of `car_slot`.
@@ -177,7 +183,7 @@ impl Ghost {
         let file = tmf_replay::ReplayFile::parse(replay).map_err(|e| e.to_string())?;
         let track = tmf_replay::GhostTrack::from_file_ghost(&file, 0).map_err(|e| e.to_string())?;
         let splits = tmf_replay::SplitComparer::new(&track);
-        Ok(Ghost { medal: None, own: false, car_slot, player: player.to_string(), source: PathBuf::new(), track, splits })
+        Ok(Ghost { medal: None, own: false, car_slot, player: player.to_string(), source: PathBuf::new(), track, splits, past: None })
     }
 
     #[cfg(not(feature = "fv"))]
@@ -194,7 +200,7 @@ impl Ghost {
     #[cfg(feature = "fv")]
     pub fn of_own_run(track: tmf_replay::GhostTrack) -> Ghost {
         let splits = tmf_replay::SplitComparer::new(&track);
-        Ghost { medal: None, own: true, car_slot: None, player: String::new(), source: PathBuf::new(), track, splits }
+        Ghost { medal: None, own: true, car_slot: None, player: String::new(), source: PathBuf::new(), track, splits, past: None }
     }
 
     /// An opponent from a replay file that is no medal ghost: it drives with the skin stored there.
@@ -229,6 +235,9 @@ impl Ghost {
     pub fn pose_at(&self, race_ms: f64) -> Option<(Vec3, Quat)> {
         #[cfg(feature = "fv")]
         {
+            if let Some(p) = &self.past {
+                return p.pose_at(race_ms);
+            }
             if race_ms > f64::from(self.track.duration_ms()) {
                 return None;
             }
@@ -239,6 +248,17 @@ impl Ghost {
         {
             let _ = race_ms;
             None
+        }
+    }
+
+    /// The portals its driver had at a race time, of a run with game modes.
+    pub fn portals_at(&self, race_ms: f64) -> Vec<crate::modes::portal::view::Door> {
+        #[cfg(feature = "fv")]
+        return self.past.as_ref().map(|p| p.doors_at(race_ms)).unwrap_or_default();
+        #[cfg(not(feature = "fv"))]
+        {
+            let _ = race_ms;
+            Vec::new()
         }
     }
 
