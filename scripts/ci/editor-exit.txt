@@ -1,0 +1,5 @@
+# Leaves the advanced editor while its pictures of the blocks are still being made (GitHub issue 21).
+frames 5
+editor-menu
+frames 2
+quit

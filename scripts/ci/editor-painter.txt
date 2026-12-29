@@ -1,0 +1,27 @@
+# Car painter (--painter Stadium): garage stage, fill, brush stroke, help dialog. Nothing is saved.
+painter-wait-3d
+frames 4
+shot shots/editor-painter-0.png
+ui-click ButtonFill
+frames 2
+ui-click ButtonFillColor
+frames 3
+ui-click ButtonCustomColor1
+frames 2
+ui-click ButtonBrush
+frames 2
+pmove-tex 0.28 0.65
+frames 2
+pdown
+frames 2
+pmove-tex 0.35 0.60
+frames 2
+pmove-tex 0.41 0.56
+frames 2
+pup
+frames 3
+shot shots/editor-painter-1.png
+ui-click ButtonHelp
+frames 3
+shot shots/editor-painter-2-help.png
+quit

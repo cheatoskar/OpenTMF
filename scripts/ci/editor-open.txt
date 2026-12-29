@@ -1,0 +1,7 @@
+# Advanced editor with a campaign track (--open A01-Race.Challenge.Gbx).
+cursor 16 1 16
+look-cursor
+camera 225 38 700
+wait-scene 120
+shot shots/editor-open.png
+quit
