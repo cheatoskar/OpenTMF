@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 use tmf_net::budget::{Budget, Lane, Permit};
 use tmf_update::Version;
 use tmf_update::net::Client;
+#[cfg(test)]
+pub use tmf_update::packages::previous_name;
+pub use tmf_update::packages::remove_path;
+use tmf_update::packages::{swap_in, waiting_name};
 use tmf_update::release::Source;
 use tmf_update::sums;
 
@@ -24,12 +28,6 @@ pub const MAX_ICON: u64 = 256 << 10;
 const MAX_ZIP: u64 = 256 << 20;
 const MAX_MANIFEST: u64 = 1 << 20;
 const LIMITS: Limits = Limits { entries: 2048, file: 256 << 20, total: 512 << 20 };
-
-/// The folder name of the previous version. It starts with a dot, which the host's scan skips; `<id>.previous` would
-/// carry a `plugin.json` whose id differs from the folder name and be listed as broken.
-pub fn previous_name(id: &str) -> String {
-    format!(".previous-{id}")
-}
 
 fn staging_name(label: &str) -> String {
     format!(".staging-{label}")
@@ -48,6 +46,8 @@ pub struct Installed {
     pub version: String,
     /// The version that was replaced, if the package was installed before.
     pub replaced: Option<String>,
+    /// A game runs that may have the installed version loaded: this one is used from the next start.
+    pub waits: bool,
 }
 
 /// An update that wants rights the installed version did not have; nothing was changed.
@@ -66,17 +66,6 @@ pub enum Outcome {
     Ask(NewRights),
 }
 
-/// A path that may be a link: links are removed as links, never followed.
-pub fn remove_path(p: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(p) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-        Ok(m) if m.file_type().is_symlink() => fs::remove_dir(p).or_else(|_| fs::remove_file(p)),
-        Ok(m) if m.is_dir() => fs::remove_dir_all(p),
-        Ok(_) => fs::remove_file(p),
-    }
-}
-
 fn exists(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok()
 }
@@ -87,7 +76,8 @@ fn io_err(p: &Path, e: io::Error) -> String {
 
 /// Unpacks `zip` into `.staging-<label>`, checks the package, and swaps it in. `expect`: the index entry the package
 /// must match; `None` for a ZIP picked by hand. `profile`: where a new package is recorded as off. `accepted`: the new
-/// rights the player agreed to for this update.
+/// rights the player agreed to for this update. `game_runs`: a new version of an installed package only waits.
+#[allow(clippy::too_many_arguments)]
 pub fn install_zip(
     plugins: &Path,
     zip: &Path,
@@ -96,11 +86,12 @@ pub fn install_zip(
     profile: &Path,
     written_by: &str,
     accepted: &[String],
+    game_runs: bool,
 ) -> Result<Outcome, String> {
     fs::create_dir_all(plugins).map_err(|e| io_err(plugins, e))?;
     let staging = plugins.join(staging_name(expect.map_or("manual", |e| e.id.as_str())));
     remove_path(&staging).map_err(|e| io_err(&staging, e))?;
-    let res = stage_and_swap(plugins, zip, &staging, expect, host, profile, written_by, accepted);
+    let res = stage_and_swap(plugins, zip, &staging, expect, host, profile, written_by, accepted, game_runs);
     let _ = remove_path(&staging);
     res
 }
@@ -115,6 +106,7 @@ fn stage_and_swap(
     profile_path: &Path,
     written_by: &str,
     accepted: &[String],
+    game_runs: bool,
 ) -> Result<Outcome, String> {
     // Package ZIPs have no wrapper folder (spec 11.1): plugin.json sits at the root.
     let files = extract_with(zip, staging, LIMITS, &|_| Ok(String::new()))?;
@@ -170,19 +162,16 @@ fn stage_and_swap(
         p.save(profile_path, written_by).map_err(|e| io_err(profile_path, e))?;
     }
 
-    let prev = plugins.join(previous_name(&m.id));
-    remove_path(&prev).map_err(|e| io_err(&prev, e))?;
-    let had_old = exists(&dest);
-    if had_old {
-        fs::rename(&dest, &prev).map_err(|e| format!("the installed version cannot be replaced ({e}); is the game running?"))?;
+    // What waited is older than this or was taken back.
+    let waiting = plugins.join(waiting_name(&m.id));
+    remove_path(&waiting).map_err(|e| io_err(&waiting, e))?;
+    let waits = game_runs && exists(&dest);
+    if waits {
+        fs::rename(staging, &waiting).map_err(|e| io_err(&waiting, e))?;
+    } else {
+        swap_in(plugins, &m.id, staging).map_err(|e| format!("{}: {e}; is the game running?", dest.display()))?;
     }
-    if let Err(e) = fs::rename(staging, &dest) {
-        if had_old {
-            let _ = fs::rename(&prev, &dest);
-        }
-        return Err(io_err(&dest, e));
-    }
-    Ok(Outcome::Installed(Installed { id: m.id, version: m.version, replaced }))
+    Ok(Outcome::Installed(Installed { id: m.id, version: m.version, replaced, waits }))
 }
 
 fn client() -> Client {
@@ -274,6 +263,7 @@ pub fn download_offer(offer: &Offer, dest: &Path, progress: &dyn Fn(u64, u64)) -
 
 /// Download, verify and install one index entry. The download lives in a temporary folder next to `plugins`' parent
 /// folder content and is removed afterwards.
+#[allow(clippy::too_many_arguments)]
 pub fn install_offer(
     plugins: &Path,
     offer: &Offer,
@@ -281,6 +271,7 @@ pub fn install_offer(
     profile: &Path,
     written_by: &str,
     accepted: &[String],
+    game_runs: bool,
     progress: &dyn Fn(u64, u64),
 ) -> Result<Outcome, String> {
     if let Some(need) = offer.needs_host(host) {
@@ -294,7 +285,7 @@ pub fn install_offer(
         let zip = dl_dir.join("package.zip");
         download_offer(offer, &zip, progress)?;
         let expect = Expect { id: offer.id.clone(), version: offer.version_text.clone(), kind: offer.kind.clone() };
-        install_zip(plugins, &zip, Some(&expect), host, profile, written_by, accepted)
+        install_zip(plugins, &zip, Some(&expect), host, profile, written_by, accepted, game_runs)
     })();
     let _ = remove_path(&dl_dir);
     res
@@ -310,6 +301,8 @@ pub fn uninstall(plugins: &Path, id: &str, with_data: bool) -> Result<(), String
     if !exists(&dir) {
         return Err(format!("{id} is not installed"));
     }
+    let waiting = plugins.join(waiting_name(id));
+    remove_path(&waiting).map_err(|e| io_err(&waiting, e))?;
     remove_path(&dir).map_err(|e| format!("{id} cannot be removed ({e}); is the game running?"))?;
     if with_data {
         let paths: [PathBuf; 2] = [plugins.join("settings").join(format!("{id}.json")), plugins.join("data").join(id)];
@@ -369,11 +362,39 @@ pub(crate) mod tests {
     }
 
     fn install_zip(plugins: &Path, zip: &Path, expect: Option<&Expect>, host: &Version, profile: &Path, by: &str) -> Result<Installed, String> {
-        installed(super::install_zip(plugins, zip, expect, host, profile, by, &[]))
+        installed(super::install_zip(plugins, zip, expect, host, profile, by, &[], false))
     }
 
     fn install_offer(plugins: &Path, o: &Offer, host: &Version, profile: &Path, by: &str, progress: &dyn Fn(u64, u64)) -> Result<Installed, String> {
-        installed(super::install_offer(plugins, o, host, profile, by, &[], progress))
+        installed(super::install_offer(plugins, o, host, profile, by, &[], false, progress))
+    }
+
+    #[test]
+    fn while_the_game_runs_only_new_packages_go_in() {
+        let t = Temp::new("live");
+        let plugins = t.0.join("plugins");
+        let profile = plugins.join("profile.json");
+        let go = |version: &str, more: &str, accepted: &[String], game_runs| {
+            let z = t.0.join(format!("{version}.zip"));
+            make_zip(&z, &[("plugin.json", manifest_json("clock", version).replace("[\"ui\"]", more).as_bytes()), ("v.txt", version.as_bytes())]);
+            super::install_zip(&plugins, &z, None, &host(), &profile, "t", accepted, game_runs).unwrap()
+        };
+        let here = || fs::read_to_string(plugins.join("clock/v.txt")).unwrap();
+        let waits = || tmf_update::packages::waiting(&plugins).remove("clock");
+        assert_eq!(go("0.4.0", "[\"ui\"]", &[], true), Outcome::Installed(Installed { id: "clock".into(), version: "0.4.0".into(), replaced: None, waits: false }));
+        assert_eq!((here(), Profile::load(&profile).unwrap().enabled("clock")), ("0.4.0".into(), Some(false)));
+        assert!(matches!(go("0.5.0", "[\"ui\"]", &[], true), Outcome::Installed(Installed { waits: true, .. })));
+        assert_eq!((here(), waits()), ("0.4.0".into(), Some("0.5.0".into())));
+        // New rights are asked for all the same, and nothing waits without the yes.
+        assert!(matches!(go("0.6.0", "[\"ui\",\"game-control\"]", &[], true), Outcome::Ask(_)));
+        assert_eq!(waits(), Some("0.5.0".into()));
+        assert!(matches!(go("0.6.0", "[\"ui\",\"game-control\"]", &["game-control".to_string()], true), Outcome::Installed(_)));
+        assert_eq!((here(), waits()), ("0.4.0".into(), Some("0.6.0".into())));
+        assert!(tmf_update::packages::install_waiting(&plugins)[0].1.is_ok());
+        assert_eq!((here(), waits()), ("0.6.0".into(), None));
+        go("0.7.0", "[\"ui\"]", &[], true);
+        uninstall(&plugins, "clock", false).unwrap();
+        assert_eq!(waits(), None, "nothing comes back");
     }
 
     #[test]
@@ -387,7 +408,7 @@ pub(crate) mod tests {
         let more = |v: &str| manifest_json("clock", v).replace("[\"ui\"]", "[\"ui\",\"game-control\",\"network\"],\"network\":{\"hosts\":[\"tmnf.exchange\"]}");
         let z2 = t.0.join("2.zip");
         make_zip(&z2, &[("plugin.json", more("0.5.0").as_bytes()), ("v.txt", b"two")]);
-        let go = |z: &Path, accepted: &[String]| super::install_zip(&plugins, z, None, &host(), &profile, "t", accepted).unwrap();
+        let go = |z: &Path, accepted: &[String]| super::install_zip(&plugins, z, None, &host(), &profile, "t", accepted, false).unwrap();
         let Outcome::Ask(a) = go(&z2, &[]) else { panic!("installed without asking") };
         assert_eq!(a.rights, ["game-control", "network", "host:tmnf.exchange"]);
         assert_eq!((a.id.as_str(), a.version.as_str()), ("clock", "0.5.0"));
@@ -447,7 +468,7 @@ pub(crate) mod tests {
 
         let good = offer_for(&t.0, &zip, "clock", "0.4.0", None);
         let done = install_offer(&plugins, &good, &host(), &profile, "OpenTMF Launcher test", &|_, _| {}).unwrap();
-        assert_eq!(done, Installed { id: "clock".into(), version: "0.4.0".into(), replaced: None });
+        assert_eq!(done, Installed { id: "clock".into(), version: "0.4.0".into(), replaced: None, waits: false });
         assert_eq!(fs::read(plugins.join("clock/main.as")).unwrap(), b"// script");
         let p = Profile::load(&profile).unwrap();
         assert_eq!(p.enabled("clock"), Some(false), "a new package starts off");

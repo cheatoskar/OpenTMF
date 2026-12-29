@@ -111,6 +111,8 @@ const GERMAN: &[(&str, &str)] = &[
     ("|Place|Meeting point, channel %1", "Treffpunkt, Kanal %1"),
     ("|Place|Portal %1", "Portal %1"),
     ("|Place|Ch %1", "K %1"),
+    ("|Place|Switch, channel %1", "Schalter, Kanal %1"),
+    ("|Place|Platform, channel %1", "Plattform, Kanal %1"),
     // Tools.
     ("|Place|Select", "Auswählen"),
     ("|Place|Finish", "Ziel"),
@@ -121,6 +123,41 @@ const GERMAN: &[(&str, &str)] = &[
     ("|Place|Gate", "Tor"),
     ("|Place|Meeting point", "Treffpunkt"),
     ("|Place|Portal", "Portal"),
+    ("|Place|Portal surface", "Portalfläche"),
+    ("|Place|Pitch", "Spielfeld"),
+    ("|Place|Small", "Klein"),
+    ("|Place|Large", "Groß"),
+    ("|Place|Switch", "Schalter"),
+    ("|Place|Platform", "Plattform"),
+    ("|Place|Jump plate", "Sprungplatte"),
+    ("|Place|Cube", "Würfel"),
+    ("|Place|Tower", "Wachturm"),
+    ("|Place|Gravity", "Schwerkraft"),
+    (
+        "Click level ground, or drag the field the cube slides on. Cars push it, and on a plate it counts as a car.",
+        "Auf ebenen Boden klicken oder das Feld aufziehen, auf dem der Würfel rutscht. Autos schieben ihn, und auf einer Platte zählt er wie ein Auto.",
+    ),
+    (
+        "Click the ground, or drag in the direction it looks. It warns a car it sees and then pushes or slows it.",
+        "Auf den Boden klicken oder in seine Blickrichtung ziehen. Er warnt ein Auto, das er sieht, und stößt oder bremst es dann.",
+    ),
+    (
+        "Click the ground, or drag a rectangle. In this zone things fall as you say here.",
+        "Auf den Boden klicken oder ein Rechteck aufziehen. In diesem Bereich fällt alles so, wie du es hier einstellst.",
+    ),
+    ("Click the ground, or drag a rectangle. Whoever drives over it is thrown.", "Auf den Boden klicken oder ein Rechteck aufziehen. Wer darüberfährt, wird geworfen."),
+    (
+        "Click the ground, or drag the area whose cars count. The switch turns its channel on when its conditions hold.",
+        "Auf den Boden klicken oder die Fläche aufziehen, deren Autos zählen. Der Schalter schaltet seinen Kanal ein, wenn seine Bedingungen erfüllt sind.",
+    ),
+    (
+        "Click the ground, or drag a rectangle. The pale platform shows the other end of its way.",
+        "Auf den Boden klicken oder ein Rechteck aufziehen. Die blasse Plattform zeigt das andere Ende ihres Weges.",
+    ),
+    (
+        "Click level ground for a small (3 against 3) or large pitch, or drag a rectangle. There is one pitch on a track; it reaches from goal to goal in the direction you look.",
+        "Auf ebenen Boden klicken, für ein kleines Spielfeld (3 gegen 3) oder ein großes, oder ein Rechteck aufziehen. Es gibt ein Spielfeld je Strecke, die Tore stehen in Blickrichtung.",
+    ),
     (
         "Click a thing and drag it. Q and E turn, + and - change the width, Del deletes, Page up and down change the order.",
         "Ein Objekt anklicken und ziehen. Q und E drehen, + und - ändern die Breite, Entf löscht, Bild auf und Bild ab ändern die Reihenfolge.",
@@ -144,6 +181,10 @@ const GERMAN: &[(&str, &str)] = &[
         "Click any surface. Every second portal is the way out of the one before.",
         "Auf eine beliebige Fläche klicken. Jedes zweite Portal ist der Ausgang des vorigen.",
     ),
+    (
+        "Click a wall, a ceiling or the ground, or drag over it. Drivers can place their portals there, and with one on the track only there.",
+        "Auf eine Wand, eine Decke oder den Boden klicken oder darüberziehen. Dort können Fahrer ihre Portale setzen, und sobald es eine Portalfläche gibt, nur noch dort.",
+    ),
     // Why something was not placed.
     ("This needs level ground.", "Das braucht ebenen Boden."),
     ("There is no room for a portal here.", "Hier ist kein Platz für ein Portal."),
@@ -164,7 +205,21 @@ const GERMAN: &[(&str, &str)] = &[
     ("%1: not on the ground.", "%1: steht nicht auf dem Boden."),
     ("%1: not on a surface.", "%1: liegt an keiner Fläche."),
     ("%1: hangs over an edge.", "%1: ragt über eine Kante."),
-    ("%1: never opens, no plate or meeting point has this channel.", "%1: geht nie auf, keine Platte und kein Treffpunkt hat diesen Kanal."),
+    (
+        "%1: never opens, no plate, switch or meeting point has this channel.",
+        "%1: geht nie auf, keine Platte, kein Schalter und kein Treffpunkt hat diesen Kanal.",
+    ),
+    (
+        "%1: never moves, no plate, switch or meeting point has this channel.",
+        "%1: bewegt sich nie, keine Platte, kein Schalter und kein Treffpunkt hat diesen Kanal.",
+    ),
+    (
+        "A gate in an opening never opens: no plate, switch or meeting point has channel %1.",
+        "Eine Tür in einer Öffnung geht nie auf: Keine Platte, kein Schalter und kein Treffpunkt hat Kanal %1.",
+    ),
+    ("A gate in an opening asks for channel %1, which nothing turns on.", "Eine Tür in einer Öffnung fragt nach Kanal %1, den nichts einschaltet."),
+    ("Not every gate fits on the track: %1 are the most.", "Nicht jedes Tor passt auf die Strecke: Mehr als %1 gehen nicht."),
+    ("%1: asks for channel %2, which nothing turns on.", "%1: fragt nach Kanal %2, den nichts einschaltet."),
     (
         "%1 start places for %2 cars: with more cars the game looks for places behind the start by itself.",
         "%1 Startplätze für %2 Autos: Bei mehr Autos sucht das Spiel selbst Plätze hinter dem Start.",

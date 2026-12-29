@@ -9,6 +9,7 @@ use crate::cup::{PointRule, Points};
 use crate::flow::{GridOrder, Mode};
 use crate::{MAX_PLAYERS, MAX_RACERS};
 use serde::{Deserialize, Serialize};
+use tmf_modes::catalog::MODES;
 use tmf_modes::items::ItemSet;
 use tmf_modes::objects::Course;
 use tmf_modes::options::Options;
@@ -18,32 +19,97 @@ pub const MAX_PROPOSALS: usize = 8;
 const MAX_PRESET_NAME: usize = 48;
 const MAX_ITEM_WORDS: usize = 256;
 
-/// Additions that can be switched on for a game, or allowed by a server.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Modes {
+/// One line for each mode of a network game: its name, which is also the key in the settings. On the network and in the list
+/// of servers a mode is the bit of its place here, so a new one goes to the end, with
+/// `#[serde(skip_serializing_if = "is_off")]`: versions before it know no such field.
+macro_rules! modes {
+    ($($(#[$note:meta])* $mode:ident,)+) => {
+        /// Additions that can be switched on for a game, or allowed by a server.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct Modes {
+            $($(#[$note])* pub $mode: bool,)+
+        }
+
+        const COUNT: usize = [$(stringify!($mode)),+].len();
+
+        impl Modes {
+            pub const ALL: Modes = Modes { $($mode: true),+ };
+            /// By their names in track files (`tmf_modes::objects::MODES`).
+            pub const NAMES: [&str; COUNT] = [$(stringify!($mode)),+];
+
+            fn bits(self) -> [bool; COUNT] {
+                [$(self.$mode),+]
+            }
+
+            fn of([$($mode),+]: [bool; COUNT]) -> Modes {
+                Modes { $($mode),+ }
+            }
+
+            pub fn get_mut(&mut self, name: &str) -> Option<&mut bool> {
+                $(if name == stringify!($mode) {
+                    return Some(&mut self.$mode);
+                })+
+                None
+            }
+        }
+    };
+}
+
+modes! {
     /// Item boxes, or items at checkpoints on a track without boxes.
-    pub items: bool,
+    items,
     /// Cars touch each other.
-    pub collision: bool,
+    collision,
     /// Portals of the track, and portals the players place.
-    pub portal: bool,
+    portal,
     /// Plates, gates and joins of the track.
-    pub coop: bool,
+    coop,
+    /// Two teams and a ball on the pitch of the track.
+    #[serde(skip_serializing_if = "is_off")]
+    football,
+    /// Switches, moving gates and lifts of the track.
+    #[serde(skip_serializing_if = "is_off")]
+    machines,
+}
+
+fn is_off(b: &bool) -> bool {
+    !b
+}
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut i = 0;
+    while i < a.len() && i < b.len() && a[i] == b[i] {
+        i += 1;
+    }
+    i == a.len() && i == b.len()
 }
 
 impl Modes {
-    pub const ALL: Modes = Modes { items: true, collision: true, portal: true, coop: true };
-    /// By their names in track files (`tmf_modes::objects::MODES`).
-    pub const NAMES: [&str; 4] = ["items", "collision", "portal", "coop"];
-
-    fn bits(self) -> [bool; 4] {
-        [self.items, self.collision, self.portal, self.coop]
-    }
-
-    fn of([items, collision, portal, coop]: [bool; 4]) -> Modes {
-        Modes { items, collision, portal, coop }
-    }
+    /// Unknown to version 0.4: all but its four.
+    pub const NEW: Modes = {
+        let mut m = Modes::ALL;
+        (m.items, m.collision, m.portal, m.coop) = (false, false, false, false);
+        m
+    };
+    /// Those that can be chosen for a game (`tmf_modes::catalog::MODES`). Moving parts come with a track or not at all.
+    pub const CHOICES: [&str; MODES.len()] = {
+        let mut out = [""; MODES.len()];
+        let (mut n, mut i) = (0, 0);
+        while i < COUNT {
+            let mut j = 0;
+            while j < MODES.len() {
+                if same(MODES[j].name, Modes::NAMES[i]) {
+                    out[n] = Modes::NAMES[i];
+                    n += 1;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        out
+    };
 
     pub fn names(self) -> impl Iterator<Item = &'static str> {
         Modes::NAMES.into_iter().zip(self.bits()).filter(|(_, on)| *on).map(|(n, _)| n)
@@ -59,6 +125,11 @@ impl Modes {
 
     pub fn has(self, name: &str) -> bool {
         self.names().any(|n| n == name)
+    }
+
+    /// With what runs along in the race without being named: cars that play football hit each other.
+    pub fn with_brought(self) -> Modes {
+        Modes { collision: self.collision || self.football, ..self }
     }
 
     /// What a track cannot do without.
@@ -77,8 +148,8 @@ impl Modes {
         Modes::of(std::array::from_fn(|i| a[i] && !b[i]))
     }
 
-    pub fn is_empty(self) -> bool {
-        self == Modes::default()
+    pub fn is_empty(&self) -> bool {
+        *self == Modes::default()
     }
 }
 
@@ -259,10 +330,11 @@ pub enum Clash {
 
 /// The one place that says which mode goes with what. `None`: it does.
 pub fn clash(play: Play, mode: &str) -> Option<Clash> {
-    match (mode, play) {
-        ("coop" | "firewater" | "collision", Play::Alone) => Some(Clash::NeedsOthers),
-        ("coop" | "firewater", Play::TimeAttack) => Some(Clash::NotTogether),
-        ("coop" | "firewater", Play::Rounds | Play::Cup) => Some(Clash::NotForPoints),
+    let m = tmf_modes::catalog::info(mode)?;
+    match play {
+        Play::Alone if m.needs_others => Some(Clash::NeedsOthers),
+        Play::TimeAttack if m.needs_help => Some(Clash::NotTogether),
+        Play::Rounds | Play::Cup if m.needs_help => Some(Clash::NotForPoints),
         _ => None,
     }
 }
@@ -358,7 +430,7 @@ impl Preset {
 /// The built-in ones, always there.
 pub fn presets() -> Vec<Preset> {
     let of = |name: &str, session, modes| Preset { name: name.into(), game: Game { session, modes, ..Default::default() } };
-    let m = |items, collision, portal, coop| Modes { items, collision, portal, coop };
+    let m = |items, collision, portal, coop| Modes { items, collision, portal, coop, ..Modes::default() };
     vec![
         of("Kart Cup", Mode::Cup, m(true, true, false, false)),
         of("Kart Cup without collisions", Mode::Cup, m(true, false, false, false)),
@@ -366,6 +438,7 @@ pub fn presets() -> Vec<Preset> {
         of("Kart and Portals", Mode::Cup, m(true, true, true, false)),
         of("Portal Race", Mode::Cup, m(false, false, true, false)),
         of("Portal Co-op", Mode::Coop, m(false, true, true, true)),
+        of("Car Football", Mode::TimeAttack, Modes { football: true, ..Modes::default() }),
         of("Time Attack", Mode::TimeAttack, Modes::default()),
         of("Rounds", Mode::Rounds, Modes::default()),
     ]
@@ -438,7 +511,7 @@ mod tests {
     const SESSIONS: [Mode; 4] = [Mode::TimeAttack, Mode::Rounds, Mode::Cup, Mode::Coop];
 
     fn course(text: &str) -> Course {
-        Course::parse(&format!("opentmf-mode 1\n{text}")).unwrap()
+        Course::parse(&format!("opentmf-mode 2\n{text}")).unwrap()
     }
 
     #[test]
@@ -449,6 +522,8 @@ mod tests {
         let table = [
             ("items", [yes; 7]),
             ("portal", [yes; 7]),
+            ("football", [yes; 7]),
+            ("machines", [yes; 7]),
             ("collision", [alone, yes, yes, yes, yes, yes, yes]),
             ("coop", [alone, start, points, yes, points, yes, yes]),
             ("firewater", [alone, start, points, yes, points, yes, yes]),
@@ -464,7 +539,7 @@ mod tests {
     #[test]
     fn everything_goes_together_but_gates_only_in_a_coop_session() {
         for session in SESSIONS {
-            for bits in 0..16 {
+            for bits in 0..1 << Modes::NAMES.len() {
                 let modes = Modes::of(std::array::from_fn(|i| bits >> i & 1 == 1));
                 let o = obstacle(&OPEN, session, modes, Needs::default());
                 let not = match session {
@@ -475,6 +550,19 @@ mod tests {
                 assert_eq!(o, not.filter(|_| modes.coop), "{session:?} {modes:?}");
             }
         }
+    }
+
+    /// Where the ways do not need anybody else, they go with every kind of game.
+    #[test]
+    fn moving_parts_go_with_every_session() {
+        let ask = |text: &str, s| obstacle(&OPEN, s, Modes::default(), Needs { course: Some(&course(text)), model: false });
+        for s in SESSIONS {
+            assert_eq!(ask("plate 0 0 9 0 8 4 1 hold\ngate 0 0 90 0 8 4 1 slide\nlift 0 0 99 0 9 9 0 5 0 5 on 1", s), None, "{s:?}");
+        }
+        let two = "plate 0 0 9 0 8 4 1 hold 2\ngate 0 0 90 0 8 4 1 slide";
+        assert_eq!((ask(two, Mode::Cup), ask(two, Mode::Coop)), (Some(Obstacle::NotForPoints), None));
+        // A program from before them reads what is written when they are off.
+        assert!(!serde_json::to_string(&Modes { items: true, ..Modes::default() }).unwrap().contains("machines"));
     }
 
     #[test]

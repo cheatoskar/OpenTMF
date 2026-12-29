@@ -9,6 +9,7 @@
 use super::{POSITION_MEDALS, Screen, dialog};
 use crate::classes;
 use crate::model::Item;
+use crate::scene;
 use crate::set::MenuSet;
 
 /// Opens `d` over `base` (a page or the race menu), or alone when there is none.
@@ -82,13 +83,14 @@ fn grey(s: &mut Screen, button: &str) {
     s.runtime.colors.insert(format!("{button}/EntryStrInt1"), [0.72, 0.72, 0.72, 1.0]);
 }
 
-/// Sets the medal symbol of `<card>/QuadIcon`; `medal` 0..=3 is bronze to the author medal.
-fn card_medal(s: &mut Screen, card: &str, medal: Option<usize>) {
+/// Sets the medal of `<card>/QuadIcon`; `medal` counts like `EMedal`: 0 none, 1 finished, 2 bronze .. 5 author. The pictures
+/// are the ones of `ListItemMedal` (analysis of the original executable), not the atlas `MedalsBig`.
+fn card_medal(s: &mut Screen, set: &MenuSet, card: &str, medal: Option<usize>) {
     let icon = format!("{card}/QuadIcon");
-    match medal.and_then(|m| POSITION_MEDALS.get(m)) {
-        Some(name) => {
-            s.runtime.styles.insert(icon.clone(), "MedalsBig".into());
-            s.runtime.icons.insert(icon, (*name).into());
+    let atlas = set.assets.styles.get("ListItemMedal").and_then(|s| s.atlas.as_ref());
+    match medal.and_then(|m| atlas?.states.get(m).copied().flatten()) {
+        Some(picture) => {
+            s.runtime.images.insert(icon, picture);
         }
         None => s.runtime.hide(&icon),
     }
@@ -127,7 +129,7 @@ pub fn quick_choose_ghosts(base: Option<Screen>, set: &MenuSet, cards: &[GhostCa
     for ((id, c), m) in QUICK_CARDS.iter().zip(cards).zip(medal_of) {
         s.runtime.set(&format!("{id}/EntryStrInt1"), &c.name);
         s.runtime.set(&format!("{id}/EntryStrInt2"), &c.time);
-        card_medal(&mut s, id, c.medal.or(Some(m)));
+        card_medal(&mut s, set, id, Some(c.medal.unwrap_or(m) + 2));
         s.hide(&[&format!("{id}/BaseNod1"), &format!("{id}/BaseNod2")]);
         // `DialogQuickChooseGhostOpponents` (analysis of the original executable, Nations exe map) never greys a card: all five are shown and
         // only `CardNadeo` is hidden when `IsNadeoGhostAvailable` says no.
@@ -140,9 +142,7 @@ pub fn quick_choose_ghosts(base: Option<Screen>, set: &MenuSet, cards: &[GhostCa
         // The original keeps `QuadIcon` visible on all five cards and fills `CardNone` from `ListItemMedal` entry 0
         // (analysis of the original executable): the empty medal slot. The time bar stays empty.
         s.hide(&[&format!("{id}/BaseNod1"), &format!("{id}/BaseNod2")]);
-        let icon = format!("{id}/QuadIcon");
-        s.runtime.styles.insert(icon.clone(), "MedalsBig".into());
-        s.runtime.icons.insert(icon, "MedalSlot".into());
+        card_medal(&mut s, set, id, Some(0));
     }
     Some(place(base, s))
 }
@@ -241,7 +241,7 @@ pub fn next_ghost(base: Option<Screen>, set: &MenuSet, beaten: &str, next: &str,
     buttons(&mut s, &[("ButtonOk", "Yes"), ("ButtonCancel", "No")]);
     s.runtime.set("CardOpponent/EntryStrInt1", &card.name);
     s.runtime.set("CardOpponent/EntryStrInt2", &card.time);
-    card_medal(&mut s, "CardOpponent", card.medal);
+    card_medal(&mut s, set, "CardOpponent", card.medal.map(|m| m + 2));
     s.hide(&["CardOpponent/BaseNod1", "CardOpponent/BaseNod2", "CardOpponent/ButtonSelection"]);
     Some(place(base, s))
 }
@@ -513,7 +513,35 @@ pub fn save_as_files(base: Option<Screen>, set: &MenuSet, title: &str, path: &st
     if page.0 + 1 >= page.1 {
         s.runtime.disabled.insert("ListButtonNext".into());
     }
+    // One page needs no pager (reference `mediatracker/07`, `23`, `24` and `25`).
+    if page.1 <= 1 {
+        s.hide(&["ListButtonPrev", "ListButtonNext", "ListLabelPage"]);
+    }
+    // The name is an entry: strip and gold ink (reference `mediatracker/07` and `25`).
+    s.runtime.editable.insert(k("EntryFileName"));
     Some(place(base, s))
+}
+
+/// "Open" (analysis of the original executable): the window of [`save_as_files`] without the file name, `ButtonSave`
+/// reads "Open" (reference `mediatracker/23`).
+pub fn open_files(set: &MenuSet, title: &str, path: &str, rows: &[String], page: (usize, usize)) -> Option<Screen> {
+    let mut s = save_as_files(None, set, title, path, "", rows, page)?;
+    let entry = k("EntryFileName");
+    let field = s.root.find(entry.trim_start_matches('/')).and_then(scene::geometry);
+    if let Some((c, half)) = field {
+        let mut all = Vec::new();
+        s.root.walk(&mut all);
+        // The dark strip under the entry goes with it.
+        let strip = all.into_iter().filter(|it| classes::is_kind_of(it.class, classes::CCONTROL_QUAD)).find_map(|it| {
+            let (q, h) = scene::geometry(it)?;
+            let around = (q[1] - c[1]).abs() < half[1] + h[1] && h[1] < 0.06 && h[0] > half[0] * 0.5;
+            around.then(|| it.id.clone()).flatten()
+        });
+        s.runtime.hidden.extend(strip);
+    }
+    s.runtime.hidden.insert(entry.trim_start_matches('/').to_string());
+    buttons(&mut s, &[("ButtonSave", "Open"), ("ButtonCancel", "Cancel")]);
+    Some(s)
 }
 
 /// "Challenge other players" from the result (`FrameDialogSendScore`): the score link
@@ -651,6 +679,14 @@ pub fn popup_list(set: &MenuSet, title: &str, items: &[&str], page: (u32, u32)) 
     Some(s)
 }
 
+/// How large a new track of the editor "OpenTMF" is and what it lies on (own addition, **draft**): the game's choice list over the page. The
+/// entries are the cards `GridContainer#<i>`.
+pub fn choose_ground(base: Option<Screen>, set: &MenuSet, title: &str, items: &[&str]) -> Option<Screen> {
+    let mut s = popup_list(set, title, items, (1, 1))?;
+    set_texts(&mut s, &[("LabelCurPage", "")]);
+    Some(place(base, s))
+}
+
 /// Confirmation over a list of files (`FrameDialogFilesListConfirm`): `ButtonOk` confirms, `ButtonCancel` declines.
 /// The list control of the frame is not drawn by the client; the names are put into the message.
 pub fn files_confirm(base: Option<Screen>, set: &MenuSet, message: &str) -> Option<Screen> {
@@ -663,8 +699,9 @@ pub fn files_confirm(base: Option<Screen>, set: &MenuSet, message: &str) -> Opti
 
 // ------------------------------------------------------------------ editor
 
-/// Editor choice (`FrameDialogChooseEditor`): `ButtonSimple` and `ButtonAdvanced`; a missing one is greyed.
-pub fn choose_editor(base: Option<Screen>, set: &MenuSet, simple: bool, advanced: bool) -> Option<Screen> {
+/// Editor choice (`FrameDialogChooseEditor`): `ButtonSimple` and `ButtonAdvanced`; a missing one is greyed. `own`: with
+/// the editor of OpenTMF.
+pub fn choose_editor(base: Option<Screen>, set: &MenuSet, simple: bool, advanced: bool, own: bool) -> Option<Screen> {
     let mut s = open(set, "FrameDialogChooseEditor")?;
     buttons(&mut s, &[("ButtonSimple", "Simple"), ("ButtonAdvanced", "Advanced")]);
     for (id, on) in [("ButtonSimple", simple), ("ButtonAdvanced", advanced)] {
@@ -672,7 +709,9 @@ pub fn choose_editor(base: Option<Screen>, set: &MenuSet, simple: bool, advanced
             grey(&mut s, id);
         }
     }
-    add_own_editor(&mut s);
+    if own {
+        add_own_editor(&mut s);
+    }
     Some(place(base, s))
 }
 

@@ -273,6 +273,7 @@ fn model_entry(t: &Track) -> MapEntry {
         author_ms: None,
         author_score: None,
         thumbnail: None,
+        own_blocks: false,
     }
 }
 
@@ -297,7 +298,7 @@ impl MenuFront {
             own.sort_by_cached_key(|t| t.title.to_lowercase());
             lists.push((self.translate("My tracks"), own));
         }
-        if self.addons.has("track3d") {
+        if self.addons.unlocks("track3d") {
             let models = tmf_paths::tracks3d_dir().map(|d| tmf_track3d::library::list(&d)).unwrap_or_default();
             lists.insert(0, (self.translate(MODELS_TITLE), models.into_iter().filter(|e| e.finished).map(|e| Track { path: e.file(), title: e.name }).collect()));
         }
@@ -329,7 +330,7 @@ impl MenuFront {
         if path.is_dir() {
             let d = tmf_track3d::library::load_draft(&path).ok().filter(|d| d.start.is_some() && d.finish.is_some())?;
             let e = tmf_track3d::library::Entry { dir: path, name: d.settings.name, credit: None, finished: true };
-            return self.addons.has("track3d").then(|| Track { path: e.file(), title: e.name });
+            return self.addons.unlocks("track3d").then(|| Track { path: e.file(), title: e.name });
         }
         let meta = tmf_library::FileMeta { path: path.to_str()?.into(), size: 0, mtime_ns: 0 };
         let tmf_library::Record::Map(m) = tmf_library::read_record(meta) else { return None };
@@ -543,7 +544,8 @@ impl MenuFront {
         below(&root, &mut files);
         let playable = |p: &PathBuf| {
             let campaign = p.strip_prefix(&root).ok().and_then(|r| r.components().next()).map(|c| c.as_os_str().to_string_lossy().into_owned());
-            campaign.is_none_or(|c| super::playable_campaign(&self.entitlement, &c))
+            // The empty tracks of the simple editor have no start.
+            campaign.is_none_or(|c| super::playable_campaign(&self.entitlement, &c) && !c.eq_ignore_ascii_case("BaseEditorSimple"))
         };
         files.iter().filter(|p| playable(p)).filter_map(|p| super::menu_series::read_map(p)).filter(|m| self.cup_drives(m)).collect()
     }
@@ -760,6 +762,7 @@ impl MenuFront {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{run, started};
     use super::*;
 
     fn menu(n: usize) -> CupMenu {
@@ -860,30 +863,6 @@ mod tests {
         assert_eq!(file_title(Path::new("x/A01-Race.Challenge.Gbx")), "A01-Race");
     }
 
-    /// The menu as it starts, with the game's data.
-    fn started(catalog: &Catalog) -> MenuFront {
-        use std::time::{Duration, Instant};
-        let packs = tmf_paths::find_packs(None).expect("Packs folder");
-        let mut m = MenuFront::start(Some(packs), "de".into(), Some("wait"), true);
-        let end = Instant::now() + Duration::from_secs(120);
-        while m.screen.is_none() {
-            assert!(Instant::now() < end && m.error.is_none(), "{:?}", m.error);
-            m.poll(catalog);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        m
-    }
-
-    fn run(m: &mut MenuFront, steps: &str, catalog: &Catalog) -> Vec<Request> {
-        m.script = super::super::parse_script(steps);
-        let mut out = Vec::new();
-        while !m.script.is_empty() {
-            out.extend(m.step_script(catalog, false));
-        }
-        assert!(!m.script_failed, "{steps} on {}", m.nav.current());
-        out
-    }
-
     /// With `TMF_SHOTS=<folder>`: the page as the game draws it, search bar included.
     fn shot(m: &mut MenuFront, name: &str) {
         let Some(dir) = std::env::var_os("TMF_SHOTS") else { return };
@@ -908,6 +887,7 @@ mod tests {
             let step = format!("go:GridChallenges#{}", row(&m, true));
             run(&mut m, &step, &catalog);
         }
+        assert!(!m.cup.game.is_empty() && m.cup.game.iter().all(|t| !t.file.path().to_string_lossy().contains("BaseEditorSimple")));
         let deep = m.browse_dir.clone();
         assert!(deep.is_some() && m.browse_cards.len() >= 3);
         let text = |m: &MenuFront, id: &str| m.screen.as_ref().unwrap().runtime.texts.get(id).cloned().unwrap_or_default();
@@ -1019,6 +999,26 @@ mod tests {
             assert!(modal(&m), "{frame}");
             run(&mut m, "go:ButtonOk");
             assert!(!modal(&m) && m.nav.current() == frame, "{frame}: {}", m.nav.current());
+        }
+        // The track list for the editor: the message outlives a finished scan, and the list still chooses for the editor.
+        m.nav.stack.clone_from(&main);
+        m.nav.stack.push("FramePlayChallenge2".into());
+        m.choose_for_editor(false, true);
+        m.show_note(super::super::not_loaded(false), &catalog);
+        let mut later = Catalog::empty();
+        later.version = catalog.version + 1;
+        m.catalog_changed(&later);
+        assert!(modal(&m) && m.browse_edit);
+        run(&mut m, "go:ButtonOk");
+        assert!(!modal(&m) && m.browse_edit && m.take_own_editor());
+        m.resize(1920, 1080);
+        for (replay, frame, german) in [(true, "FrameViewReplay2", "Laden des Replays gescheitert!"), (false, "FrameEditors", "Challenge konnte nicht geladen werden!")] {
+            let msg = super::super::not_loaded(replay);
+            assert_eq!(m.data.as_ref().unwrap().set.assets.catalog.tr(msg), german);
+            m.nav.stack.clone_from(&main);
+            m.nav.stack.push(frame.into());
+            m.show_note(msg, &catalog);
+            shot(&mut m, &format!("{frame}.png"));
         }
     }
 }

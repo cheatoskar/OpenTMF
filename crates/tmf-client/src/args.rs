@@ -64,7 +64,21 @@ pub struct Args {
 pub const MENU_SCREENS: [&str; 4] = ["main", "tracks", "replays", "settings"];
 pub const CAMERAS: [&str; 4] = ["close", "far", "cockpit", "chase"];
 
-pub const USAGE: &str = "\
+/// Part of the help of the program with mods only.
+#[cfg(feature = "mods")]
+macro_rules! with_mods {
+    ($mods:literal, $original:literal) => {
+        $mods
+    };
+}
+#[cfg(not(feature = "mods"))]
+macro_rules! with_mods {
+    ($mods:literal, $original:literal) => {
+        $original
+    };
+}
+
+pub const USAGE: &str = concat!("\
 tmf-client [--replay <path>] [--live] [--packs <path>] [--frames N] [--mock] [--menu <screen>]
            [--ui original|modern] [--menu-script <steps>]
            [--autopilot] [--vsync] [--no-msaa] [--bundle] [--camera close|far|cockpit|chase]
@@ -74,15 +88,15 @@ tmf-client [--replay <path>] [--live] [--packs <path>] [--frames N] [--mock] [--
   <file.Gbx> | tmtp://...   open a track or replay or a link (also /file=<path>, /url=<link>, /useexedir, /singleinst as in the original)
   --track <file>   drive this track (same as giving the file)
   --race-against <replay>   drive the replay's track live with the replay as ghost (= --replay <replay> --live)
-  --safe-mode      start without plugins (they stay listed in the plugin menu)
+", with_mods!("  --safe-mode      start without plugins (they stay listed in the plugin menu)
   --shader-pack <id>[:<look>[:<level>]]   switch an installed shader pack on for this run, with that look
-  --managed-by tm-horizon   TM Horizon updates this install (recorded in install.json)
+", ""), "  --managed-by tm-horizon   TM Horizon updates this install (recorded in install.json)
   --split N        local split screen, N = 2..4 players on the track (input: one gamepad each, otherwise keyboard
                    WASD and arrows); with --split-layout vertical (side by side, default) or horizontal
   --host | --join <address or invitation>
                    network play: open a session on the --track, or join one
-                   (host, host:port, [IPv6]:port); with --net-mode timeattack|rounds|cup|coop,
-                   --net-modes items,collision,portal,coop, --net-port N (UDP, default 23600),
+                   (host, host:port, [IPv6]:port); with --net-mode timeattack|rounds", with_mods!("|cup|coop,
+                   --net-modes items,collision,portal,coop", ""), ", --net-port N (UDP, default 23600),
                    --net-password-stdin (first line of the standard input), --net-name <name>, --net-check (the host drives every finish again)
   --tmx <id|link>  load a track from TMX (cached), with --tmx-site tmnf|tmuf|nations|sunrise|original (default tmnf)
   --tmx-replay [n] with --tmx: also fetch the n-th best replay of the track (default 1) and watch it
@@ -131,7 +145,7 @@ Keys (original): arrows/right Shift drive, Enter/right Ctrl respawn, Del/Backspa
         2 Close, 3-6/8/9/0 interior camera, 7 free camera, Esc pause menu. In addition (TMF_KEYS=original turns this off): WASD drive,
         R restart, C next camera (incl. own chase camera), F free camera (WASD+mouse, E/Q up/down,
         Shift faster; arrows keep driving), V vsync, M release/grab the mouse, F3 FPS, F10 screenshot (ScreenShotNN.bmp in the own data folder).
-        Gamepad: A/RT throttle, X/LT brake, Y respawn, B restart, left stick steers, Start pause.";
+        Gamepad: A/RT throttle, X/LT brake, Y respawn, B restart, left stick steers, Start pause.");
 
 impl Args {
     pub fn parse<I: IntoIterator<Item = String>>(it: I) -> Result<Args, String> {

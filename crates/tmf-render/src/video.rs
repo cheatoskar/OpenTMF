@@ -22,6 +22,9 @@ pub type SceneAt<'a> = dyn FnMut(f64) -> (Camera, Vec<DynamicObject>) + 'a;
 /// The player's car-to-world matrix at a time (`SceneRenderer::set_headlight_pose`).
 pub type CarAt<'a> = dyn FnMut(f64) -> Option<Mat4> + 'a;
 
+/// Drawn over the finished picture of a sub-frame (texts, fades).
+pub type Over<'a> = dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView) + 'a;
+
 struct Target {
     tex: wgpu::Texture,
     view: wgpu::TextureView,
@@ -29,25 +32,40 @@ struct Target {
     padded_row: u32,
 }
 
-pub struct RendererSource<'a> {
-    renderer: &'a mut SceneRenderer,
-    scene_at: Box<SceneAt<'a>>,
-    car_at: Option<Box<CarAt<'a>>>,
+/// The picture of an export and its way to the encoder, without the renderer: whoever owns the renderer draws a
+/// sub-frame at a time and may do other things in between.
+#[derive(Default)]
+pub struct VideoTarget {
     target: Option<Target>,
     next: usize,
     gpu: Option<gpu::GpuConvert>,
 }
 
+pub struct RendererSource<'a> {
+    renderer: &'a mut SceneRenderer,
+    scene_at: Box<SceneAt<'a>>,
+    car_at: Option<Box<CarAt<'a>>>,
+    target: VideoTarget,
+}
+
 impl<'a> RendererSource<'a> {
     /// The renderer keeps its scene; its size is set to the export size in `prepare`.
     pub fn new(renderer: &'a mut SceneRenderer, scene_at: Box<SceneAt<'a>>) -> Self {
-        RendererSource { renderer, scene_at, car_at: None, target: None, next: 0, gpu: None }
+        RendererSource { renderer, scene_at, car_at: None, target: VideoTarget::default() }
     }
 
     /// Sets the car pose for every frame (headlight, TMVS spray).
     pub fn with_car(mut self, car_at: Box<CarAt<'a>>) -> Self {
         self.car_at = Some(car_at);
         self
+    }
+
+    fn pose(&mut self, t: f64) -> (Camera, Vec<DynamicObject>) {
+        let shown = (self.scene_at)(t);
+        if let Some(c) = self.car_at.as_mut() {
+            self.renderer.set_headlight_pose(c(t));
+        }
+        shown
     }
 }
 
@@ -59,27 +77,31 @@ pub fn jitter_projection(proj: Mat4, jitter_px: [f32; 2], size: (u32, u32)) -> M
 }
 
 fn pixel_of(format: wgpu::TextureFormat) -> Option<(PixelFormat, Encoding)> {
+    use wgpu::TextureFormat as F;
     match format {
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
-            Some((PixelFormat::Rgba8, Encoding::Srgb))
-        }
-        wgpu::TextureFormat::Rgba16Float => Some((PixelFormat::Rgba16F, Encoding::Linear)),
+        F::Rgba8Unorm | F::Rgba8UnormSrgb | F::Bgra8Unorm | F::Bgra8UnormSrgb => Some((PixelFormat::Rgba8, Encoding::Srgb)),
+        F::Rgba16Float => Some((PixelFormat::Rgba16F, Encoding::Linear)),
         _ => None,
     }
 }
 
-impl FrameSource for RendererSource<'_> {
-    fn format(&self) -> FrameFormat {
-        let (pixel, encoding) = pixel_of(self.renderer.format()).unwrap_or((PixelFormat::Rgba8, Encoding::Srgb));
+fn blue_first(format: wgpu::TextureFormat) -> bool {
+    matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb)
+}
+
+impl VideoTarget {
+    pub fn format(renderer: &SceneRenderer) -> FrameFormat {
+        let (pixel, encoding) = pixel_of(renderer.format()).unwrap_or((PixelFormat::Rgba8, Encoding::Srgb));
         FrameFormat { pixel, encoding }
     }
 
-    fn prepare(&mut self, width: u32, height: u32) -> tmf_video::Result<()> {
-        let format = self.renderer.format();
+    /// Sets the renderer to the export's size and waits for its textures.
+    pub fn prepare(&mut self, renderer: &mut SceneRenderer, width: u32, height: u32) -> tmf_video::Result<()> {
+        let format = renderer.format();
         let (pixel, _) = pixel_of(format)
             .ok_or_else(|| VideoError::Settings(format!("renderer format {format:?} cannot be exported")))?;
-        self.renderer.resize(width, height);
-        let device = self.renderer.device().clone();
+        renderer.resize(width, height);
+        let device = renderer.device().clone();
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tmf-render-video"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -104,81 +126,71 @@ impl FrameSource for RendererSource<'_> {
                 })
             })
             .collect();
-        self.renderer.wait_for_textures(std::time::Duration::from_secs(30));
+        renderer.wait_for_textures(std::time::Duration::from_secs(30));
         self.target = Some(Target { tex, view, ring, padded_row });
         Ok(())
     }
 
-    fn begin_converted(&mut self, spec: &ConvertSpec) -> tmf_video::Result<bool> {
+    pub fn begin_converted(&mut self, renderer: &SceneRenderer, spec: &ConvertSpec) -> tmf_video::Result<bool> {
         let t = self.target.as_ref().ok_or_else(|| VideoError::Settings("prepare was not called".into()))?;
-        let format = self.renderer.format();
-        if let Some(why) = gpu::unsupported(self.renderer.device(), format, spec) {
+        let format = renderer.format();
+        if let Some(why) = gpu::unsupported(renderer.device(), format, spec) {
             eprintln!("Video: averaging on the CPU ({why})");
             return Ok(false);
         }
-        self.gpu = Some(gpu::GpuConvert::new(self.renderer.device(), &t.view, format, spec));
+        self.gpu = Some(gpu::GpuConvert::new(renderer.device(), &t.view, format, spec));
         Ok(true)
     }
 
-    // One submit per sub-frame: the renderer writes its uniforms through the queue. Nothing here waits for the GPU.
-    fn submit_frame(&mut self, frame: u64, subs: &[SubFrame]) -> tmf_video::Result<()> {
-        let (Some(t), Some(g)) = (self.target.as_ref(), self.gpu.as_mut()) else {
-            return Err(VideoError::Settings("begin_converted was not called".into()));
-        };
-        let (w, h) = (t.tex.width(), t.tex.height());
-        let device = self.renderer.device().clone();
-        let queue = self.renderer.queue().clone();
-        self.renderer.export_samples = subs.len() as u32;
-        self.renderer.exporting = true;
-        for (k, sub) in subs.iter().enumerate() {
-            let (mut cam, dynamic) = (self.scene_at)(sub.time_s);
-            if let Some(c) = self.car_at.as_mut() {
-                self.renderer.set_headlight_pose(c(sub.time_s));
-            }
-            cam.proj = jitter_projection(cam.proj, sub.jitter_px, (w, h));
-            self.renderer.set_time(Some(sub.time_s));
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tmf-render-video") });
-            self.renderer.render(&mut enc, &t.view, &cam, &dynamic);
-            g.record(&queue, &mut enc, frame, k, subs.len())?;
-            let index = queue.submit(Some(enc.finish()));
-            if k + 1 == subs.len() {
-                g.submitted(index);
-            }
-            let _ = device.poll(wgpu::PollType::Poll);
+    fn draw(&self, renderer: &mut SceneRenderer, sub: &SubFrame, samples: u32, shown: (Camera, Vec<DynamicObject>), over: Option<&mut Over>) -> tmf_video::Result<wgpu::CommandEncoder> {
+        let t = self.target.as_ref().ok_or_else(|| VideoError::Settings("prepare was not called".into()))?;
+        let (mut cam, dynamic) = shown;
+        renderer.export_samples = samples;
+        renderer.exporting = true;
+        cam.proj = jitter_projection(cam.proj, sub.jitter_px, (t.tex.width(), t.tex.height()));
+        renderer.set_time(Some(sub.time_s));
+        let mut enc = renderer.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tmf-render-video") });
+        renderer.render(&mut enc, &t.view, &cam, &dynamic);
+        if let Some(over) = over {
+            over(&mut enc, &t.view);
         }
+        Ok(enc)
+    }
+
+    /// Sub-frame `sub`, number `k` of `n` of video frame `frame`, into the sum on the GPU. One submit per sub-frame: the
+    /// renderer writes its uniforms through the queue. Nothing here waits for the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit(&mut self, renderer: &mut SceneRenderer, frame: u64, (k, n): (usize, usize), sub: &SubFrame, shown: (Camera, Vec<DynamicObject>), over: Option<&mut Over>) -> tmf_video::Result<()> {
+        let mut enc = self.draw(renderer, sub, n as u32, shown, over)?;
+        let g = self.gpu.as_mut().ok_or_else(|| VideoError::Settings("begin_converted was not called".into()))?;
+        let queue = renderer.queue().clone();
+        g.record(&queue, &mut enc, frame, k, n)?;
+        let index = queue.submit(Some(enc.finish()));
+        if k + 1 == n {
+            g.submitted(index);
+        }
+        let _ = renderer.device().poll(wgpu::PollType::Poll);
         Ok(())
     }
 
-    fn frames_in_flight(&self) -> usize {
+    pub fn frames_in_flight(&self) -> usize {
         self.gpu.as_ref().map_or(0, gpu::GpuConvert::in_flight)
     }
 
-    fn receive_frame(&mut self, out: &mut [u8]) -> tmf_video::Result<u64> {
+    pub fn receive(&mut self, renderer: &SceneRenderer, out: &mut [u8]) -> tmf_video::Result<u64> {
         let g = self.gpu.as_mut().ok_or_else(|| VideoError::Settings("begin_converted was not called".into()))?;
-        g.receive(self.renderer.device(), out)
+        g.receive(renderer.device(), out)
     }
 
-    // Sub-frame times are only known one call at a time, so each call waits for its own readback;
-    // the ring reuses the staging buffers and lets the copy of one sub-frame overlap the CPU-side
-    // accumulation of the previous one.
-    fn render(&mut self, sub: &SubFrame, out: &mut FrameBuffer) -> tmf_video::Result<()> {
+    /// Sub-frame `sub` read back. Sub-frame times are only known one call at a time, so each call waits for its own
+    /// readback; the ring reuses the staging buffers.
+    pub fn read(&mut self, renderer: &mut SceneRenderer, sub: &SubFrame, shown: (Camera, Vec<DynamicObject>), over: Option<&mut Over>, out: &mut FrameBuffer) -> tmf_video::Result<()> {
+        let mut enc = self.draw(renderer, sub, sub.count, shown, over)?;
         let t = self.target.as_ref().ok_or_else(|| VideoError::Settings("prepare was not called".into()))?;
         let (w, h) = (t.tex.width(), t.tex.height());
         if out.width != w || out.height != h {
             return Err(VideoError::Settings(format!("frame buffer {}x{} for a {w}x{h} target", out.width, out.height)));
         }
-        let (mut cam, dynamic) = (self.scene_at)(sub.time_s);
-        if let Some(c) = self.car_at.as_mut() {
-            self.renderer.set_headlight_pose(c(sub.time_s));
-        }
-        self.renderer.export_samples = sub.count;
-        self.renderer.exporting = true;
-        cam.proj = jitter_projection(cam.proj, sub.jitter_px, (w, h));
-        self.renderer.set_time(Some(sub.time_s));
-        let device = self.renderer.device().clone();
-        let queue = self.renderer.queue().clone();
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tmf-render-video") });
-        self.renderer.render(&mut enc, &t.view, &cam, &dynamic);
         let buf = &t.ring[self.next % RING];
         self.next += 1;
         enc.copy_texture_to_buffer(
@@ -193,13 +205,14 @@ impl FrameSource for RendererSource<'_> {
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        queue.submit(Some(enc.finish()));
+        renderer.queue().submit(Some(enc.finish()));
         let slice = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device
+        renderer
+            .device()
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| VideoError::Source(format!("GPU: {e}")))?;
         rx.recv()
@@ -215,14 +228,58 @@ impl FrameSource for RendererSource<'_> {
             }
         }
         buf.unmap();
+        if blue_first(renderer.format()) {
+            for p in out.data.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+        }
         Ok(())
     }
 
+    /// The renderer is one of a window again; its size stays the export's.
+    pub fn finish(&mut self, renderer: &mut SceneRenderer) {
+        renderer.export_samples = 1;
+        renderer.exporting = false;
+        *self = VideoTarget::default();
+    }
+}
+
+impl FrameSource for RendererSource<'_> {
+    fn format(&self) -> FrameFormat {
+        VideoTarget::format(self.renderer)
+    }
+
+    fn prepare(&mut self, width: u32, height: u32) -> tmf_video::Result<()> {
+        self.target.prepare(self.renderer, width, height)
+    }
+
+    fn begin_converted(&mut self, spec: &ConvertSpec) -> tmf_video::Result<bool> {
+        self.target.begin_converted(self.renderer, spec)
+    }
+
+    fn submit_frame(&mut self, frame: u64, subs: &[SubFrame]) -> tmf_video::Result<()> {
+        for (k, sub) in subs.iter().enumerate() {
+            let shown = self.pose(sub.time_s);
+            self.target.submit(self.renderer, frame, (k, subs.len()), sub, shown, None)?;
+        }
+        Ok(())
+    }
+
+    fn frames_in_flight(&self) -> usize {
+        self.target.frames_in_flight()
+    }
+
+    fn receive_frame(&mut self, out: &mut [u8]) -> tmf_video::Result<u64> {
+        self.target.receive(self.renderer, out)
+    }
+
+    fn render(&mut self, sub: &SubFrame, out: &mut FrameBuffer) -> tmf_video::Result<()> {
+        let shown = self.pose(sub.time_s);
+        self.target.read(self.renderer, sub, shown, None, out)
+    }
+
     fn finish(&mut self) {
-        self.renderer.export_samples = 1;
-        self.renderer.exporting = false;
-        self.gpu = None;
-        self.target = None;
+        self.target.finish(self.renderer);
     }
 }
 

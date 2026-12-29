@@ -1,0 +1,131 @@
+car 1
+to 330 296 speed 16
+to 390 274 speed 16
+to 470 272 speed 20
+to 490 282 speed 10 within 4
+to 498 345 speed 14
+fall
+to 330 296 speed 16
+to 390 274 speed 16
+to 470 272 speed 20
+to 490 282 speed 10 within 4
+to 498 345 speed 14
+stop
+shoot 1 368 52 384
+shoot 2 368 52 256
+say loop
+await fly for 60
+shoot 2 448 100 464
+await loop2 for 60
+to 504 372 speed 8 within 3
+to 520 384 speed 8 within 3
+to 532 370 speed 8 within 3
+to 526 350 speed 8 within 3
+to 500 318 speed 10 within 3
+to 494 290 speed 10 within 3
+to 470 274 speed 10 within 4
+to 390 274 speed 18
+to 374 277 speed 9 within 3
+to 363 290 speed 7 within 2
+to 360 310 speed 9 within 2
+to 360 340 speed 25 within 4
+through 360 500
+through 360 900
+through 360 900
+through 360 900
+wait 0.3
+say fly2
+through 360 900
+brake 1
+wait 0.15
+brake 0
+land
+gas 0
+# and back from the wall
+brake 1
+wait 3.4
+brake 0
+to 700 466 speed 14
+to 712 450 speed 9
+to 700 440 speed 9
+stop
+await near for 60
+to 740 433 speed 12
+to 810 432 speed 15
+to 846 424 speed 12
+to 868 400 speed 9 within 3
+to 878 380 speed 8 within 3
+to 879 370 speed 6 within 3
+stop
+shoot 1 880 60 320
+shoot 2 880 60 512
+await ready for 60
+gas 1
+through 880 200
+through 880 200
+through 880 200
+through 880 200
+stop
+to 848 420 speed 9
+to 856 384 speed 9 within 3
+to 872 370 speed 9 within 3
+to 900 368 speed 12
+to 1050 368
+car 2
+to 345 304 speed 14
+to 366 322 speed 10 within 3
+to 367 330 speed 6 within 3
+stop
+await loop for 60
+gas 1
+through 368 900
+through 368 900
+through 368 900
+through 368 900
+wait 0.3
+say fly
+through 368 900
+brake 1
+wait 0.15
+brake 0
+land
+gas 0
+brake 1
+wait 1.6
+brake 0
+to 640 440 speed 14
+to 660 400 speed 10 within 4
+to 640 360 speed 10 within 4
+to 625 345 speed 8 within 4
+stop
+shoot 1 360 52 384
+shoot 2 360 52 256
+say loop2
+await fly2 for 60
+shoot 2 448 100 472
+to 640 430 speed 12
+to 690 432 speed 10
+stop
+say near
+to 740 431 speed 11
+to 810 432 speed 14
+to 846 434 speed 10
+respawn
+to 810 432 speed 14
+to 846 434 speed 10
+to 868 424 speed 8 within 3
+to 878 404 speed 8 within 3
+to 879 394 speed 6 within 3
+stop
+say ready
+gas 1
+through 880 200
+through 880 200
+through 880 200
+through 880 200
+stop
+to 848 420 speed 9
+to 856 384 speed 9 within 3
+to 872 370 speed 9 within 3
+to 900 368 speed 12
+to 1050 368

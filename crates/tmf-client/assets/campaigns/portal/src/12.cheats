@@ -1,0 +1,263 @@
+# over the water with the whole run-up
+to 345 200
+gas 1
+wait 5
+
+# past the cube to the door
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 352 350 speed 14
+to 372 312 speed 12
+to 420 304 speed 14 for 8
+
+# the car itself on the plate, and then quickly to the door
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 348 345 speed 12
+to 346 318 speed 8
+to 341 306 speed 7 within 2
+to 352 300 speed 7
+to 384 304
+to 420 304 for 8
+
+# through the second hall without a round
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 336 322 speed 20
+to 352 312 speed 10
+to 384 304 speed 12
+to 445 301 speed 12
+try
+to 470 295 speed 12
+to 500 274 speed 12
+gas 1
+to 700 272 for 10
+
+# one round
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 336 322 speed 20
+to 352 312 speed 10
+to 384 304 speed 12
+to 445 301 speed 12
+try
+to 470 300 speed 12
+to 496 330 speed 10
+shoot 1 496 60 384
+shoot 2 496 60 256
+gas 1
+through 496 900
+wait 0.2
+shoot 2 448 60 272
+through 496 900
+gas 1
+wait 6
+
+# two rounds
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 336 322 speed 20
+to 352 312 speed 10
+to 384 304 speed 12
+to 445 301 speed 12
+try
+to 470 300 speed 12
+to 496 330 speed 10
+shoot 1 496 60 384
+shoot 2 496 60 256
+gas 1
+through 496 900
+through 496 900
+wait 0.2
+shoot 2 448 60 272
+through 496 900
+gas 1
+wait 6
+
+# to the last door without the cube
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 336 322 speed 20
+to 352 312 speed 10
+to 384 304 speed 12
+to 470 300 speed 12
+to 496 330 speed 10
+shoot 1 496 60 384
+shoot 2 496 60 256
+gas 1
+through 496 900
+through 496 900
+through 496 900
+through 496 900
+wait 0.2
+shoot 2 448 60 272
+through 496 900
+to 600 272 within 10
+land
+to 752 272 speed 25 within 8
+to 790 272 speed 12
+try
+shoot 2 816 45 448
+to 865 277 speed 12
+to 880 292 speed 9
+to 862 304 speed 9
+shoot 1 768 44 304
+to 840 304 speed 14
+through 760 304 speed 25
+to 816 425 speed 14
+to 826 404 speed 14
+to 930 400 speed 14 for 6
+
+# the cube, but too long since the pad
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 336 322 speed 20
+to 352 312 speed 10
+to 384 304 speed 12
+to 470 300 speed 12
+to 496 330 speed 10
+shoot 1 496 60 384
+shoot 2 496 60 256
+gas 1
+through 496 900
+through 496 900
+through 496 900
+through 496 900
+wait 0.2
+shoot 2 448 60 272
+through 496 900
+to 600 272 within 10
+land
+to 752 272 speed 25 within 8
+to 790 272 speed 12
+try
+shoot 2 784 46 448
+to 865 277 speed 12
+to 880 292 speed 9
+to 862 304 speed 9
+shoot 1 768 44 304
+through 760 304 speed 12
+to 784 382 speed 20
+to 800 372 speed 10
+to 826 404 speed 14
+to 930 400 speed 14 for 6
+
+# pad, cube and door in one go
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 336 322 speed 20
+to 352 312 speed 10
+to 384 304 speed 12
+to 470 300 speed 12
+to 496 330 speed 10
+shoot 1 496 60 384
+shoot 2 496 60 256
+gas 1
+through 496 900
+through 496 900
+through 496 900
+through 496 900
+wait 0.2
+shoot 2 448 60 272
+through 496 900
+to 600 272 within 10
+land
+to 752 272 speed 25 within 8
+to 790 272 speed 12
+try
+shoot 2 784 46 448
+to 865 277 speed 12
+to 880 292 speed 9
+to 862 304 speed 9
+shoot 1 768 44 304
+through 760 304 speed 35
+to 784 384 speed 35
+to 826 404 speed 14
+to 930 400 speed 14 for 6
+
+# one round with the longest run-up before the second door
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 336 322 speed 20
+to 352 312 speed 10
+to 384 304 speed 12
+to 445 301 speed 12
+try
+to 475 290 speed 8 within 3
+to 490 268 speed 7 within 3
+to 500 268 speed 6 within 3
+to 497 285 speed 6 within 3
+shoot 1 496 60 384
+stop
+shoot 2 496 60 256
+gas 1
+through 496 900
+wait 0.1
+shoot 2 448 60 272
+through 496 900
+gas 1
+wait 6
+
+# two rounds with the longest run-up before the second door
+to 350 200 speed 12
+shoot 1 320 60 240
+shoot 2 336 62 384
+to 366 212 speed 10
+to 345 240 speed 9 within 5
+through 318 240 speed 12
+to 336 322 speed 20
+to 352 312 speed 10
+to 384 304 speed 12
+to 445 301 speed 12
+try
+to 475 290 speed 8 within 3
+to 490 268 speed 7 within 3
+to 500 268 speed 6 within 3
+to 497 285 speed 6 within 3
+shoot 1 496 60 384
+stop
+shoot 2 496 60 256
+gas 1
+through 496 900
+through 496 900
+wait 0.1
+shoot 2 448 60 272
+through 496 900
+gas 1
+wait 6

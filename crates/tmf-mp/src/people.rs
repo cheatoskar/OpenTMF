@@ -54,6 +54,10 @@ impl People {
         self.list.iter().find(|e| !e.name.is_empty() && same_name(&e.name, name)).map(|e| e.id)
     }
 
+    pub fn knows(&self, id: &Id) -> bool {
+        self.get(id).is_some()
+    }
+
     pub fn role(&self, id: &Id) -> Role {
         self.get(id).map_or(Role::Player, |e| e.role)
     }
@@ -92,6 +96,26 @@ impl People {
     pub fn set_friend(&mut self, id: Id, friend: bool) -> Result<(), &'static str> {
         self.entry(id).ok_or("the list is full")?.friend = friend;
         Ok(())
+    }
+
+    /// Everything known of `from` becomes that of `to`, for somebody who lost the key; `from` is a stranger again.
+    /// Returns the name.
+    pub fn transfer(&mut self, from: Id, to: Id) -> Result<String, &'static str> {
+        if from == to {
+            return Err("these are the same key");
+        }
+        let old = self.get(&from).ok_or("the old key is not known here")?.clone();
+        if old.role == Role::Banned || self.role(&to) == Role::Banned {
+            return Err("one of the keys is banned");
+        }
+        self.list.retain(|e| e.id != from);
+        let e = self.entry(to).ok_or("the list is full")?;
+        if !old.name.is_empty() {
+            e.name = old.name;
+        }
+        e.role = e.role.max(old.role);
+        e.friend |= old.friend;
+        Ok(e.name.clone())
     }
 
     /// The name this key plays under. The first key to use a name owns it; anybody else gets a mark behind it that shows
@@ -146,6 +170,22 @@ mod tests {
         p.set_friend(id(3), true).unwrap();
         assert!(p.is_invited(&id(3)));
         assert!(Role::Banned < Role::Player && Role::Admin < Role::Owner);
+    }
+
+    #[test]
+    fn a_lost_key_hands_over_what_it_had() {
+        let mut p = People::default();
+        p.name_for(id(1), "Ada");
+        p.set_role(id(1), Role::Owner).unwrap();
+        p.set_friend(id(1), true).unwrap();
+        assert!(p.transfer(id(3), id(1)).is_err() && p.transfer(id(1), id(1)).is_err());
+        assert!(p.name_for(id(2), "Ada").starts_with("Ada#"));
+        assert_eq!(p.transfer(id(1), id(2)).unwrap(), "Ada");
+        assert_eq!((p.role(&id(2)), p.role(&id(1)), p.is_invited(&id(2))), (Role::Owner, Role::Player, true));
+        assert_eq!(p.name_for(id(2), "Ada"), "Ada");
+        assert!(p.name_for(id(1), "Ada").starts_with("Ada#"), "the old key has lost the name");
+        p.set_role(id(3), Role::Banned).unwrap();
+        assert!(p.transfer(id(3), id(1)).is_err() && p.transfer(id(1), id(3)).is_err(), "no way around a ban");
     }
 
     #[test]

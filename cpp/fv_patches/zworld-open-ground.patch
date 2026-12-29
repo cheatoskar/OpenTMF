@@ -1,0 +1,214 @@
+diff --git a/src/engine/game/replay_challenge_map_input.cpp b/src/engine/game/replay_challenge_map_input.cpp
+index f6b6205..7a7088f 100644
+--- a/src/engine/game/replay_challenge_map_input.cpp
++++ b/src/engine/game/replay_challenge_map_input.cpp
+@@ -91,6 +91,7 @@ void CGameCtnReplayMapInput::Clear() {
+     decorationCollection = {};
+     decorationAuthor = {};
+     blocks.clear();
++    openGround = false;
+ }
+ 
+ const GmNat3 &CGameCtnReplayMapInput::Size() const {
+diff --git a/src/engine/game/replay_challenge_map_input.h b/src/engine/game/replay_challenge_map_input.h
+index 3f32f13..dcf93ef 100644
+--- a/src/engine/game/replay_challenge_map_input.h
++++ b/src/engine/game/replay_challenge_map_input.h
+@@ -93,6 +93,10 @@ public:
+     const CGameCtnReplayMapIdentifier &DecorationMood() const;
+     const CGameCtnReplayMapIdentifier &DecorationCollection() const;
+     const CGameCtnReplayMapIdentifier &DecorationAuthor() const;
++
++    // The track says `ground open` (OpenTMF): only the terrain, without the buildings of the decoration.
++    bool OpenGround() const { return openGround; }
++    void SetOpenGround(bool open) { openGround = open; }
+ private:
+     GmNat3 size{};
+     CGameCtnReplayMapIdentifier defaultCollection;
+@@ -100,6 +104,7 @@ private:
+     CGameCtnReplayMapIdentifier decorationCollection;
+     CGameCtnReplayMapIdentifier decorationAuthor;
+     std::vector<CGameCtnReplayMapInputBlock> blocks;
++    bool openGround = false;
+ };
+ 
+ bool ReplayMapAuthoredCoordinatesFit(
+diff --git a/src/format/replay/replay_file_reader.cpp b/src/format/replay/replay_file_reader.cpp
+index 50e967a..f436949 100644
+--- a/src/format/replay/replay_file_reader.cpp
++++ b/src/format/replay/replay_file_reader.cpp
+@@ -922,7 +922,40 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
+     return blocks;
+ }
+ 
+-bool HasChallengePostBlocks(Bytes bytes, std::size_t offset) {
++// The chunk of OpenTMF (crates/tmf-editor/src/mode_chunk.rs), a text that tmf_modes::objects::Course reads: the line
++// `ground open` in it takes the buildings of the decoration away. `#` starts a comment.
++constexpr Nat32 OpenTmfModeChunk = 0x4f544d00u;
++
++bool SaysOpenGround(std::string_view text) {
++    constexpr std::string_view Space = " \t\r";
++    if (text.substr(0u, 13u) != "opentmf-mode ") {
++        return false;
++    }
++    while (!text.empty()) {
++        const std::size_t end = text.find('\n');
++        std::string_view line = text.substr(0u, end);
++        text = end == std::string_view::npos ? std::string_view{}
++                                             : text.substr(end + 1u);
++        line = line.substr(0u, line.find('#'));
++        std::string_view words[3];
++        for (std::string_view &word : words) {
++            const std::size_t begin = line.find_first_not_of(Space);
++            if (begin == std::string_view::npos) {
++                break;
++            }
++            line.remove_prefix(begin);
++            word = line.substr(0u, line.find_first_of(Space));
++            line.remove_prefix(word.size());
++        }
++        if (words[0] == "ground" && words[1] == "open" && words[2].empty()) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool HasChallengePostBlocks(
++        Bytes bytes, std::size_t offset, bool *outOpenGround) {
+     while (bytes.Contains(offset, 4u)) {
+         Nat32 archivedChunkId = 0u;
+         if (!bytes.ReadU32(offset, &archivedChunkId)) {
+@@ -932,9 +965,16 @@ bool HasChallengePostBlocks(Bytes bytes, std::size_t offset) {
+         if (chunkId == ChallengePostBlocksChunk) {
+             return true;
+         }
++        const std::size_t chunkOffset = offset;
+         if (!SkipWrapped(bytes, offset, &offset)) {
+             return false;
+         }
++        if (archivedChunkId == OpenTmfModeChunk) {
++            const std::size_t begin = chunkOffset + 12u;
++            *outOpenGround = SaysOpenGround(std::string_view(
++                    reinterpret_cast<const char *>(bytes.data + begin),
++                    offset - begin));
++        }
+     }
+     return false;
+ }
+@@ -966,8 +1006,10 @@ ReplayFileReadError ParseChallengeBody(
+     }
+     auto blocks = ReadChallengeBlocks(
+             challengeBody, cursor, identifiers, nodes, *header);
++    bool openGround = false;
+     if (!blocks.has_value() ||
+-        !HasChallengePostBlocks(challengeBody, cursor.Offset())) {
++        !HasChallengePostBlocks(
++                challengeBody, cursor.Offset(), &openGround)) {
+         return ReplayFileReadError::InvalidMap;
+     }
+ 
+@@ -982,6 +1024,7 @@ ReplayFileReadError ParseChallengeBody(
+     if (!created) {
+         return ReplayFileReadError::InvalidMap;
+     }
++    outMap->SetOpenGround(openGround);
+     outMetadata->mapName = std::move(header->mapName);
+     return ReplayFileReadError::Success;
+ }
+diff --git a/src/format/static_solid/static_scene_archive_loader.cpp b/src/format/static_solid/static_scene_archive_loader.cpp
+index c2ebb70..a274912 100644
+--- a/src/format/static_solid/static_scene_archive_loader.cpp
++++ b/src/format/static_solid/static_scene_archive_loader.cpp
+@@ -4,6 +4,7 @@
+ // the decoded archive graph used to build typed scene assets.
+ 
+ #include "engine/game/game_ctn_decoration.h"
++#include "engine/game/replay_challenge_map_input.h"
+ #include "engine/scene/replay_scene_placements.h"
+ #include <algorithm>
+ #include <stddef.h>
+@@ -822,7 +823,8 @@ int StaticSceneArchiveLoad::Build(
+            BuildStaticSceneFromArchive(archive,
+                                        archiveModels,
+                                        placements,
+-                                       sceneModels);
++                                       sceneModels,
++                                       mapInput.OpenGround());
+ }
+ 
+ int StaticSceneArchiveLoad::BuildMap(
+@@ -853,7 +855,8 @@ int StaticSceneArchiveLoad::BuildMap(
+            BuildStaticSceneFromArchive(archive,
+                                        archiveModels,
+                                        placements,
+-                                       sceneModels);
++                                       sceneModels,
++                                       mapInput.OpenGround());
+ }
+ 
+ int StaticSceneArchiveLoad::BuildDecoration(
+@@ -876,7 +879,8 @@ int StaticSceneArchiveLoad::BuildDecoration(
+            BuildStaticSceneFromArchive(archive,
+                                        archiveModels,
+                                        placements,
+-                                       sceneModels);
++                                       sceneModels,
++                                       mapInput.OpenGround());
+ }
+ 
+ namespace {
+diff --git a/src/format/static_solid/static_scene_asset_linker.cpp b/src/format/static_solid/static_scene_asset_linker.cpp
+index de15c60..17ec88d 100644
+--- a/src/format/static_solid/static_scene_asset_linker.cpp
++++ b/src/format/static_solid/static_scene_asset_linker.cpp
+@@ -219,13 +219,18 @@ bool BindArchiveModels(
+ 
+ bool AddArchiveSceneModels(
+         const CGameCtnReplayArchiveStaticModelCollection &archiveModels,
+-        StaticSceneModelCollection &models) {
++        StaticSceneModelCollection &models,
++        bool openGround) {
+     bool ok = models.Reserve(archiveModels.Count());
+     archiveModels.ForEachRecord(
+             [&](const StaticSceneArchiveModelRecord &record) {
+         if (record.dependencyOnly) {
+             return 1;
+         }
++        // Buildings and grounds of a decoration are named objects of its scene, the sky has no name.
++        if (openGround && !record.source.sceneObjectId.empty()) {
++            return 1;
++        }
+         const CGameCtnReplayArchiveStaticModel &source = record.model;
+         if (!source.Prototype().IsValid()) {
+             models.MarkIncomplete();
+@@ -299,7 +304,8 @@ bool BuildStaticSceneFromArchive(
+         StaticSolidArchiveLoadSession &payloads,
+         CGameCtnReplayArchiveStaticModelCollection &archiveModels,
+         const ReplaySceneBlockPlacements &placements,
+-        StaticSceneModelCollection &models) {
++        StaticSceneModelCollection &models,
++        bool openGround) {
+     StaticSolidArchiveAssembler archive;
+     models.Clear();
+     StaticSolidArchiveReferenceCatalog *references =
+@@ -312,7 +318,7 @@ bool BuildStaticSceneFromArchive(
+                 archiveModels,
+                 placements,
+                 *references) ||
+-        !AddArchiveSceneModels(archiveModels, models) ||
++        !AddArchiveSceneModels(archiveModels, models, openGround) ||
+         !AppendBlockPlacementModels(placements, models)) {
+         models.Clear();
+         return false;
+diff --git a/src/format/static_solid/static_scene_asset_linker.h b/src/format/static_solid/static_scene_asset_linker.h
+index 419221e..ff6a6e7 100644
+--- a/src/format/static_solid/static_scene_asset_linker.h
++++ b/src/format/static_solid/static_scene_asset_linker.h
+@@ -9,4 +9,5 @@ bool BuildStaticSceneFromArchive(
+         StaticSolidArchiveLoadSession &payloads,
+         CGameCtnReplayArchiveStaticModelCollection &archiveModels,
+         const ReplaySceneBlockPlacements &placements,
+-        StaticSceneModelCollection &models);
++        StaticSceneModelCollection &models,
++        bool openGround = false);

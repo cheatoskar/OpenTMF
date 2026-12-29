@@ -23,6 +23,8 @@ const IMP_POISSON = array<vec2<f32>, 12>(
 // How much of the fragment is light of its own: the scene target's alpha is 1 minus this, and the glow takes its
 // sources from there instead of guessing them from the colours (white walls and blue paint are as bright as a lamp).
 var<private> imp_em: f32 = 0.0;
+// The fragment is part of a car.
+var<private> imp_on_car: bool = false;
 
 // Neon strips are saturated paint under bright, tinted light in the block's lighting map (the light of lamps on bare metal
 // in the same maps lies on grey paint: taken for a strip it lit up in patches just ahead of the car), lenses of the lamps are the glossy discs on a dark body. The original reads the
@@ -76,6 +78,9 @@ fn imp_tie(flags: u32, o: VOut, eye: vec3<f32>) -> f32 {
 // 0.25 m texels (stair-stepped edges). Blockers from eight depth reads, then twelve filtered taps, both rotated per
 // position against banding.
 fn imp_shadow(layer: i32, metres_per_uv: f32, uv: vec2<f32>, z: f32, world: vec3<f32>) -> f32 {
+    if (imp_on_car) {
+        return imp_shadow_car(layer, metres_per_uv, uv, z);
+    }
     let dims = vec2<f32>(textureDimensions(shadow_tex).xy);
     // The turned pattern only where its cells cover more than a pixel; further away it is noise that flickers with every
     // movement of the camera. It turns back gradually: a sudden end showed as an edge moving ahead of the car.
@@ -116,6 +121,41 @@ fn imp_shadow(layer: i32, metres_per_uv: f32, uv: vec2<f32>, z: f32, world: vec3
         v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv - rot * IMP_POISSON[k] * pen, layer, z);
     }
     return v / 12.0;
+}
+
+// The car is smooth and moves through the turned pattern: its cells of 2.4 cm showed as dice on the tyres. More taps on a
+// spiral that does not turn; the car covers few pixels.
+const IMP_GOLDEN = mat2x2<f32>(-0.7373688, 0.6754903, -0.6754903, -0.7373688);
+
+fn imp_shadow_car(layer: i32, metres_per_uv: f32, uv: vec2<f32>, z: f32) -> f32 {
+    let dims = vec2<f32>(textureDimensions(shadow_tex).xy);
+    let search = 1.4 / metres_per_uv;
+    let own = shadow_texel(layer, uv, dims);
+    var n = select(0.0, 1.0, own < z - 0.00005);
+    var sum = own * n;
+    var turn = vec2<f32>(1.0, 0.0);
+    for (var k = 0; k < 16; k++) {
+        let d = shadow_texel(layer, uv + turn * sqrt((f32(k) + 0.5) / 16.0) * search, dims);
+        let hit = select(0.0, 1.0, d < z - 0.00005);
+        sum += d * hit;
+        n += hit;
+        turn = IMP_GOLDEN * turn;
+    }
+    if (n == 0.0) {
+        return 1.0;
+    }
+    let metres = (z - sum / n) * g.imp1.y;
+    let pen = max(clamp(metres * 0.0047 * g.imp.x, 0.06, 0.8) / metres_per_uv, 1.0 / dims.x);
+    if (n == 17.0 && pen <= search * 0.5) {
+        return 0.0;
+    }
+    var v = 0.0;
+    turn = vec2<f32>(1.0, 0.0);
+    for (var k = 0; k < 32; k++) {
+        v += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + turn * sqrt((f32(k) + 0.5) / 32.0) * pen, layer, z);
+        turn = IMP_GOLDEN * turn;
+    }
+    return v / 32.0;
 }
 
 // Shadows of the floodlights (night): the strongest spots near the camera have a shadow map each (layers 3..);

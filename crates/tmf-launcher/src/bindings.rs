@@ -2,6 +2,7 @@
 //! (`tmf_ui::settings::page_actions`) plus the client's own extras, edited through the list API of `Controls`
 //! (`inputs`/`assign`/`clear`), so the client sees exactly what the original's inputs page would store.
 
+use tmf_ui::player_keys::{PlayerAction, Seat};
 use tmf_ui::settings::{BindDevice, Controls, FREE_CAMERA_ACTIONS, GameAction, GpButton, page_actions};
 
 use crate::strings::bindings as S;
@@ -12,22 +13,26 @@ pub enum BindRow {
     Page(&'static str),
     /// A client extra without an entry in the original's list (kept in the `keyboard`/`gamepad` maps only).
     Client(GameAction),
+    /// A key of the added modes, on the whole keyboard and on all gamepads (`tmf_ui::player_keys`).
+    Mode(PlayerAction),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Group {
     Driving,
     Camera,
+    Modes,
     Other,
 }
 
 impl Group {
-    pub const ALL: [Group; 3] = [Group::Driving, Group::Camera, Group::Other];
+    pub const ALL: [Group; 4] = [Group::Driving, Group::Camera, Group::Modes, Group::Other];
 
     pub fn title(self) -> &'static str {
         match self {
             Group::Driving => S::SEC_DRIVING(),
             Group::Camera => S::SEC_CAMERA(),
+            Group::Modes => S::SEC_MODES(),
             Group::Other => S::SEC_OTHER(),
         }
     }
@@ -77,10 +82,11 @@ pub fn rows() -> Vec<RowInfo> {
             .filter(|a| a.original_name().is_none())
             .map(|a| RowInfo { row: BindRow::Client(a), label: a.label(), analog: false, group: Group::Camera }),
     );
+    v.extend(PlayerAction::MODES.map(|a| RowInfo { row: BindRow::Mode(a), label: a.label(), analog: false, group: Group::Modes }));
     let rank = |r: &RowInfo| {
         let free = match r.row {
             BindRow::Page(n) => FREE_CAMERA_ACTIONS.iter().position(|f| *f == n),
-            BindRow::Client(_) => None,
+            BindRow::Client(_) | BindRow::Mode(_) => None,
         };
         (Group::ALL.iter().position(|g| *g == r.group), free.unwrap_or(FREE_CAMERA_ACTIONS.len()))
     };
@@ -92,6 +98,7 @@ pub fn keys(c: &Controls, row: BindRow) -> Vec<String> {
     match row {
         BindRow::Page(n) => c.inputs(n, BindDevice::Keyboard),
         BindRow::Client(a) => c.keys(a).to_vec(),
+        BindRow::Mode(a) => c.player_inputs(&Seat::Keyboard, a),
     }
 }
 
@@ -100,6 +107,7 @@ pub fn pads(c: &Controls, row: BindRow) -> Vec<String> {
     match row {
         BindRow::Page(n) => c.inputs(n, BindDevice::Pad),
         BindRow::Client(a) => c.buttons(a).iter().map(|b| format!("{b:?}")).collect(),
+        BindRow::Mode(a) => c.player_inputs(&Seat::Pads, a),
     }
 }
 
@@ -122,31 +130,41 @@ pub fn pad_text(name: &str) -> String {
 /// Replaces slot `slot` of the row's inputs on `device` (or appends), or removes it with `input = None`.
 /// The keyboard has two slots; the pad shows its first input, further pad inputs stay.
 pub fn set_slot(c: &mut Controls, row: BindRow, device: BindDevice, slot: usize, input: Option<&str>) {
-    let mut want = match device {
+    let old = match device {
         BindDevice::Keyboard => keys(c, row),
         BindDevice::Pad => pads(c, row),
     };
-    match input {
-        Some(i) => {
-            want.retain(|w| w != i);
-            if slot < want.len() {
-                want[slot] = i.to_string();
-            } else {
-                want.push(i.to_string());
-            }
-        }
-        None if slot < want.len() => {
-            want.remove(slot);
-        }
-        None => return,
-    }
+    let mut want = with_slot(old, slot, input);
     if device == BindDevice::Keyboard {
         want.truncate(2);
     }
     set_inputs(c, row, device, &want);
 }
 
+/// `have` with `input` in this slot, or behind the others; `None` empties it.
+pub fn with_slot(mut have: Vec<String>, slot: usize, input: Option<&str>) -> Vec<String> {
+    match input {
+        Some(i) => {
+            have.retain(|w| w != i);
+            if slot < have.len() {
+                have[slot] = i.to_string();
+            } else {
+                have.push(i.to_string());
+            }
+        }
+        None if slot < have.len() => {
+            have.remove(slot);
+        }
+        None => {}
+    }
+    have
+}
+
 fn set_inputs(c: &mut Controls, row: BindRow, device: BindDevice, want: &[String]) {
+    if let BindRow::Mode(a) = row {
+        let seat = if device == BindDevice::Keyboard { Seat::Keyboard } else { Seat::Pads };
+        return c.set_player_inputs(&seat, a, want.to_vec());
+    }
     // An input belongs to one action: take it from the client extras' maps first (the list API handles the list).
     for a in GameAction::ALL.into_iter().filter(|a| a.original_name().is_none() && row != BindRow::Client(*a)) {
         match device {
@@ -170,9 +188,11 @@ fn set_inputs(c: &mut Controls, row: BindRow, device: BindDevice, want: &[String
                 c.assign(n, device, i);
             }
         }
+        BindRow::Mode(_) => {}
         BindRow::Client(a) => {
             c.bindings.retain(|b| b.device != device || !want.contains(&b.input));
             c.sync_maps();
+            c.take_from_modes(device, want);
             match device {
                 BindDevice::Keyboard => {
                     c.keyboard.insert(a, want.to_vec());
@@ -232,6 +252,14 @@ mod tests {
         assert!(keys(&c, BindRow::Page("Save replay")).is_empty());
         set_slot(&mut c, BindRow::Page("Save replay"), BindDevice::Keyboard, 0, Some("KeyS"));
         assert!(keys(&c, next).is_empty());
+        // A key of the added modes, which the other two take back too.
+        let jump = BindRow::Mode(PlayerAction::Jump);
+        for (row, key) in [(BindRow::Page("Save replay"), "KeyS"), (next, "KeyK")] {
+            set_slot(&mut c, jump, BindDevice::Keyboard, 0, Some(key));
+            assert_eq!((keys(&c, jump), keys(&c, BindRow::Page("Save replay")).len()), (vec![key.to_string()], usize::from(key != "KeyS")));
+            set_slot(&mut c, row, BindDevice::Keyboard, 0, Some(key));
+            assert_eq!(keys(&c, jump), ["KeyE"]);
+        }
     }
 
     #[test]

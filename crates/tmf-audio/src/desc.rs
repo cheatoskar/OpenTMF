@@ -11,7 +11,7 @@
 //! * `0x0905E000` surface: range, then 31 slots indexed by `EPlugSurfaceMaterialId`, each four
 //!   node refs `[impact small, impact big, texture loop, skid loop]`.
 //! * Component `0x0908F000`: `{sample ref, flags, volume, fade[4], pitch[2], pitch_range[2]}`.
-//!   `fade` is a trapezoid over the input variable (engine: rpm, texture: km/h, skid: slip).
+//!   `fade` is a trapezoid over the input variable (engine: rpm, texture: km/h, skid: share of the sliding wheels, 0..1).
 
 use std::collections::{HashMap, HashSet};
 

@@ -1,0 +1,15 @@
+# full speed at the first island
+to 235 130 within 8
+to 304 400 for 6
+
+# from the first island at the second
+to 208 115 speed 14
+to 208 136 speed 9 within 3
+shoot 1 313 28 416
+shoot 2 192 27 144
+through 192 144 speed 14
+to 296 392 speed 11 within 5
+shoot 1 408 28 128
+try
+to 330 400 speed 11 within 5
+to 408 160 for 6

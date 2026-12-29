@@ -1,0 +1,19 @@
+# past the panel, over the grass and through the water
+to 560 200 within 6
+to 560 300 within 6
+gas 1
+wait 8
+
+# from the far bank to the finish without the second pair
+to 528 150 speed 25
+shoot 1 624 13 608
+shoot 2 528 19 256
+through 528 256
+to 624 550 speed 18 within 8
+to 660 530 speed 18 within 8
+to 690 528 speed 20
+try
+to 720 505 speed 20 within 6
+to 780 460
+gas 1
+wait 6

@@ -35,6 +35,11 @@ if (-not $FvDist -or -not (Test-Path -LiteralPath (Join-Path $FvDist "fv_shim.dl
     throw "TMF_FV_DIST / -FvDist must point to the folder with fv_shim.dll"
 }
 $Tree = (Resolve-Path -LiteralPath $Tree).Path
+& python -I (Join-Path $Tree "scripts\release\fv_abi.py") (Join-Path $FvDist "fv_shim.dll")
+if ($LASTEXITCODE -ne 0) { throw "the physics library does not fit this source" }
+if (-not $env:OPENTMF_LIST) {
+    Write-Host "WARNING: OPENTMF_LIST is not set. These programs know NO list of public servers; do not release them." -ForegroundColor Yellow
+}
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
 $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
 
@@ -50,6 +55,9 @@ if (-not $SkipBuild) {
     try {
         & cargo build --release --locked -p tmf-client --features fv
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+        # A call of its own: in one call cargo would switch the feature "mods" on for both programs.
+        & cargo build --release --locked -p tmf-client-mods --features fv
+        if ($LASTEXITCODE -ne 0) { throw "cargo build tmf-client-mods failed ($LASTEXITCODE)" }
         # The client starts render-bench next to itself for the video export.
         & cargo build --release --locked -p tmf-render --features video,fv --bin render-bench
         if ($LASTEXITCODE -ne 0) { throw "cargo build render-bench failed ($LASTEXITCODE)" }
@@ -58,6 +66,9 @@ if (-not $SkipBuild) {
         # The launcher starts the server next to itself (Servers page).
         & cargo build --release --locked -p opentmf-server
         if ($LASTEXITCODE -ne 0) { throw "cargo build opentmf-server failed ($LASTEXITCODE)" }
+        # Starts tmf-client-mods next to itself (docs/MAP-MCP.md).
+        & cargo build --release --locked -p tmf-map-mcp
+        if ($LASTEXITCODE -ne 0) { throw "cargo build tmf-map-mcp failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location
     }
@@ -68,10 +79,18 @@ if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $s
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 Copy-Item -LiteralPath (Join-Path $TargetDir "release\tmf-client.exe") -Destination $stage
+Copy-Item -LiteralPath (Join-Path $TargetDir "release\tmf-client-mods.exe") -Destination $stage
 Copy-Item -LiteralPath (Join-Path $TargetDir "release\render-bench.exe") -Destination $stage
 Copy-Item -LiteralPath (Join-Path $TargetDir "release\opentmf-server.exe") -Destination $stage
-# The launcher is the entry point for users: settings, then Play starts tmf-client.exe next to it.
+Copy-Item -LiteralPath (Join-Path $TargetDir "release\opentmf-map-mcp.exe") -Destination $stage
+# The launcher is the entry point for users: settings, then Play starts tmf-client.exe or tmf-client-mods.exe next to it.
 Copy-Item -LiteralPath (Join-Path $TargetDir "release\tmf-launcher.exe") -Destination (Join-Path $stage "OpenTMF.exe")
+if ($env:OPENTMF_LIST) {
+    foreach ($exe in @("tmf-client.exe", "tmf-client-mods.exe", "opentmf-server.exe")) {
+        $text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes((Join-Path $stage $exe)))
+        if (-not $text.Contains($env:OPENTMF_LIST)) { throw "OPENTMF_LIST is set, but not in $exe" }
+    }
+}
 foreach ($dll in @("fv_shim.dll", "libcrypto-3-x64.dll", "z.dll")) {
     Copy-Item -LiteralPath (Join-Path $FvDist $dll) -Destination $stage
 }
@@ -107,6 +126,8 @@ $images = Join-Path $Tree "docs\images"
 if (Test-Path -LiteralPath $images) {
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs") | Out-Null
     Copy-Item -Recurse -LiteralPath $images -Destination (Join-Path $stage "docs")
+    # README.md and CHANGELOG.md link to them.
+    Copy-Item -Path (Join-Path $Tree "docs\*.md") -Destination (Join-Path $stage "docs")
 }
 
 # Latin-1 keeps one char per byte, so string offsets are byte offsets.

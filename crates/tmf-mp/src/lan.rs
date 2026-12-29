@@ -5,6 +5,7 @@ use crate::msg::{GameInfo, Packet};
 use crate::name;
 use crate::secure::Id;
 use crate::udp::harmless;
+use crate::wait::Patient;
 use crate::{DEFAULT_PORT, MAX_PACKET, PROTOCOL, crypto};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -72,7 +73,7 @@ impl Search {
     pub fn to(targets: Vec<SocketAddr>) -> std::io::Result<Search> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         socket.set_broadcast(true)?;
-        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let socket = Patient::new(socket, Duration::from_millis(50))?;
         let (tx, found) = sync_channel(MAX_FOUND);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
@@ -98,7 +99,7 @@ impl Drop for Search {
     }
 }
 
-fn search(socket: &UdpSocket, targets: &[SocketAddr], out: &SyncSender<Found>, stop: &AtomicBool) {
+fn search(socket: &Patient, targets: &[SocketAddr], out: &SyncSender<Found>, stop: &AtomicBool) {
     let nonce = crypto::random_id();
     let question = Packet::Query { version: PROTOCOL, nonce }.write();
     let start = Instant::now();

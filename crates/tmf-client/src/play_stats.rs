@@ -1,5 +1,5 @@
 //! Local play statistics for the profile's statistics page (`FrameStatistics`), kept in
-//! `<data dir>/stats.txt` as `key=value` lines and `track=<ms>\t<runs>\t<name>` lines.
+//! `<data dir>/stats.txt` as `key=value` lines, `track=<ms>\t<runs>\t<name>` and `tries=<n>\t<uid>` lines.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -23,6 +23,8 @@ pub struct PlayStats {
     pub sessions: u32,
     /// Track name -> (driven ms, runs).
     pub tracks: BTreeMap<String, (u64, u32)>,
+    /// Attempts by track UID, of races that count as records only.
+    pub tries: BTreeMap<String, u32>,
 }
 
 impl PlayStats {
@@ -47,6 +49,11 @@ impl PlayStats {
                         s.tracks.insert(name.to_string(), (ms.parse().unwrap_or(0), runs.parse().unwrap_or(0)));
                     }
                 }
+                "tries" => {
+                    if let Some((n, uid)) = v.split_once('\t') {
+                        s.tries.insert(uid.to_string(), n.parse().unwrap_or(0));
+                    }
+                }
                 _ => {}
             }
         }
@@ -69,6 +76,9 @@ impl PlayStats {
         for (name, (ms, runs)) in &self.tracks {
             out.push_str(&format!("track={ms}\t{runs}\t{}\n", name.replace(['\n', '\t'], " ")));
         }
+        for (uid, n) in &self.tries {
+            out.push_str(&format!("tries={n}\t{uid}\n"));
+        }
         out
     }
 
@@ -85,21 +95,28 @@ pub struct StatsStore {
     session_start: Instant,
     /// Play time already added for this session.
     session_counted_ms: u64,
+    session_tries: BTreeMap<String, u32>,
 }
 
 impl StatsStore {
     pub fn open(path: Option<PathBuf>) -> StatsStore {
         let mut stats = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| PlayStats::parse(&t)).unwrap_or_default();
         stats.sessions += 1;
-        StatsStore { path, stats, session_start: Instant::now(), session_counted_ms: 0 }
+        StatsStore { path, stats, session_start: Instant::now(), session_counted_ms: 0, session_tries: BTreeMap::new() }
     }
 
     pub fn race_started(&mut self) {
         self.stats.races += 1;
     }
 
-    /// One run ended after `ms` of driving on `track`.
-    pub fn run_ended(&mut self, track: &str, ms: u64, finished: bool) {
+    /// Attempts on a track since the start of the client and in all, with the one under way.
+    pub fn tries(&self, uid: &str, driving: bool) -> (u32, u32) {
+        let of = |m: &BTreeMap<String, u32>| m.get(uid).copied().unwrap_or(0) + u32::from(driving);
+        (of(&self.session_tries), of(&self.stats.tries))
+    }
+
+    /// One run ended after `ms` of driving on `track`. `uid`: only of a race that counts as a record.
+    pub fn run_ended(&mut self, track: &str, uid: Option<&str>, ms: u64, finished: bool) {
         if ms == 0 && !finished {
             return;
         }
@@ -115,6 +132,11 @@ impl StatsStore {
         let t = s.tracks.entry(track.to_string()).or_default();
         t.0 += ms;
         t.1 += 1;
+        if let Some(uid) = uid {
+            for m in [&mut s.tries, &mut self.session_tries] {
+                *m.entry(uid.to_string()).or_default() += 1;
+            }
+        }
     }
 
     /// Adds this session's play time so far and writes the file.
@@ -141,14 +163,19 @@ mod tests {
     fn text_roundtrip_and_run_tally() {
         let mut st = StatsStore::open(None);
         st.race_started();
-        st.run_ended("A01", 12_000, false);
-        st.run_ended("A01", 30_000, true);
-        st.run_ended("B02", 0, false);
-        st.run_ended("B02", 5_000, true);
+        st.run_ended("A01", Some("U1"), 12_000, false);
+        st.run_ended("A01", Some("U1"), 30_000, true);
+        st.run_ended("B02", Some("U2"), 0, false);
+        st.run_ended("B02", None, 5_000, true);
         let s = &st.stats;
         assert_eq!((s.races, s.runs, s.resets, s.finishes), (1, 3, 1, 2));
         assert_eq!((s.racing_ms, s.longest_run_ms), (47_000, 30_000));
         assert_eq!(s.most_raced(), Some("A01"));
         assert_eq!(PlayStats::parse(&s.to_text()), *s);
+        assert_eq!((st.tries("U1", true), st.tries("U1", false)), ((3, 3), (2, 2)));
+        assert_eq!((st.tries("U2", true), st.tries("U2", false)), ((1, 1), (0, 0)), "nothing driven, nothing counted; no race for records");
+        let mut next = StatsStore::open(None);
+        next.stats = PlayStats::parse(&st.stats.to_text());
+        assert_eq!(next.tries("U1", true), (1, 3), "the session starts anew");
     }
 }

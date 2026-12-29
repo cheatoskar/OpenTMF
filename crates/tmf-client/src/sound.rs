@@ -129,16 +129,6 @@ impl Sound {
         self.engine.set_checkpoint_standing(Standing::from_delta_ms(delta_ms));
     }
 
-    /// Per-wheel slip of the physics (`Simulation::wheel_slip`), call right before `update` with the same frame's
-    /// value; `None` falls back to the plain slipping flag of `wheel_ground`.
-    #[allow(dead_code)]
-    pub fn set_wheel_slip(&mut self, slip: Option<&[tmf_scene::WheelSlip; 4]>) {
-        match slip {
-            Some(s) => self.engine.set_wheel_slip(s),
-            None => self.engine.clear_wheel_slip(),
-        }
-    }
-
     /// Turbo state of the frame (`Frame::turbo`), call right before `update`: the original plays its turbo sound
     /// whenever the turbo type changes to another active type (analysis of the original executable, FV source).
     pub fn set_turbo(&mut self, turbo: Option<u8>, tick: u64) {
@@ -180,7 +170,7 @@ impl Sound {
     pub fn update(&mut self, snap: &SimSnapshot, ground: Option<&[(u16, bool); 4]>, controls: Option<Controls>, phase: StartPhase, countdown: Duration) {
         match ground {
             Some(g) => {
-                self.engine.set_wheels(g, &snap.car.wheel_contact);
+                self.engine.set_wheels(g, &snap.car);
                 if let Some(id) = dominant_surface(g, &snap.car.wheel_contact) {
                     self.engine.set_surface(id);
                 }
@@ -220,19 +210,17 @@ impl Sound {
         k: usize,
         snap: &SimSnapshot,
         ground: Option<&[(u16, bool); 4]>,
-        slip: Option<&[tmf_scene::WheelSlip; 4]>,
         controls: Option<Controls>,
     ) {
         match ground {
             Some(g) => {
-                self.engine.set_car_wheels(k, g, &snap.car.wheel_contact);
+                self.engine.set_car_wheels(k, g, &snap.car);
                 if let Some(id) = dominant_surface(g, &snap.car.wheel_contact) {
                     self.engine.set_car_surface(k, id);
                 }
             }
             None => self.engine.clear_car_wheels(k),
         }
-        self.engine.set_car_wheel_slip(k, slip);
         self.engine.update_car(k, snap, controls);
     }
 }

@@ -197,6 +197,7 @@ pub struct GpuBaker {
     compute: wgpu::ComputePipeline,
     pub(crate) max_storage: u64,
     pub(crate) atlas: std::sync::OnceLock<Result<crate::gpu_atlas::AtlasPipes, String>>,
+    alone: std::sync::Mutex<()>,
 }
 
 impl GpuBaker {
@@ -211,6 +212,11 @@ impl GpuBaker {
             }
         })
         .as_ref()
+    }
+
+    /// Held for a whole bake. Two at once on this device crashed in two of four test runs (Intel Arc 140V, 0xc0000005).
+    pub(crate) fn alone(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.alone.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn new() -> Result<Self, String> {
@@ -345,6 +351,7 @@ impl GpuBaker {
             compute,
             max_storage,
             atlas: std::sync::OnceLock::new(),
+            alone: std::sync::Mutex::new(()),
         })
     }
 

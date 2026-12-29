@@ -46,6 +46,11 @@ impl Environment {
         }
     }
 
+    /// ForeverValidator rejects every Highlands track (docs/INVENTUR.md): nothing offers them.
+    pub fn can_be_raced(self) -> bool {
+        self != Environment::Highlands
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Environment::Stadium => "Stadium",
@@ -156,6 +161,8 @@ pub struct MapEntry {
     /// Raw `authorscore`: author points (Stunts), respawns (Platform, 0 is valid), time (Puzzle), meaningless on Race.
     pub author_score: Option<u32>,
     pub thumbnail: Option<Thumbnail>,
+    /// With own blocks (`<opentmf blocks="own"/>`): times on it are no records.
+    pub own_blocks: bool,
 }
 
 /// A race with game modes (`<opentmf>` in the header, `tmf_replay::mod_run`).

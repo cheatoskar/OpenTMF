@@ -1,0 +1,10 @@
+# All settings with explanations: opentmf-server --example
+name = "OpenTMF"
+port = 23600
+tracks_folder = "tracks"
+
+# The container runs in the network of the host (docs/SERVER.md), so this is the host's own 127.0.0.1.
+[web]
+enabled = true
+address = "127.0.0.1"
+port = 23680

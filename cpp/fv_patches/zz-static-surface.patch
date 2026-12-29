@@ -1,0 +1,20 @@
+diff --git a/src/engine/physics/collision/hms_collision_manager.h b/src/engine/physics/collision/hms_collision_manager.h
+index b3ffa95..e0c5f0c 100644
+--- a/src/engine/physics/collision/hms_collision_manager.h
++++ b/src/engine/physics/collision/hms_collision_manager.h
+@@ -95,6 +95,15 @@ struct CHmsCollisionManager {
+         void RemoveCorpus(CHmsCorpus *corpus);
+         void UpdateStaticCollisionTrees(int mode);
+         void ComputeIsToPerformCollisions(void);
++        // For the C shim of TMNF-Rust (fv_shim_lift.cpp): one of the static surfaces, or null without any.
++        const SColOctreeCell::StaticSurface *AnyStaticSurface(void) const {
++            for (u32 index = 0; index < staticTrees.GetCount(); index++) {
++                if (staticTrees[index].ContainsSurface()) {
++                    return &staticTrees[index].SurfaceData();
++                }
++            }
++            return nullptr;
++        }
+ 
+     private:
+         friend struct SZone;

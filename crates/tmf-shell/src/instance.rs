@@ -2,10 +2,10 @@
 //! The running client listens on 127.0.0.1 (port chosen by the system) and announces port, process id and a random
 //! token in `<data>/client.instance`; only a sender that read that file (same user) knows the token.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a second start hands over.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,13 +42,30 @@ pub fn forward(data_dir: &Path, h: &Handoff) -> bool {
     let Ok(port) = u16::try_from(port) else { return false };
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else { return false };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
     let msg = serde_json::json!({ "token": tok, "file": h.file.to_string_lossy(), "live": h.live });
     if writeln!(s, "{msg}").is_err() {
         return false;
     }
-    let mut answer = String::new();
-    BufReader::new(&s).read_line(&mut answer).is_ok() && answer.trim() == "ok"
+    line(&s, Duration::from_secs(3)).is_some_and(|answer| answer.trim() == "ok")
+}
+
+/// One line of at most 64 KiB, or what is there when the other side closes; `None` when it takes too long.
+/// Not by a read timeout, see tmf-mp's `wait.rs`: on Windows that can write over the stack later.
+fn line(mut s: &TcpStream, longest: Duration) -> Option<String> {
+    s.set_nonblocking(true).ok()?;
+    let end = Instant::now() + longest;
+    let (mut all, mut b) = (Vec::new(), [0; 1024]);
+    while !all.contains(&b'\n') && all.len() < 64 << 10 {
+        match s.read(&mut b) {
+            Ok(0) => break,
+            Ok(n) => all.extend_from_slice(&b[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+            Err(_) => return None,
+        }
+    }
+    s.set_nonblocking(false).ok()?;
+    String::from_utf8(all).ok()
 }
 
 /// The running client's end.
@@ -80,12 +97,7 @@ impl Listener {
             if !peer.ip().is_loopback() {
                 continue;
             }
-            let _ = s.set_nonblocking(false);
-            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut line = String::new();
-            if BufReader::new(&s).take_line(&mut line).is_err() {
-                continue;
-            }
+            let Some(line) = line(&s, Duration::from_millis(500)) else { continue };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
             if v.get("token").and_then(|t| t.as_str()) != Some(self.token.as_str()) {
                 continue;
@@ -95,18 +107,6 @@ impl Listener {
             let _ = (&s).write_all(b"ok\n");
         }
         out
-    }
-}
-
-trait TakeLine {
-    fn take_line(&mut self, out: &mut String) -> std::io::Result<usize>;
-}
-
-impl<R: std::io::Read> TakeLine for BufReader<R> {
-    /// One line of at most 64 KiB.
-    fn take_line(&mut self, out: &mut String) -> std::io::Result<usize> {
-        use std::io::Read;
-        self.by_ref().take(64 << 10).read_line(out)
     }
 }
 

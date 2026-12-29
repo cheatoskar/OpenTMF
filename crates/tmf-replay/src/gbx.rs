@@ -260,10 +260,17 @@ impl Id {
 #[derive(Default)]
 pub struct IdReader {
     started: bool,
+    /// Unknown names read as empty ones.
+    inside: bool,
     names: Vec<String>,
 }
 
 impl IdReader {
+    /// For a part of a body whose table was begun before it.
+    pub fn inside() -> IdReader {
+        IdReader { started: true, inside: true, names: Vec::new() }
+    }
+
     pub fn read(&mut self, c: &mut Reader<'_>) -> Result<Id> {
         if !self.started {
             let v = c.u32()?;
@@ -287,6 +294,7 @@ impl IdReader {
         }
         match self.names.get(index as usize - 1) {
             Some(s) => Ok(Id::Name(s.clone())),
+            None if self.inside => Ok(Id::Name(String::new())),
             None => err(format!("lookback index {index} unknown")),
         }
     }
@@ -295,10 +303,17 @@ impl IdReader {
 #[derive(Default)]
 pub struct IdWriter {
     started: bool,
+    /// Every name is written out, also one that was there before.
+    definitions_only: bool,
     names: Vec<String>,
 }
 
 impl IdWriter {
+    /// For a part of a body whose table was begun before it.
+    pub fn definitions_only() -> IdWriter {
+        IdWriter { started: true, definitions_only: true, names: Vec::new() }
+    }
+
     pub fn write(&mut self, w: &mut Writer, id: &Id) {
         self.write_flagged(w, id, 0x4000_0000);
     }
@@ -313,7 +328,7 @@ impl IdWriter {
             Id::Empty => w.u32(0xFFFF_FFFF),
             Id::Number(n) => w.u32(*n),
             Id::Name(s) => {
-                if let Some(i) = self.names.iter().position(|n| n == s) {
+                if let Some(i) = self.names.iter().position(|n| n == s).filter(|_| !self.definitions_only) {
                     w.u32(0x4000_0000 | (i as u32 + 1));
                 } else {
                     w.u32(flag);

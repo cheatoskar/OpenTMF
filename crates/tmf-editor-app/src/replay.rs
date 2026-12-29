@@ -4,15 +4,20 @@
 //!
 //! Clip time is race time: at clip time `t` the car is where the ghost is at `t` seconds.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Vec2};
 use glam::{Quat, Vec3};
-use tmf_gbx::mediatracker::{Block, Clip};
+use tmf_gbx::mediatracker::{Block, Clip, Track};
 use tmf_media::edit::{self, BlockKind};
+use tmf_media::from_replay;
 use tmf_media::{Camera as MediaCamera, CameraState, Context, Frame, Pose};
 use tmf_render::Camera;
 use tmf_replay::GhostTrack;
+use tmf_replay::imported::{self, Imported};
 use winit::keyboard::KeyCode;
 
 const LABEL_W: f32 = 118.0;
@@ -35,7 +40,47 @@ pub(crate) struct Drag {
     orig: Block,
 }
 
+/// Fields of `FrameBlockGhost`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GhostInfo {
+    pub name: String,
+    pub skin: String,
+    pub avatar: String,
+    /// Race time in seconds; `None`: not finished.
+    pub time: Option<f32>,
+}
+
+/// Ghosts being read on another thread.
+struct Reading {
+    files: usize,
+    done: Arc<AtomicUsize>,
+    result: mpsc::Receiver<(Vec<Imported>, usize)>,
+}
+
+/// Text of the game.
+pub(crate) const NOT_SAVED: &str = "Could not save the replay!";
+
+/// Leaving the replay editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Leave {
+    #[default]
+    Stay,
+    /// The question whether to save the film is wanted or open.
+    Asked,
+    /// The dialog for the file is open; leaving follows once it is written.
+    Saving,
+    Now,
+}
+
 pub struct ReplayMode {
+    ghosts: Vec<GhostInfo>,
+    /// Every ghost but the replayed run by its node: the others of the replay and those of ghost blocks, whose data stays
+    /// here and not in the clip, which each step of undo copies.
+    pub(crate) others: HashMap<u32, Imported>,
+    /// Name of a ghost's track with `%1`.
+    ghost_name: String,
+    tries: Vec<PathBuf>,
+    reading: Option<Reading>,
     pub source: PathBuf,
     pub(crate) bytes: Vec<u8>,
     pub clip: Clip,
@@ -63,6 +108,7 @@ pub struct ReplayMode {
     pub new_kind: usize,
     pub saved_path: Option<PathBuf>,
     pub want_quit: bool,
+    pub(crate) leave: Leave,
     pub ghost_framed: bool,
     /// The timeline zoom follows the window until the user zooms.
     pub(crate) auto_fit: bool,
@@ -75,9 +121,26 @@ pub struct ReplayMode {
     /// "Preview" (`ButPreview`): the clip plays over the whole window without the interface until Escape
     /// (reference copy, MediaTracker shots 26 and 27).
     pub fullscreen: bool,
+    /// Camera of a clip that has none while it plays or is filmed: the one shown before (analysis of the original executable gives
+    /// such a clip a camera block with it).
+    pub stand_in: Option<CameraState>,
+    /// What the video and picture buttons want of the app.
+    pub(crate) order: Option<crate::film::Order>,
+    /// A video is being made: how far it is (0..=1).
+    pub filming: Option<f32>,
+    /// Short path of a finished video, for the message "Video captured to".
+    pub captured: Option<String>,
+    /// `IsDisplayCarNames`: names over the cars in the 3D view; on from the start (references 01, 02, 05, 10).
+    pub show_names: bool,
+    /// "Ghost" stands for every name (scripted runs, whose pictures go to others).
+    pub neutral_names: bool,
+    /// The render camera of [`ReplayMode::shown_camera`].
+    pub eye: Option<Camera>,
+    /// A dialog reads the keyboard.
+    pub takes_keys: bool,
 }
 
-/// Writes the replay's embedded map to our work folder and returns its path (the scene code opens it).
+/// Writes the replay's embedded map to a new file in our work folder; the caller removes it.
 pub fn extract_map(replay: &Path, work_dir: &Path) -> Result<PathBuf, String> {
     let bytes = std::fs::read(replay).map_err(|e| format!("{}: {e}", crate::state::log_path(replay)))?;
     let file = tmf_replay::ReplayFile::parse(&bytes).map_err(|e| format!("{}: {e}", crate::state::log_path(replay)))?;
@@ -85,7 +148,7 @@ pub fn extract_map(replay: &Path, work_dir: &Path) -> Result<PathBuf, String> {
         return Err("the replay carries no map".into());
     }
     std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
-    let path = work_dir.join("Replay-Map.Challenge.Gbx");
+    let path = crate::preview::own_file(work_dir, "Replay-Map");
     std::fs::write(&path, &file.embedded_map).map_err(|e| format!("{}: {e}", crate::state::log_path(&path)))?;
     Ok(path)
 }
@@ -94,18 +157,104 @@ pub fn empty_clip() -> Clip {
     Clip { name: "Replay clip".into(), tracks: Vec::new(), local_player_clip_ent_index: -1 }
 }
 
+/// Msgids of the original's names for the tracks of a new replay clip.
+const NAMES: [&str; 3] = ["|MediaTrack|Time", "|MediaTrack|Camera", "Ghost:%1"];
+
+/// analysis of the original executable for a replay without a clip of today: that of game version 0.1.9 with
+/// tracks for its ghosts, else a new one. The names are msgids until [`ReplayMode::name_tracks`].
+fn new_clip(bytes: &[u8], file: &tmf_replay::ReplayFile) -> Option<Clip> {
+    let ghosts: Vec<_> = (0..file.ghost_count())
+        .filter_map(|n| {
+            let g = GhostTrack::from_file_ghost(file, n).ok()?;
+            let positions = g.ticks.iter().map(|t| t.position).collect();
+            Some(from_replay::Ghost { name: g.player, node: n as u32 + 1, period: g.period_ms as f32 / 1000.0, positions })
+        })
+        .collect();
+    let [time, camera, ghost] = NAMES.map(String::from);
+    let names = from_replay::Names { time, camera, ghost };
+    if let Ok(Some(mut old)) = tmf_replay::clip::read_old_clip(bytes) {
+        from_replay::add_ghosts(&mut old, &ghosts, &names);
+        return Some(old);
+    }
+    // The race end's group if the track has one, else the one of the race.
+    let group = tmf_gbx::media_clips(bytes).ok().and_then(|m| m.end_race.or(m.in_game));
+    let cell = tmf_media::cell_size(Some(&crate::environment_of_bytes(&file.embedded_map)));
+    from_replay::clip(&ghosts, group.as_ref(), cell, &names)
+}
+
+fn tries_of(file: &tmf_replay::ReplayFile) -> Vec<PathBuf> {
+    #[cfg(feature = "fv")]
+    if let (Ok(store), Ok(map)) = (tmf_replay::ReplayStore::open_default(), file.map_info()) {
+        return tmf_replay::tries::of_track(&store, &map).into_iter().map(|t| t.0).collect();
+    }
+    let _ = file;
+    Vec::new()
+}
+
+/// Moves the data of the ghost blocks out of the clip.
+fn take_data(clip: &mut Clip, others: &mut HashMap<u32, Imported>) {
+    for b in clip.tracks.iter_mut().flat_map(|t| &mut t.blocks) {
+        if let Block::Ghost { ghost_node, inline: true, ghost_raw, .. } = b {
+            let raw = std::mem::take(ghost_raw);
+            // Unread ones have no car, but are saved as they were.
+            let g = Imported::from_block(raw.clone()).unwrap_or_else(|_| Imported { raw, ..Default::default() });
+            others.insert(*ghost_node, g);
+        }
+    }
+}
+
+/// The node numbers of ghosts inside blocks are given anew on writing.
+fn renumbered(mut clip: Clip) -> Clip {
+    let mut inside = Vec::new();
+    for b in clip.tracks.iter_mut().flat_map(|t| &mut t.blocks) {
+        if let Block::Ghost { ghost_node, inline, .. } = b {
+            if *inline {
+                inside.push(*ghost_node);
+            }
+            if let Some(i) = inside.iter().rposition(|n| n == ghost_node) {
+                *ghost_node = u32::MAX - 1 - i as u32;
+            }
+        }
+    }
+    clip
+}
+
+fn car_of(p: tmf_replay::GhostPose) -> tmf_scene::CarState {
+    tmf_scene::CarState {
+        position: p.position,
+        rotation: p.rotation,
+        linear_velocity: p.velocity,
+        signed_speed: p.speed,
+        rpm: p.rpm,
+        gear: p.gear,
+        wheel_contact: p.wheel_contact,
+        ..Default::default()
+    }
+}
+
 impl ReplayMode {
     pub fn open(replay: &Path, packs: Option<&Path>) -> Result<ReplayMode, String> {
         let bytes = std::fs::read(replay).map_err(|e| format!("{}: {e}", crate::state::log_path(replay)))?;
-        let (clip, note) = match tmf_replay::clip::read_clip(&bytes).map_err(|e| e.to_string())? {
+        let file = tmf_replay::ReplayFile::parse(&bytes).map_err(|e| format!("{}: {e}", crate::state::log_path(replay)))?;
+        let own = tmf_replay::clip::read_clip(&bytes).map_err(|e| e.to_string())?;
+        let (mut clip, note) = match own.or_else(|| new_clip(&bytes, &file)) {
             Some(c) => (c, String::new()),
-            None => (empty_clip(), "this replay has no clip yet".to_string()),
+            None => (empty_clip(), "the replay has no ghost samples".to_string()),
         };
         #[cfg(not(feature = "fv"))]
         let _ = packs;
         #[cfg(feature = "fv")]
         let loader = packs.map(|p| tmf_replay::GhostLoader::spawn(p.to_path_buf(), replay.to_path_buf()));
+        let seconds = |ms: u32| ms as f32 / 1000.0;
+        let ghosts = file.ghosts().map(|g| GhostInfo { name: g.nickname.clone(), skin: g.skins.first().cloned().unwrap_or_default(), avatar: g.avatar.clone(), time: g.race_time_ms.map(seconds) }).collect();
+        let mut others: HashMap<u32, Imported> = (1..file.ghost_count()).filter_map(|n| Some((n as u32 + 1, Imported::in_replay(&file, n).ok()?))).collect();
+        take_data(&mut clip, &mut others);
         Ok(ReplayMode {
+            ghosts,
+            others,
+            ghost_name: NAMES[2].into(),
+            tries: tries_of(&file),
+            reading: None,
             source: replay.to_path_buf(),
             bytes,
             saved: clip.clone(),
@@ -131,17 +280,175 @@ impl ReplayMode {
             new_kind: 0,
             saved_path: None,
             want_quit: false,
+            leave: Leave::Stay,
             ghost_framed: false,
             auto_fit: true,
             notice: None,
             modal: false,
             escape: false,
             fullscreen: false,
+            stand_in: None,
+            order: None,
+            filming: None,
+            captured: None,
+            show_names: true,
+            neutral_names: false,
+            eye: None,
+            takes_keys: false,
         })
+    }
+
+    /// What the inspector says about the ghost with node index `node`.
+    pub fn ghost_info(&self, node: u32) -> Option<GhostInfo> {
+        let own = self.ghosts.get(node.checked_sub(1)? as usize).cloned();
+        own.or_else(|| self.others.get(&node).map(|g| GhostInfo { name: g.name.clone(), skin: g.skin.clone(), avatar: g.avatar.clone(), time: g.race_time_ms.map(|ms| ms as f32 / 1000.0) }))
+    }
+
+    /// Place, name and avatar of the cars at the playhead, the replayed run first; not the car a game camera looks after
+    /// (`PlayerInfosUpdate`, analysis of the original executable).
+    pub(crate) fn named_cars(&self) -> Vec<(Vec3, &str, &str)> {
+        let frame = self.frame();
+        let followed = self.preview_camera && matches!(frame.camera, Some(MediaCamera::Game { .. }));
+        let own = self.pose().zip(self.ghosts.first()).filter(|_| !followed).map(|(p, g)| (Vec3::from_array(p.position), g.name.as_str(), g.avatar.as_str()));
+        let others = frame.ghosts.iter().filter_map(|g| {
+            let o = self.others.get(&g.ghost_node)?;
+            let p = o.path.pose_at(f64::from(g.ghost_time) * 1000.0)?;
+            Some((Vec3::from_array(p.position), o.name.as_str(), o.avatar.as_str()))
+        });
+        own.into_iter().chain(others).collect()
+    }
+
+    /// What preview and video show: the clip from its first to its last block (analysis of the original executable), the whole run
+    /// for an empty one.
+    pub fn span(&self) -> (f32, f32) {
+        let end = self.clip.duration();
+        if end <= 0.0 {
+            return (0.0, self.duration());
+        }
+        let start = self.clip.tracks.iter().flat_map(|t| &t.blocks).map(|b| b.range().0).fold(end, f32::min).max(0.0);
+        if end > start { (start, end) } else { (0.0, end) }
+    }
+
+    /// Looks through the clip's camera; a clip without one gets the camera shown now.
+    pub(crate) fn look_through_clip(&mut self) {
+        let camera = |b: &Block| matches!(b, Block::CameraCustom { .. } | Block::CameraPath { .. } | Block::CameraGame { .. } | Block::CameraOrbital { .. });
+        let has = self.clip.tracks.iter().flat_map(|t| &t.blocks).any(camera);
+        self.stand_in = self.shown_camera.filter(|_| !has);
+        self.preview_camera = true;
+    }
+
+    /// `ButPreview`.
+    pub fn start_preview(&mut self) {
+        self.look_through_clip();
+        self.t = self.span().0;
+        self.playing = true;
+        self.speed = 1.0;
+        self.fullscreen = true;
+    }
+
+    pub(crate) fn reading_attempts(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// Replays of the attempts on this track.
+    pub fn tries(&self) -> &[PathBuf] {
+        &self.tries
+    }
+
+    /// analysis of the original executable: a track for each ghost of the replay, whatever its track.
+    pub fn import_ghosts(&mut self, path: &Path) -> Result<(), String> {
+        let ghosts = Imported::read(path).map_err(|e| e.to_string())?;
+        self.checkpoint();
+        self.add_ghosts(ghosts);
+        Ok(())
+    }
+
+    /// Own addition: every attempt on this track; they join the clip when all are read ([`ReplayMode::poll`]).
+    pub fn import_tries(&mut self) {
+        if self.reading.is_some() || self.tries.is_empty() {
+            return;
+        }
+        let (files, done) = (self.tries.clone(), Arc::new(AtomicUsize::new(0)));
+        let (tx, result) = mpsc::channel();
+        self.reading = Some(Reading { files: files.len(), done: done.clone(), result });
+        std::thread::spawn(move || tx.send(imported::read_all(&files, &done)));
+    }
+
+    /// The first `n` attempts at once, for scripts and measurements; how many joined.
+    pub fn import_tries_now(&mut self, n: usize) -> usize {
+        let files = &self.tries[..n.min(self.tries.len())];
+        let (ghosts, _) = imported::read_all(files, &AtomicUsize::new(0));
+        self.checkpoint();
+        let joined = ghosts.len();
+        self.add_ghosts(ghosts);
+        joined
+    }
+
+    /// analysis of the original executable (from 0 to the end of the samples), `InsertTrack`, nothing chosen.
+    fn add_ghosts(&mut self, ghosts: Vec<Imported>) {
+        for (node, g) in (self.free_node()..).zip(ghosts) {
+            let block = Block::Ghost { start: 0.0, end: g.path.duration(), ghost_node: node, inline: true, offset: 0.0, ghost_raw: Vec::new() };
+            self.clip.tracks.push(Track { name: self.ghost_name.replace("%1", &g.name), keep_playing: false, blocks: vec![block], extra: [0, 0] });
+            self.others.insert(node, g);
+        }
+        self.selected = None;
+    }
+
+    /// Ghosts stay in `others` when their track goes (undo), so every number above them is free.
+    fn free_node(&self) -> u32 {
+        self.others.keys().copied().max().unwrap_or(0).max(self.ghosts.len() as u32) + 1
+    }
+
+    /// The clip as a file holds it.
+    fn full_clip(&self) -> Clip {
+        let mut clip = self.clip.clone();
+        for b in clip.tracks.iter_mut().flat_map(|t| &mut t.blocks) {
+            if let Block::Ghost { ghost_node, inline: true, ghost_raw, .. } = b
+                && let Some(g) = self.others.get(ghost_node)
+            {
+                ghost_raw.clone_from(&g.raw);
+            }
+        }
+        clip
+    }
+
+    /// The cars of the ghost blocks at the playhead, without the replayed run. A run that is over has none.
+    pub fn other_cars(&self) -> impl Iterator<Item = tmf_scene::CarState> {
+        let ghosts = if self.others.is_empty() { Vec::new() } else { self.frame().ghosts };
+        ghosts.into_iter().filter_map(|g| self.others.get(&g.ghost_node)?.path.pose_at(f64::from(g.ghost_time) * 1000.0)).map(car_of)
+    }
+
+    /// Puts the names of [`new_clip`]'s tracks into the game's language.
+    pub fn name_tracks(&mut self, tr: impl Fn(&str) -> String) {
+        let [time, camera, ghost] = NAMES;
+        self.ghost_name = tr(ghost);
+        let prefix = ghost.trim_end_matches("%1");
+        for t in self.clip.tracks.iter_mut().chain(&mut self.saved.tracks) {
+            let is_ghost = matches!(t.blocks.first(), Some(Block::Ghost { .. }));
+            if t.name == time || t.name == camera {
+                t.name = tr(&t.name);
+            } else if let Some(n) = t.name.strip_prefix(prefix).filter(|_| is_ghost) {
+                t.name = tr(ghost).replace("%1", n);
+            }
+        }
     }
 
     pub fn dirty(&self) -> bool {
         self.clip != self.saved
+    }
+
+    /// Leaves, or asks first: `asks`, somebody can answer. Own addition: whether the original asks here is not known, its
+    /// texts have the question.
+    pub(crate) fn leave_or_ask(&mut self, asks: bool) {
+        self.leave = if asks && self.dirty() { Leave::Asked } else { Leave::Now };
+        self.end_preview();
+    }
+
+    fn end_preview(&mut self) {
+        if std::mem::take(&mut self.fullscreen) {
+            self.playing = false;
+            self.stand_in = None;
+        }
     }
 
     pub fn ghost_duration(&self) -> f32 {
@@ -154,6 +461,21 @@ impl ReplayMode {
 
     /// Takes the ghost when its re-simulation finished.
     pub fn poll(&mut self) {
+        if let Some(r) = &self.reading {
+            match r.result.try_recv() {
+                Ok((ghosts, bad)) => {
+                    self.reading = None;
+                    self.status = format!("{} attempts loaded, {bad} not readable", ghosts.len());
+                    self.notice = ghosts.is_empty().then_some("Could not import replay tracks");
+                    if !ghosts.is_empty() {
+                        self.checkpoint();
+                        self.add_ghosts(ghosts);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => self.status = format!("reading attempts {}/{}", r.done.load(Ordering::Relaxed), r.files),
+                Err(mpsc::TryRecvError::Disconnected) => self.reading = None,
+            }
+        }
         #[cfg(feature = "fv")]
         if let Some(l) = self.loader.as_mut() {
             if let Some(r) = l.try_take() {
@@ -181,7 +503,7 @@ impl ReplayMode {
     pub fn tick(&mut self, dt: f32) {
         self.poll();
         if self.playing {
-            let end = self.duration();
+            let end = if self.fullscreen { self.span().1 } else { self.duration() };
             self.t += dt * self.speed;
             if self.t >= end {
                 self.t = end;
@@ -195,7 +517,7 @@ impl ReplayMode {
     }
 
     fn context(&self) -> Context {
-        Context { player: self.pose().map(|p| Pose { position: p.position, rotation: p.rotation }), follow_targets: false }
+        Context { player: self.pose().map(|p| Pose { position: p.position, rotation: p.rotation }), follow_targets: true }
     }
 
     pub fn frame(&self) -> Frame<'_> {
@@ -204,17 +526,7 @@ impl ReplayMode {
 
     /// The car of the ghost as a render state.
     pub fn car_state(&self) -> Option<tmf_scene::CarState> {
-        let p = self.pose()?;
-        Some(tmf_scene::CarState {
-            position: p.position,
-            rotation: p.rotation,
-            linear_velocity: p.velocity,
-            signed_speed: p.speed,
-            rpm: p.rpm,
-            gear: p.gear,
-            wheel_contact: p.wheel_contact,
-            ..Default::default()
-        })
+        self.pose().map(car_of)
     }
 
     /// Render camera for a media camera state.
@@ -244,8 +556,9 @@ impl ReplayMode {
             return None;
         }
         let frame = self.frame();
-        match frame.camera? {
-            MediaCamera::Free(state) => Some((Self::render_camera(&state, aspect), state)),
+        let shaken = |cam: Camera| frame.shake.as_ref().map_or(cam, |s| cam.shaken(s.offset, s.angles));
+        match frame.camera.or(self.stand_in.map(MediaCamera::Free))? {
+            MediaCamera::Free(state) => Some((shaken(Self::render_camera(&state, aspect)), state)),
             MediaCamera::Game { .. } => {
                 let p = self.pose()?;
                 let rot = Quat::from_array(p.rotation).normalize();
@@ -257,7 +570,7 @@ impl ReplayMode {
                     position: eye,
                 };
                 let state = Self::state_of(&cam, 75.0);
-                Some((cam, state))
+                Some((shaken(cam), state))
             }
         }
     }
@@ -349,9 +662,9 @@ impl ReplayMode {
 
     /// Inserts a key at the cursor in the block of track `track` that
     /// holds the cursor; nothing without such a block. Within 0.1 s of a key the original refuses with the
-    /// message "There is already a key here". Camera keys take the shown camera, other keys the values of key
-    /// `from` (the original copies the edit values the inspector shows). Returns the block and the new key's index.
-    pub fn insert_key(&mut self, track: usize, from: usize) -> Option<(usize, usize)> {
+    /// message "There is already a key here". Camera keys take the shown camera, other keys the values the
+    /// inspector shows at the cursor. Returns the block and the new key's index.
+    pub fn insert_key(&mut self, track: usize) -> Option<(usize, usize)> {
         let t = self.t;
         let bi = self.clip.tracks.get(track)?.blocks.iter().position(|b| {
             let (a, z) = b.range();
@@ -368,7 +681,7 @@ impl ReplayMode {
         let b = &mut self.clip.tracks[track].blocks[bi];
         let ki = match (camera, state) {
             (true, Some(s)) => edit::insert_camera_key(b, t, &s),
-            _ => edit::insert_key_copy(b, t, from),
+            _ => edit::insert_key(b, t),
         };
         if ki.is_none() {
             self.undo.pop();
@@ -439,29 +752,60 @@ impl ReplayMode {
 
     pub fn save_in(&mut self, dir: &Path) -> Result<PathBuf, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let name = self.source.file_name().and_then(|n| n.to_str()).unwrap_or("Replay").to_string();
-        let lower = name.to_ascii_lowercase();
-        let stem = lower.strip_suffix(".replay.gbx").map_or(name.clone(), |s| name[..s.len()].to_string());
-        let path = dir.join(format!("{stem}.Replay.Gbx"));
-        let clip = (!self.clip.tracks.is_empty()).then_some(&self.clip);
+        let name = self.source.file_name().and_then(|n| n.to_str()).unwrap_or("Replay");
+        let stem = crate::filedlg::stem(name, crate::filedlg::REPLAY).unwrap_or(name);
+        let path = own_or_free(dir, stem, &[Some(&self.source), self.saved_path.as_ref()]);
+        self.save_to(&path)?;
+        Ok(path)
+    }
+
+    pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
+        let full = self.full_clip();
+        let clip = (!full.tracks.is_empty()).then_some(&full);
         let out = tmf_replay::clip::with_clip(&self.bytes, clip).map_err(|e| e.to_string())?;
         let back = tmf_replay::clip::read_clip(&out).map_err(|e| e.to_string())?;
-        if back.as_ref() != clip {
+        if back.map(renumbered) != clip.cloned().map(renumbered) {
             return Err("saved file does not read back with the same clip".into());
         }
-        std::fs::write(&path, &out).map_err(|e| format!("{}: {e}", crate::state::log_path(&path)))?;
+        crate::state::write_whole(path, &out).map_err(|e| format!("{}: {e}", crate::state::log_path(path)))?;
         self.saved = self.clip.clone();
-        self.saved_path = Some(path.clone());
-        self.status = format!("saved {}", crate::state::log_path(&path));
-        Ok(path)
+        self.saved_path = Some(path.to_path_buf());
+        self.status = format!("saved {}", crate::state::log_path(path));
+        Ok(())
+    }
+
+    /// Writes the clip as a `.Clip.Gbx` without the ghosts. The original (analysis of the original executable) puts them in too.
+    pub fn export_clip(&self, path: &Path) -> Result<(), String> {
+        let mut clip = self.clip.clone();
+        clip.tracks.retain(|t| !t.blocks.iter().any(|b| matches!(b, Block::Ghost { .. })));
+        let bytes = tmf_gbx::write_clip_file(&clip).map_err(|e| e.to_string())?;
+        crate::state::write_whole(path, &bytes).map_err(|e| format!("{}: {e}", crate::state::log_path(path)))
+    }
+
+    /// analysis of the original executable: the file's tracks join the clip.
+    pub fn import_clip(&mut self, path: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", crate::state::log_path(path)))?;
+        let mut clip = tmf_gbx::media_clips(&bytes).map_err(|e| e.to_string())?.root.ok_or("no clip in the file")?;
+        clip.tracks.retain(|t| !t.blocks.iter().any(|b| matches!(b, Block::Ghost { inline: false, .. })));
+        self.checkpoint();
+        let mut node = self.free_node();
+        for b in clip.tracks.iter_mut().flat_map(|t| &mut t.blocks) {
+            if let Block::Ghost { ghost_node, .. } = b {
+                *ghost_node = node;
+                node += 1;
+            }
+        }
+        take_data(&mut clip, &mut self.others);
+        self.clip.tracks.append(&mut clip.tracks);
+        self.selected = None;
+        Ok(())
     }
 
     pub fn on_key(&mut self, code: KeyCode, ctrl: bool, shift: bool) {
         // Escape leaves the preview; whether playback goes on afterwards is not known, it stops here.
         if self.fullscreen {
             if code == KeyCode::Escape {
-                self.fullscreen = false;
-                self.playing = false;
+                self.end_preview();
             }
             return;
         }
@@ -483,12 +827,19 @@ impl ReplayMode {
             KeyCode::KeyS if ctrl => {
                 if let Err(e) = self.save() {
                     self.status = e;
+                    self.notice = Some(NOT_SAVED);
                 }
             }
             KeyCode::Escape => self.want_quit = true,
             _ => {}
         }
     }
+}
+
+/// `<stem>.Replay.Gbx`; beside a file of that name that is none of `own` the first free `<stem> (2).Replay.Gbx`.
+fn own_or_free(dir: &Path, stem: &str, own: &[Option<&PathBuf>]) -> PathBuf {
+    let named = |n: usize| dir.join(if n == 1 { format!("{stem}{}", crate::filedlg::REPLAY) } else { format!("{stem} ({n}){}", crate::filedlg::REPLAY) });
+    (1..).map(named).find(|p| own.contains(&Some(p)) || !p.exists()).unwrap_or_else(|| named(1))
 }
 
 pub(crate) const NEW_BLOCK_LEN: f32 = 3.0;
@@ -987,20 +1338,21 @@ mod tests {
     fn edits_save_and_read_back() {
         let replay = c15().expect("test replay missing");
         let mut rm = ReplayMode::open(&replay, None).unwrap();
-        assert!(rm.clip.tracks.is_empty() && !rm.dirty());
+        assert!(!rm.clip.tracks.is_empty() && !rm.dirty());
+        rm.clear_clip();
         rm.t = 5.0;
         rm.shown_camera = Some(CameraState { position: [1.0, 2.0, 3.0], rotation: tmf_media::rotation_from_pyr([0.1, 0.5, 0.0]), fov: 70.0, anchor_visible: true });
-        assert_eq!(rm.insert_key(0, 0), None, "no track, no key");
+        assert_eq!(rm.insert_key(0), None, "no track, no key");
         rm.add_track_of(BlockKind::CameraCustom, "Camera");
         assert_eq!(rm.clip.tracks.len(), 1);
         rm.t = 6.5;
-        assert_eq!(rm.insert_key(0, 0), Some((0, 1)));
+        assert_eq!(rm.insert_key(0), Some((0, 1)));
         assert_eq!(tmf_media::overview::key_count(&rm.clip.tracks[0].blocks[0]), 3, "start, end and the new key");
         rm.t = 6.55;
-        assert_eq!(rm.insert_key(0, 0), None, "KeyInsert keeps 0.1 s to the next key");
+        assert_eq!(rm.insert_key(0), None, "KeyInsert keeps 0.1 s to the next key");
         assert_eq!(rm.notice, Some("There is already a key here"));
         rm.t = 9.0;
-        assert_eq!(rm.insert_key(0, 0), None, "no block under the cursor");
+        assert_eq!(rm.insert_key(0), None, "no block under the cursor");
         rm.t = 8.0;
         rm.add_track_of(BlockKind::Text, "Text");
         assert_eq!(rm.clip.tracks[1].blocks[0].range(), (8.0, 11.0));
@@ -1024,9 +1376,196 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(tmf_replay::clip::read_clip(&bytes).unwrap().as_ref(), Some(&rm.clip));
         assert_eq!(tmf_replay::ReplayFile::parse(&bytes).unwrap().ghost.race_time_ms, tmf_replay::ReplayFile::read_path(&replay).unwrap().ghost.race_time_ms);
+        // Saving over a file leaves the old one whole until the new one is.
+        let (link, clip) = (dir.join("link"), dir.join("c.Clip.Gbx"));
+        std::fs::hard_link(&path, &link).unwrap();
+        rm.clear_clip();
+        rm.save_to(&path).unwrap();
+        assert!(std::fs::read(&link).unwrap() == bytes && std::fs::read(&path).unwrap() != bytes);
+        std::fs::write(&clip, b"old").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::fs::hard_link(&clip, &link).unwrap();
+        rm.export_clip(&clip).unwrap();
+        assert!(std::fs::read(&link).unwrap() == b"old" && std::fs::read(&clip).unwrap() != b"old");
         // The map the scene code opens is a valid challenge.
         let map = extract_map(&replay, &dir).unwrap();
+        assert_ne!(map, extract_map(&replay, &dir).unwrap(), "two editors at once");
         assert!(tmf_editor::challenge::challenge_bytes(&std::fs::read(map).unwrap()).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn another_film_of_the_same_name_keeps_its_file() {
+        let dir = std::env::temp_dir().join(format!("tmf-replay-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [first, second] = ["A.Replay.Gbx", "A (2).Replay.Gbx"].map(|n| dir.join(n));
+        assert_eq!(own_or_free(&dir, "A", &[None, None]), first);
+        std::fs::write(&first, b"film").unwrap();
+        assert_eq!(own_or_free(&dir, "A", &[None, None]), second);
+        assert_eq!(own_or_free(&dir, "A", &[Some(&first), None]), first, "opened from there");
+        std::fs::write(&second, b"film").unwrap();
+        assert_eq!(own_or_free(&dir, "A", &[None, Some(&second)]), second, "saved a second time");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The clip the original shows for this track (reference images 01, 28 and 29): time, camera, the cameras of the
+    /// track's zones one after the other, the ghost.
+    #[test]
+    #[ignore = "needs the test replay"]
+    fn a_replay_without_a_clip_gets_the_original_tracks() {
+        let mut rm = ReplayMode::open(&c15().expect("test replay missing"), None).unwrap();
+        rm.name_tracks(|s| if s == "|MediaTrack|Time" { "Zeit".into() } else { s.into() });
+        let t = &rm.clip.tracks;
+        for t in t {
+            println!("{} {:?}", t.name, t.blocks.iter().map(Block::range).collect::<Vec<_>>());
+        }
+        assert_eq!(t.len(), 16);
+        assert_eq!(t[0].name, "Zeit");
+        assert!(matches!(t[1].blocks[..], [Block::CameraGame { .. }]) && matches!(t[15].blocks[..], [Block::Ghost { ghost_node: 1, .. }]));
+        let end = t[0].blocks[0].range().1;
+        // analysis of the original executable: all recorded positions, which go on after the finish at 48.69 s.
+        assert!((end - 49.4).abs() < 0.05, "{end}");
+        let cams: Vec<_> = t[2..15].iter().map(|t| t.blocks[0].range()).collect();
+        assert!(cams.windows(2).all(|w| w[0].1 <= w[1].0 + 0.01), "{cams:?}");
+        assert!(!rm.dirty());
+    }
+
+    /// Every replay of game version 0.1.9 in the campaigns (`TMr.6`): track, clip, cars, the exported clip, the saved replay.
+    #[test]
+    #[ignore = "needs the campaign replays"]
+    fn replays_of_older_game_versions_open_like_others() {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.to_string_lossy().to_ascii_lowercase().ends_with(".replay.gbx") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut all = Vec::new();
+        let packs = tmf_paths::find_packs(None).expect("packs");
+        walk(&tmf_paths::game_dir_of(&packs).join("GameData/Tracks"), &mut all);
+        let dir = std::env::temp_dir().join(format!("tmf-replay-old-{}", std::process::id()));
+        let (mut old, mut zones, mut own_clips, mut refused, mut wrong) = (0, 0, 0, Vec::new(), Vec::new());
+        for f in &all {
+            let file = tmf_replay::ReplayFile::read_path(f).unwrap();
+            if file.body_chunk_ids.last() != Some(&0x0309_3004) {
+                continue;
+            }
+            old += 1;
+            let mut check = || -> Result<(), String> {
+                let map = std::fs::read(extract_map(f, &dir)?).map_err(|e| e.to_string())?;
+                let raw = tmf_editor::challenge::challenge_bytes(&map).map_err(|e| format!("track: {e}"))?;
+                let track = tmf_editor::Challenge::parse(&raw).map_err(|e| format!("track: {e}"))?;
+                tmf_editor::map::Map::from_challenge(track).to_bytes().map_err(|e| format!("track written: {e}"))?;
+                tmf_gbx::media_clips(&std::fs::read(f).unwrap()).map_err(|e| format!("zones: {e}"))?;
+                let mut rm = ReplayMode::open(f, None)?;
+                let own = tmf_replay::clip::read_old_clip(&rm.bytes).map_err(|e| e.to_string())?;
+                let (time, camera) = if own.is_some() { (1, 0) } else { (0, 1) };
+                own_clips += usize::from(own.is_some());
+                let tracks = &rm.clip.tracks;
+                let ghosts = tracks.iter().filter(|t| matches!(t.blocks[..], [Block::Ghost { .. }])).count();
+                zones += usize::from(tracks.len() > 2 + ghosts);
+                if ghosts != file.ghost_count() || !matches!(tracks[time].blocks[..], [Block::Time { .. }]) || !matches!(tracks[camera].blocks[..], [Block::CameraGame { .. }]) {
+                    return Err(format!("{} tracks for {} ghosts", tracks.len(), file.ghost_count()));
+                }
+                rm.ghost = Some(GhostTrack::from_file_ghost(&file, 0).map_err(|e| e.to_string())?);
+                rm.t = 2.0;
+                if rm.other_cars().count() != ghosts - 1 || rm.car_state().is_none() || rm.clip_camera(1.5).is_none() {
+                    return Err("cars or camera missing".into());
+                }
+                rm.add_track_of(BlockKind::Text, "Text");
+                let clip = dir.join("Old.Clip.Gbx");
+                rm.export_clip(&clip)?;
+                rm.import_clip(&clip)?;
+                let path = dir.join("Old.Replay.Gbx");
+                let _ = std::fs::remove_file(&path);
+                if rm.save_to(&path).is_err() {
+                    refused.push(f.file_name().unwrap().to_owned());
+                    return if path.exists() || !rm.dirty() { Err("a file in spite of the refusal".into()) } else { Ok(()) };
+                }
+                let back = ReplayMode::open(&path, None)?;
+                if back.clip != rm.clip || back.others.len() != rm.others.len() {
+                    return Err("another clip in the saved file".into());
+                }
+                Ok(())
+            };
+            if let Err(e) = check() {
+                wrong.push(format!("{}: {e}", f.display()));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("{old} old replays of {}, {zones} with clips of the track's zones, not saved: {refused:?}", all.len());
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+        assert!(old > 100 && refused.len() <= 1);
+        // The clips of their tracks lie in chunks of that time, too.
+        assert!(zones > 20, "{zones}");
+        assert_eq!(own_clips, 1, "Bench.Replay.Gbx");
+    }
+
+    #[test]
+    fn a_file_that_is_no_replay_does_not_open() {
+        let path = std::env::temp_dir().join(format!("tmf-no-replay-{}.Replay.Gbx", std::process::id()));
+        for bytes in [&b""[..], b"GBX", &[0x5A; 4096]] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(ReplayMode::open(&path, None).is_err());
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A ghost of another replay and a hundred attempts: tracks, cars, the file and its way back.
+    #[test]
+    #[ignore = "needs the test replay"]
+    fn imported_ghosts_drive_and_come_back_from_the_file() {
+        let replay = c15().expect("test replay missing");
+        let dir = std::env::temp_dir().join(format!("tmf-ghost-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rm = ReplayMode::open(&replay, None).unwrap();
+        rm.name_tracks(|s| s.replace("Ghost:", "Geist:"));
+        let before = rm.clip.tracks.len();
+        assert!(rm.import_ghosts(&dir.join("none.Replay.Gbx")).is_err() && !rm.dirty());
+        rm.import_ghosts(&replay).unwrap();
+        assert_eq!(rm.clip.tracks.len(), before + 1);
+        let [Block::Ghost { start: 0.0, end, inline: true, .. }] = rm.clip.tracks[before].blocks[..] else { panic!("no ghost block") };
+        let own = rm.clip.tracks[before - 1].blocks[0].range().1;
+        assert!((end - own).abs() < 1e-3, "{end} {own}");
+        assert!(rm.clip.tracks[before].name.starts_with("Geist:"));
+        rm.t = 20.0;
+        let car = rm.other_cars().next().expect("a car");
+        assert_eq!(rm.other_cars().count(), 1);
+        let recorded = GhostTrack::from_recorded_samples(&replay).unwrap().pose_at(20_000.0).unwrap();
+        assert!((Vec3::from(car.position) - Vec3::from(recorded.position)).length() < 1e-3);
+        assert!(Quat::from_array(car.rotation).dot(Quat::from_array(recorded.rotation)).abs() > 0.9999);
+        rm.t = end + 0.5;
+        assert_eq!(rm.other_cars().count(), 0, "over");
+        rm.undo();
+        assert_eq!(rm.clip.tracks.len(), before);
+        rm.redo();
+
+        rm.tries = vec![replay.clone(); 100];
+        rm.tries.push(dir.join("none.Replay.Gbx"));
+        rm.import_tries();
+        while rm.reading.is_some() {
+            rm.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(rm.clip.tracks.len(), before + 101, "{}", rm.status);
+        rm.t = 20.0;
+        assert_eq!(rm.other_cars().count(), 101);
+
+        let path = rm.save_in(&dir).unwrap();
+        let mut back = ReplayMode::open(&path, None).unwrap();
+        assert_eq!(back.clip.tracks.len(), before + 101);
+        assert_eq!(renumbered(back.clip.clone()), renumbered(rm.clip.clone()));
+        back.t = 20.0;
+        let there = back.other_cars().next().unwrap();
+        assert_eq!(there.position, car.position);
+        // The replayed run and with it the time are untouched.
+        let file = tmf_replay::ReplayFile::read_path(&path).unwrap();
+        assert_eq!((file.ghost_count(), file.ghost.race_time_ms), (1, Some(48_690)));
+        let again = back.save_in(&dir.join("again")).unwrap();
+        assert_eq!(std::fs::read(&again).unwrap(), std::fs::read(&path).unwrap(), "saving again changes nothing");
         std::fs::remove_dir_all(&dir).ok();
     }
 

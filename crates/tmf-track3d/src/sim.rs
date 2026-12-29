@@ -172,6 +172,15 @@ impl Simulation for Track3dSim {
         self.position = motion.position;
         Ok(())
     }
+    fn set_portals(&mut self, portals: &[tmf_scene::PortalHole]) -> bool {
+        self.inner.set_portals(portals)
+    }
+    fn set_lifts(&mut self, lifts: &[tmf_scene::LiftBox]) -> bool {
+        self.inner.set_lifts(lifts)
+    }
+    fn portal_inside(&self) -> Option<usize> {
+        self.inner.portal_inside()
+    }
     fn car_body(&self) -> Option<tmf_scene::CarBody> {
         self.inner.car_body()
     }

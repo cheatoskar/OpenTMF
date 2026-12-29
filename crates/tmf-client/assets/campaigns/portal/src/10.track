@@ -1,0 +1,48 @@
+# Round and round between two walls: one pass through the hall is no run-up, only the speed of many reaches the far pad.
+# Every surface that takes portals has its own box, so that no other wall is a short cut.
+name Portals 10 - Carousel
+uid OpenTMF_Portals_10
+mood Sunset
+reach 300
+medals 76930 58610 48360 37000
+text needs portal
+text portal area 368 96 256 0 32 1 8 panel
+text portal area 368 96 384 0 32 1 8 panel
+text portal area 320 112 432 0 1 32 16 dark
+text portal area 752 56 384 0 32 1 8 panel
+text portal area 752 56 512 0 32 1 8 panel
+text portal area 800 128 560 0 1 32 16 dark
+water 5 5 31 22
+
+# the first hall, and beside it the way out over the water
+block StadiumRoadMainStartLine 8 12 9 W
+block StadiumPlatformToRoadMain 9 11 9 E
+block StadiumPlatformRoad 10 11 8 N to 12 11 11
+block StadiumCircuitBase 11 12 7 N
+block StadiumCircuitBase 11 12 12 N
+block StadiumCircuitBase 9 14 13 N to 9 15 13
+
+# far away and lower
+block StadiumPlatformRoad 16 6 12 N to 20 6 14
+block StadiumPlatformCheckpoint 21 6 13 W
+
+# the second hall is one cell wide, and its way out is high up and leads back
+block StadiumPlatformRoad 22 6 12 N to 22 6 14
+block StadiumPlatformRoad 23 6 12 N to 23 6 15
+block StadiumCircuitBase 23 7 11 N
+block StadiumCircuitBase 23 7 16 N
+block StadiumCircuitBase 25 16 17 N to 25 17 17
+block StadiumPlatformRoad 14 9 17 N to 19 9 17
+block StadiumPlatformToRoadMain 15 9 18 N
+block StadiumRoadMainFinishLine 15 10 19 N
+
+# lights along the way
+block StadiumControlRoadPub 10 11 7 N to 10 12 7
+block StadiumControlRoadPub 12 11 7 N to 12 12 7
+block StadiumControlRoadPub 10 11 12 N to 10 12 12
+block StadiumControlRoadPub 12 11 12 N to 12 12 12
+block StadiumControlRoadPub 21 6 12 N to 21 7 12
+block StadiumControlRoadPub 21 6 14 N to 21 7 14
+block StadiumControlRoadPub 22 6 15 N to 22 7 15
+block StadiumControlRoadPub 14 9 18 N to 14 10 18
+block StadiumControlRoadPub 16 9 18 N to 16 10 18

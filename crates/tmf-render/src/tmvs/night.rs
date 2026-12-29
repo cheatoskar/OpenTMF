@@ -105,6 +105,7 @@ impl Night {
             Some(m) if light.midnight => Environment {
                 clouds_gain: own.clouds_gain,
                 vlit_ambient: own.vlit_ambient,
+                water_fog: own.water_fog,
                 prelight: own.prelight,
                 ..*m
             },

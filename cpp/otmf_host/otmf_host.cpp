@@ -3,6 +3,7 @@
 // follows Horizon's overlay (src/host/overlay.cpp of horizon-client, MIT, same author): plugin overlays, widgets,
 // layout frames, bar, menu, free plugin windows, toasts.
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,7 @@ bool g_photoMode = false;  // the client's photo mode is on
 float g_monitorH = 1080.0f;
 bool g_reload = false;
 bool g_menu = false;
+bool g_menuAllowed = true;
 bool g_layout = false;
 bool g_barShown = false;
 bool g_pluginWinShown = false;
@@ -84,6 +86,8 @@ struct HostRow {
 std::string g_hostPage;
 std::vector<HostRow> g_hostRows;
 std::deque<std::pair<uint32_t, int32_t>> g_hostClicks;
+std::string g_hostTitle; // the first row's label: another one, another list
+bool g_hostTop = false;  // that list starts at its top
 int g_hostFocus = -1;
 bool g_hostDrawn = false; // this frame
 std::string g_hostVersion, g_menuKey = "Insert", g_logPath;
@@ -302,9 +306,38 @@ size_t drawTiles(const ck::Look& L, size_t first, float x0, float w) {
     return end;
 }
 
+// The keys of a row as caps, the last one at the right edge.
+void drawKeys(const ck::Look& L, const std::string& keys) {
+    const float s = L.scale, pad = 8.0f * s, gap = 6.0f * s;
+    ImFont* f = ui::fonts().small;
+    const float h = f->FontSize + 8.0f * s;
+    ck::rowControl(0.0f, h);
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float x = at.x;
+    for (size_t end = keys.size(); !keys.empty();) {
+        const size_t cut = keys.rfind('\n', end ? end - 1 : 0);
+        const size_t from = cut == std::string::npos ? 0 : cut + 1;
+        const bool button = keys[from] == '\t';
+        const std::string key = keys.substr(from + (button ? 1 : 0), end - from - (button ? 1 : 0));
+        const float round = button ? h * 0.5f : 4.0f * s;
+        const float tw = f->CalcTextSizeA(f->FontSize, FLT_MAX, 0.0f, key.c_str()).x, w = std::max(h, tw + 2.0f * pad);
+        x = std::floor(x - w);
+        const ImVec2 a(x, std::floor(at.y)), b(x + w, std::floor(at.y) + h);
+        dl->AddRectFilled(a, b, ck::col(button ? L.surface2 : L.surface3), round);
+        dl->AddRect(a, b, ck::col(button ? L.accent : L.line), round);
+        dl->AddText(f, f->FontSize, ImVec2(std::floor(a.x + (w - tw) * 0.5f), std::floor(a.y + 4.0f * s)), ck::col(L.text), key.c_str());
+        x -= gap;
+        if (!from) break;
+        end = cut;
+    }
+}
+
 // The client's own page: rows as on the module pages (ckui.h, "settings pages"), one centred column.
 void drawHostPage() {
     g_hostDrawn = true;
+    if (g_hostTop) ImGui::SetScrollY(0.0f);
+    g_hostTop = false;
     const ck::Look& L = ui::detail::look();
     const float s = L.scale;
     const bool rounded = ck::exchange(L) || L.legacy;
@@ -337,11 +370,18 @@ void drawHostPage() {
                 ImGui::Dummy(ImVec2(0.0f, 14.0f * s));
                 ImGui::SetCursorPosX(x0);
             }
-            ck::rowBeginL(L, w - in, rowH, r.label.c_str(), nullptr, r.status.c_str(), r.enabled);
+            const float rh = r.kind == OTMF_HOST_ROW_KEYS ? ImGui::GetFrameHeight() + 4.0f * s : rowH;
+            ck::rowBeginL(L, w - in, rh, r.label.c_str(), nullptr, r.status.c_str(), r.enabled);
             if (r.focus) {
+                // Around the row, not on it: the label begins at the row's edge.
+                ImDrawList* dl = ImGui::GetWindowDrawList();
                 const ImVec2 o = ck::rowState().origin;
-                ImGui::GetWindowDrawList()->AddRectFilled(o, ImVec2(o.x + 3.0f * s, o.y + rowH), ck::col(L.accent));
-                ImGui::GetWindowDrawList()->AddRect(o, ImVec2(o.x + w - in, o.y + rowH), ck::col(L.accent));
+                const float left = o.x - 8.0f * s, right = o.x + w - in;
+                // The page is cut off at the rows' edge; between it and the list of mods there is room.
+                dl->PushClipRect(ImVec2(left, dl->GetClipRectMin().y), dl->GetClipRectMax());
+                dl->AddRectFilled(ImVec2(left, o.y), ImVec2(left + 3.0f * s, o.y + rh), ck::col(L.accent));
+                dl->AddRect(ImVec2(left, o.y), ImVec2(right, o.y + rh), ck::col(L.accent));
+                dl->PopClipRect();
                 if (g_hostFocus != static_cast<int>(i)) ImGui::SetScrollHereY(0.5f);
                 g_hostFocus = static_cast<int>(i);
             }
@@ -355,6 +395,8 @@ void drawHostPage() {
                 const float cw = std::min(260.0f * s, ck::rowControlRoom());
                 ck::rowControl(cw, ImGui::GetFrameHeight());
                 step = ck::cycler(L, "##value", nullptr, 3, 1, cw, 0.0f, r.enabled, r.value.c_str()) - 1;
+            } else if (r.kind == OTMF_HOST_ROW_KEYS) {
+                drawKeys(L, r.value);
             } else {
                 const float bw = ck::buttonSize(L, r.value.c_str()).x + 8.0f * s;
                 ck::rowControl(bw, ImGui::GetFrameHeight());
@@ -796,6 +838,9 @@ void otmf_ui_set_host_page(const char* name, const OtmfUiHostRow* rows, uint32_t
         g_hostRows.push_back(w);
     }
     if (focus < 0) g_hostFocus = -1;
+    const std::string top = g_hostRows.empty() ? "" : g_hostRows[0].label;
+    g_hostTop |= top != g_hostTitle;
+    g_hostTitle = top;
 }
 int32_t otmf_ui_take_host_click(uint32_t* row, int32_t* step) {
     if (g_hostClicks.empty()) return 0;
@@ -858,7 +903,7 @@ int32_t otmf_ui_frame_begin(const OtmfUiFrameIn* in) {
         toasts = !c.hidden && !g_toasts.visible().empty();
     }
     const bool capture = (hostFlagsAll() & (OTMF_HOST_FLAG_CAPTURE | OTMF_HOST_FLAG_PHOTO)) != 0;
-    const bool barEnabled = hostInt(ui::keys::kBar, 1) != 0;
+    const bool barEnabled = g_menuAllowed && hostInt(ui::keys::kBar, 1) != 0;
     const bool top = barEnabled && !capture && in->focused && io.MousePos.y >= 0.0f && io.MousePos.y <= 2.0f &&
                      io.MousePos.x >= 0.0f && io.MousePos.x < w;
     g_captureKeys = in->capture_keys != 0;
@@ -922,7 +967,7 @@ void otmf_ui_frame_end(void) {
     static const ui::Actions actions = makeActions();
     bool openMenu = false;
     g_hostDrawn = false;
-    const bool barEnabled = hostInt(ui::keys::kBar, 1) != 0;
+    const bool barEnabled = g_menuAllowed && hostInt(ui::keys::kBar, 1) != 0;
     g_barShown = barEnabled && !capture && !g_layout ? ui::drawBar(model, actions, top, g_menu, &openMenu) : false;
     if (openMenu) g_menu = true;
     if (g_menu) {
@@ -955,7 +1000,8 @@ void otmf_ui_frame_end(void) {
                 for (const auto& t : g_toasts.visible())
                     views.push_back(ui::ToastView{t.owner, t.title, t.text, t.kind, t.icon, ToastQueue::alpha(t)});
         }
-        if (!views.empty()) ui::drawToasts(views);
+        // In a small window the top right corner is the menu's, with its close button.
+        if (!views.empty()) ui::drawToasts(views, g_menu);
     }
     (void)panels;
     ImGui::EndFrame();
@@ -977,6 +1023,7 @@ void otmf_ui_set_menu(int32_t open) {
     g_menu = open != 0;
     if (g_menu) g_layout = false;
 }
+void otmf_ui_allow_menu(int32_t on) { g_menuAllowed = on != 0; }
 void otmf_ui_set_view(int32_t view) { g_view = view; }
 void otmf_ui_set_photo_status(const char* text) { g_photoStatus = text ? text : ""; }
 void otmf_ui_set_photo_mode(int32_t on) { g_photoMode = on != 0; }

@@ -38,6 +38,8 @@ pub struct OrbitCamera {
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
+    /// [`DIST_MAX`], farther on a large open ground.
+    pub dist_max: f32,
     pub fov_y_deg: f32,
     /// Yaw a running quarter turn ends at.
     pub turn_to: Option<f32>,
@@ -46,7 +48,7 @@ pub struct OrbitCamera {
 impl OrbitCamera {
     /// Values of the camera link's constructor: 40.5 degrees up, 250 m away.
     pub fn new(target: Vec3) -> OrbitCamera {
-        OrbitCamera { target, yaw: 0.0, pitch: 0.706_858_4, distance: 250.0, fov_y_deg: 60.0, turn_to: None }
+        OrbitCamera { target, yaw: 0.0, pitch: 0.706_858_4, distance: 250.0, dist_max: DIST_MAX, fov_y_deg: 60.0, turn_to: None }
     }
 
     /// Start camera of an editor session from the start parameters (`CreateDefaultParams`, see
@@ -67,7 +69,7 @@ impl OrbitCamera {
     }
 
     pub fn camera(&self, aspect: f32) -> Camera {
-        Camera::look_at(self.eye(), self.target, self.fov_y_deg.to_radians(), aspect, 1.0, 8000.0)
+        Camera::look_at(self.eye(), self.target, self.fov_y_deg.to_radians(), aspect, 1.0, 8000.0 * (self.dist_max / DIST_MAX))
     }
 
     pub fn orbit(&mut self, dyaw: f32, dpitch: f32) {
@@ -108,6 +110,8 @@ impl OrbitCamera {
         let next = if closer {
             if r < 60.0 {
                 50.0
+            } else if r > DIST_MAX {
+                (r - 250.0).max(DIST_MAX)
             } else if r > 300.0 {
                 r - 50.0
             } else if r > 100.0 {
@@ -115,6 +119,8 @@ impl OrbitCamera {
             } else {
                 r - 10.0
             }
+        } else if r >= DIST_MAX {
+            r + 250.0
         } else if r > 1450.0 {
             1500.0
         } else if r > 275.0 {
@@ -124,7 +130,7 @@ impl OrbitCamera {
         } else {
             r + 10.0
         };
-        self.distance = next.clamp(DIST_MIN, DIST_MAX);
+        self.distance = next.clamp(DIST_MIN, self.dist_max);
     }
 
     /// Moves the target by metres in the ground plane, relative to the view direction.
@@ -488,6 +494,30 @@ pub fn outline(grid: &Grid, cells: &[[i32; 3]]) -> Outline {
     out
 }
 
+/// [`outline`] of a whole box of cells, both corners included; a little larger, or it would flicker with the faces of
+/// blocks that fill it.
+pub fn box_outline(grid: &Grid, lo: [i32; 3], hi: [i32; 3]) -> Outline {
+    let s = Vec3::new(grid.square_size, grid.square_height, grid.square_size);
+    let of = |c: [i32; 3], up: i32| Vec3::from_array(c.map(|v| (v + up) as f32)) * s;
+    let (a, b) = (of(lo, 0) - 0.25, of(hi, 1) + 0.25);
+    let axis = |k: usize| [Vec3::X, Vec3::Y, Vec3::Z][k];
+    let d = b - a;
+    let mut out = Outline::default();
+    for k in 0..3 {
+        let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+        for (far, sign) in [(0.0, -1.0), (1.0, 1.0)] {
+            out.faces.push((a + axis(k) * d[k] * far, axis(u) * d[u], axis(v) * d[v], axis(k) * sign));
+        }
+        for (fu, su) in [(0.0, -1.0), (1.0, 1.0)] {
+            for (fv, sv) in [(0.0, -1.0), (1.0, 1.0)] {
+                let p = a + axis(u) * d[u] * fu + axis(v) * d[v] * fv;
+                out.edges.push((p, p + axis(k) * d[k], axis(u) * su, axis(v) * sv));
+            }
+        }
+    }
+    out
+}
+
 /// Transform of [`unit_quad`] onto the face with corner `o`, spanned by `ea` and `eb`, facing `n`.
 pub fn face_transform(o: Vec3, ea: Vec3, eb: Vec3, n: Vec3) -> Mat4 {
     // The quad's front faces +Y; keep the basis right-handed so the winding stays front-facing.
@@ -533,6 +563,20 @@ pub fn ground_grid(grid: &Grid, y: i32) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_ground_can_be_seen_from_farther() {
+        let mut c = OrbitCamera::new(Vec3::ZERO);
+        c.dist_max = 6000.0;
+        (0..100).for_each(|_| c.zoom_step(false));
+        assert_eq!(c.distance, 6000.0);
+        while c.distance > DIST_MAX {
+            c.zoom_step(true);
+        }
+        assert_eq!(c.distance, DIST_MAX);
+        c.zoom_step(true);
+        assert_eq!(c.distance, 1450.0);
+    }
 
     #[test]
     fn start_h_angle_turns_like_the_game() {

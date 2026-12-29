@@ -1,0 +1,41 @@
+diff --git a/src/simulation/replay/replay_map_scene.h b/src/simulation/replay/replay_map_scene.h
+index 6d2128f..c810ed1 100644
+--- a/src/simulation/replay/replay_map_scene.h
++++ b/src/simulation/replay/replay_map_scene.h
+@@ -28,6 +28,8 @@ enum class ReplayMapSceneResult {
+ struct StaticSceneOverride {
+     StaticSceneModelCollection models;
+     GmIso4 spawn{};
++    // The models come after the map's own, which keep their collision, triggers and start.
++    bool added = false;
+ };
+ inline thread_local const StaticSceneOverride *t_staticSceneOverride = nullptr;
+ 
+diff --git a/src/simulation/runtime/replay_simulation_session.cpp b/src/simulation/runtime/replay_simulation_session.cpp
+index 520467d..7fc6f50 100644
+--- a/src/simulation/runtime/replay_simulation_session.cpp
++++ b/src/simulation/runtime/replay_simulation_session.cpp
+@@ -1350,11 +1350,21 @@ bool ReplaySimulationSession::InstallStaticScene(
+             BuildStaticRenderScene(models);
+     if (const StaticSceneOverride *replacement = t_staticSceneOverride) {
+         try {
+-            models = replacement->models;
++            if (replacement->added) {
++                for (const StaticSceneModel &model : replacement->models.Models()) {
++                    if (!models.Add(model)) {
++                        return false;
++                    }
++                }
++            } else {
++                models = replacement->models;
++            }
+         } catch (const std::bad_alloc &) {
+             return false;
+         }
+-        impl->mapScene.OverrideSpawn(replacement->spawn);
++        if (!replacement->added) {
++            impl->mapScene.OverrideSpawn(replacement->spawn);
++        }
+     }
+     forevervalidator::simulation::CudaHostScene cudaScene;
+     if (impl->backend == forevervalidator::SimulationBackend::Cuda ||

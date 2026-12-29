@@ -45,6 +45,8 @@ pub struct Sheet {
     rows: Vec<Row>,
     races: usize,
     area: Area,
+    /// Heads and lines of a table that is no cup, without the places.
+    plain: Vec<Vec<String>>,
 }
 
 /// Text size, parts of the window's height: never larger, and small enough to give up columns or lines instead.
@@ -82,11 +84,24 @@ impl Sheet {
         // Who only watched so far has no line.
         let there = order.iter().copied().filter(|p| table.row(*p).iter().any(Option::is_some));
         let rows: Vec<Row> = there.enumerate().map(|(i, p)| Row { place: i + 1, name: name(p), own: own(p), races: table.row(p).to_vec(), total: table.total(p) }).collect();
-        (!rows.is_empty()).then(|| Sheet { total, rows, races: table.races(), area })
+        (!rows.is_empty()).then(|| Sheet { total, rows, races: table.races(), area, plain: Vec::new() })
+    }
+
+    /// A table with columns of its own. `heads`: over the names and over each column; `lines`: name, whether it is the own one,
+    /// and the columns, the best first.
+    pub fn plain(heads: Vec<String>, lines: Vec<(String, bool, Vec<String>)>, area: Area) -> Option<Sheet> {
+        let rows: Vec<Row> = lines.iter().enumerate().map(|(i, (name, own, _))| Row { place: i + 1, name: name.clone(), own: *own, races: Vec::new(), total: 0 }).collect();
+        let mut plain = vec![heads];
+        plain.extend(lines.into_iter().map(|(name, _, cells)| std::iter::once(name).chain(cells).collect()));
+        (!rows.is_empty()).then(|| Sheet { total: String::new(), rows, races: 0, area, plain })
     }
 
     /// Column heads and the lines, with the first `folded` races as one sum.
     fn cells(&self, folded: usize) -> Vec<Vec<String>> {
+        if !self.plain.is_empty() {
+            let place = |i: usize| if i == 0 { String::new() } else { format!("{i}.") };
+            return self.plain.iter().enumerate().map(|(i, l)| std::iter::once(place(i)).chain(l.iter().cloned()).collect()).collect();
+        }
         let mut head = vec![String::new(), String::new()];
         head.extend((folded > 0).then(|| format!("1-{folded}")));
         head.extend((folded..self.races).map(|n| (n + 1).to_string()));
@@ -170,10 +185,17 @@ impl Sheet {
     }
 
     pub fn quads(&self, assets: &Assets, w: u32, h: u32) -> Vec<Quad> {
-        let (bars, texts) = self.layout(w as f32, h as f32, |t, size| scene::text_width_px(assets, w, h, t, size));
+        // Only a table with columns of its own has colours in its texts.
+        let coded = !self.plain.is_empty();
+        let width = if coded { scene::coded_width_px } else { scene::text_width_px };
+        let (bars, texts) = self.layout(w as f32, h as f32, |t, size| width(assets, w, h, t, size));
         let mut q: Vec<Quad> = bars.into_iter().map(|(rect, color)| Quad::new(rect, [0.0; 4], color, None)).collect();
         for t in texts {
-            q.extend(scene::text_quads(assets, w, h, &t.text, t.at, t.size, Align { h: t.h, v: 4 }, t.color));
+            let align = Align { h: t.h, v: 4 };
+            q.extend(match coded {
+                true => scene::coded_quads(assets, w, h, &t.text, t.at, t.size, align, t.color, w as f32),
+                false => scene::text_quads(assets, w, h, &t.text, t.at, t.size, align, t.color),
+            });
         }
         q
     }
@@ -224,6 +246,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_table_with_its_own_columns_stays_inside() {
+        let heads = ["Blue 10 : 10 Orange", "Goals", "Assists", "Saves", "Shots", "Points"].map(String::from).to_vec();
+        let line = |k: usize| (format!("Somebody with 24 chars {k}"), k == 6, vec!["12".to_string(); 5]);
+        for (players, area) in [(1, Area::Middle), (4, Area::Board), (8, Area::Middle)] {
+            let s = Sheet::plain(heads.clone(), (0..players).map(line).collect(), area).unwrap();
+            for (w, h) in [(1280.0, 720.0), (1024.0, 768.0), (1920.0, 1080.0)] {
+                let (_, texts) = s.layout(w, h, width);
+                let r = area.rect(w, h);
+                assert_eq!(texts.len(), 6 + players * 7);
+                assert!(texts.iter().all(|t| left_right(t)[0] >= r[0] - 0.1 && left_right(t)[1] <= r[2] + 0.1 && t.size >= SMALLEST * h - 0.1), "{players} {w}");
+            }
+        }
+        assert!(Sheet::plain(heads, Vec::new(), Area::Middle).is_none());
     }
 
     #[test]

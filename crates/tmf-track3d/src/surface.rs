@@ -46,6 +46,11 @@ impl Surface {
         SURFACES.iter().find(|(s, _)| *s == n).map(|&(_, id)| Surface(id))
     }
 
+    /// `None`: a number that may not lie on a track.
+    pub fn known(self) -> Option<Surface> {
+        SURFACES.iter().any(|(_, id)| *id == self.0).then_some(self)
+    }
+
     pub fn name(self) -> &'static str {
         SURFACES.iter().find(|&&(_, id)| id == self.0).map_or("?", |(n, _)| n)
     }

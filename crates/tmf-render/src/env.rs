@@ -54,6 +54,9 @@ pub struct Environment {
     /// Ambient of the vertex-lit shaders as the game prelights it (see [`VlitAmbient`]); `None`: `ambient_sky`
     /// times `vlit_ambient_gain`.
     pub vlit_ambient: Option<VlitAmbient>,
+    /// Colour and opacity of the sea water by the way through it, surface first, up to `underwater::FOG_MAX_DEPTH`.
+    /// `None` (Rally, Desert, no game data): what lies below the water gets the fog of the scene.
+    pub water_fog: Option<[[f32; 4]; crate::env::WATER_FOG_ROWS]>,
     /// Factor on the light of the vertex-lit world shaders, 1 except where a capture shows a level our formulas miss
     /// ([`light_gain`]).
     pub light_gain: f32,
@@ -72,6 +75,8 @@ pub struct VlitAmbient {
     pub shade_min_y: f32,
     pub shade_max_y: f32,
 }
+
+pub const WATER_FOG_ROWS: usize = 33;
 
 impl Environment {
     pub fn stadium_day() -> Self {
@@ -101,6 +106,7 @@ impl Environment {
             prelight: [1.0, 0.0],
             vlit_ambient_gain: 1.0,
             vlit_ambient: None,
+            water_fog: None,
             light_gain: 1.0,
         }
     }
@@ -133,6 +139,7 @@ impl Environment {
             prelight: [1.0, 0.0],
             vlit_ambient_gain: 1.0,
             vlit_ambient: None,
+            water_fog: None,
             light_gain: 1.0,
         }
     }
@@ -266,6 +273,10 @@ pub const MATERIAL_FLAG_ROAD_SHEEN: u32 = 0x1000_0000;
 pub const MATERIAL_FLAG_ROAD_HORIZON: u32 = 0x0800_0000;
 /// Own shapes only: the vertex colours carry the opacity.
 pub const MATERIAL_FLAG_VERTEX_ALPHA: u32 = 0x0400_0000;
+/// GPU material flag: cut-out whose edges are blended (`MaterialDesc::blends_edges`).
+pub const MATERIAL_FLAG_BLEND_EDGES: u32 = 0x0200_0000;
+/// GPU material flag: `TLight … NoLightV` block shader (`MaterialDesc::no_ambient`), lit by its own `Lighting` map alone.
+pub const MATERIAL_FLAG_NO_AMBIENT: u32 = 0x0100_0000;
 
 /// Sky dome materials whose colour comes from the gradient (`Sky\Media\Material\SkyDay`, shader
 /// `SkyDayPC2`: `TcGradientV = Position * GbxVPositionToTexCoord0`).

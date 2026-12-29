@@ -24,6 +24,11 @@ fn parse_args() -> Result<Args, String> {
             }
             "--simple" => a.simple = true,
             "--opentmf" => a.objects = tmf_editor_app::placing::Tools::ALL,
+            // The add-ons by the names of their modes, separated by commas; an empty list for none.
+            "--opentmf-with" => {
+                let list = val()?;
+                a.objects = tmf_editor_app::placing::Tools::unlocked(|m| list.split(',').any(|w| w == m));
+            }
             "--solo-puzzle" => a.solo_puzzle = true,
             "--name" => a.name = val()?,
             "--author" => a.author = Some(val()?),
@@ -33,6 +38,9 @@ fn parse_args() -> Result<Args, String> {
                     return Err(format!("--decoration: Sunrise, Day, Sunset or Night, got {v}"));
                 }
                 a.decoration = Some(v);
+            }
+            "--open-ground" => {
+                a.open_ground = Some(tmf_editor_app::open_ground(&val()?)?);
             }
             "--mod" => a.mod_pack = Some(val()?),
             "--script" => a.script = Some(val()?.into()),
@@ -52,7 +60,7 @@ fn parse_args() -> Result<Args, String> {
             "--no-vsync" => a.vsync = false,
             "-h" | "--help" => {
                 println!(
-                    "tmf-editor-app [--simple] [--solo-puzzle] [--new <environment> [--decoration <mood>] [--mod <Skins\\Env\\Mod\\x.zip>] | --open <map>] [--name <name>] [--replay <file> | --painter <environment> [--painter-skin <zip>]] [--script <file>] [--packs <dir>] [--size WxH] [--msaa N] [--no-vsync]"
+                    "tmf-editor-app [--simple] [--solo-puzzle] [--new <environment> [--decoration <mood>] [--open-ground <cells>] [--mod <Skins\\Env\\Mod\\x.zip>] | --open <map>] [--name <name>] [--replay <file> | --painter <environment> [--painter-skin <zip>]] [--script <file>] [--packs <dir>] [--size WxH] [--msaa N] [--no-vsync]"
                 );
                 std::process::exit(0);
             }

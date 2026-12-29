@@ -139,11 +139,12 @@ pub fn numbers() -> String {
 }
 
 pub fn start(s: &Setup) -> Box<dyn ServerMode> {
-    Box::new(Collisions { tuning: tuning(&s.options.collision), body: None, referee: None, racing: [false; MAX_PLAYERS] })
+    Box::new(Collisions { tuning: tuning(&s.options.collision), stadium: s.stadium, body: None, referee: None, racing: [false; MAX_PLAYERS] })
 }
 
 struct Collisions {
-    /// Of the first player who sent a possible one; the same for all, so nobody gains anything with a wrong one.
+    stadium: bool,
+    /// Of the first player who sent a possible one, the same for all.
     body: Option<Vec<u8>>,
     referee: Option<Referee>,
     tuning: Tuning,
@@ -178,7 +179,7 @@ impl ServerMode for Collisions {
         match Message::read(data)? {
             Message::Outline(o) => {
                 let shape = o.shape().ok_or(WireError::Range)?;
-                if self.referee.is_none() {
+                if self.referee.is_none() && (!self.stadium || o.is_stadium_car()) {
                     self.referee = Some(Referee::new(shape, self.tuning, NetTuning::default()));
                     self.body = Some(data.to_vec());
                     out.all.push(data.to_vec());
@@ -252,8 +253,42 @@ mod tests {
     }
 
     #[test]
+    fn nobody_makes_the_cars_larger_than_they_are() {
+        let e = |center, radii| Ellipsoid { center, radii, rotation: [0.0, 0.0, 0.0, 1.0] };
+        let body = CarBody { mass: 1.0, inverse_inertia: [0.48, 0.48, 1.2], center_of_mass: [0.0, 0.44, 0.29], max_angular_speed: 100.0 };
+        // Of the car's size, without being a drawing of it.
+        let car = Outline { ellipsoids: vec![e([0.0, 0.58, 0.108], [1.07, 0.59, 2.04]), e([0.0, 0.58, 0.0], [0.7, 0.5, 0.977])], body };
+        let huge = Outline { ellipsoids: vec![e([4.0, 0.5, 0.0], [4.0, 0.6, 4.0]), e([-4.0, 0.5, 0.0], [4.0, 0.6, 4.0])], body };
+        let hollow = Outline { ellipsoids: vec![e([0.0, 0.58, 0.108], [1.07, 0.05, 2.04]), e([0.0, 0.58, 0.0], [0.05, 0.59, 0.05])], body };
+        // Pushes of two cars that pass each other with twelve metres between them.
+        let pushes = |stadium: bool, all: &[&Outline]| {
+            let mut m = start(&Setup { session: Mode::Cup, course: &Course::default(), options: Default::default(), start_ms: 0, seed: 1, stadium, walls: None, teams: None });
+            let mut out = Out::default();
+            (0..2).for_each(|p| m.enter(p, &mut out));
+            all.iter().for_each(|o| m.message(0, &Message::Outline((*o).clone()).write(), 0, &mut out).unwrap());
+            for ms in (0..4000u64).step_by(10) {
+                for p in 0..2u8 {
+                    let way = if p == 0 { 1.0 } else { -1.0 };
+                    let mut s = Stamped { at_ms: ms, ..Default::default() };
+                    s.pose.position = [6.0 * way, 0.0, way * (ms as f32 / 1000.0 - 2.0) * 30.0];
+                    s.pose.velocity = [0.0, 0.0, 30.0 * way];
+                    s.pose.rotation = [0.0, 0.0, 0.0, 1.0];
+                    s.pose.wheel_contact = [true; 4];
+                    m.state(p, &s, ms + 20);
+                }
+                m.tick(ms + 20, &mut out);
+            }
+            (out.one.len(), m.news())
+        };
+        let own = vec![Message::Outline(car.clone()).write()];
+        assert_eq!(pushes(true, &[&huge, &hollow, &car]), (0, own), "the first one that can be true");
+        assert!(pushes(true, &[&huge, &hollow]).1.is_empty());
+        assert!(pushes(false, &[&huge]).0 > 0, "what it would do");
+    }
+
+    #[test]
     fn one_body_for_all_and_nobody_speaks_for_another() {
-        let mut m = start(&Setup { session: Mode::Cup, course: &Course::default(), options: Default::default(), start_ms: 0, seed: 1, walls: None });
+        let mut m = start(&Setup { session: Mode::Cup, course: &Course::default(), options: Default::default(), start_ms: 0, seed: 1, stadium: false, walls: None, teams: None });
         let mut out = Out::default();
         let mut huge = outline(1);
         huge.body.mass = 1e6;

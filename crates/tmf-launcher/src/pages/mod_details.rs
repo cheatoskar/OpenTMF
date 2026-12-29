@@ -13,15 +13,15 @@ use crate::mods::package::{Manifest, Package};
 use crate::mods::{Confirm, ModsState, Status, host_version};
 use crate::strings::addon::{self as SD, Pairs};
 use crate::strings::mods as S;
-use crate::theme::{ACCENT, ACCENT_LIGHT, BAD, BORDER_STRONG, H_SMALL, R_CARD, R_ROW, ROW_PAD, TEXT, TEXT_DIM, WARN, ty};
-use crate::widgets::{BtnSize, alpha, back_button, button, button_width, elided, ellipsize_middle, r, text, toggle};
+use crate::theme::{ACCENT, ACCENT_LIGHT, BAD, BORDER_STRONG, H_SMALL, R_CARD, R_ROW, SURFACE_POPUP, TEXT, TEXT_DIM, WARN, ty};
+use crate::widgets::{BtnSize, back_button, button, button_width, elided, elided_in, ellipsize_middle, notice, r, semi, text, toggle};
 
-const PAD: f32 = 18.0;
+const PAD: f32 = 4.0;
 const HEAD: f32 = 48.0;
 
 /// Fills the space of `ui` and scrolls below its header.
 pub(super) fn show(ui: &mut Ui, st: &LauncherState, key: &ModKey, act: &mut Vec<Action>) {
-    let area = ui.max_rect().shrink2(vec2(PAD, 12.0));
+    let area = ui.max_rect().shrink2(vec2(PAD, 0.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
         header(ui, st, key, act);
         ui.add_space(10.0);
@@ -29,7 +29,7 @@ pub(super) fn show(ui: &mut Ui, st: &LauncherState, key: &ModKey, act: &mut Vec<
         if let Some(y) = st.shot_scroll {
             scroll = scroll.vertical_scroll_offset(y);
         }
-        scroll.show(ui, |ui| {
+        let out = scroll.show(ui, |ui| {
             ui.set_width(ui.available_width() - 10.0);
             match key {
                 ModKey::Addon(id) => addon(ui, st, *id, act),
@@ -39,6 +39,7 @@ pub(super) fn show(ui: &mut Ui, st: &LauncherState, key: &ModKey, act: &mut Vec<
                 },
             }
         });
+        crate::turning::note(ui, &out);
     });
 }
 
@@ -89,7 +90,7 @@ fn header(ui: &mut Ui, st: &LauncherState, key: &ModKey, act: &mut Vec<Action>) 
         .inner;
     let x = face.right() + 12.0;
     let w = (end - 12.0 - x).max(40.0);
-    let (name, sub) = (elided(ui, name, ty::TITLE, Color32::WHITE, w), elided(ui, &sub, ty::SMALL, TEXT_DIM, w));
+    let (name, sub) = (elided_in(ui, name, semi(ty::SECTION), Color32::WHITE, w), elided(ui, &sub, ty::SMALL, TEXT_DIM, w));
     let top = rect.center().y - (name.size().y + sub.size().y) / 2.0;
     let at = egui::pos2(x, top + name.size().y);
     ui.painter().galley(egui::pos2(x, top), name, TEXT);
@@ -136,7 +137,7 @@ fn paint_cover(ui: &mut Ui, tex: Option<egui::TextureId>, name: &str) {
 
 fn heading(ui: &mut Ui, s: &str) {
     ui.add_space(10.0);
-    text(ui, s, ty::CONTROL, ACCENT_LIGHT);
+    ui.label(egui::RichText::new(s).font(semi(ty::CONTROL)).color(TEXT));
     ui.add_space(2.0);
 }
 
@@ -223,10 +224,6 @@ fn offer(ui: &mut Ui, m: &ModsState, o: &Offer) {
         heading(ui, S::CHANGES());
         text(ui, &o.changelog, ty::CONTROL, TEXT);
     }
-    if m.running {
-        ui.add_space(6.0);
-        text(ui, S::ONLY_GAME_CLOSED(), ty::SMALL, WARN);
-    }
 }
 
 fn package(ui: &mut Ui, m: &ModsState, pkg: &Package, act: &mut Vec<Action>) {
@@ -247,6 +244,9 @@ fn package(ui: &mut Ui, m: &ModsState, pkg: &Package, act: &mut Vec<Action>) {
         }
         Status::NeedsRestart => _ = text(ui, S::RESTART_HINT(), ty::CONTROL, WARN),
         _ => {}
+    }
+    if let Some(v) = m.waiting.get(id) {
+        text(ui, S::WAITS().replace("%1", v), ty::CONTROL, WARN);
     }
     if let Some(a) = m.asks.iter().find(|a| a.new.id == id) {
         ask_rights(ui, m, &a.new, act);
@@ -345,18 +345,10 @@ fn rights(ui: &mut Ui, mf: &Manifest) {
 }
 
 pub(super) fn panel<R>(ui: &mut Ui, tint: Color32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let w = ui.available_width() - (ROW_PAD.leftf() + ROW_PAD.rightf()) - 2.0;
-    let out = egui::Frame::new()
-        .fill(alpha(tint, 22))
-        .stroke(Stroke::new(1.0, alpha(tint, 95)))
-        .corner_radius(r(R_ROW))
-        .inner_margin(ROW_PAD)
-        .show(ui, |ui| {
-            ui.set_width(w);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            add(ui)
-        })
-        .inner;
+    let out = notice(ui, tint, |ui, _| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        add(ui)
+    });
     ui.add_space(8.0);
     out
 }
@@ -373,7 +365,7 @@ fn ask_rights(ui: &mut Ui, m: &ModsState, a: &NewRights, act: &mut Vec<Action>) 
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if button(ui, S::BTN_ALLOW(), BtnSize::Small, true, m.can_change_files() && !m.busy()) {
+            if button(ui, S::BTN_ALLOW(), BtnSize::Small, true, m.can_install() && !m.busy()) {
                 act.push(Action::Answer(a.id.clone(), true));
             }
             if button(ui, S::BTN_KEEP(), BtnSize::Small, false, true) {
@@ -392,7 +384,7 @@ pub(super) fn confirm(ui: &mut Ui, m: &ModsState, act: &mut Vec<Action>) {
     };
     let enable = matches!(m.confirm, Some(Confirm::Enable(_)));
     let frame = egui::Frame::new()
-        .fill(Color32::from_rgb(22, 26, 44))
+        .fill(SURFACE_POPUP)
         .stroke(Stroke::new(1.0, BORDER_STRONG))
         .corner_radius(r(R_CARD))
         .inner_margin(20.0);
@@ -400,7 +392,7 @@ pub(super) fn confirm(ui: &mut Ui, m: &ModsState, act: &mut Vec<Action>) {
     let out = modal.show(ui.ctx(), |ui| {
         ui.set_width(440.0);
         ui.spacing_mut().item_spacing.y = 5.0;
-        let title = elided(ui, pkg.name(), ty::PLAY, Color32::WHITE, 440.0);
+        let title = elided_in(ui, pkg.name(), semi(ty::SECTION), Color32::WHITE, 440.0);
         let (rect, _) = ui.allocate_exact_size(title.size(), Sense::hover());
         ui.painter().galley(rect.min, title, TEXT);
         text(ui, if enable { S::CONFIRM_ENABLE() } else { S::CONFIRM_REMOVE() }, ty::CONTROL, TEXT);

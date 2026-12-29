@@ -12,6 +12,7 @@ pub mod error;
 pub mod export;
 pub mod ffmpeg;
 pub mod half;
+pub mod params;
 pub mod prefs;
 pub mod settings;
 pub mod source;
@@ -22,8 +23,9 @@ pub use accum::{Accumulator, OutputFormat};
 pub use audio::{AudioTrack, WavFormat, write_wav};
 pub use encoder::{EncodeSummary, PngSequenceEncoder, VideoEncoder, open_encoder, open_encoder_or_fallback};
 pub use error::{Result, VideoError};
-pub use export::{ExportControl, ExportReport, Progress, run_export};
+pub use export::{Export, ExportControl, ExportReport, Progress, run_export};
 pub use ffmpeg::{FfmpegEncoder, FfmpegInfo};
+pub use params::{VideoParams, free_output};
 pub use prefs::{PackVideo, UsePreset, VideoPrefs};
 pub use settings::{
     BitDepth, Codec, Container, EncoderChoice, ExportSettings, MotionBlur, Preset, Rational, RateControl, ShutterPhase,

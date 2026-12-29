@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"TMLB";
 /// Bump on every change to `Record`, its subtypes or the layout.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 7;
 /// Target records per segment.
 const SEGMENT_RECORDS: usize = 1024;
 const MAX_SEGMENTS: usize = 4096;
@@ -129,6 +129,7 @@ mod tests {
                 author_ms: Some(4),
                 author_score: Some(0),
                 thumbnail: Some(Thumbnail { offset: 99, len: 7 }),
+                own_blocks: true,
             }),
             Record::Replay(ReplayEntry {
                 file: file("b"),

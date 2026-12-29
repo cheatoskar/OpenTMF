@@ -22,6 +22,9 @@ pub struct PluginHost {
     asleep: Option<(Option<PathBuf>, bool, bool)>,
     /// At least one package is installed.
     packages: bool,
+    /// An add-on or a package was on since the start: switching the last one off in the menu does not lock it.
+    modded: bool,
+    menu_allowed: bool,
     out: tmf_plugins::FrameOutput,
     last: Option<Instant>,
     /// Identity of the race whose MAP_LOADED went out (address of the boxed `Race`).
@@ -53,13 +56,13 @@ pub struct PluginHost {
 const FINISH_WAIT: u32 = 30;
 
 /// `<data>` for plugins: `TMF_PLUGIN_DATA` (tests and plugin developers: an own folder with `plugins/` and `logs/`
-/// without touching the player's data), else `tmf_paths::data_dir()`. Automated runs load plugins only from
+/// without touching the player's data), else `tmf_paths::shared_dir()`. Automated runs load plugins only from
 /// `TMF_PLUGIN_DATA`, so the player's installed plugins never change a measurement.
 fn plugin_data_dir(automated: bool) -> Option<PathBuf> {
     match std::env::var_os("TMF_PLUGIN_DATA") {
         Some(d) => Some(PathBuf::from(d)),
         None if automated => None,
-        None => tmf_paths::data_dir(),
+        None => tmf_paths::shared_dir(),
     }
 }
 
@@ -92,8 +95,20 @@ impl PluginHost {
     fn wake(&mut self) {
         if let Some((packs, safe_mode, automated)) = self.asleep.take() {
             let keys = (self.ctrl, self.shift, self.alt);
+            let allowed = (self.modded, self.menu_allowed);
             *self = PluginHost::start_with(tmf_plugins::start_without_packages, packs.as_deref(), safe_mode, automated);
             (self.ctrl, self.shift, self.alt) = keys;
+            (self.modded, self.menu_allowed) = allowed;
+        }
+    }
+
+    /// The menu is there with a mod, a game mode or First Person switched on, else only if the player wants it
+    /// (`Interface::mod_menu`).
+    fn allow_menu(&mut self, always: bool, addons: bool) {
+        self.modded = self.modded || addons || self.on && tmf_plugins::packages::any_wanted();
+        self.menu_allowed = always || self.modded;
+        if self.on {
+            tmf_plugins::input::allow_menu(self.menu_allowed);
         }
     }
 
@@ -113,7 +128,7 @@ impl PluginHost {
             language: "en".into(),
             // Header: game_folder = the OpenTMF install, install_folder = the TMNF/TMUF install whose packs we read.
             game_folder: exe_dir.to_string_lossy().into_owned(),
-            user_folder: user_folder(&tmf_paths::user_dirs_for(packs), tmf_paths::data_dir().as_deref()).to_string_lossy().into_owned(),
+            user_folder: user_folder(&tmf_paths::user_dirs_for(packs), tmf_paths::shared_dir().as_deref()).to_string_lossy().into_owned(),
             install_folder: packs.map(|p| tmf_paths::game_dir_of(p).to_string_lossy().into_owned()).unwrap_or_default(),
             variant: if environments & !1 != 0 { OTMF_VARIANT_UNITED } else { OTMF_VARIANT_NATIONS },
             environments,
@@ -160,10 +175,15 @@ impl PluginHost {
         self.on && tmf_plugins::input::menu_open()
     }
 
-    /// At least one package is installed: the phone's plugin button (spec OFFEN-1) and the card in the main menu are
-    /// shown only then.
+    /// At least one package is installed and the menu is wanted: the phone's plugin button (spec OFFEN-1) and the card
+    /// in the main menu are shown only then.
+    /// The game shows only blurred behind the menu.
+    pub fn menu_blurs(&self) -> bool {
+        tmf_plugins::gfx::menu_blur_on()
+    }
+
     pub fn can_open_menu(&self) -> bool {
-        self.on && self.packages
+        self.on && self.packages && self.menu_allowed
     }
 
     /// Opens the plugin menu as the menu key (Insert) does.
@@ -184,9 +204,45 @@ impl PluginHost {
         }
     }
 
+    /// A game that began without mods gets the menu once the launcher has installed one.
+    fn look_for_mods(&mut self) {
+        let came = match &self.asleep {
+            Some((_, _, automated)) => plugin_data_dir(*automated).is_some_and(|d| tmf_plugins::packages::any_in(&d)),
+            None if self.on => {
+                tmf_plugins::packages::look(true);
+                self.take_new_mods()
+            }
+            None => false,
+        };
+        if came {
+            (self.modded, self.menu_allowed) = (true, true);
+            if self.on {
+                tmf_plugins::input::allow_menu(true);
+            }
+        }
+    }
+
+    /// Gives the menu the icons of packages that came while the game runs.
+    fn take_new_mods(&mut self) -> bool {
+        let new = tmf_plugins::packages::take_new();
+        if new.is_empty() {
+            return false;
+        }
+        for (id, file) in tmf_plugins::icon_files().into_iter().filter(|(id, _)| new.contains(id)) {
+            if let Some(p) = plugin_icon(&file) {
+                tmf_plugins::set_icon(&id, p.width(), p.height(), p.into_raw());
+            }
+        }
+        self.packages = true;
+        true
+    }
+
     /// Routes one window event (spec 5.2). `true`: the game must not use it.
     pub fn window_event(&mut self, event: &WindowEvent) -> bool {
-        if self.asleep.is_some() && is_menu_key(event) && ![self.ctrl, self.shift, self.alt].contains(&true) {
+        if !self.menu_allowed && is_menu_key(event) {
+            self.look_for_mods();
+        }
+        if self.asleep.is_some() && self.menu_allowed && is_menu_key(event) && ![self.ctrl, self.shift, self.alt].contains(&true) {
             self.open_menu();
             return self.eaten.event(Held::Key(PhysicalKey::Code(KeyCode::Insert)), true, true);
         }
@@ -384,7 +440,7 @@ impl Eaten {
 /// replays), our TMX downloads and our own replays.
 fn control_roots(packs: Option<&Path>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = tmf_paths::user_dirs_for(packs).into_iter().map(|u| u.join("Tracks")).collect();
-    if let Some(d) = tmf_paths::data_dir() {
+    if let Some(d) = tmf_paths::shared_dir() {
         roots.push(tmf_tmx::Dirs::at(&d).downloads_root());
     }
     roots.extend(tmf_paths::own_replays_dir());
@@ -654,6 +710,8 @@ impl App {
     /// One frame of the plugin host: game state and events in, ImGui frame, draw data to the painter. Before the
     /// renderer encodes the frame.
     pub(crate) fn plugin_frame(&mut self, now: Instant) {
+        let s = &self.ui.settings;
+        self.plugins.allow_menu(s.interface.mod_menu, s.addons.in_menu());
         if !self.plugins.on {
             return;
         }
@@ -692,6 +750,7 @@ impl App {
         let viewer = viewer.chain(crate::android::touch_rects().into_iter().map(|r| (tmf_plugins::abi::OTMF_HUD_TOUCH, r)));
         tmf_plugins::set_hud_rects([w as f32, h as f32], viewer);
         self.plugins.out = tmf_plugins::frame(&input);
+        self.plugins.take_new_mods();
         let drawn = self.plugins.out.drawn;
         if drawn || gfx.plugins.is_some() {
             gfx.plugin_painter().prepare(drawn, (w, h));
@@ -961,87 +1020,6 @@ fn editor_map_data(m: tmf_editor_app::OpenMap) -> tmf_plugins::MapData {
         mood: mood_name(&m.mood),
         map_type: m.map_type,
         comments: m.comments,
-    }
-}
-
-// ---------------------------------------------------------------------------------------------- launch contract --
-// docs/PLUGIN-API.md 12 and 13.2: install.json for the TM Horizon launcher and the `/singleinst` hand-over.
-
-/// Writes `install.json` when started from a real install without it (the launcher keeps it current). Never for
-/// automated runs or build folders. `--managed-by tm-horizon` marks the install and rewrites the file.
-pub fn write_install_json(args: &crate::args::Args) {
-    if args.automated() {
-        return;
-    }
-    let (Some(dir), Some(data_dir), Some(file)) =
-        (tmf_shell::install::install_dir_of_current_exe(), tmf_paths::data_dir(), tmf_paths::install_file())
-    else {
-        return;
-    };
-    let managed = args.managed_by.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("tm-horizon"));
-    let info = tmf_shell::install::InstallInfo {
-        version: env!("CARGO_PKG_VERSION").into(),
-        dir,
-        data_dir,
-        packs: crate::packs::find(args.packs.as_deref()),
-        managed_by_horizon: managed,
-    };
-    if let Err(e) = tmf_shell::install::refresh(&file, &info, !managed) {
-        eprintln!("install.json not written: {e}");
-    }
-}
-
-/// `/singleinst` with a file and a client already running: hand it over. `true` = this start is done.
-pub fn hand_over(args: &crate::args::Args) -> bool {
-    if args.automated() || !args.shell.single_instance {
-        return false;
-    }
-    let (Some(file), Some(data)) = (args.replay.clone(), tmf_paths::data_dir()) else { return false };
-    let file = std::path::absolute(&file).unwrap_or(file);
-    let ok = tmf_shell::instance::forward(&data, &tmf_shell::instance::Handoff { file, live: args.live });
-    if ok {
-        println!("Handed to the running OpenTMF.");
-    }
-    ok
-}
-
-/// The running client's end of `/singleinst`; `None` for automated runs.
-pub fn listen(args: &crate::args::Args) -> Option<tmf_shell::instance::Listener> {
-    if args.automated() {
-        return None;
-    }
-    let data = tmf_paths::data_dir()?;
-    tmf_shell::instance::Listener::start(&data).map_err(|e| eprintln!("single instance: {e}")).ok()
-}
-
-impl App {
-    /// Opens files handed over by later starts: a track is driven, a replay watched (`live`: driven against).
-    pub(crate) fn poll_hand_over(&mut self) {
-        let Some(l) = self.instance.as_ref() else { return };
-        let handoffs = l.poll();
-        for h in handoffs {
-            if matches!(self.phase, Phase::Editor(_) | Phase::Workshop(_)) {
-                eprintln!("{}: not opened while the editor runs", h.file.display());
-                continue;
-            }
-            let challenge = crate::sim_factory::is_challenge(&h.file);
-            let live = challenge || h.live;
-            let req = crate::sim_factory::TrackRequest {
-                path: Some(h.file.clone()),
-                mode: Some(if live { tmf_scene::Mode::Live } else { tmf_scene::Mode::Replay }),
-                packs: self.packs.clone(),
-                mock: false,
-                autopilot: false,
-                record: live,
-                match_run: false,
-            };
-            let ghost = (!challenge && h.live).then(|| crate::ghost::GhostSource::from(h.file.clone()));
-            self.hotseat = None;
-            self.start_load(req, ghost, false);
-            if let Some(g) = self.gfx.as_ref() {
-                g.window.focus_window();
-            }
-        }
     }
 }
 

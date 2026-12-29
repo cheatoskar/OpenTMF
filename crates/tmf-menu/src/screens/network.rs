@@ -14,6 +14,13 @@ pub const LOBBY_FRAME: &str = "FrameNetworkLobby";
 /// Added cards of `FrameNetworkLan`.
 pub const ADDRESS_CARD: &str = "CardNetAddress";
 pub const CLEAR_CARD: &str = "CardNetClear";
+/// Added card of the page of the servers: the words behind the player's key.
+pub const KEY_CARD: &str = "CardNetKey";
+/// Favourite in the window of a server; the original has it in the menu of the race (`FrameDialogInGameMenu`).
+pub const FAVOURITE_BUTTON: &str = "ButtonMakeFavourite";
+/// Names and tracks on a page of `FrameDialogJoin`. The buttons of its two pagers end in `Players` and `Challenges`.
+pub const JOIN_PLAYERS: usize = 8;
+pub const JOIN_TRACKS: usize = 12;
 /// Added cards of the lobby, above the two of the page.
 pub const READY_CARD: &str = "CardNetReady";
 pub const FETCH_CARD: &str = "CardNetFetch";
@@ -42,13 +49,35 @@ pub(crate) fn texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("Click a server and add it to them.", "Klicke einen Server an und füge ihn hinzu."),
             ("No server fits this search.", "Kein Server passt zu dieser Suche."),
             ("Searching for servers...", "Server werden gesucht ..."),
+            ("The list of servers on the internet does not answer.", "Die Serverliste im Internet antwortet nicht."),
+            ("Favourites, your network and addresses work without it.", "Favoriten, dein Netzwerk und Adressen gehen auch so."),
+            ("internet list silent", "Internetliste antwortet nicht"),
+            ("Show publicly:", "Öffentlich zeigen:"),
+            ("Show this game to everybody in the list of servers?\nYour internet address will be visible to all,\nand UDP port %1 has to be open in your router.", "Dieses Spiel allen in der Serverliste zeigen?\nDeine Internetadresse ist dann für alle sichtbar,\nund UDP-Port %1 muss im Router offen sein."),
+            ("Public list:", "Serverliste:"),
+            ("being checked", "wird geprüft"),
+            ("shown there", "eingetragen"),
+            ("not shown: UDP port %1 is closed", "nicht gezeigt: UDP-Port %1 ist zu"),
+            ("not accepted there", "dort nicht angenommen"),
+            ("it does not answer", "antwortet nicht"),
             ("The favourites could not be saved.", "Die Favoriten konnten nicht gespeichert werden."),
             ("This server does not tell strangers how it is doing.", "Dieser Server gibt vor dem Beitreten keine Auskunft."),
             ("Enter address", "Adresse eingeben"),
             ("Clear addresses", "Adressen löschen"),
+            ("My key", "Mein Schlüssel"),
+            ("You only need this to play as the same player on another computer:\ncopy your key there and you keep your name and points on servers.\nGive it to nobody, whoever has it can play as you.", "Das brauchst du nur, um an einem anderen Rechner derselbe Spieler zu sein:\nKopier deinen Schlüssel dorthin, dann behältst du Namen und Punkte auf Servern.\nGib ihn niemandem: Wer ihn hat, kann als du spielen."),
+            ("Copy key", "Schlüssel kopieren"),
+            ("Use another key", "Anderer Schlüssel"),
+            ("Paste the key of the other computer (Ctrl+V):", "Schlüssel des anderen Rechners einfügen (Strg+V):"),
+            ("This is not a complete key. Copy it again.", "Das ist kein vollständiger Schlüssel. Kopier ihn noch einmal."),
+            ("Your key is copied.\nPaste it on the other computer under \"My key\".", "Dein Schlüssel ist kopiert.\nFüg ihn am anderen Rechner unter „Mein Schlüssel“ ein."),
+            ("The key could not be read.", "Der Schlüssel konnte nicht gelesen werden."),
+            ("This is your key now. The old one is kept beside it.", "Das ist jetzt dein Schlüssel. Der alte bleibt daneben liegen."),
+            ("The key could not be saved.", "Der Schlüssel konnte nicht gespeichert werden."),
             ("The vote decides what is played", "Die Abstimmung entscheidet, was gespielt wird"),
             ("Starts when %1 players are ready", "Start, sobald %1 Spieler bereit sind"),
             ("The game starts by itself soon", "Das Spiel startet gleich von selbst"),
+            ("Waiting for more players", "Es fehlen noch Mitspieler"),
             ("Last addresses", "Letzte Adressen"),
             ("Address of the game (address or address:port)", "Adresse des Spiels (Adresse oder Adresse:Port)"),
             ("This is not a valid address.", "Das ist keine gültige Adresse."),
@@ -72,8 +101,9 @@ pub(crate) fn texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("lost", "getrennt"),
             ("Wrong password, try again", "Falsches Passwort, neuer Versuch"),
             ("The game is full.", "Das Spiel ist voll."),
-            ("The game runs another version of OpenTMF.", "Das Spiel läuft mit einer anderen OpenTMF-Version."),
-            ("Too many wrong passwords. Wait a minute.", "Zu viele falsche Passwörter. Warte eine Minute."),
+            ("Your OpenTMF is older than the one of this game.\nUpdate it to join.", "Dein OpenTMF ist älter als das dieses Spiels.\nAktualisiere es, dann kannst du beitreten."),
+            ("This game runs an older OpenTMF than yours.\nIts owner has to update it.", "Dieses Spiel läuft mit einem älteren OpenTMF als deinem.\nWer es betreibt, muss es aktualisieren."),
+            ("Too many attempts. Wait a minute.", "Zu viele Versuche. Warte eine Minute."),
             ("The game was closed.", "Das Spiel wurde beendet."),
             ("No answer. Is the address right, the game open\nand the port open in the router?", "Keine Antwort. Stimmt die Adresse, ist das Spiel offen\nund der Port im Router freigegeben?"),
             ("The connection broke down.", "Die Verbindung ist abgebrochen."),
@@ -90,6 +120,8 @@ pub(crate) fn texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("This is not the server you know under this address.\nIt was set up anew, or somebody pretends to be it.\nAsk its owner. Join all the same?", "Das ist nicht der Server, den du unter dieser Adresse kennst.\nEr wurde neu eingerichtet, oder jemand gibt sich für ihn aus.\nFrag den Besitzer. Trotzdem beitreten?"),
             ("The server has no track yet.", "Der Server hat noch keine Strecke."),
             ("This game needs a newer version of OpenTMF.", "Dieses Spiel braucht eine neuere OpenTMF-Version."),
+            ("This game needs OpenTMF with mods.", "Dieses Spiel braucht OpenTMF mit Mods."),
+            ("This track needs OpenTMF with mods.", "Diese Strecke braucht OpenTMF mit Mods."),
             ("The game data for 3D tracks is missing.", "Die Spieldaten für 3D-Strecken fehlen."),
             ("Kart Cup", "Kart-Cup"),
             ("Kart Cup without collisions", "Kart-Cup ohne Kollisionen"),
@@ -161,6 +193,8 @@ pub(crate) fn texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("the answer is too long", "die Antwort ist zu lang"),
             ("the server does not run", "der Server läuft nicht"),
             ("too large for a track", "zu groß für eine Strecke"),
+            ("all tracks together may have %1 MB", "alle Strecken zusammen dürfen höchstens %1 MB haben"),
+            ("other tracks are being read; try again in a moment", "es werden gerade andere Strecken gelesen; versuch es gleich noch einmal"),
             ("the last owner cannot be removed", "der letzte Besitzer lässt sich nicht entfernen"),
             ("the list is full", "die Liste ist voll"),
             ("Choose at least one track.", "Wähle mindestens eine Strecke."),
@@ -199,6 +233,9 @@ pub(crate) fn texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("|Net|Team", "Team"),
             ("|Net|Waiting for the others", "Warten auf die anderen"),
             ("|Net|You drive in the next race", "Du fährst ab dem nächsten Rennen"),
+            ("|Net|You play in the next match", "Du bist in der nächsten Partie dabei"),
+            ("|Net|You are only watching: /afk", "Du schaust nur zu: /afk"),
+            ("|Net|You are only watching: press any key", "Du schaust nur zu: Taste drücken"),
         ],
         _ => &[],
     }
@@ -333,6 +370,8 @@ pub struct OnlineValues {
     /// Kind of game shown (msgid) and the words searched for.
     pub filter: &'static str,
     pub search: String,
+    /// The public list was asked and does not answer.
+    pub without_list: bool,
 }
 
 /// The original lines the controls of `GridModeEnviroName` up while it runs: kind of game, (banner), name, from the
@@ -388,6 +427,10 @@ pub fn network_online(set: &MenuSet, v: &OnlineValues) -> Option<Screen> {
         OnlineTab::All => "CardAll",
     };
     s.runtime.selected.insert(tab.into());
+    let y = |s: &Screen, id: &str| s.root.find(id).map_or(0.0, |c| c.pos[1]);
+    let pitch = y(&s, ADDRESS_CARD) - y(&s, "CardCreate");
+    copy_card(&mut s, ADDRESS_CARD, KEY_CARD, pitch);
+    card(&mut s, KEY_CARD, "My key", "Profile");
     let tr = |m: &str| set.assets.catalog.tr(m).to_string();
     if all {
         let w = s.root.find_mut("FrameServersAll")?;
@@ -415,7 +458,11 @@ pub fn network_online(set: &MenuSet, v: &OnlineValues) -> Option<Screen> {
         }
         let kind = format!("{} [{}]", tr("Filter game mode"), tr(v.filter));
         s.runtime.set_literal("ButtonFilterGameMode/EntryStrInt1", &kind);
-        let head = if v.search.is_empty() { format!("{} {}", v.total, tr("Servers")) } else { format!("{} {}", tr("Search filter:"), v.search) };
+        let head = match (v.search.is_empty(), v.without_list && !v.rows.is_empty()) {
+            (false, _) => format!("{} {}", tr("Search filter:"), v.search),
+            (true, true) => format!("{} {} ({})", v.total, tr("Servers"), tr("internet list silent")),
+            (true, false) => format!("{} {}", v.total, tr("Servers")),
+        };
         s.runtime.set_literal("/EntryCurrentLeague", &head);
         if v.search.is_empty() {
             s.hide(&["ButtonUp"]);
@@ -501,11 +548,13 @@ pub struct CreateValues {
     pub game: String,
     /// Which limit the game has, and what it is ("5:00", points).
     pub limit: Limit,
-    /// 3D tracks to play instead of the game's own.
-    pub models: String,
+    /// 3D tracks to play instead of the game's own; `None`: there are none in this program.
+    pub models: Option<String>,
     pub players: String,
     pub password: String,
     pub port: String,
+    /// Whether the game is put on the public list; `None`: there is no list, or the game is one for the own network.
+    pub public: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -517,7 +566,7 @@ pub enum Limit {
 }
 
 /// Rows of the create page: label, entry.
-const CREATE_ROWS: [(&str, &str); 8] = [
+const CREATE_ROWS: [(&str, &str); 9] = [
     ("LabelServerName", "EntryServerName"),
     ("LabelGameMode", "EnumGameMode"),
     ("LabelTimeAttackLimit", "EntryTimeAttackLimit"),
@@ -526,6 +575,7 @@ const CREATE_ROWS: [(&str, &str); 8] = [
     ("LabelPassword", "EntryPassword"),
     ("LabelNetPort", "EntryNetPort"),
     ("LabelNetModels", "EntryNetModels"),
+    ("LabelNetPublic", "EntryNetPublic"),
 ];
 /// Two rows of the data's grid (0.03125): with the fields we do not have gone the page has room.
 const CREATE_PITCH: f32 = 0.0625;
@@ -552,17 +602,19 @@ pub fn network_create(set: &MenuSet, v: &CreateValues) -> Option<Screen> {
     s.hide(&["CardLoadSettings", "CardAdvanced"]);
     s.texts(&[("CardOk/EntryStrInt1", "Ok")]);
     let grid = s.root.find_mut("Grid")?;
-    for (of, id) in [("LabelMaxPlayers", "LabelNetPort"), ("EntryMaxPlayers", "EntryNetPort"), ("LabelMaxPlayers", "LabelNetModels"), ("EntryMaxPlayers", "EntryNetModels")] {
-        let mut c = grid.find(of)?.clone();
-        c.id = Some(id.into());
-        grid.children.push(c);
+    for (label, entry) in [("LabelNetPort", "EntryNetPort"), ("LabelNetModels", "EntryNetModels"), ("LabelNetPublic", "EntryNetPublic")] {
+        for (of, id) in [("LabelMaxPlayers", label), ("EntryMaxPlayers", entry)] {
+            let mut c = grid.find(of)?.clone();
+            c.id = Some(id.into());
+            grid.children.push(c);
+        }
     }
     let unused: &[&str] = match v.limit {
         Limit::None => &["EntryTimeAttackLimit", "EntryRoundPoints"],
         Limit::Time(_) => &["EntryRoundPoints"],
         Limit::Points(_) => &["EntryTimeAttackLimit"],
     };
-    let rows: Vec<(&str, &str)> = CREATE_ROWS.into_iter().filter(|(_, e)| !unused.contains(e)).collect();
+    let rows: Vec<(&str, &str)> = CREATE_ROWS.into_iter().filter(|(_, e)| !unused.contains(e) && (v.public.is_some() || *e != "EntryNetPublic") && (v.models.is_some() || *e != "EntryNetModels")).collect();
     grid.children.retain(|c| c.id.as_deref().is_some_and(|id| rows.iter().any(|(l, e)| id == *l || id == *e)));
     let (c, half) = scene::geometry(grid.find("EntryServerName")?)?;
     let (left, top) = (c[0] + half[0], c[1]);
@@ -583,11 +635,17 @@ pub fn network_create(set: &MenuSet, v: &CreateValues) -> Option<Screen> {
         Limit::Time(t) => s.runtime.set_literal("/EntryTimeAttackLimit", t),
         Limit::Points(t) => s.runtime.set_literal("/EntryRoundPoints", t),
     }
-    s.runtime.set("/LabelNetModels", "3D tracks:");
-    s.runtime.set_literal("/EntryNetModels", &v.models);
+    if let Some(m) = &v.models {
+        s.runtime.set("/LabelNetModels", "3D tracks:");
+        s.runtime.set_literal("/EntryNetModels", m);
+    }
     s.runtime.set_literal("/EntryMaxPlayers", &v.players);
     s.runtime.set_literal("/EntryPassword", &v.password);
     s.runtime.set_literal("/EntryNetPort", &v.port);
+    if let Some(p) = &v.public {
+        s.runtime.set("/LabelNetPublic", "Show publicly:");
+        s.runtime.set_literal("/EntryNetPublic", p);
+    }
     for (_, e) in rows {
         s.runtime.clickable.insert(format!("/{e}"));
         s.runtime.editable.insert(format!("/{e}"));
@@ -595,53 +653,167 @@ pub fn network_create(set: &MenuSet, v: &CreateValues) -> Option<Screen> {
     Some(s)
 }
 
+/// A track in the window of a server.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JoinTrack {
+    pub name: String,
+    /// "0:25.00", empty = unknown.
+    pub gold: String,
+    /// Picture of its environment.
+    pub banner: Option<usize>,
+}
+
 /// What is known of a game before joining it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JoinValues {
+    /// With format codes, like the comment.
     pub name: String,
+    pub comment: String,
     /// The game, shown as it is.
     pub game: String,
+    pub limit: Limit,
     pub players: (usize, usize),
-    /// `None`: the server has not answered, only its name is known.
+    /// Names of page `.1.0` (1-based) of `.1.1`; `None`: not known, the number stands in the head.
+    pub names: Option<(Vec<String>, (u32, u32))>,
+    /// Whether more than its name is known, from itself or the public list.
+    pub said: bool,
+    /// `None`: it has not answered this computer.
     pub ping_ms: Option<u32>,
-    pub track: String,
+    pub tracks: Vec<JoinTrack>,
+    /// All tracks and the page shown; `None`: only the one played now is known.
+    pub tracks_total: Option<(usize, (u32, u32))>,
     /// Whether it is one of the favourites; `None`: that is not asked here.
     pub favourite: Option<bool>,
 }
 
-/// A game picked from the list (`FrameDialogJoin`): "Join" and "Cancel"; watching does not exist (its button is the one
-/// for the favourites), and the names of the players are only known inside.
+/// The two pagers of the window have the ids of any other pager, also of the page under it.
+fn join_pager(d: &mut Screen, grid: &str, page: Option<(u32, u32)>) -> Option<()> {
+    let own = grid.strip_prefix("Grid")?;
+    let p = d.root.find_mut(&format!("PagerGrid{own}"))?;
+    let mut part = |id: &str| {
+        let own = format!("{id}{own}");
+        rename(p, id, &own);
+        own
+    };
+    let back = ["ButtonPrevPage", "ButtonFastPrevPage", "ButtonFirstPage"].map(&mut part);
+    let on = ["ButtonNextPage", "ButtonFastNextPage", "ButtonLastPage"].map(&mut part);
+    let counter = part("LabelPageCounter");
+    let Some((at, of)) = page.filter(|p| p.1 > 1) else {
+        d.runtime.hide(&format!("PagerGrid{own}"));
+        return Some(());
+    };
+    d.runtime.set_literal(&format!("/{counter}"), &format!("{at} / {of}"));
+    if of < super::PAGER_FAST_FROM {
+        back[1..].iter().chain(&on[1..]).for_each(|b| d.runtime.hide(b));
+    }
+    if at <= 1 {
+        d.runtime.disabled.extend(back);
+    }
+    if at >= of {
+        d.runtime.disabled.extend(on);
+    }
+    Some(())
+}
+
+/// A game picked from the list (`FrameDialogJoin`, reference: a picture of the original). The rows about the ladder
+/// and the ranks are left out: there is none. Nobody can watch yet, so "Spectator" is there and disabled.
 pub fn network_join(base: Screen, set: &MenuSet, v: &JoinValues) -> Option<Screen> {
     let mut d = dialog(set, "FrameDialogJoin")?;
     let tr = |m: &str| set.assets.catalog.tr(m).to_string();
-    d.hide(&["FrameComment", "FrameLevel", "FrameLimits", "PagerGridPlayers", "PagerGridChallenges", "EntryNbChallenge"]);
-    d.texts(&[("ButtonJoin/EntryStrInt1", "Join"), ("ButtonCancel/EntryStrInt1", "Cancel")]);
-    match v.favourite {
-        Some(kept) => d.runtime.set("ButtonSpectator/EntryStrInt1", if kept { "Remove server from favourite" } else { "Add server to favourite" }),
-        None => d.hide(&["ButtonSpectator"]),
+    d.hide(&["FrameLevel", "FrameTeam", "FrameLaps"]);
+    d.texts(&[("ButtonJoin/EntryStrInt1", "Join"), ("ButtonSpectator/EntryStrInt1", "Spectator"), ("ButtonCancel/EntryStrInt1", "Cancel")]);
+    d.runtime.disabled.insert("ButtonSpectator".into());
+    if let Some(kept) = v.favourite {
+        let mut b = d.root.find("ButtonCancel")?.clone();
+        // Between "Cancel" and the list of the tracks.
+        b.translate(-0.394, 0.0);
+        b.id = Some(FAVOURITE_BUTTON.into());
+        if let Some(t) = b.find_mut("EntryStrInt1") {
+            t.set_field("text_max_width", crate::archive::Value::F32(0.335));
+        }
+        d.root.find_mut("FrameButtons")?.children.push(b);
+        for part in ["QuadBg", "ButtonSelection"] {
+            d.runtime.widen.insert(format!("{FAVOURITE_BUTTON}>{part}"), -0.044);
+        }
+        d.runtime.set(&format!("{FAVOURITE_BUTTON}/EntryStrInt1"), if kept { "Remove server from favourite" } else { "Add server to favourite" });
     }
     d.runtime.set_literal("/EntryServerName", &v.name);
-    let Some(ping) = v.ping_ms else {
-        d.hide(&["FramePing", "FrameMode"]);
-        d.runtime.set("/LabelTitlePlayers", "Players");
-        let mut s = base;
-        s.overlay_screen(d);
-        return Some(s);
-    };
-    d.runtime.set_literal("/EntryPing", &ping.to_string());
+    d.runtime.set_literal("/EntryComment", &v.comment);
+    if v.comment.is_empty() {
+        d.hide(&["FrameComment"]);
+    }
+    match v.ping_ms {
+        Some(ping) => d.runtime.set_literal("/EntryPing", &ping.to_string()),
+        None => d.hide(&["FramePing"]),
+    }
+    if !v.said {
+        d.hide(&["FrameMode"]);
+    }
     d.runtime.set_literal("/EnumGameMode", &v.game);
-    d.runtime.set_literal("/LabelTitlePlayers", &format!("{} {} / {}", tr("Players"), v.players.0, v.players.1));
-    if let Some(id) = d.fill_rows("GridChallenges", &[Some("Challenge")]).first() {
-        d.runtime.set_literal(&format!("{id}/EntryName"), &v.track);
-        for part in ["EntryGoldTime", "QuadIconMedal", "ButtonBanner", "ButtonBannerGrey", "ButtonRemove", "EntryCopperString"] {
+    match &v.limit {
+        Limit::None => d.hide(&["FrameLimits"]),
+        Limit::Time(t) => {
+            d.hide(&["FrameRound"]);
+            d.runtime.set_literal("/EntryTimeLimit", t);
+        }
+        Limit::Points(p) => {
+            d.hide(&["FrameTimeAttack"]);
+            d.runtime.set_literal("/EntryRoundPoints", p);
+        }
+    }
+    if v.said && v.names.is_none() {
+        d.runtime.set_literal("/LabelTitlePlayers", &format!("{} {} / {}", tr("Players"), v.players.0, v.players.1));
+    } else {
+        d.runtime.set("/LabelTitlePlayers", "Players");
+    }
+    let names = v.names.as_ref().map_or(&[][..], |n| &n.0);
+    let mut coded = vec!["/EntryServerName".to_string(), "/EntryComment".into()];
+    for (id, name) in d.fill_rows("GridPlayers", &vec![Some("Player"); names.len()]).iter().zip(names) {
+        d.runtime.set_literal(&format!("{id}/EntryStrInt1"), name);
+        coded.push(format!("{id}/EntryStrInt1"));
+        for part in ["EntryStrInt2", "QuadIconRanking"] {
             d.runtime.hide(&format!("{id}/{part}"));
         }
-        // Information, no button.
-        d.runtime.disabled.insert(id.clone());
     }
+    join_pager(&mut d, "GridPlayers", v.names.as_ref().map(|n| n.1));
+    for (id, t) in d.fill_rows("GridChallenges", &vec![Some("Challenge"); v.tracks.len()]).iter().zip(&v.tracks) {
+        d.runtime.set_literal(&format!("{id}/EntryName"), &t.name);
+        coded.push(format!("{id}/EntryName"));
+        d.runtime.set_literal(&format!("{id}/EntryGoldTime"), &t.gold);
+        match t.banner {
+            Some(b) => {
+                d.runtime.images.insert(format!("{id}/ButtonBanner"), b);
+            }
+            None => d.runtime.hide(&format!("{id}/ButtonBanner")),
+        }
+        for part in ["QuadIconMedal", "ButtonBannerGrey", "ButtonRemove", "EntryCopperString"] {
+            d.runtime.hide(&format!("{id}/{part}"));
+        }
+    }
+    match v.tracks_total {
+        Some((n, _)) => d.runtime.set_literal("/EntryNbChallenge", &n.to_string()),
+        None => d.hide(&["EntryNbChallenge"]),
+    }
+    join_pager(&mut d, "GridChallenges", v.tracks_total.map(|t| t.1));
     let mut s = base;
     s.overlay_screen(d);
+    s.runtime.coded.extend(coded);
     Some(s)
+}
+
+/// What the player's key is for (`FrameAskYesNo`), not in the original: `ButtonYes` copies it, `ButtonNo` leads to pasting
+/// that of another computer. The key itself is not shown, so that no picture of the screen has it.
+pub fn network_key(mut base: Screen, set: &MenuSet) -> Option<Screen> {
+    let mut d = super::ask_yes_no(set, "You only need this to play as the same player on another computer:\ncopy your key there and you keep your name and points on servers.\nGive it to nobody, whoever has it can play as you.")?;
+    d.texts(&[("ButtonYes/EntryStrInt1", "Copy key"), ("ButtonNo/EntryStrInt1", "Use another key")]);
+    base.overlay_screen(d);
+    Some(base)
+}
+
+/// Pasting a key (`FrameAskString`), as stars.
+pub fn network_other_key(base: Screen, set: &MenuSet, typed: usize, wrong: bool) -> Option<Screen> {
+    let message = if wrong { "This is not a complete key. Copy it again." } else { "Paste the key of the other computer (Ctrl+V):" };
+    ask_string(Some(base), set, message, &format!("{}_", "*".repeat(typed.min(32))))
 }
 
 /// Password of a game (`FrameDialogAskPassword`): the text is shown as stars; `again` after a wrong one.

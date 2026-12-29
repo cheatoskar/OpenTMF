@@ -7,6 +7,7 @@ use crate::lan::cleaned;
 use crate::msg::{GameInfo, Packet};
 use crate::secure::Id;
 use crate::udp::harmless;
+use crate::wait::Patient;
 use crate::{MAX_PACKET, PROTOCOL, crypto};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
@@ -71,9 +72,8 @@ impl Asked {
                 }
             }
         })?;
-        let v4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        v4.set_read_timeout(Some(Duration::from_millis(5)))?;
-        let v6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).and_then(|s| s.set_nonblocking(true).map(|()| s)).ok();
+        let v4 = Patient::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?, Duration::from_millis(5))?;
+        let v6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).and_then(|s| Patient::new(s, Duration::ZERO)).ok();
         let (flag, end) = (stop.clone(), over.clone());
         std::thread::Builder::new().name("net-ask".into()).spawn(move || {
             run(&v4, v6.as_ref(), &addresses, &tx, &flag);
@@ -97,7 +97,7 @@ impl Drop for Asked {
     }
 }
 
-fn resolve(i: &Invite) -> Option<SocketAddr> {
+pub(crate) fn resolve(i: &Invite) -> Option<SocketAddr> {
     let all: Vec<SocketAddr> = (i.host.as_str(), i.port).to_socket_addrs().ok()?.collect();
     all.iter().find(|a| a.is_ipv4()).or(all.first()).copied()
 }
@@ -114,7 +114,7 @@ fn take(targets: &mut [Target], from: SocketAddr, nonce: u64, server: Option<Id>
     Some((t.index, now.saturating_duration_since(at).as_millis().min(9999) as u32))
 }
 
-fn run(v4: &UdpSocket, v6: Option<&UdpSocket>, addresses: &Receiver<(usize, SocketAddr, Option<Id>)>, out: &SyncSender<Answer>, stop: &AtomicBool) {
+fn run(v4: &Patient, v6: Option<&Patient>, addresses: &Receiver<(usize, SocketAddr, Option<Id>)>, out: &SyncSender<Answer>, stop: &AtomicBool) {
     let start = Instant::now();
     let mut targets: Vec<Target> = Vec::new();
     let mut names_done = false;

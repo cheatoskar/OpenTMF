@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn it_ends_by_itself_and_a_key_ends_it_sooner() {
         let frames = |key: bool| {
-            let (ctx, mut intro) = (Context::default(), Some(Intro::at(0.0)));
+            let (ctx, mut intro) = (crate::theme::context(), Some(Intro::at(0.0)));
             for n in 0..400 {
                 let press = Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
                 frame(&ctx, &mut intro, f64::from(n) / 60.0, if key && n == 5 { vec![press] } else { Vec::new() });

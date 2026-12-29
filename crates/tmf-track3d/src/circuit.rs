@@ -334,7 +334,7 @@ pub fn build() -> (Model, Settings) {
         .map(|(i, m)| ModelMaterial { image: Some(i), ..ModelMaterial::named(m) })
         .collect();
     let images = (0..MATERIALS.len()).map(texture).collect();
-    (Model { materials, images, parts: b.parts, warnings: Vec::new() }, settings(&line, length))
+    (Model { materials, images, parts: b.parts, ..Model::default() }, settings(&line, length))
 }
 
 fn surroundings(b: &mut Builder) {

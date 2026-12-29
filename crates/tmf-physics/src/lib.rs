@@ -19,6 +19,8 @@
 //! A failure to load the car model or the race cameras does not fail `open`; the reason is kept in
 //! [`ForeverSimulation::visual_errors`].
 
+pub mod addition;
+mod overtime;
 pub mod sandbox;
 pub mod static_mesh;
 pub mod stunts;
@@ -59,8 +61,8 @@ use sandbox::{
 };
 use tmf_physics_sys as sys;
 use tmf_scene::{
-    CameraPose, CarModel, CarState, Ellipsoid, Input, InputAction, Instance, Material, Mesh, Mode, RaceCamera,
-    BodyTilt, CarBody, CarMotion, LightmapCorpus, LinkedSolid, RaceRole, RaceTrigger, RenderDiagnostic, RenderDiagnosticCode, RenderLayer, RenderScene, RenderSceneExtras, SimError, SimResult, SimSnapshot, Simulation, Sprite, SpriteBatch, TICK_MS, Vertex, WheelSlip, WheelState,
+    CameraPose, CarModel, CarNotice, CarState, Ellipsoid, Input, InputAction, Instance, Material, Mesh, Mode, RaceCamera,
+    BodyTilt, CarBody, CarMotion, LiftBox, LightmapCorpus, LinkedSolid, PortalHole, RaceRole, RaceTrigger, RenderDiagnostic, RenderDiagnosticCode, RenderLayer, RenderScene, RenderSceneExtras, SimError, SimResult, SimSnapshot, Simulation, Sprite, SpriteBatch, TICK_MS, Vertex, WheelSlip, WheelState,
 };
 use visuals::{WheelSetup, WheelTracker};
 
@@ -75,6 +77,8 @@ pub const LIVE_HORIZON_MARGIN_MS: u32 = 5_000;
 /// Upper bound of a live attempt.
 pub const LIVE_HORIZON_MAX_MS: u32 = 3_600_000;
 
+/// `EPlugSurfaceMaterialId_Asphalt`, the road of the Stadium.
+const LIFT_SURFACE: u32 = 16;
 /// A car moved farther than this between two ticks (portal, not a push) gets its race cameras placed behind it
 /// again instead of letting them fly after it. Above the 2.8 m a car drives per tick at the game's speed limit.
 pub const CAMERA_CUT_DISTANCE_M: f32 = 3.0;
@@ -111,6 +115,17 @@ impl TickStats {
     }
 }
 
+/// Version of the loaded library: only the same one drives the same times.
+pub fn version() -> u32 {
+    // SAFETY: no arguments, no state.
+    unsafe { sys::fv_abi_version() }
+}
+
+/// Whether the loaded library lays the other grounds of `tmf_scene::Ground`. An older one races on grass there.
+pub fn knows_grounds() -> bool {
+    version() >= 17
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct HeldInputs {
     accelerate: bool,
@@ -122,11 +137,17 @@ struct HeldInputs {
 
 pub struct ForeverSimulation {
     sandbox: Sandbox,
+    /// What the track brings beside its blocks.
+    addition: Option<std::sync::Arc<addition::Addition>>,
     start: SavedState,
     mode: Mode,
     car_ellipsoids: Vec<FvEllipsoid>,
     body: sys::FvBodyParams,
+    has_portals: bool,
+    /// Velocities of the lifts of this tick.
+    lifts: Vec<[f32; 3]>,
     state: FvStateView,
+    overtime: overtime::Overtime,
     /// Live: inputs not yet fed in (they take effect from the next tick).
     pending: Vec<FvInputEvent>,
     held: HeldInputs,
@@ -160,13 +181,13 @@ impl ForeverSimulation {
             Mode::Replay => None,
             Mode::Live => Some(LIVE_HORIZON_CHUNK_MS),
         };
-        let (sandbox, state) = Sandbox::open(&OpenParams {
-            packs_dir,
-            scenario_bytes: &bytes,
-            scenario_name: &name,
-            backend: options.backend,
-            canonical_horizon_ms: horizon,
-        })?;
+        let open = || Sandbox::open(&OpenParams { packs_dir, scenario_bytes: &bytes, scenario_name: &name, backend: options.backend, canonical_horizon_ms: horizon });
+        // A mesh in place of the track leaves nothing of it, also not what it brings along.
+        let addition = if static_mesh::replaces_track() { None } else { addition::of(&bytes, packs_dir).map_err(SimError)? };
+        let (sandbox, state) = match &addition {
+            Some(a) if !a.mesh.triangles.is_empty() => static_mesh::with_added_mesh(&a.mesh, open)?,
+            _ => open()?,
+        };
         let start = sandbox.capture()?;
         let car_ellipsoids = sandbox.car_ellipsoids()?;
         let body = sandbox.body_params()?;
@@ -182,14 +203,22 @@ impl ForeverSimulation {
             .map_err(|e| visual_errors.push(format!("Cameras: {e}")))
             .ok();
 
+        let counts_stunts = state.has_stunts_score != 0;
+        let limit = counts_stunts.then(|| tmf_gbx::scenario_parameters(&bytes).ok().flatten()).flatten();
+        let limit = limit.map_or(overtime::DEFAULT_LIMIT_MS, |p| p.time_limit_ms);
+
         let mut sim = ForeverSimulation {
             sandbox,
+            addition,
             start,
             mode,
             car_ellipsoids,
             body,
+            has_portals: false,
+            lifts: Vec::new(),
             horizon_ms: state.duration_ms as u32,
             state,
+            overtime: overtime::Overtime::new(limit),
             pending: Vec::new(),
             held: HeldInputs::default(),
             reissue_at: None,
@@ -205,6 +234,11 @@ impl ForeverSimulation {
         sim.reset_visuals()?;
         sim.load_time = started.elapsed();
         Ok(sim)
+    }
+
+    /// The lift of [`Simulation::set_lifts`] that carries the car.
+    pub fn lift_under(&self) -> Option<usize> {
+        self.sandbox.lift_under()
     }
 
     pub fn visual_errors(&self) -> &[String] {
@@ -227,7 +261,7 @@ impl ForeverSimulation {
 
     fn reset_visuals(&mut self) -> SimResult<()> {
         self.wheels.reset();
-        self.wheels.set_suspension(self.sandbox.read_wheels().ok());
+        self.read_suspension();
         self.camera_poses = Default::default();
         if let Some(rig) = self.cameras.as_mut() {
             rig.reset(&self.state)?;
@@ -236,15 +270,22 @@ impl ForeverSimulation {
         Ok(())
     }
 
+    fn read_suspension(&mut self) {
+        self.wheels.set_suspension(self.sandbox.read_wheels().ok());
+        self.wheels.turbo = if self.state.car.turbo_type == 0 { 0.0 } else { self.sandbox.turbo_progress().unwrap_or(0.0) };
+    }
+
     /// Continues with `state` instead of a computed tick, for runs that are only recorded; wheels and cameras follow
     /// as after a step. `suspension`: travel per wheel as the game's ghost samples store it.
     pub fn show_state(&mut self, state: FvStateView, suspension: [f32; 4]) -> SimResult<SimSnapshot> {
         self.state = state;
-        self.wheels.tick(&self.state, self.wheel_setup.as_ref());
+        self.note_overtime();
+        self.wheels.tick(&self.state, [0.0; 3], self.wheel_setup.as_ref());
         self.wheels.set_suspension(Some(sys::FvWheelSuspension {
             damper_absorb: suspension.map(|v| -v),
             ..Default::default()
         }));
+        self.wheels.turbo = 0.0;
         if let Some(rig) = self.cameras.as_mut() {
             self.camera_poses = rig.update(&self.state)?;
         }
@@ -309,6 +350,11 @@ impl ForeverSimulation {
         self.sandbox.collision_triangle_count()
     }
 
+    /// Everything a car can hit, in the world.
+    pub fn collision_triangles(&self) -> SimResult<Vec<sys::FvCollisionTriangle>> {
+        self.sandbox.collision_triangles()
+    }
+
     /// Collision ellipsoids of the car in vehicle-local space (static).
     pub fn local_car_ellipsoids(&self) -> &[FvEllipsoid] {
         &self.car_ellipsoids
@@ -329,6 +375,7 @@ impl ForeverSimulation {
                 gear: car.gear,
                 rpm: car.rpm,
                 wheel_contact: car.wheel_contact.map(|c| c != 0),
+                burnout: car.burning != 0,
             },
             car_ellipsoids: self
                 .car_ellipsoids
@@ -346,8 +393,15 @@ impl ForeverSimulation {
             laps_completed: s.completed_laps,
             laps_total: s.total_laps,
             respawn_count: s.respawn_count,
-            stunts_score: (s.has_stunts_score != 0).then_some(s.stunts_score),
+            stunts_score: (s.has_stunts_score != 0).then(|| self.overtime.score(s.time_ms, s.stunts_score)),
+            notice: car_notice(car),
         }
+    }
+
+    fn note_overtime(&mut self) {
+        let s = &self.state;
+        let finish = (s.race_completed != 0).then(|| game_finish_time_ms(s).unwrap_or(s.time_ms as u32));
+        self.overtime.tick(s.time_ms, s.stunts_score, finish);
     }
 
     /// Feeds pending live inputs (they take effect from the next tick).
@@ -511,7 +565,11 @@ impl Simulation for ForeverSimulation {
                 lod_far_distance: v.lod_far_distance,
             });
         }
-        Ok(RenderScene { map_name: self.sandbox.map_name()?, meshes, materials, instances })
+        let mut scene = RenderScene { map_name: self.sandbox.map_name()?, meshes, materials, instances };
+        if let Some(a) = &self.addition {
+            a.add_to(&mut scene);
+        }
+        Ok(scene)
     }
 
     fn mode(&self) -> Mode {
@@ -539,8 +597,10 @@ impl Simulation for ForeverSimulation {
             self.stats.busy += t.elapsed();
             self.stats.ticks += 1;
             self.state = state;
-            self.wheels.tick(&self.state, self.wheel_setup.as_ref());
-            self.wheels.set_suspension(self.sandbox.read_wheels().ok());
+            self.note_overtime();
+            let ground = if self.lifts.is_empty() { None } else { self.lift_under().and_then(|i| self.lifts.get(i).copied()) };
+            self.wheels.tick(&self.state, ground.unwrap_or_default(), self.wheel_setup.as_ref());
+            self.read_suspension();
             if let Some(rig) = self.cameras.as_mut() {
                 self.camera_poses = rig.update(&self.state)?;
             }
@@ -595,6 +655,7 @@ impl Simulation for ForeverSimulation {
         self.held = HeldInputs::default();
         let state = self.sandbox.restore(&self.start)?;
         self.state = state;
+        self.overtime.reset();
         if self.mode == Mode::Live && self.horizon_ms != LIVE_HORIZON_CHUNK_MS {
             // Back to the small horizon so inputs are cheap again.
             self.state = self.sandbox.set_horizon(LIVE_HORIZON_CHUNK_MS)?;
@@ -606,10 +667,9 @@ impl Simulation for ForeverSimulation {
 
     fn instance_block_names(&self) -> SimResult<Option<Vec<String>>> {
         let handle = self.sandbox.render_scene()?;
-        (0..handle.counts().instances)
-            .map(|i| handle.instance_provenance(i).map(|(block, _)| block))
-            .collect::<SimResult<Vec<_>>>()
-            .map(Some)
+        let mut names = (0..handle.counts().instances).map(|i| handle.instance_provenance(i).map(|(block, _)| block)).collect::<SimResult<Vec<_>>>()?;
+        names.resize(names.len() + self.addition.as_ref().map_or(0, |a| a.scene.instances.len()), String::new());
+        Ok(Some(names))
     }
 
     fn render_scene_extras(&self) -> SimResult<Option<RenderSceneExtras>> {
@@ -719,7 +779,14 @@ impl Simulation for ForeverSimulation {
             };
             diagnostics.push(RenderDiagnostic { code, message });
         }
-        Ok(Some(RenderSceneExtras { mesh_uv1, diagnostics, instance_corpus, corpora, mesh_uv_sets, sprites, linked_solids, triggers }))
+        let mut extras = RenderSceneExtras { mesh_uv1, diagnostics, instance_corpus, corpora, mesh_uv_sets, sprites, linked_solids, triggers };
+        if let Some(a) = &self.addition {
+            if a.needs_scene() {
+                self.render_scene()?;
+            }
+            a.add_to_extras(&mut extras);
+        }
+        Ok(Some(extras))
     }
 
     fn car_model(&self) -> SimResult<Option<CarModel>> {
@@ -740,7 +807,7 @@ impl Simulation for ForeverSimulation {
     }
 
     fn body_tilt(&self) -> Option<BodyTilt> {
-        self.wheels.damper().map(|d| BodyTilt { side: d.body_side_spring, forward: d.body_forward_spring })
+        self.wheels.damper().map(|d| BodyTilt { side: d.body_side_spring, forward: d.body_forward_spring, turbo: self.wheels.turbo })
     }
 
     fn wheel_slip(&self) -> Option<[WheelSlip; 4]> {
@@ -785,6 +852,33 @@ impl Simulation for ForeverSimulation {
         })
     }
 
+    fn set_portals(&mut self, portals: &[PortalHole]) -> bool {
+        let raw: Vec<_> = portals
+            .iter()
+            .map(|p| sys::FvPortal { center: p.center, right: p.right, up: p.up, normal: p.normal, half: p.half, open: u32::from(p.open) })
+            .collect();
+        let done = self.sandbox.set_portals(&raw).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            false
+        });
+        self.has_portals = done && !raw.is_empty();
+        done
+    }
+
+    fn set_lifts(&mut self, lifts: &[LiftBox]) -> bool {
+        let raw: Vec<_> = lifts.iter().map(|l| sys::FvLift { center: l.center, forward: l.forward, half: l.half, velocity: l.velocity, surface: LIFT_SURFACE }).collect();
+        let done = self.sandbox.set_lifts(&raw).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            false
+        });
+        self.lifts = if done { lifts.iter().map(|l| l.velocity).collect() } else { Vec::new() };
+        done
+    }
+
+    fn portal_inside(&self) -> Option<usize> {
+        if self.has_portals { self.sandbox.portal_inside() } else { None }
+    }
+
     fn race_camera(&self, which: RaceCamera) -> Option<CameraPose> {
         visuals::camera_profiles(which).iter().find_map(|&p| visuals::camera_pose(&self.camera_poses[p]))
     }
@@ -819,9 +913,26 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
+/// Turbo type 2 is the roulette. A recorded run carries the type without the factor: nothing to announce.
+fn car_notice(car: &sys::FvCarState) -> Option<CarNotice> {
+    if car.free_wheeling != 0 {
+        return Some(CarNotice::FreeWheeling);
+    }
+    (car.turbo_type == 2 && car.turbo_boost_factor >= 1.0).then(|| CarNotice::Roulette { percent: (car.turbo_boost_factor * 100.0) as u16 })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{hidden_in_race, is_sky_dome};
+    use super::{CarNotice, car_notice, hidden_in_race, is_sky_dome, sys};
+
+    #[test]
+    fn roulette_and_free_wheeling_are_announced() {
+        let car = |turbo_type, turbo_boost_factor, free_wheeling| sys::FvCarState { turbo_type, turbo_boost_factor, free_wheeling, ..Default::default() };
+        assert_eq!(car_notice(&car(2, 1.5, 0)), Some(CarNotice::Roulette { percent: 150 }));
+        assert_eq!(car_notice(&car(2, 1.5, 1)), Some(CarNotice::FreeWheeling));
+        assert_eq!(car_notice(&car(1, 1.0, 0)), None, "a plain turbo says nothing");
+        assert_eq!(car_notice(&car(2, 0.0, 0)), None);
+    }
 
     #[test]
     fn environment_sky_domes_are_background() {

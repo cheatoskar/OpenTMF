@@ -31,7 +31,9 @@
 extern "C" {
 #endif
 
-#define FV_SHIM_ABI_VERSION 10u
+/* 17 and 18 add no function. 17 reads `ground open <name>` in the text of a track; from 18 on an edge inside a wall does
+ * not stop a car that drives into a portal there, so times through portals differ from older ones. */
+#define FV_SHIM_ABI_VERSION 18u
 
 /* Return codes. 1..8 correspond to PhysicsSandboxErrorCode + 1. */
 enum {
@@ -416,10 +418,11 @@ FV_API int32_t fv_sandbox_read_state(const FvSandbox *sandbox, FvStateView *out)
  *     huge ratio (C15: median 0.4, p90 about 120): good for "is it sliding", bad as a loudness.
  *   slip_speed: sideways speed of the contact patch in m/s (velocity of the car along the wheel's side axis),
  *     the quantity the requested side force is proportional to. Use this for loudness.
- * Body tilt (ABI 7, patch zbody-feedback-springs): the two feedback springs of CSceneVehicleCar after the last tick
+ * Feedback springs (ABI 7, patch zbody-feedback-springs): the two springs of CSceneVehicleCar after the last tick
  * (side = spring driven by the x force, forward = spring driven by the z force; FV's feedbackSide/ForwardSpringValue,
- * clamped to +-1). The game's per-frame vehicle visual update tilts the body node by its state[9] (the
- * z-driven spring, Rx) and state[10] (the x-driven spring, Rz) in radians (docs/befund-fahrzeug.md). */
+ * clamped to +-1). The game's per-frame vehicle visual update tilts the driver's head ("<lod>PilHead"), not the body,
+ * by its state[9] (the z-driven spring, Rx) and state[10] (the x-driven spring, Rz) in radians
+ * (docs/befund-fahrzeug.md). */
 typedef struct FvWheelSuspension {
     float damper_absorb[4];
     float rest_absorb;
@@ -655,6 +658,65 @@ typedef struct FvStaticMesh {
 } FvStaticMesh;
 
 FV_API int32_t fv_set_static_mesh(const FvStaticMesh *mesh);
+
+/* From ABI 16 (patch zworld-own-blocks): the same, but the mesh comes beside everything the track has, whose collision,
+ * triggers and start stay. The start pose of the mesh is not read. One of the two at a time: each call replaces the mesh
+ * of the call before. */
+FV_API int32_t fv_add_static_mesh(const FvStaticMesh *mesh);
+
+/* From ABI 16 (patch zworld-surface-ids): the triangles the track is hit by, in world space and in the order of its blocks;
+ * round shapes come as triangles too. For blocks that are to stand somewhere else as a mesh. Writes at most cap. */
+typedef struct FvCollisionTriangle {
+    float corners[9];
+    uint32_t surface; /* EPlugSurfaceMaterialId */
+} FvCollisionTriangle;
+
+FV_API int32_t fv_sandbox_collision_triangles(const FvSandbox *sandbox, FvCollisionTriangle *buf, size_t cap,
+                                              size_t *out_len);
+
+/* ---- Portals as holes, from ABI 11 (fv_shim_portal.cpp, patch zportal-hook) ----------
+ * fv_sandbox_set_portals: portals i and i ^ 1 lead to each other. While an ellipsoid of the car reaches through the
+ * opening of an open one, the car touches the world on both sides and is drawn by the gravity of both; otherwise the
+ * physics is bit for bit that without portals. count 0 removes them. Not part of a saved state.
+ * The car itself stays on the side it is on: when its centre of mass is behind the plane, the caller moves it with
+ * fv_sandbox_set_motion, before it is 0.1 m behind; so advance by one tick at a time.
+ * fv_sandbox_portal_inside: the portal the car reached through at the end of the last tick, or -1.
+ * fv_portal_hook_active: 1 while the calling thread's physics is under portals, which is only within
+ * fv_sandbox_advance (for tests). */
+typedef struct FvPortal {
+    float center[3];
+    float right[3]; /* right, up, normal: orthonormal, right = up x normal; the normal points off the surface */
+    float up[3];
+    float normal[3];
+    float half[2];  /* half width and half height of the opening */
+    uint32_t open;  /* 0: the car does not get in here, but may come out */
+} FvPortal;
+
+FV_API int32_t fv_sandbox_set_portals(FvSandbox *sandbox, const FvPortal *portals, size_t count);
+FV_API int32_t fv_sandbox_portal_inside(const FvSandbox *sandbox, int32_t *out_index);
+FV_API int32_t fv_portal_hook_active(void);
+
+/* ---- Turbo progress, from ABI 12 (patch zturbo-progress) ----------
+ * Elapsed share (0..1) of the running turbo after the last tick, 0 without one. */
+FV_API int32_t fv_sandbox_turbo_progress(const FvSandbox *sandbox, float *out);
+
+/* ---- Lifts, from ABI 14 (fv_shim_lift.cpp) ----------
+ * fv_sandbox_set_lifts: platforms that move and carry the car. Before each tick: where every one of them is at its end,
+ * and with which speed it gets there; so advance by one tick at a time. Always the same lifts in the same order. While no
+ * part of the car is near one, the physics is bit for bit that without lifts. count 0 removes them. Not part of a saved
+ * state. The top falls off by 8 cm over the last half metre to each side.
+ * fv_sandbox_lift_under: the lift that carries the car, or -1. In that case the car's speeds against the ground
+ * (local speed, wheels) are those against the lift; its pose and linear_speed are in the world as always. */
+typedef struct FvLift {
+    float center[3];
+    float forward[3];  /* level, length 1; the width is across it */
+    float half[3];     /* half width, half height, half depth */
+    float velocity[3]; /* m/s */
+    uint32_t surface;  /* EPlugSurfaceMaterialId */
+} FvLift;
+
+FV_API int32_t fv_sandbox_set_lifts(FvSandbox *sandbox, const FvLift *lifts, size_t count);
+FV_API int32_t fv_sandbox_lift_under(const FvSandbox *sandbox, int32_t *out_index);
 
 #ifdef __cplusplus
 }

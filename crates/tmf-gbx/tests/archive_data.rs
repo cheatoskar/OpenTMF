@@ -44,6 +44,26 @@ fn open(set: &PackSet, path: &str) -> Archive {
     a
 }
 
+/// The game binds the first name of `body_parts` to the node it pitches during a turbo and the second one to the node
+/// the feedback springs turn (analysis of the original executable @007fa52d, analysis of the original executable @007cd3ae).
+#[test]
+#[ignore = "needs game data"]
+fn body_and_driver_of_every_vehicle_struct() {
+    let set = packs();
+    for file in ["StadiumCar", "TmCars", "TmCarsSunrise"] {
+        let a = open(&set, &format!(r"Vehicles\VehicleStructs\{file}.VehicleStruct.Gbx"));
+        let lods = a.root().unwrap().field("body_parts").unwrap().as_list().unwrap();
+        assert!(!lods.is_empty());
+        for (k, lod) in lods.iter().enumerate() {
+            let name = |n: &str| lod.as_struct().unwrap().iter().find(|f| f.name == n).unwrap().value.as_str().unwrap_or("").to_string();
+            println!("{file} {k}: body {:?}, pilot_head {:?}, shadow {:?}, part_d {:?}", name("body"), name("pilot_head"), name("shadow"), name("part_d"));
+            // The coarsest level of the Stadium car has no nodes of its own.
+            assert!(k == 2 || name("body") == format!("{}Body", k + 1));
+            assert!(matches!(name("pilot_head").trim_start_matches(char::is_numeric), "" | "PilHead"));
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs game data"]
 fn stadium_road_material() {

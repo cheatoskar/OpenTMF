@@ -33,6 +33,7 @@ pub fn lerp_car(a: &CarState, b: &CarState, t: f32) -> CarState {
         gear: b.gear,
         rpm: a.rpm + (b.rpm - a.rpm) * t,
         wheel_contact: b.wheel_contact,
+        burnout: b.burnout,
     }
 }
 
@@ -63,9 +64,10 @@ pub fn lerp_wheels(a: &[WheelState; 4], b: &[WheelState; 4], t: f32) -> [WheelSt
     })
 }
 
-/// Body tilt between two ticks (the springs are continuous, plain blend).
+/// Body tilt between two ticks. As in the game, whether a turbo runs is taken from the newer tick, the rest is blended.
 pub fn lerp_tilt(a: &BodyTilt, b: &BodyTilt, t: f32) -> BodyTilt {
-    BodyTilt { side: a.side + (b.side - a.side) * t, forward: a.forward + (b.forward - a.forward) * t }
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    BodyTilt { side: mix(a.side, b.side), forward: mix(a.forward, b.forward), turbo: if b.turbo > 0.0 { mix(a.turbo, b.turbo) } else { 0.0 } }
 }
 
 /// Camera pose between two ticks. Direction vectors are blended and renormalised.
@@ -93,6 +95,7 @@ pub struct InterpolatedCar {
     pub wheels: Option<[WheelState; 4]>,
     pub tilt: Option<BodyTilt>,
     pub cams: [Option<CameraPose>; 3],
+    pub in_portal: bool,
 }
 
 /// Distance between two ticks above which the car did not drive but jumped (respawn, restart): no extrapolation then.
@@ -112,6 +115,7 @@ pub fn interpolate(prev: &Frame, curr: &Frame, t: f32, out: &mut InterpolatedCar
         (Some(a), Some(b)) => Some(lerp_tilt(a, b, t)),
         (_, b) => *b,
     };
+    out.in_portal = prev.in_portal || curr.in_portal;
     for i in 0..3 {
         out.cams[i] = match (&prev.cams[i], &curr.cams[i]) {
             (Some(a), Some(b)) => Some(lerp_camera(a, b, t)),
@@ -247,9 +251,10 @@ mod tests {
 
     #[test]
     fn tilt_blends_linearly_and_falls_back_to_the_newer_tick() {
-        let (a, b) = (BodyTilt { side: -0.5, forward: 0.1 }, BodyTilt { side: 0.5, forward: 0.3 });
+        let (a, b) = (BodyTilt { side: -0.5, forward: 0.1, turbo: 0.0 }, BodyTilt { side: 0.5, forward: 0.3, turbo: 0.2 });
         let m = lerp_tilt(&a, &b, 0.25);
-        assert!(close(m.side, -0.25) && close(m.forward, 0.15));
+        assert!(close(m.side, -0.25) && close(m.forward, 0.15) && close(m.turbo, 0.05));
+        assert_eq!(lerp_tilt(&b, &a, 0.25).turbo, 0.0, "the turbo has ended");
         let (mut p, mut c) = (crate::sim_thread::Frame::default(), crate::sim_thread::Frame::default());
         c.tilt = Some(b);
         let mut out = InterpolatedCar::default();

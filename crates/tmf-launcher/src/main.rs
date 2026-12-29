@@ -6,11 +6,16 @@ mod app;
 mod bindings;
 mod branding;
 mod cups;
+mod edition;
 mod example;
 mod fonts;
 mod gfx;
+mod hero;
 mod i18n;
 mod intro;
+mod library;
+mod logo;
+mod medals;
 mod mods;
 mod news;
 mod pages;
@@ -23,6 +28,7 @@ mod system;
 mod theme;
 mod thumbs;
 mod tracks;
+mod turning;
 mod update;
 mod widgets;
 
@@ -31,7 +37,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use app::{CaptureTarget, LauncherState, Page};
+use app::{LauncherState, Page};
+use edition::Half;
 use system::MonitorInfo;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -191,7 +198,7 @@ impl ApplicationHandler for App {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
                     // Keybind capture swallows the pressed key (Esc cancels).
-                    if pressed && !event.repeat && let Some(CaptureTarget::Key(_, _)) = self.state.capture {
+                    if pressed && !event.repeat && self.state.captures_keys() {
                         if code == KeyCode::Escape {
                             self.state.capture = None;
                         } else {
@@ -206,26 +213,15 @@ impl ApplicationHandler for App {
                     }
 
                     if pressed && self.mods.control_key() && code == KeyCode::KeyF {
-                        self.state.focus_search = true;
+                        self.state.open_search();
                         return;
                     }
 
                     if pressed && self.mods.alt_key() {
-                        let jumped = match code {
-                            KeyCode::Digit1 => Some(Page::Play),
-                            KeyCode::Digit2 => Some(Page::Graphics),
-                            KeyCode::Digit3 => Some(Page::Audio),
-                            KeyCode::Digit4 => Some(Page::Controls),
-                            KeyCode::Digit5 => Some(Page::Paths),
-                            KeyCode::Digit6 => Some(Page::Mods),
-                            KeyCode::Digit7 => Some(Page::Servers),
-                            KeyCode::Digit8 => Some(Page::Info),
-                            _ => None,
-                        };
-                        if let Some(p) = jumped {
-                            self.state.page = p;
-                            self.state.search.clear();
-                            self.state.capture = None;
+                        const DIGITS: [KeyCode; 5] = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5];
+                        let nth = DIGITS.iter().position(|d| *d == code);
+                        if let Some(m) = nth.and_then(|n| app::Menu::of(self.state.edition).get(n)) {
+                            self.state.open_menu(*m);
                             return;
                         }
                     }
@@ -260,7 +256,9 @@ impl ApplicationHandler for App {
                 };
                 let state = &mut self.state;
                 let repaint = g.drv.frame(|ui| state.ui(ui));
-                self.next_frame = Instant::now() + repaint.clamp(ANIMATION_FRAME, IDLE_FRAME);
+                // A page on its way follows the screen, which then sets the pace.
+                let least = if state.turning.moves() { Duration::ZERO } else { ANIMATION_FRAME };
+                self.next_frame = Instant::now() + repaint.clamp(least, IDLE_FRAME);
                 state.flush(&g.drv.ctx);
                 let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("launcher") });
@@ -311,213 +309,261 @@ fn shot_name(base: &Path, name: &str) -> PathBuf {
     base.with_file_name(format!("{stem}-{name}.png"))
 }
 
-/// Draws until the layout is stable and the pictures of tracks are there.
+/// Draws until the layout is stable and the pictures are there.
 fn settle(drv: &mut gfx::Driver, state: &mut LauncherState) {
     let start = std::time::Instant::now();
     for n in 0.. {
         drv.frame(|ui| state.ui(ui));
-        if n >= 6 && (!state.servers.thumbs.is_loading() || start.elapsed().as_secs() >= 20) {
+        let loading = state.servers.thumbs.is_loading() || state.medals.is_loading();
+        if n >= 6 && (!loading || start.elapsed().as_secs() >= 20) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
-fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
-    let [w, h] = size;
-    let gpu = gfx::offscreen_gpu()?;
-    let (tex, view) = gfx::offscreen_target(&gpu, w, h);
-    let mut drv = gfx::Driver::new(&gpu.device, &gpu.queue, gfx::OFFSCREEN_FORMAT);
-    drv.size_px = [w, h];
-    let mut state = LauncherState::new(true);
-    state.gpu_name = gpu.adapter_name.clone();
-    pages::servers::sample(&mut state.servers);
-    let shots: [(&str, Page); 8] = [
-        ("play", Page::Play),
-        ("graphics", Page::Graphics),
-        ("audio", Page::Audio),
-        ("controls", Page::Controls),
-        ("paths", Page::Paths),
-        ("mods", Page::Mods),
-        ("servers", Page::Servers),
-        ("info", Page::Info),
-    ];
-    for t in [0.2f32, 0.5, 1.0, 1.35] {
-        state.intro = Some(intro::Intro::at(t));
-        settle(&mut drv, &mut state);
-        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-        drv.render(&mut enc, &view);
-        gpu.queue.submit(Some(enc.finish()));
-        let path = shot_name(base, &format!("intro-{:03}", (t * 100.0) as u32));
-        gfx::save_png(&gpu, &tex, w, h, &path)?;
+/// Draws without a window into files beside `base`.
+struct Shots<'a> {
+    gpu: gfx::Gpu,
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    drv: gfx::Driver,
+    base: &'a Path,
+    size: [u32; 2],
+}
+
+impl Shots<'_> {
+    fn save(&mut self, name: &str) -> Result<(), String> {
+        let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
+        self.drv.render(&mut enc, &self.view);
+        self.gpu.queue.submit(Some(enc.finish()));
+        let path = shot_name(self.base, name);
+        gfx::save_png(&self.gpu, &self.tex, self.size[0], self.size[1], &path)?;
         println!("{}", path.display());
+        Ok(())
     }
-    state.intro = None;
-    for (name, page) in shots {
-        state.page = page;
-        settle(&mut drv, &mut state);
-        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-        drv.render(&mut enc, &view);
-        gpu.queue.submit(Some(enc.finish()));
-        let path = shot_name(base, name);
-        gfx::save_png(&gpu, &tex, w, h, &path)?;
-        println!("{}", path.display());
-        // The Play page with nothing missing: at the first start, with mods, and its lower end.
-        if page == Page::Play {
-            state.client_exists = true;
-            state.shim.found_dir = Some(PathBuf::from("."));
-            let mut driven = state.recent.replace(Default::default());
-            for name in ["play-first", "play-mods", "play-end"] {
-                if name == "play-mods" {
-                    state.recent = driven.take();
-                    pages::mods::sample(&mut state.mods);
-                    state.servers.last_joined = "192.0.2.10:2350".into();
-                    state.servers.favourites = vec![tmf_mp::favourites::Favourite { name: "Sample server".into(), address: "192.0.2.11:2350".into() }];
-                }
-                state.shot_scroll = (name == "play-end").then_some(330.0);
-                settle(&mut drv, &mut state);
-                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-                drv.render(&mut enc, &view);
-                gpu.queue.submit(Some(enc.finish()));
-                let path = shot_name(base, name);
-                gfx::save_png(&gpu, &tex, w, h, &path)?;
-                println!("{}", path.display());
-            }
-            state.shot_scroll = None;
-            state.mods = mods::ModsState::new(true);
+
+    fn of(&mut self, state: &mut LauncherState, name: &str) -> Result<(), String> {
+        settle(&mut self.drv, state);
+        self.save(&format!("{}-{name}", crate::edition::word(state.edition)))
+    }
+}
+
+/// Tracks of the installed game, for the pictures of the pages.
+fn installed_tracks() -> Vec<(String, thumbs::Source)> {
+    let dirs: Vec<PathBuf> = tmf_paths::campaigns_dir().into_iter().collect();
+    let scan = tmf_library::campaigns_whole_in(&dirs, None);
+    let named = scan.campaigns.iter().flat_map(|c| c.tracks()).filter(|t| t.environment.can_be_raced() && !t.name_clean.starts_with("Base")).filter_map(|t| {
+        let p = t.thumbnail?;
+        Some((t.name_clean.clone(), thumbs::Source::Track { path: PathBuf::from(&t.path), offset: p.offset, len: p.len }))
+    });
+    named.take(40).collect()
+}
+
+fn run_screenshots(base: &Path, size: [u32; 2]) -> Result<(), String> {
+    let gpu = gfx::offscreen_gpu()?;
+    let (tex, view) = gfx::offscreen_target(&gpu, size[0], size[1]);
+    let mut drv = gfx::Driver::new(&gpu.device, &gpu.queue, gfx::OFFSCREEN_FORMAT);
+    drv.size_px = size;
+    let mut out = Shots { gpu, tex, view, drv, base, size };
+    for t in [0.2f32, 0.5, 1.0, 1.35] {
+        let mut state = LauncherState::new(true);
+        state.intro = Some(intro::Intro::at(t));
+        out.of(&mut state, &format!("intro-{:03}", (t * 100.0) as u32))?;
+    }
+    let tracks = installed_tracks();
+    for e in crate::edition::BOTH {
+        let mut state = LauncherState::new(true);
+        state.library.dress(&tracks);
+        if let Some(r) = &mut state.recent {
+            r.dress(&tracks);
         }
-        // The Inputs page once more, scrolled to the camera keys.
-        if page == Page::Controls
-            && let Some(y) = state.camera_keys_y
-        {
-            state.shot_scroll = Some(y);
-            for _ in 0..4 {
-                drv.frame(|ui| state.ui(ui));
-            }
-            state.shot_scroll = None;
-            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-            drv.render(&mut enc, &view);
-            gpu.queue.submit(Some(enc.finish()));
-            let path = shot_name(base, "controls-camera");
-            gfx::save_png(&gpu, &tex, w, h, &path)?;
-            println!("{}", path.display());
+        state.gpu_name = out.gpu.adapter_name.clone();
+        state.client_exists = true;
+        state.shim.found_dir = Some(PathBuf::from("."));
+        state.set_edition(e);
+        if e.has_mods() {
+            pages::servers::sample(&mut state.servers);
         }
-        // The Servers page further down, and with a server that runs.
-        if page == Page::Servers {
-            use servers::Step;
-            for (name, step, y) in [("servers-tracks", Step::Tracks, Some(0.0)), ("servers-all-tracks", Step::Tracks, Some(500.0)), ("servers-people", Step::People, Some(0.0)), ("servers-remote", Step::Game, None)] {
-                state.servers.step = step;
-                if y.is_none() {
-                    pages::servers::sample_remote(&mut state.servers);
-                }
-                state.shot_scroll = y;
-                settle(&mut drv, &mut state);
-                let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-                drv.render(&mut enc, &view);
-                gpu.queue.submit(Some(enc.finish()));
-                let path = shot_name(base, name);
-                gfx::save_png(&gpu, &tex, w, h, &path)?;
-                println!("{}", path.display());
-            }
-            state.shot_scroll = None;
-            for _ in 0..4 {
-                drv.frame(|ui| {
-                    widgets::background(ui.painter(), ui.max_rect());
-                    pages::servers::sample_reach(ui, &mut state.servers);
-                });
-            }
-            let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-            drv.render(&mut enc, &view);
-            gpu.queue.submit(Some(enc.finish()));
-            let path = shot_name(base, "servers-reach");
-            gfx::save_png(&gpu, &tex, w, h, &path)?;
-            println!("{}", path.display());
-        }
-        if page == Page::Mods {
-            mods_shots(&gpu, (&tex, &view), &mut drv, &mut state, base, size)?;
+        play_shots(&mut out, &mut state)?;
+        turning_shots(&mut out, &mut state)?;
+        page_shots(&mut out, &mut state)?;
+        if e.has_mods() {
+            servers_shots(&mut out, &mut state)?;
+            mods_shots(&mut out, &mut state)?;
         }
     }
     Ok(())
 }
 
-/// The Mods page in all its states, with invented mods.
-fn mods_shots(
-    gpu: &gfx::Gpu,
-    (tex, view): (&wgpu::Texture, &wgpu::TextureView),
-    drv: &mut gfx::Driver,
-    state: &mut LauncherState,
-    base: &Path,
-    [w, h]: [u32; 2],
-) -> Result<(), String> {
-    use pages::mods::ModKey;
-    pages::mods::sample(&mut state.mods);
-    let mut shot = |state: &mut LauncherState, name: &str| {
-        for _ in 0..4 {
-            drv.frame(|ui| state.ui(ui));
+/// The start page in all its states, with invented mods and servers.
+fn play_shots(out: &mut Shots, state: &mut LauncherState) -> Result<(), String> {
+    let packs = state.packs.get_or_insert_with(|| PathBuf::from("Packs")).clone();
+    let driven = state.recent.replace(Default::default());
+    out.of(state, "play-first")?;
+    state.packs = None;
+    out.of(state, "play-no-game")?;
+    (state.packs, state.recent) = (Some(packs), driven);
+    if state.edition.has_mods() {
+        out.of(state, "play-no-mods")?;
+        pages::mods::sample(&mut state.mods);
+        let installed = std::mem::take(&mut state.mods.packages);
+        out.of(state, "play-hub")?;
+        state.mods.packages = installed;
+        state.servers.last_joined = "192.0.2.10:2350".into();
+        state.servers.favourites = vec![tmf_mp::favourites::Favourite { name: "Sample server".into(), address: "192.0.2.11:2350".into() }];
+    }
+    out.of(state, "play")?;
+    state.recent_tab = app::RecentTab::Replays;
+    out.of(state, "play-replays")?;
+    state.recent_tab = app::RecentTab::Driven;
+    state.play.news_open = true;
+    out.of(state, "play-news")?;
+    state.play.news_open = false;
+    Ok(())
+}
+
+/// On the way from one page to the next.
+fn turning_shots(out: &mut Shots, state: &mut LauncherState) -> Result<(), String> {
+    for (name, from, to, t) in [("early", Page::Play, Page::Tracks, 0.12), ("late", Page::Play, Page::Tracks, 0.4), ("up", Page::Servers, Page::Tracks, 0.2), ("fade", Page::Graphics, Page::Racing, 0.2)] {
+        state.go(from);
+        settle(&mut out.drv, state);
+        state.go(to);
+        state.turning.shot_t = Some(t);
+        out.of(state, &format!("turning-{name}"))?;
+        state.turning.shot_t = Some(1.0);
+        settle(&mut out.drv, state);
+        state.turning.shot_t = None;
+    }
+    state.go(Page::Play);
+    Ok(())
+}
+
+fn page_shots(out: &mut Shots, state: &mut LauncherState) -> Result<(), String> {
+    state.go(Page::Tracks);
+    out.of(state, "tracks")?;
+    state.go(Page::Servers);
+    out.of(state, "servers")?;
+    for (name, page) in [("graphics", Page::Graphics), ("audio", Page::Audio), ("controls", Page::Controls), ("racing", Page::Racing), ("agent", Page::Agent), ("paths", Page::Paths), ("info", Page::Info)] {
+        state.go(page);
+        out.of(state, name)?;
+    }
+    state.go(Page::Agent);
+    state.shot_scroll = Some(100_000.0);
+    out.of(state, "agent-more")?;
+    state.shot_scroll = None;
+    state.agent.here = false;
+    out.of(state, "agent-missing")?;
+    state.agent.here = true;
+    state.go(Page::Graphics);
+    state.search = "camera".into();
+    out.of(state, "search")?;
+    state.search = "mcp".into();
+    out.of(state, "search-mcp")?;
+
+    // The keys of a half of the keyboard with a question, and of a controller; then the list of all keys.
+    state.go(Page::Controls);
+    let pads = std::mem::replace(&mut state.pads, system::GamepadProbe::new(true));
+    (state.inputs_tab, state.shot_scroll) = (app::InputsTab::Players, Some(0.0));
+    pages::controls::sample(state);
+    out.of(state, "controls-players")?;
+    state.seat = tmf_ui::player_keys::Seat::Pad(state.pads.pads[0].1.clone());
+    state.clash = None;
+    out.of(state, "controls-players-pad")?;
+    state.inputs_tab = app::InputsTab::AllKeys;
+    for (name, y, search) in [("controls-keys", 0.0, ""), ("controls-keys-editor", 1900.0, ""), ("controls-keys-search", 0.0, "undo")] {
+        state.shot_scroll = Some(y);
+        state.key_search = search.into();
+        out.of(state, name)?;
+    }
+    (state.inputs_tab, state.shot_scroll, state.pads) = (app::InputsTab::Settings, None, pads);
+    state.key_search.clear();
+    Ok(())
+}
+
+/// The Servers page further down, and with a server that runs.
+fn servers_shots(out: &mut Shots, state: &mut LauncherState) -> Result<(), String> {
+    use servers::Step;
+    state.go(Page::Servers);
+    for (name, step, y) in [("servers-tracks", Step::Tracks, Some(0.0)), ("servers-all-tracks", Step::Tracks, Some(500.0)), ("servers-people", Step::People, Some(0.0)), ("servers-panels", Step::People, Some(1000.0)), ("servers-modes", Step::People, Some(1500.0)), ("servers-remote", Step::Game, None)] {
+        state.servers.step = step;
+        let folds = matches!(name, "servers-panels" | "servers-modes");
+        out.drv.frame(|ui| ui.data_mut(|d| _ = d.insert_temp(egui::Id::unique(pages::servers::SHOW_FOLDS), folds)));
+        if y.is_none() {
+            pages::servers::sample_remote(&mut state.servers);
         }
-        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shot") });
-        drv.render(&mut enc, view);
-        gpu.queue.submit(Some(enc.finish()));
-        let path = shot_name(base, name);
-        gfx::save_png(gpu, tex, w, h, &path)?;
-        println!("{}", path.display());
-        Ok::<_, String>(())
-    };
-    shot(state, "mods-tiles")?;
+        state.shot_scroll = y;
+        out.of(state, name)?;
+    }
+    state.shot_scroll = None;
+    for _ in 0..4 {
+        out.drv.frame(|ui| {
+            ui.painter().rect_filled(ui.max_rect(), egui::CornerRadius::ZERO, theme::INK);
+            pages::servers::sample_reach(ui, &mut state.servers);
+        });
+    }
+    out.save("mods-servers-reach")
+}
+
+/// The Mods page in all its states, with invented mods.
+fn mods_shots(out: &mut Shots, state: &mut LauncherState) -> Result<(), String> {
+    use pages::mods::ModKey;
+    state.go(Page::Mods);
+    out.of(state, "mods-tiles")?;
     state.mods.profile.set_safe_mode(true);
-    shot(state, "mods-all-off")?;
+    out.of(state, "mods-all-off")?;
     state.mods_view.open(ModKey::Mod("input-view".into()));
-    shot(state, "mods-all-off-details")?;
+    out.of(state, "mods-all-off-details")?;
     state.mods_view.back();
     state.mods.profile.set_safe_mode(false);
     state.mods_view.open(ModKey::Addon("coop"));
     for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
         state.mods_view.shot_t = Some(t);
-        shot(state, &format!("mods-change-{:03}", (t * 100.0) as u32))?;
+        out.of(state, &format!("mods-change-{:03}", (t * 100.0) as u32))?;
     }
     state.mods_view.shot_t = None;
-    for a in &tmf_ui::addons::ALL {
+    for a in tmf_ui::addons::modes() {
         state.mods_view.jump(ModKey::Addon(a.id));
-        shot(state, &format!("mods-addon-{}", a.id))?;
+        out.of(state, &format!("mods-addon-{}", a.id))?;
     }
     for id in ["input-view", "splits", "random", "old", "map"] {
         state.mods_view.jump(ModKey::Mod(id.into()));
-        shot(state, &format!("mods-{id}"))?;
+        out.of(state, &format!("mods-{id}"))?;
     }
     state.mods.confirm = Some(mods::Confirm::Enable("random".into()));
-    shot(state, "mods-confirm")?;
+    out.of(state, "mods-confirm")?;
     state.mods.confirm = Some(mods::Confirm::Remove("random".into()));
-    shot(state, "mods-remove")?;
+    out.of(state, "mods-remove")?;
     state.mods.confirm = None;
     // The question of an update with new rights: its details, the tiles, and the banner on the other pages.
     let rights = ["game-control", "network", "host:tracks.example"].map(String::from).to_vec();
     let new = mods::install::NewRights { id: "splits".into(), name: "Splits".into(), version: "1.2.0".into(), rights };
     state.mods.asks.push(mods::Ask { new, again: mods::Again::Zip(PathBuf::new()) });
     state.mods_view.open(ModKey::Mod("splits".into()));
-    shot(state, "mods-rights")?;
+    out.of(state, "mods-rights")?;
     state.mods_view.back();
-    shot(state, "mods-rights-tiles")?;
-    state.page = Page::Play;
-    shot(state, "play-rights")?;
-    state.page = Page::Mods;
+    out.of(state, "mods-rights-tiles")?;
+    state.go(Page::Play);
+    out.of(state, "play-rights")?;
+    state.go(Page::Mods);
     state.mods.asks.clear();
     state.mods_view.manage = true;
-    shot(state, "mods-manage")?;
+    out.of(state, "mods-manage")?;
     state.shot_scroll = Some(100_000.0);
-    shot(state, "mods-manage-more")?;
+    out.of(state, "mods-manage-more")?;
     state.shot_scroll = None;
     state.mods_view.manage = false;
     state.mods.offers.clear();
-    shot(state, "mods-current")?;
+    out.of(state, "mods-current")?;
     state.mods.packages.clear();
-    shot(state, "mods-empty")
+    out.of(state, "mods-empty")
 }
 
 /// `install.json` for the TM Horizon launcher (docs/PLUGIN-API.md 12): at every start from a real install, written
 /// only when a value differs. Build folders have no `OpenTMF.exe` and are skipped.
 fn write_install_json() {
     let (Some(dir), Some(data_dir), Some(file)) =
-        (tmf_shell::install::install_dir_of_current_exe(), tmf_paths::data_dir(), tmf_paths::install_file())
+        (tmf_shell::install::install_dir_of_current_exe(), tmf_paths::shared_dir(), tmf_paths::install_file())
     else {
         return;
     };
@@ -564,7 +610,7 @@ fn main() -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "tmf-launcher [--screenshot <file.png>] [--size WxH] [--frames N]\n  --screenshot  renders every page offscreen to <file>-<page>.png\n  --size WxH    window/image size (default: 1240x780)\n  --frames N    opens the window without focus on the right-hand monitor and exits after N frames"
+                    "tmf-launcher [--screenshot <file.png>] [--size WxH] [--frames N]\n  --screenshot  renders every page of both halves offscreen to <file>-<half>-<page>.png\n  --size WxH    window/image size (default: 1240x780)\n  --frames N    opens the window without focus on the right-hand monitor and exits after N frames"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -584,6 +630,7 @@ fn main() -> ExitCode {
         };
     }
     if frames.is_none() {
+        edition::begin();
         write_install_json();
     }
     let el = EventLoop::new().expect("Ereignisschleife");

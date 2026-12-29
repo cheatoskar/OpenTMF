@@ -38,11 +38,13 @@ impl Seat {
 pub struct Race {
     pub tick: u64,
     pub seats: Vec<Seat>,
+    /// Items are played: the button is theirs.
+    pub items: bool,
 }
 
 impl Race {
     pub fn new(players: usize) -> Race {
-        Race { tick: 0, seats: vec![Seat::default(); players] }
+        Race { tick: 0, seats: vec![Seat::default(); players], items: false }
     }
 
     pub fn observe(&mut self, players: &[Option<PlayerTick>]) {

@@ -135,6 +135,7 @@ unsafe extern "C" {
     pub fn otmf_ui_frame_end();
     pub fn otmf_ui_flags() -> u32;
     pub fn otmf_ui_set_menu(open: i32);
+    pub fn otmf_ui_allow_menu(on: i32);
     pub fn otmf_ui_set_view(view: i32);
     pub fn otmf_ui_set_photo_status(text: *const c_char);
     pub fn otmf_ui_set_photo_mode(on: i32);

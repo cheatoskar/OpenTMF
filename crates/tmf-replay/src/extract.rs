@@ -64,7 +64,7 @@ fn header_with_time(data: &[u8], time: Option<u32>) -> Vec<u8> {
     out
 }
 
-fn encode_ghost(g: &GhostRecord, w: &mut Writer, ids: &mut IdWriter) -> Result<()> {
+pub(crate) fn encode_ghost(g: &GhostRecord, w: &mut Writer, ids: &mut IdWriter) -> Result<()> {
     let nat = |v: Option<u32>| v.unwrap_or(u32::MAX).to_le_bytes();
     let name_id = |s: &str| if s.is_empty() { Id::Empty } else { Id::Name(s.to_string()) };
     for &id in &g.chunk_ids {

@@ -1,8 +1,8 @@
 //! What stands on a track, in one list.
 
 use glam::Vec3;
-use tmf_modes::objects::{Course, Object, Spot};
-use tmf_modes::portals::{self, Gate};
+use tmf_modes::objects::{BOWL_PITCH, CUBE_ROOM, Call, Course, GATE_SIZES, LIFT_SIZES, Object, PITCH_SIZES, Spot};
+use tmf_modes::portals::{self, AREA_SIZES, Area, Gate, Places};
 
 use crate::text::Text;
 
@@ -46,6 +46,8 @@ pub enum Item {
     Object(Object),
     /// Two of a number lead to each other.
     Portal(u16, Gate),
+    /// Its surfaces take the portals of players.
+    Area(Area),
 }
 
 impl Item {
@@ -55,6 +57,7 @@ impl Item {
             Item::Finish(b) | Item::Checkpoint(b) => b.spot.ground,
             Item::Object(o) => o.spot().ground,
             Item::Portal(_, g) => g.center,
+            Item::Area(a) => a.spot.ground,
         })
     }
 
@@ -65,6 +68,7 @@ impl Item {
             Item::Finish(b) | Item::Checkpoint(b) => Some(b.spot.heading),
             Item::Object(Object::ItemBox { .. }) | Item::Portal(..) => None,
             Item::Object(o) => Some(o.spot().heading),
+            Item::Area(a) => Some(a.spot.heading),
         }
     }
 
@@ -76,6 +80,7 @@ impl Item {
             Item::Finish(b) | Item::Checkpoint(b) => b.spot.ground = ground,
             Item::Object(o) => *o = o.moved(Spot { ground, ..o.spot() }),
             Item::Portal(_, g) => g.center = ground,
+            Item::Area(a) => a.spot.ground = ground,
         }
         self
     }
@@ -88,6 +93,7 @@ impl Item {
             Item::Start(s) => *s = spin(*s),
             Item::Finish(b) | Item::Checkpoint(b) => b.spot = spin(b.spot),
             Item::Object(o) => *o = o.moved(spin(o.spot())),
+            Item::Area(a) => a.spot = spin(a.spot),
             Item::Portal(_, g) => {
                 let q = glam::Quat::from_axis_angle(Vec3::from_array(g.normal), degrees.to_radians());
                 g.up = (q * Vec3::from_array(g.up)).to_array();
@@ -100,17 +106,33 @@ impl Item {
     pub fn width(&self) -> Option<f32> {
         match self {
             Item::Finish(b) | Item::Checkpoint(b) => Some(b.width),
-            Item::Object(Object::Plate { width, .. } | Object::Gate { width, .. } | Object::Join { width, .. }) => Some(*width),
+            Item::Area(a) => Some(a.size[0]),
+            Item::Object(Object::Gravity { zone, .. }) => zone.map(|z| z[0]),
+            Item::Object(Object::Cube { width, .. }) => Some(*width),
+            Item::Object(Object::Plate { width, .. } | Object::Gate { width, .. } | Object::Join { width, .. } | Object::Pitch { width, .. } | Object::Switch { width, .. } | Object::Lift { width, .. } | Object::Jump { width, .. }) => Some(*width),
             _ => None,
         }
     }
 
     #[must_use]
     pub fn with_width(mut self, w: f32) -> Item {
+        if let Item::Object(Object::Pitch { width, bowl, .. }) = &mut self {
+            let least = if *bowl > 0.0 { BOWL_PITCH } else { *PITCH_SIZES.start() };
+            *width = w.clamp(least, *PITCH_SIZES.end());
+            return self;
+        }
+        if let Item::Area(a) = &mut self {
+            a.size[0] = w.clamp(*AREA_SIZES.start(), *AREA_SIZES.end());
+            return self;
+        }
         let w = w.clamp(1.0, 200.0);
         match &mut self {
             Item::Finish(b) | Item::Checkpoint(b) => b.width = w,
-            Item::Object(Object::Plate { width, .. } | Object::Gate { width, .. } | Object::Join { width, .. }) => *width = w,
+            Item::Object(Object::Gate { width, kind, .. }) if kind.moves() => *width = w.clamp(*GATE_SIZES.start(), *GATE_SIZES.end()),
+            Item::Object(Object::Cube { width, size, .. }) => *width = w.max(*size + CUBE_ROOM),
+            Item::Object(Object::Gravity { zone: Some(z), .. }) => z[0] = w,
+            Item::Object(Object::Lift { width, .. }) => *width = w.clamp(*LIFT_SIZES.start(), *LIFT_SIZES.end()),
+            Item::Object(Object::Plate { width, .. } | Object::Gate { width, .. } | Object::Join { width, .. } | Object::Switch { width, .. } | Object::Jump { width, .. }) => *width = w,
             _ => {}
         }
         self
@@ -118,8 +140,18 @@ impl Item {
 
     pub fn channel(&self) -> Option<u8> {
         match self {
-            Item::Object(Object::Plate { channel, .. } | Object::Gate { channel, .. } | Object::Join { channel, .. }) => Some(*channel),
+            Item::Object(Object::Tower { off, .. }) => *off,
+            Item::Object(Object::Gate { opens: Some(_), .. }) => None,
+            Item::Object(Object::Plate { channel, .. } | Object::Gate { channel, .. } | Object::Join { channel, .. } | Object::Switch { channel, .. } | Object::Lift { call: Call::Channel(channel), .. }) => Some(*channel),
             _ => None,
+        }
+    }
+
+    /// A channel in common, or the two gates of a portal.
+    pub fn works_with(&self, other: &Item) -> bool {
+        match (self, other) {
+            (Item::Portal(a, _), Item::Portal(b, _)) => a == b,
+            _ => self.channel().is_some() && self.channel() == other.channel(),
         }
     }
 }
@@ -127,6 +159,8 @@ impl Item {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     items: Vec<Item>,
+    /// `portal` lines that name materials, as the track had them.
+    materials: Vec<String>,
 }
 
 impl Plan {
@@ -161,11 +195,15 @@ impl Plan {
         self.items[..=index.min(self.items.len().checked_sub(1)?)].iter().map(same).sum::<Option<usize>>()
     }
 
-    /// Returns its place in the list. A second start or finish takes the place of the first.
+    /// Returns its place in the list. A second start, finish or pitch takes the place of the first.
     pub fn add(&mut self, item: Item) -> Result<usize, Text> {
         let old = match item {
             Item::Start(_) => self.items.iter().position(|i| matches!(i, Item::Start(_))),
             Item::Finish(_) => self.items.iter().position(|i| matches!(i, Item::Finish(_))),
+            Item::Object(o @ Object::Pitch { .. }) => {
+                o.check()?;
+                self.items.iter().position(|i| matches!(i, Item::Object(Object::Pitch { .. })))
+            }
             Item::Object(o) => {
                 o.check()?;
                 let mut all = Course::default().objects;
@@ -174,6 +212,13 @@ impl Plan {
             }
             Item::Portal(..) if self.items.iter().filter(|i| matches!(i, Item::Portal(..))).count() >= tmf_modes::objects::MAX_PORTALS => {
                 return Err(Text::new("No more portals fit on one track."));
+            }
+            Item::Area(a) => {
+                a.check()?;
+                if self.materials.len() + self.areas().count() >= tmf_modes::objects::MAX_SURFACES {
+                    return Err(Text::new("No more of these fit on one track."));
+                }
+                None
             }
             _ => None,
         };
@@ -228,11 +273,48 @@ impl Plan {
             if let Item::Finish(_) | Item::Checkpoint(_) = i {
                 *i = i.with_width(i.width().unwrap_or(1.0) * scale);
             }
+            if let Item::Area(a) = i {
+                a.size = a.size.map(|s| (s * scale).clamp(*AREA_SIZES.start(), *AREA_SIZES.end()));
+            }
         }
     }
 
     pub fn objects(&self) -> impl Iterator<Item = Object> {
         self.items.iter().filter_map(|i| if let Item::Object(o) = i { Some(*o) } else { None })
+    }
+
+    pub fn areas(&self) -> impl Iterator<Item = Area> {
+        self.items.iter().filter_map(|i| if let Item::Area(a) = i { Some(*a) } else { None })
+    }
+
+    /// Where the drivers may place portals.
+    pub fn portal_places(&self) -> Places {
+        portals::surfaces(&self.materials.iter().cloned().chain(self.areas().map(|a| a.line())).collect::<Vec<_>>()).places()
+    }
+
+    /// `None`: as the areas and materials say. With the surfaces alone no material takes portals any more.
+    pub fn set_portal_places(&mut self, places: Option<Places>) {
+        let names: Vec<String> = portals::surfaces(&self.materials).materials.into_iter().filter(|m| Places::read(m).is_none()).collect();
+        self.materials.retain(|l| l.split_whitespace().nth(1) != Some("on"));
+        if places != Some(Places::Surfaces) {
+            self.materials.extend(names.iter().map(|n| format!("portal on {n}")));
+        }
+        self.materials.extend(places.map(|p| format!("portal on {}", p.word())));
+    }
+
+    /// Lets portals on all these boxes, or, if they are all there, no longer; `true`: on.
+    pub fn toggle_areas(&mut self, all: &[Area]) -> Result<bool, Text> {
+        let there = |items: &[Item], a: &Area| items.iter().position(|i| matches!(i, Item::Area(o) if (o.spot, o.size) == (a.spot, a.size)));
+        if all.iter().all(|a| there(&self.items, a).is_some()) {
+            self.items.retain(|i| !matches!(i, Item::Area(o) if all.iter().any(|a| (o.spot, o.size) == (a.spot, a.size))));
+            return Ok(false);
+        }
+        let mut next = self.clone();
+        for a in all.iter().filter(|a| there(&self.items, a).is_none()) {
+            next.add(Item::Area(*a))?;
+        }
+        *self = next;
+        Ok(true)
     }
 
     /// The gate a further portal of this number needs: the number of the first one without partner, else a free one.
@@ -261,7 +343,7 @@ impl Plan {
     #[must_use]
     pub fn finished(&self) -> Plan {
         let count = |n: u16| self.items.iter().filter(|i| matches!(i, Item::Portal(m, _) if *m == n)).count();
-        Plan { items: self.items.iter().filter(|i| !matches!(i, Item::Portal(n, _) if count(*n) != 2)).copied().collect() }
+        Plan { items: self.items.iter().filter(|i| !matches!(i, Item::Portal(n, _) if count(*n) != 2)).copied().collect(), materials: self.materials.clone() }
     }
 
     /// Objects and portals as the track carries them; `needs` are the modes the track asks for by name.
@@ -269,6 +351,7 @@ impl Plan {
         let mut c = Course::default();
         needs.iter().try_for_each(|m| c.need(m))?;
         self.objects().try_for_each(|o| c.objects.add(o).map(|_| ()))?;
+        self.materials.iter().cloned().chain(self.areas().map(|a| a.line())).try_for_each(|l| c.add_portal(&l))?;
         portals::store(&mut c, &self.pairs()?)?;
         Ok(c)
     }
@@ -278,6 +361,12 @@ impl Plan {
         self.items.extend(c.objects.iter().copied().map(Item::Object));
         for (i, pair) in portals::parse(c.portals())?.into_iter().enumerate() {
             self.items.extend(pair.map(|g| Item::Portal(i as u16 + 1, g)));
+        }
+        for line in c.portals().iter().filter(|l| portals::is_surface(l)) {
+            match Area::parse(line) {
+                Some(a) => self.items.push(Item::Area(a?)),
+                None => self.materials.push(line.clone()),
+            }
         }
         Ok(())
     }
@@ -372,6 +461,47 @@ mod tests {
         assert!(p.course(&["wings"]).is_err());
         p.add(Item::Portal(p.next_portal(), gate(9.0))).unwrap();
         assert!(p.course(&[]).is_err() && p.finished().course(&["collision"]).unwrap() == c);
+    }
+
+    #[test]
+    fn the_author_says_where_portals_go() {
+        let mut p = Plan::default();
+        assert_eq!(p.portal_places(), Places::Everywhere);
+        let area = |x: f32| Area { spot: Spot { ground: [x, 9.0, 0.0], heading: 0.0 }, size: [32.0, 32.0, 8.0], look: Default::default() };
+        assert_eq!(p.toggle_areas(&[area(0.0), area(32.0)]), Ok(true));
+        assert_eq!((p.areas().count(), p.portal_places()), (2, Places::Surfaces));
+        for w in Places::ALL {
+            p.set_portal_places(Some(w));
+            let mut back = Plan::default();
+            back.add_course(&p.course(&["portal"]).unwrap()).unwrap();
+            assert_eq!((back.portal_places(), back.areas().count()), (w, 2));
+        }
+        p.set_portal_places(None);
+        assert_eq!((p.portal_places(), p.materials.len()), (Places::Surfaces, 0));
+        assert_eq!(p.toggle_areas(&[area(0.0), area(64.0)]), Ok(true), "one was missing");
+        assert_eq!((p.areas().count(), p.toggle_areas(&[area(0.0), area(64.0)]), p.areas().count()), (3, Ok(false), 1), "all there: both go, the third stays");
+        let mut old = Plan::default();
+        old.add_course(&Course::parse("opentmf-mode 1\nportal on StadiumPlatform other\nportal look dark\n").unwrap()).unwrap();
+        old.set_portal_places(Some(Places::Everywhere));
+        old.set_portal_places(Some(Places::Blocks));
+        assert_eq!(old.materials, ["portal look dark", "portal on stadiumplatform", "portal on other", "portal on blocks"]);
+        old.set_portal_places(Some(Places::Surfaces));
+        assert_eq!(old.materials, ["portal look dark", "portal on surfaces"]);
+    }
+
+    #[test]
+    fn surfaces_for_portals_stay_on_the_track() {
+        let text = "opentmf-mode 1\nportal on StadiumPlatform\nportal look dark\nportal area 1 2 3 90 16 0.5 8 quiet\nportal area 5 2 3 0 16 16 0.5 panel\n";
+        let c = Course::parse(text).unwrap();
+        let mut p = Plan::default();
+        p.add_course(&c).unwrap();
+        assert_eq!((p.items().len(), p.areas().next().unwrap().size), (2, [16.0, 0.5, 8.0]));
+        assert_eq!(p.finished().course(&[]).unwrap(), c);
+        p.follow(90.0, 2.0);
+        let a = p.areas().next().unwrap();
+        assert_eq!((a.spot.heading, a.size), (180.0, [32.0, 1.0, 16.0]));
+        while p.add(Item::Area(a)).is_ok() {}
+        assert_eq!(p.areas().count() + 2, tmf_modes::objects::MAX_SURFACES);
     }
 
     #[test]

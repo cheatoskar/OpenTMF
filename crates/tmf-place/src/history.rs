@@ -7,15 +7,21 @@ pub struct History<T> {
     now: T,
     before: Vec<T>,
     after: Vec<T>,
+    recorded: u64,
 }
 
 impl<T: Clone + PartialEq> History<T> {
     pub fn new(now: T) -> History<T> {
-        History { now, before: Vec::new(), after: Vec::new() }
+        History { now, before: Vec::new(), after: Vec::new(), recorded: 0 }
     }
 
     pub fn now(&self) -> &T {
         &self.now
+    }
+
+    /// Counts the edits taken so far, whatever was undone since.
+    pub fn recorded(&self) -> u64 {
+        self.recorded
     }
 
     pub fn can_undo(&self) -> bool {
@@ -36,6 +42,7 @@ impl<T: Clone + PartialEq> History<T> {
         }
         self.before.push(std::mem::replace(&mut self.now, state));
         self.after.clear();
+        self.recorded += 1;
         true
     }
 

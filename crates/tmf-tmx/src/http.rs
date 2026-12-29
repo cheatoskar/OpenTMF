@@ -44,16 +44,15 @@ pub struct UreqHttp {
 
 impl Default for UreqHttp {
     fn default() -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .user_agent(user_agent())
             .timeout_global(Some(Duration::from_secs(60)))
             .timeout_connect(Some(Duration::from_secs(8)))
             .http_status_as_error(false)
             .max_redirects(5)
             .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build())
-            .build()
-            .into();
-        UreqHttp { agent }
+            .build();
+        UreqHttp { agent: tmf_net::agent(config) }
     }
 }
 

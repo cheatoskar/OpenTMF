@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::bank::{Layer, SoundBank};
 use crate::media::{MediaShared, MediaVoices};
 use crate::model::{
-    WheelSkid, engine_component, lerp_clamped, skid_component, skid_slot, smoothstep, surface_slot, texture_component, trapezoid,
+    axle_wheel, engine_component, lerp_clamped, skid_component, skid_level, skid_shares, skid_slot, smoothstep, surface_slot, texture_component,
+    trapezoid,
 };
 use crate::pcm::Pcm;
 use crate::sync::{AtomicF32, Consumer, Mailbox};
@@ -22,10 +23,10 @@ const FX_TRIM: f32 = 0.8;
 const SHOT_SCALE: f32 = ENGINE_TRIM / FX_TRIM;
 const MUSIC_TRIM: f32 = 0.6;
 const SLIP_PER_MS: f32 = 0.5;
-/// Wheels below this speed (m/s) do not squeal even when the physics flags them as slipping.
-const SKID_MIN_SPEED_MS: f32 = 1.0;
-const SLOTS: usize = crate::desc::SURFACE_SLOTS;
 const RPM_SMOOTHING_S: f32 = 0.03;
+/// The original moves a wheel loop's volume by 0.3 of the difference per picture
+/// (analysis of the original executable); this is that at 60 pictures per second.
+const SKID_SMOOTHING_S: f32 = 0.047;
 
 /// Cars whose engine, wind, brake and tyre loops sound at once (split screen: one per player).
 pub const MAX_VEHICLES: usize = 4;
@@ -77,15 +78,11 @@ pub struct VehicleShared {
     pub contact: AtomicF32,
     pub brake: AtomicF32,
     pub surface: AtomicU32,
-    /// Per wheel (FL, FR, RR, RL) from the physics: bit `i` = the wheel slips, bit `4 + i` = it touches
+    /// Per wheel (FL, FR, RR, RL) from the physics: bit `i` = the wheel slides, bit `4 + i` = it touches
     /// the ground. Only valid while `wheels_known`.
     pub wheel_bits: AtomicU32,
     pub wheel_surface: [AtomicU32; 4],
     pub wheels_known: AtomicBool,
-    /// Per wheel slip ratio and sideways speed of the contact patch (m/s); valid while `slip_known`.
-    pub wheel_ratio: [AtomicF32; 4],
-    pub wheel_speed: [AtomicF32; 4],
-    pub slip_known: AtomicBool,
     /// Loudness of this car's loops and its place between the speakers (-1 left .. 1 right).
     pub gain: AtomicF32,
     pub pan: AtomicF32,
@@ -104,9 +101,6 @@ impl Default for VehicleShared {
             wheel_bits: AtomicU32::new(0),
             wheel_surface: std::array::from_fn(|_| AtomicU32::new(16)),
             wheels_known: AtomicBool::new(false),
-            wheel_ratio: std::array::from_fn(|_| AtomicF32::new(0.0)),
-            wheel_speed: std::array::from_fn(|_| AtomicF32::new(0.0)),
-            slip_known: AtomicBool::new(false),
             gain: AtomicF32::new(1.0),
             pan: AtomicF32::new(0.0),
         }
@@ -178,7 +172,6 @@ struct CarVoices {
     texture: Vec<Option<LoopVoice>>,
     skid: Vec<Option<LoopVoice>>,
     skid_front: Vec<Option<LoopVoice>>,
-    wheel_skid: [WheelSkid; 4],
     rpm: f32,
 }
 
@@ -203,7 +196,6 @@ impl CarVoices {
                     })
                 })
                 .collect(),
-            wheel_skid: [WheelSkid::default(); 4],
             rpm: 0.0,
         }
     }
@@ -214,7 +206,6 @@ impl CarVoices {
         for v in loops.chain(self.skid_front.iter_mut().flatten()).chain([&mut self.vibration, &mut self.wind, &mut self.brakes].into_iter().flatten()) {
             v.gain = 0.0;
         }
-        self.wheel_skid = [WheelSkid::default(); 4];
         self.rpm = 0.0;
     }
 
@@ -231,7 +222,8 @@ impl CarVoices {
         let surface = sh.surface.load(Ordering::Relaxed) as u8;
 
         let wheels_known = sh.wheels_known.load(Ordering::Relaxed);
-        let (front_n, rear_n) = self.slipping_wheels(bank, sh, dt, wheels_known && speed_ms > SKID_MIN_SPEED_MS);
+        let skids = wheels_known.then(|| self.skids(sh));
+        let ease = 1.0 - (-dt / SKID_SMOOTHING_S).exp();
         let lv = &bank.levels;
         for (voice, layer) in self.engine.iter_mut().zip(&bank.engine) {
             let (g, p) = engine_component(&layer.comp, rpm, load);
@@ -266,19 +258,16 @@ impl CarVoices {
             }
             let rear_layer = layer.skid.as_ref();
             let front_layer = bank.skid_front.get(s).and_then(Option::as_ref);
-            if wheels_known {
-                // Wheels without a loop of their own group use the other group's.
-                let (nf, nr) = match (front_layer.is_some(), rear_layer.is_some()) {
-                    (true, true) => (front_n[s], rear_n[s]),
-                    (true, false) => (front_n[s] + rear_n[s], 0.0),
-                    _ => (0.0, front_n[s] + rear_n[s]),
+            if let Some([front, rear]) = skids {
+                let mut mix = |v: &mut LoopVoice, l: &Layer, level: f32, (slot, share): (usize, f32)| {
+                    let (g, p) = skid_level(&l.comp, if slot == s { share } else { 0.0 });
+                    v.mix(fx, v.gain + (g * level * SHOT_SCALE - v.gain) * ease, p, rate);
                 };
-                let share = |n: f32| (n / 2.0).min(1.0);
                 if let (Some(Some(v)), Some(l)) = (self.skid_front.get_mut(s), front_layer) {
-                    v.mix(fx, l.comp.volume * lv.wheels_front * share(nf) * SHOT_SCALE, 1.0, rate);
+                    mix(v, l, lv.wheels_front, front);
                 }
                 if let (Some(v), Some(l)) = (&mut self.skid[s], rear_layer) {
-                    v.mix(fx, l.comp.volume * lv.wheels * share(nr) * SHOT_SCALE, 1.0, rate);
+                    mix(v, l, lv.wheels, rear);
                 }
             } else if let (Some(v), Some(l)) = (&mut self.skid[s], rear_layer) {
                 let g = skid_component(&l.comp, slip, contact) * lv.wheels * SHOT_SCALE;
@@ -287,34 +276,16 @@ impl CarVoices {
         }
     }
 
-    /// Skid level (one per fully squealing wheel) per skid slot, front axle and rear axle. With slip data a
-    /// wheel's level follows its envelope (`WheelSkid`); with only the flag it is 1 while the flag is set.
-    /// `active` is false when the car is too slow; the envelopes then release.
-    fn slipping_wheels(&mut self, bank: &SoundBank, sh: &VehicleShared, dt: f32, active: bool) -> ([f32; SLOTS], [f32; SLOTS]) {
+    /// Skid slot and share of sliding wheels ([`skid_shares`]) of the front and the rear wheel sound.
+    fn skids(&self, sh: &VehicleShared) -> [(usize, f32); 2] {
         let bits = sh.wheel_bits.load(Ordering::Relaxed);
-        let slip_known = sh.slip_known.load(Ordering::Relaxed);
-        let has_skid = |s: usize| self.skid.get(s).is_some_and(Option::is_some) || self.skid_front.get(s).is_some_and(Option::is_some);
-        let (mut front, mut rear) = ([0f32; SLOTS], [0f32; SLOTS]);
-        for w in 0..4 {
-            let touching = active && bits & (1 << (4 + w)) != 0;
-            let id = sh.wheel_surface[w].load(Ordering::Relaxed) as u8;
-            let slot = skid_slot(id, has_skid).min(SLOTS - 1);
-            let level = if slip_known {
-                let layer = if w < 2 {
-                    bank.skid_front.get(slot).and_then(Option::as_ref).or(bank.surfaces[slot].skid.as_ref())
-                } else {
-                    bank.surfaces[slot].skid.as_ref().or(bank.skid_front.get(slot).and_then(Option::as_ref))
-                };
-                let fade = layer.map_or([0.3, 0.9, 2.0, 3.0], |l| l.comp.fade);
-                self.wheel_skid[w].step(dt, touching, sh.wheel_ratio[w].get(), sh.wheel_speed[w].get(), fade)
-            } else if touching && bits & (1 << w) != 0 {
-                1.0
-            } else {
-                0.0
-            };
-            if w < 2 { front[slot] += level } else { rear[slot] += level }
-        }
-        (front, rear)
+        let contact = std::array::from_fn(|w| bits & 1 << (4 + w) != 0);
+        let shares = skid_shares(std::array::from_fn(|w| bits & 1 << w != 0), contact);
+        std::array::from_fn(|axle| {
+            let loops = if axle == 0 { &self.skid_front } else { &self.skid };
+            let id = axle_wheel(axle, contact).map_or(16, |w| sh.wheel_surface[w].load(Ordering::Relaxed) as u8);
+            (skid_slot(id, |s| loops.get(s).is_some_and(Option::is_some)), shares[axle])
+        })
     }
 }
 
@@ -858,66 +829,28 @@ mod tests {
     }
 
     #[test]
-    fn skid_follows_the_physics_flag_per_wheel() {
+    fn skid_grows_with_the_wheels_that_slide() {
         let all = [true; 4];
-        let both = skid_rms(all, all, 30.0);
-        let rear_only = skid_rms([false, false, true, true], all, 30.0);
-        let front_only = skid_rms([true, true, false, false], all, 30.0);
-        let one = skid_rms([true, false, false, false], all, 30.0);
-        assert!(both > rear_only && both > front_only, "{both} {rear_only} {front_only}");
-        assert!(rear_only > 0.01 && front_only > 0.01);
-        assert!(one < front_only, "{one} {front_only}");
+        let slide = skid_rms(all, all, 30.0);
+        let rear = skid_rms([false, false, true, true], all, 30.0);
+        let front = skid_rms([true, true, false, false], all, 30.0);
+        assert!(slide > front && front > rear && rear > 0.01, "{slide} {front} {rear}");
+        assert_eq!(skid_rms([true, false, false, false], all, 30.0), 0.0, "one wheel is below the fade");
         assert_eq!(skid_rms([false; 4], all, 30.0), 0.0);
     }
 
     #[test]
-    fn skid_needs_ground_contact_and_speed() {
-        let air = [false; 4];
-        assert_eq!(skid_rms([true; 4], air, 30.0), 0.0);
-        assert_eq!(skid_rms([true; 4], [true; 4], 0.5), 0.0);
+    fn skid_needs_ground_contact() {
+        assert_eq!(skid_rms([true; 4], [false; 4], 30.0), 0.0);
     }
 
     #[test]
     fn skid_level_is_the_data_volume() {
-        // Rear axle only: 0.8 (component) x 0.8 (wheel file) x one axle's two wheels x SHOT_SCALE x FX_TRIM on a 0.5 sine.
+        // Only the rear axle on the ground: share 0.5, a third of 0.8 (component) x 0.8 (wheel file) on a 0.5 sine.
         let bank = skid_bank();
-        let rms = skid_rms([false, false, true, true], [true; 4], 30.0);
-        let expected = 0.5 / std::f32::consts::SQRT_2 * bank.surfaces[16].skid.as_ref().unwrap().comp.volume * 0.8 * ENGINE_TRIM;
+        let rms = skid_rms([true; 4], [false, false, true, true], 30.0);
+        let expected = 0.5 / std::f32::consts::SQRT_2 * bank.surfaces[16].skid.as_ref().unwrap().comp.volume * 0.8 * ENGINE_TRIM / 3.0;
         assert!((rms / expected - 1.0).abs() < 0.08, "{rms} vs {expected}");
-    }
-
-    fn skid_rms_slip(ratio: f32, speed: f32) -> f32 {
-        let (_p, c) = spsc(4);
-        let shared = Arc::new(Shared::default());
-        shared.engine.set(0.0);
-        shared.car[0].speed_ms.set(30.0);
-        shared.car[0].wheels_known.store(true, Ordering::Relaxed);
-        shared.car[0].wheel_bits.store(0xff, Ordering::Relaxed);
-        for i in 0..4 {
-            shared.car[0].wheel_ratio[i].set(ratio);
-            shared.car[0].wheel_speed[i].set(speed);
-        }
-        shared.car[0].slip_known.store(true, Ordering::Relaxed);
-        let mut m = Mixer::new(Arc::new(skid_bank()), 48000, shared, c, Arc::new(Mailbox::default()));
-        let mut out = vec![0.0; 2 * 24000];
-        for chunk in out.chunks_mut(2 * 256) {
-            m.render(chunk, 2);
-        }
-        (out[2 * 12000..].iter().map(|s| f64::from(s * s)).sum::<f64>() / (2 * 12000) as f64).sqrt() as f32
-    }
-
-    #[test]
-    fn skid_with_slip_data_is_soft() {
-        let full = skid_rms_slip(3.0, 20.0);
-        assert!(full > 0.05);
-        // Just past the grip limit and slow sideways motion are (nearly) silent, in between is in between.
-        assert!(skid_rms_slip(1.02, 20.0) < 0.1 * full);
-        assert_eq!(skid_rms_slip(3.0, 0.5), 0.0);
-        assert_eq!(skid_rms_slip(0.9, 20.0), 0.0);
-        let mid = skid_rms_slip(3.0, 6.0);
-        assert!(mid > 0.3 * full && mid < 0.7 * full, "{mid} {full}");
-        // A huge ratio (hardly loaded wheel) is not louder.
-        assert!((skid_rms_slip(200.0, 20.0) / full - 1.0).abs() < 1e-3);
     }
 
     #[test]

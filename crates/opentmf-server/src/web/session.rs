@@ -9,9 +9,11 @@ use tmf_mp::limit::{Bucket, Source};
 
 const LIFE: Duration = Duration::from_secs(12 * 3600);
 const MAX_SESSIONS: usize = 16;
-/// Codes one address may try: at once, and per second in the long run. The code itself has a limit for all together;
-/// this one is lower, so that a stranger does not use that up for the owner.
+/// Codes one address may try: at once, and per second in the long run. The page has a limit for all together as well;
+/// this one is much lower, so that a stranger does not use that up for the owner.
 const TRIES: (f64, f64) = (3.0, 1.0 / 60.0);
+/// Of an IPv6 address: whoever has one usually has the whole network.
+const NET_BITS: u32 = 48;
 const MAX_ADDRESSES: usize = 1024;
 
 fn secret() -> String {
@@ -66,7 +68,7 @@ impl Sessions {
     }
 
     pub fn may_try(&self, from: SocketAddr, now_us: u64) -> bool {
-        let source = Source::of(from);
+        let source = Source::of(from).net(NET_BITS);
         let mut tries = lock(&self.tries);
         if tries.len() >= MAX_ADDRESSES && !tries.contains_key(&source) {
             return false;
@@ -114,6 +116,9 @@ mod tests {
         let s = Sessions::default();
         let [a, b]: [SocketAddr; 2] = ["1.1.1.1:5".parse().unwrap(), "2.2.2.2:5".parse().unwrap()];
         assert_eq!((0..50).filter(|_| s.may_try(a, 0)).count(), 3);
+        let one = Sessions::default();
+        let nets = (0..50u16).filter(|i| one.may_try((std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, *i, 0, 0, 0, 1), 5).into(), 0));
+        assert_eq!(nets.count(), 3, "one customer");
         assert!(s.may_try(b, 0) && !s.may_try(a, 30_000_000) && s.may_try(a, 95_000_000));
         s.tidy(95_000_000);
         assert_eq!(lock(&s.tries).len(), 1, "the second address has all its tries again");

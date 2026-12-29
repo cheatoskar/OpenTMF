@@ -14,11 +14,11 @@ const ABOVE: f32 = 1.0;
 const BELOW: f32 = 4.0;
 
 /// Day range of the red channel: `Vehicles\Media\Texture\RenderLightFromMap.Texture.Gbx` (same file in every
-/// environment), `CPlugBitmapRenderLightFromMap` chunk 0x09021001 = (-0.75, 0.5); the original
+/// environment), `CPlugBitmapRenderLightFromMap` chunk 0x09021001 = (-0.5, 0.5); the original
 /// turns them into the shader constant `GbxLightFromMap_ScaleAD_TransDA`.
-const RED_MIN_MAX: (f32, f32) = (-0.75, 0.5);
+const RED_MIN_MAX: (f32, f32) = (-0.5, 0.5);
 
-/// `LightFromMap.r * ScaleAD.x + TransDA.w` of the paint shaders' day branch: 1.4 for an unshadowed texel.
+/// `LightFromMap.r * ScaleAD.x + TransDA.w` of the paint shaders' day branch: 1.5 for an unshadowed texel.
 pub(crate) fn day_scale(red: f32) -> f32 {
     (red - RED_MIN_MAX.0) / (RED_MIN_MAX.1 - RED_MIN_MAX.0)
 }
@@ -83,7 +83,7 @@ impl LightFromMap {
         let Some(red) = red else { return };
         (self.red, self.w, self.h) = (red.px, red.w, red.h);
         for g in groups {
-            if !matches!(g.class, MaterialClass::Opaque | MaterialClass::AlphaTest) {
+            if !matches!(g.class, MaterialClass::Opaque | MaterialClass::AlphaTest) || g.shading & crate::renderer::SHADING_CUT != 0 {
                 continue;
             }
             if g.mesh as usize >= self.ranges.len() {
@@ -177,6 +177,11 @@ fn ray_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, f32
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_ground_adds_a_half() {
+        assert_eq!([0.0, 0.5, 1.0].map(super::day_scale), [0.5, 1.0, 1.5]);
+    }
+
     use super::*;
 
     #[test]

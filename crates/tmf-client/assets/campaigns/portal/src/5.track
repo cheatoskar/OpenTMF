@@ -1,0 +1,38 @@
+# A fall gives the speed: full gas from where the car stands leads over the edge and into the middle of a single tile.
+name Portals 5 - Freefall
+uid OpenTMF_Portals_05
+mood Sunset
+medals 48650 34300 25920 19940
+text needs portal
+text portal on StadiumCircuit StadiumRoadTurbo
+water 15 27 17 31
+water 19 21 25 31
+water 20 9 24 20
+
+# a park with tall sculptures
+block StadiumSculptA 13 1 28 N
+block StadiumSculptB 18 1 26 E
+block StadiumSculptC 27 1 23 S
+block StadiumSculptA 27 1 29 W
+block StadiumSculptB 12 1 21 S
+block StadiumSculptC 26 1 15 N
+block StadiumSculptA 26 1 8 E
+block StadiumSculptC 18 1 18 W
+block StadiumSculptB 18 1 9 N
+block StadiumSculptA 13 1 14 W
+
+block StadiumRoadMainStartLine 16 15 21 N
+block StadiumPlatformToRoadMain 16 14 22 S
+block StadiumCircuitTurbo 16 9 25 N
+
+# out of the wall over the water
+block StadiumCircuitBase 21 10 30 N to 23 11 30
+block StadiumPlatformRoad 21 9 23 N to 23 9 27
+block StadiumPlatformCheckpoint 22 9 22 S
+
+# down, and up again out of the ground
+block StadiumCircuitTurbo 22 3 20 N
+block StadiumCircuitTurbo 22 3 16 N
+block StadiumPlatformRoad 21 7 10 N to 23 7 14
+block StadiumPlatformToRoadMain 20 7 14 E
+block StadiumRoadMainFinishLine 19 8 14 E

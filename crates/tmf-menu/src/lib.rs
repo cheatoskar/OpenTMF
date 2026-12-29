@@ -5,6 +5,7 @@
 //! - [`texture`]: CPlugBitmap → RGBA8
 //! - [`model`]: resolved control tree (instances, anchors, positions)
 //! - [`style`]: control styles, icon atlases (CFuncEnum) and the style sheet
+//! - [`effect`]: control effects of the styles (focused text grows and pulses) and their clock
 //! - [`scene`]: control tree → quads (styles, icon atlas, bitmap font, translations)
 //! - [`set`]: the whole menu set (all frames, styles, font, textures), loaded once
 //! - [`screens`]: values the original fills into each screen (texts, hidden parts, grid entries)
@@ -35,6 +36,7 @@ pub mod archive;
 pub mod classes;
 pub mod codes;
 pub mod draw;
+pub mod effect;
 pub mod engine_res;
 pub mod interact;
 pub mod model;

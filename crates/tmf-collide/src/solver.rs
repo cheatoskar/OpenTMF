@@ -122,13 +122,15 @@ pub struct Car<'a> {
     pub grounded: bool,
 }
 
-/// An upright box that never moves: a closed gate.
+/// A box that does not move during a tick: a closed gate or a part of one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Block {
     pub center: [f32; 3],
     /// Horizontal unit vector.
     pub forward: [f32; 3],
-    /// Half of the width (across `forward`), the height and the depth (along `forward`). A depth of a metre is five
+    /// Unit vector at right angles to it, straight up but for tilted blades.
+    pub up: [f32; 3],
+    /// Half of the width (across both), the height (along `up`) and the depth (along `forward`). A depth of a metre is five
     /// steps of the overlap test, so no speed carries a car through it.
     pub half: [f32; 3],
 }
@@ -136,8 +138,8 @@ pub struct Block {
 impl Block {
     /// Across, up, forward.
     fn axes(&self) -> [V; 3] {
-        let f = wide(self.forward);
-        [[f[2], 0.0, -f[0]], [0.0, 1.0, 0.0], f]
+        let (f, up) = (wide(self.forward), wide(self.up));
+        [cross(up, f), up, f]
     }
 
     /// Distance of a point from the box, 0 inside.
@@ -164,7 +166,7 @@ impl Block {
             if gap > within {
                 return None;
             }
-            if !(level && i == 1) && best.is_none_or(|(g, _)| gap > g) {
+            if !(level && axis[1].abs() > 0.5) && best.is_none_or(|(g, _)| gap > g) {
                 best = Some((gap, n));
             }
         }

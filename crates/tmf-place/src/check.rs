@@ -34,6 +34,8 @@ pub fn stands(world: &World, item: &Item) -> bool {
             let out = Vec3::from_array(g.normal) * 0.5;
             world.ray(p + out, -out, 1.0).is_some()
         }
+        // Around surfaces, or around room for them.
+        Item::Area(_) => true,
         _ => world.ground(p, 1.0, 1.0).is_some(),
     }
 }
@@ -78,11 +80,26 @@ pub fn check(world: &World, plan: &Plan, wants: Wants) -> Vec<Problem> {
             }
             _ => {}
         }
-        if let Item::Object(tmf_modes::objects::Object::Gate { channel, .. }) = item {
-            let opens = |o: &Item| !matches!(o, Item::Object(tmf_modes::objects::Object::Gate { .. })) && o.channel() == Some(*channel);
-            if !plan.items().iter().any(opens) {
-                say(true, Some(i), Text::new("%1: never opens, no plate or meeting point has this channel.").and(name()));
+        use tmf_modes::doorway::Opens;
+        use tmf_modes::objects::Object as O;
+        let turned_on = |channel: u8| plan.items().iter().any(|o| !matches!(o, Item::Object(O::Gate { .. } | O::Lift { .. })) && o.channel() == Some(channel));
+        match item {
+            Item::Object(O::Gate { channel, opens: None, .. }) if !turned_on(*channel) => {
+                say(true, Some(i), Text::new("%1: never opens, no plate, switch or meeting point has this channel.").and(name()));
             }
+            Item::Object(O::Lift { .. }) if item.channel().is_some_and(|c| !turned_on(c)) => {
+                say(false, Some(i), Text::new("%1: never moves, no plate, switch or meeting point has this channel.").and(name()));
+            }
+            Item::Object(O::Switch { rule, .. } | O::Gate { opens: Some(Opens { rule, .. }), .. }) => {
+                for c in rule.conditions() {
+                    if let tmf_modes::rule::What::On(c) = c.what
+                        && !turned_on(c)
+                    {
+                        say(false, Some(i), Text::new("%1: asks for channel %2, which nothing turns on.").and(name()).with(c));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let grid: Vec<_> = plan.grid().map(|s| Vec3::from_array(s.ground)).collect();
@@ -100,6 +117,32 @@ pub fn check(world: &World, plan: &Plan, wants: Wants) -> Vec<Problem> {
     out
 }
 
+/// Gates in the openings of own blocks: they are no things of the plan, but their channels come from there.
+pub fn doors(plan: &Plan, doors: &[tmf_modes::objects::Object]) -> Vec<Problem> {
+    use tmf_modes::objects::Object as O;
+    let turned_on = |channel: u8| plan.items().iter().any(|o| !matches!(o, Item::Object(O::Gate { .. } | O::Lift { .. })) && o.channel() == Some(channel));
+    let mut out = Vec::new();
+    for d in doors {
+        match d {
+            O::Gate { channel, opens: None, .. } if !turned_on(*channel) => {
+                out.push(Problem { stops: true, item: None, text: Text::new("A gate in an opening never opens: no plate, switch or meeting point has channel %1.").with(channel) });
+            }
+            O::Gate { opens: Some(o), .. } => {
+                for c in o.rule.conditions() {
+                    if let tmf_modes::rule::What::On(c) = c.what
+                        && !turned_on(c)
+                    {
+                        let text = Text::new("A gate in an opening asks for channel %1, which nothing turns on.").with(c);
+                        out.push(Problem { stops: false, item: None, text });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Of one thing on the plan, with its number or channel.
 pub fn name(plan: &Plan, index: usize) -> Text {
     use tmf_modes::objects::Object as O;
@@ -110,11 +153,21 @@ pub fn name(plan: &Plan, index: usize) -> Text {
         Some(Item::Finish(_)) => Text::new("|Place|Finish line"),
         Some(Item::Checkpoint(_)) => Text::new("|Place|Checkpoint %1").with(number),
         Some(Item::Portal(n, _)) => Text::new("|Place|Portal %1").with(n),
+        Some(Item::Area(_)) => Text::new("|Place|Portal surface"),
         Some(Item::Object(o)) => match o {
             O::Grid { .. } => Text::new("|Place|Start place %1").with(number),
             O::ItemBox { .. } => Text::new("|Place|Item box"),
             O::Plate { channel, .. } => Text::new("|Place|Plate, channel %1").with(channel),
+            O::Gate { opens: Some(_), .. } => Text::new("|Place|Gate"),
             O::Gate { channel, .. } => Text::new("|Place|Gate, channel %1").with(channel),
+            O::Pitch { .. } => Text::new("|Place|Pitch"),
+            O::Switch { channel, .. } => Text::new("|Place|Switch, channel %1").with(channel),
+            O::Lift { call: tmf_modes::objects::Call::Channel(c), .. } => Text::new("|Place|Platform, channel %1").with(c),
+            O::Lift { .. } => Text::new("|Place|Platform"),
+            O::Jump { .. } => Text::new("|Place|Jump plate"),
+            O::Cube { .. } => Text::new("|Place|Cube"),
+            O::Tower { .. } => Text::new("|Place|Tower"),
+            O::Gravity { .. } => Text::new("|Place|Gravity"),
             O::Join { channel, .. } => Text::new("|Place|Meeting point, channel %1").with(channel),
         },
     }
@@ -140,7 +193,7 @@ pub fn label_height(item: &Item) -> f32 {
 
 /// Follows the lap over the ground, from line to line. Cars also jump and use portals, so what is not found is only a hint.
 fn route(world: &World, plan: &Plan, start: usize, say: &mut impl FnMut(bool, Option<usize>, Text)) {
-    if plan.items().iter().any(|i| matches!(i, Item::Portal(..))) {
+    if plan.items().iter().any(|i| matches!(i, Item::Portal(..) | Item::Area(_))) {
         return;
     }
     let bar = |i: usize| if let Item::Checkpoint(b) | Item::Finish(b) = plan.items()[i] { Some(b) } else { None };
@@ -296,10 +349,22 @@ mod tests {
         assert!(texts(&w, &[], Wants { lines: false, laps: 1, cars: 0 }).is_empty(), "a track made of blocks has its own");
         let t = texts(&w, &[Item::Start(spot(50.0, 0.0)), Item::Finish(bar(200.0))], WANTS);
         assert!(t.iter().any(|t| t == "! Start: not on the ground.") && t.iter().any(|t| t == "! Finish line: not on the ground."));
-        let gate = Object::Gate { spot: spot(0.0, 9.0), width: 8.0, height: 4.0, channel: 5 };
+        let gate = Object::Gate { spot: spot(0.0, 9.0), width: 8.0, height: 4.0, channel: 5, kind: Default::default(), fit: None, opens: None };
         assert!(texts(&w, &[Item::Object(gate)], Wants { lines: false, ..WANTS })[0].contains("channel 5"));
         let grid = |z| Item::Object(Object::Grid { spot: spot(0.0, z) });
         assert!(texts(&w, &[grid(0.0), grid(5.0), grid(6.0)], Wants { lines: false, ..WANTS })[0].contains("Start place 3"));
+    }
+
+    #[test]
+    fn what_nothing_turns_on_is_named() {
+        let read = |lines: &str| -> Vec<Item> { tmf_modes::objects::Course::parse(&format!("opentmf-mode 2\n{lines}")).unwrap().objects.iter().map(|o| Item::Object(*o)).collect() };
+        let says = |lines: &str| texts(&World::new(road()), &read(lines), Wants { lines: false, ..WANTS });
+        let gate = "gate 0 0 30 0 8 4 5 slide\n";
+        assert!(says(gate)[0].starts_with("! Gate, channel 5: never opens"));
+        assert!(says(&format!("{gate}switch 0 0 9 0 8 4 5 all hold beat 3 3")).is_empty(), "a switch opens it");
+        let lift = "lift 0 0 40 0 8 8 0 5 0 5 on 6\n";
+        assert!(says(lift)[0].starts_with("Platform, channel 6: never moves") && says(&lift.replace("on 6", "beat 2 2")).is_empty());
+        assert!(says("switch 0 0 9 0 8 4 5 all hold on 8")[0].ends_with("asks for channel 8, which nothing turns on."));
     }
 
     #[test]

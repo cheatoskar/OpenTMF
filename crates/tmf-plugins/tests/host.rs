@@ -180,6 +180,11 @@ fn host_with_real_plugins() {
     assert!(textures.contains(&1), "draws with the atlas: {textures:?}");
 
     // Menu key opens the plugin menu.
+    tmf_plugins::input::allow_menu(false);
+    assert!(!tmf_plugins::input::key("Insert", true, false, false, false, false), "not wanted: the key is the game's");
+    assert!(!tmf_plugins::input::menu_open());
+    tmf_plugins::input::key("Insert", false, false, false, false, false);
+    tmf_plugins::input::allow_menu(true);
     assert!(tmf_plugins::input::key("Insert", true, false, false, false, false));
     let out = tmf_plugins::frame(&input());
     assert!(out.menu_open && out.drawn && out.own_cursor);

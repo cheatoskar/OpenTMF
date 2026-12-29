@@ -17,7 +17,7 @@ const MAX_FILE: u64 = 4096;
 pub const FILE: &str = "player.key";
 pub const MIN_PASSPHRASE: usize = 8;
 
-fn unhex<const N: usize>(text: &str) -> Option<Zeroizing<[u8; N]>> {
+pub(crate) fn unhex<const N: usize>(text: &str) -> Option<Zeroizing<[u8; N]>> {
     let mut out = Zeroizing::new([0u8; N]);
     if text.len() != 2 * N || !text.is_ascii() {
         return None;
@@ -89,6 +89,18 @@ pub fn store(path: &Path, me: &Identity) -> Result<(), String> {
     save(path, &Zeroizing::new(format!("{PLAIN}\n{}\n", *Zeroizing::new(hex(me.secret())))))
 }
 
+/// Puts another key of the same player in the place of the one in `path`. That one stays beside it: it may own a server.
+pub fn take_over(path: &Path, new: &Identity) -> Result<(), String> {
+    let aside = path.with_extension(format!("before-{}.key", new.id().short()));
+    match load_or_create(path) {
+        Ok(old) if old.id() == new.id() => return Ok(()),
+        Ok(old) => store(&aside, &old)?,
+        // Damaged: kept as it is.
+        Err(_) => std::fs::rename(path, &aside).map_err(|e| format!("the key could not be saved: {e}"))?,
+    }
+    store(path, new)
+}
+
 /// Argon2id with the crate's recommended costs; fixed, so that a file cannot ask for more.
 fn key_of(passphrase: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
     let mut key = Zeroizing::new([0u8; 32]);
@@ -99,8 +111,8 @@ fn key_of(passphrase: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> 
 
 /// Pre-shared key of the handshake from a server password. `salt` comes from the server.
 pub fn password_key(password: &str, salt: &[u8; 16]) -> [u8; 32] {
-    // Fails for salts and outputs of impossible lengths only; these are fixed.
-    key_of(password, salt).map(|k| *k).unwrap_or_default()
+    // Fails for salts and outputs of impossible lengths only; these are fixed. A key nobody knows then, not an open door.
+    key_of(password, salt).map_or_else(|_| crypto::random(), |k| *k)
 }
 
 /// Text of a backup file. It holds the key encrypted, and the public id in the clear.
@@ -144,8 +156,11 @@ mod tests {
         assert!(load_or_create(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "opentmf-key 1\nabc\n", "a damaged file is left alone");
         let b = Identity::new();
-        store(&path, &b).unwrap();
-        assert_eq!(load_or_create(&path).unwrap().id(), b.id());
+        take_over(&path, &b).unwrap();
+        assert_eq!(load_or_create(&path).unwrap().id(), b.id(), "words help when the file is damaged");
+        take_over(&path, &a).unwrap();
+        assert_eq!(load_or_create(&path).unwrap().id(), a.id());
+        assert_eq!(load_or_create(&path.with_extension(format!("before-{}.key", a.id().short()))).unwrap().id(), b.id());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

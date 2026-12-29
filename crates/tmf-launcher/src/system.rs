@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use tmf_paths::Config;
+use tmf_ui::player_keys::PadId;
 use tmf_ui::settings::GpButton;
 
 use crate::strings::paths as S;
@@ -253,44 +254,62 @@ pub fn spawn_audio_probe() -> Receiver<Vec<String>> {
 pub struct GamepadProbe {
     gilrs: Option<gilrs::Gilrs>,
     pub names: Vec<String>,
+    /// Connected gamepads as the settings know them, by gilrs id.
+    pub pads: Vec<(usize, PadId)>,
+    /// Those seen since the start: one that comes back is the same.
+    known: Vec<(usize, PadId)>,
 }
 
 impl GamepadProbe {
     pub fn new(shot: bool) -> Self {
         if shot {
-            return Self { gilrs: None, names: Vec::new() };
+            return Self { gilrs: None, names: Vec::new(), pads: Vec::new(), known: Vec::new() };
         }
-        let gilrs = gilrs::Gilrs::new().ok();
-        let names = collect_pads(gilrs.as_ref());
-        Self { gilrs, names }
+        let mut probe = Self { gilrs: gilrs::Gilrs::new().ok(), names: Vec::new(), pads: Vec::new(), known: Vec::new() };
+        probe.look();
+        probe
     }
 
     pub fn refresh(&mut self) {
-        if let Some(g) = self.gilrs.as_mut() {
-            while g.next_event().is_some() {}
-            self.names = collect_pads(Some(g));
-        } else {
-            self.gilrs = gilrs::Gilrs::new().ok();
-            self.names = collect_pads(self.gilrs.as_ref());
+        match self.gilrs.as_mut() {
+            Some(g) => while g.next_event().is_some() {},
+            None => self.gilrs = gilrs::Gilrs::new().ok(),
+        }
+        self.look();
+    }
+
+    fn look(&mut self) {
+        self.names = collect_pads(self.gilrs.as_ref());
+        self.pads.clear();
+        let Some(g) = self.gilrs.as_ref() else { return };
+        for (id, pad) in g.gamepads().filter(|(_, p)| p.is_connected()) {
+            let id = usize::from(id);
+            if !self.known.iter().any(|(k, _)| *k == id) {
+                let ids: Vec<&str> = self.known.iter().map(|(_, p)| p.id.as_str()).collect();
+                let new = PadId::new(pad.uuid(), pad.name(), &ids);
+                self.known.push((id, new));
+            }
+            self.pads.extend(self.known.iter().find(|(k, _)| *k == id).cloned());
         }
     }
 
-    /// Polls for a pressed gamepad button (used during binding capture on Controls page).
-    pub fn poll_pressed_button(&mut self) -> Option<GpButton> {
+    /// Polls for a pressed gamepad button and who pressed it (used during binding capture on Controls page).
+    pub fn poll_pressed_button(&mut self) -> Option<(GpButton, Option<PadId>)> {
         let g = self.gilrs.as_mut()?;
-        let mut out = None;
+        let (mut out, mut plugged) = (None, false);
         while let Some(ev) = g.next_event() {
             match ev.event {
                 gilrs::EventType::ButtonPressed(b, _) if out.is_none() => {
-                    out = tmf_ui::gamepad::map_button(b);
+                    out = tmf_ui::gamepad::map_button(b).map(|b| (b, usize::from(ev.id)));
                 }
-                gilrs::EventType::Connected | gilrs::EventType::Disconnected => {
-                    self.names = collect_pads(Some(g));
-                }
+                gilrs::EventType::Connected | gilrs::EventType::Disconnected => plugged = true,
                 _ => {}
             }
         }
-        out
+        if plugged {
+            self.look();
+        }
+        out.map(|(b, id)| (b, self.known.iter().find(|(k, _)| *k == id).map(|(_, p)| p.clone())))
     }
 }
 

@@ -13,4 +13,5 @@ Local additions, to be carried over to horizon-client. A host that uses none of 
   in the list of mods (the host's page and a switch on each mod's page have them), and as a window it lies above the
   widgets;
 - the host's words for the menu's own labels, state and footer (setText, tr; ui.h, ui_style.cpp, ui_common.h,
-  ui_menu.cpp, ui_bar.cpp).
+  ui_menu.cpp, ui_bar.cpp);
+- toasts from the bottom edge upwards (drawToasts atBottom; ui.h, ui_toasts.cpp).

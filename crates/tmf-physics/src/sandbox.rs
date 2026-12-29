@@ -7,6 +7,7 @@ use std::ptr;
 use tmf_physics_sys as sys;
 use tmf_scene::{SimError, SimResult};
 
+pub use sys::{FV_ACTION_ACCELERATE, FV_ACTION_STEER, FV_ANALOG_SCALE, FV_SWITCH_PRESSED, FV_VALUE_ANALOG, FV_VALUE_SWITCH};
 pub use sys::{FvCameraPose, FvEllipsoid, FvInputEvent, FvRenderVertex, FvStateView, FvVehicleVisualTuning};
 
 /// ForeverValidator backend. Only the CPU backends are built into the shim.
@@ -137,6 +138,14 @@ impl Sandbox {
         Ok(w)
     }
 
+    /// Elapsed share of the running turbo; `None`: the library is older than ABI 12.
+    pub fn turbo_progress(&self) -> Option<f32> {
+        let mut p = 0.0;
+        let api = sys::TurboApi::load()?;
+        check("read turbo progress", unsafe { (api.progress)(self.raw, &mut p) }).ok()?;
+        Some(p)
+    }
+
     pub fn advance(&mut self, ticks: u32) -> SimResult<FvStateView> {
         let mut s = FvStateView::default();
         check("advance ticks", unsafe { sys::fv_sandbox_advance(self.raw, ticks, &mut s) })?;
@@ -227,6 +236,42 @@ impl Sandbox {
         self.read_state()
     }
 
+    /// Portals `i` and `i ^ 1` lead to each other; none removes them. `Ok(false)`: the library is older than ABI 11.
+    pub fn set_portals(&mut self, portals: &[sys::FvPortal]) -> SimResult<bool> {
+        let Some(api) = sys::PortalApi::load() else { return Ok(false) };
+        check("set portals", unsafe { (api.set)(self.raw, portals.as_ptr(), portals.len()) })?;
+        Ok(true)
+    }
+
+    /// The portal the car reached through at the end of the last tick.
+    pub fn portal_inside(&self) -> Option<usize> {
+        let mut index = -1;
+        let api = sys::PortalApi::load()?;
+        check("read portal", unsafe { (api.inside)(self.raw, &mut index) }).ok()?;
+        usize::try_from(index).ok()
+    }
+
+    /// Before every tick; none removes them. `Ok(false)`: the library is older than ABI 14.
+    pub fn set_lifts(&mut self, lifts: &[sys::FvLift]) -> SimResult<bool> {
+        let Some(api) = self.lift_api() else { return Ok(false) };
+        check("set lifts", unsafe { (api.set)(self.raw, lifts.as_ptr(), lifts.len()) })?;
+        Ok(true)
+    }
+
+    /// The lift that carries the car.
+    pub fn lift_under(&self) -> Option<usize> {
+        let mut index = -1;
+        let api = self.lift_api()?;
+        check("read lift", unsafe { (api.under)(self.raw, &mut index) }).ok()?;
+        usize::try_from(index).ok()
+    }
+
+    /// Asked for every tick, so looked up once.
+    fn lift_api(&self) -> Option<sys::LiftApi> {
+        static API: std::sync::OnceLock<Option<sys::LiftApi>> = std::sync::OnceLock::new();
+        *API.get_or_init(sys::LiftApi::load)
+    }
+
     /// Mass, inertia and centre of mass from the vehicle tuning of the loaded pack.
     pub fn body_params(&self) -> SimResult<sys::FvBodyParams> {
         let mut p = sys::FvBodyParams::default();
@@ -240,6 +285,15 @@ impl Sandbox {
             sys::fv_sandbox_collision_triangle_count(self.raw, &mut n)
         })?;
         Ok(n)
+    }
+
+    pub fn collision_triangles(&self) -> SimResult<Vec<sys::FvCollisionTriangle>> {
+        let api = sys::TrianglesApi::load().ok_or_else(|| SimError("this physics library cannot tell its triangles".into()))?;
+        let mut all = vec![sys::FvCollisionTriangle::default(); self.collision_triangle_count()?];
+        let mut n = 0usize;
+        check("read collision triangles", unsafe { (api.read)(self.raw, all.as_mut_ptr(), all.len(), &mut n) })?;
+        all.truncate(n);
+        Ok(all)
     }
 
     pub fn render_scene(&self) -> SimResult<RenderSceneHandle> {

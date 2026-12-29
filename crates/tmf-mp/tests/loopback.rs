@@ -47,7 +47,7 @@ fn two_players_over_loopback() {
     let server = Server::new(cfg, vec![track], None).unwrap();
     let key = server.key();
     let server = ServerHandle::spawn(server, sockets, move |e| drop(tx.send(e))).unwrap();
-    let join_to = |host: &str, name: &str, expected| ClientHandle::connect(&format!("{host}:{}", server.port), ClientConfig { name: name.into(), password: None, me: Identity::new(), server: Some(expected), desk: false }).unwrap();
+    let join_to = |host: &str, name: &str, expected| ClientHandle::connect(&format!("{host}:{}", server.port), ClientConfig { name: name.into(), server: Some(expected), ..Default::default() }).unwrap();
     let join = |host: &str, name: &str| join_to(host, name, key);
     let stranger = join_to("127.0.0.1", "Eve", Identity::new().id());
     wait(&stranger, "the refusal of another server", |e| e == ClientEvent::Closed(Reason::ServerKey));

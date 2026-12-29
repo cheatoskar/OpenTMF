@@ -89,7 +89,7 @@ impl Folders {
     pub fn of(packs: Option<&Path>) -> Folders {
         let found = packs.map(Path::to_path_buf).or_else(|| tmf_paths::find_packs(None));
         let mut tracks = tmf_paths::tracks_dirs_for(packs);
-        tracks.extend(tmf_paths::data_dir().map(|d| d.join("editor").join("Tracks")));
+        tracks.extend(tmf_paths::editor_tracks_dir());
         tracks.extend(tmf_paths::downloads_dir().map(|d| d.join("Tracks")));
         Folders { game: found.and_then(|p| crate::official_campaigns_dir(&p)), tracks, models: tmf_paths::tracks3d_dir() }
     }
@@ -130,8 +130,14 @@ pub fn path_key(path: &Path) -> String {
 }
 
 /// Also after following links.
-fn is_below(root: &Path, path: &Path) -> bool {
+pub(crate) fn is_below(root: &Path, path: &Path) -> bool {
     matches!((root.canonicalize(), path.canonicalize()), (Ok(r), Ok(p)) if p != r && p.starts_with(&r))
+}
+
+/// A track file below the folder it is named from.
+#[cfg(feature = "campaign-folders")]
+pub(crate) fn check_file(file: &str) -> Result<(), String> {
+    check_path(Place::Cup, file)
 }
 
 fn check_path(from: Place, file: &str) -> Result<(), String> {

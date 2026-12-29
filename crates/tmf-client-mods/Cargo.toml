@@ -1,0 +1,82 @@
+[package]
+name = "tmf-client-mods"
+version = "0.5.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "tmf-client with game modes, plugins, shader packs and the workshop"
+
+# The same source as tmf-client. A package of its own, because the features of a dependency hold for everything built in
+# one call of cargo: build the two programs in separate calls.
+[[bin]]
+name = "tmf-client-mods"
+path = "../tmf-client/src/main.rs"
+
+[features]
+default = ["mods"]
+# Always on here; tmf-client does not have it.
+mods = ["tmf-render/mods", "tmf-editor-app/mods", "tmf-library/campaign-folders"]
+# Same as tmf-client's `fv`.
+fv = ["dep:tmf-physics", "dep:tmf-replay", "dep:tmf-gbx", "dep:tmf-media", "tmf-render/pak", "tmf-tmx/textures", "tmf-editor-app/fv", "tmf-skin/body"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv", "mods"))', 'cfg(tmf_android_stub)'] }
+
+# Keep in step with crates/tmf-client/Cargo.toml (tests/dependencies.rs compares them); what only the mods need at the end.
+[dependencies]
+tmf-scene = { path = "../tmf-scene" }
+tmf-devwin = { path = "../tmf-devwin" }
+tmf-collide = { path = "../tmf-collide" }
+tmf-physics = { path = "../tmf-physics", optional = true }
+tmf-replay = { path = "../tmf-replay", optional = true }
+tmf-render = { path = "../tmf-render", features = ["lightmap"] }
+tmf-video = { path = "../tmf-video" }
+tmf-lightmap = { path = "../tmf-lightmap" }
+tmf-paths = { path = "../tmf-paths" }
+tmf-bink = { path = "../tmf-bink", features = ["map"] }
+tmf-account = { path = "../tmf-account" }
+tmf-ui = { path = "../tmf-ui" }
+tmf-rules = { path = "../tmf-rules" }
+tmf-mp = { path = "../tmf-mp" }
+tmf-library = { path = "../tmf-library" }
+tmf-audio = { path = "../tmf-audio" }
+tmf-pak = { path = "../tmf-pak" }
+tmf-shell = { path = "../tmf-shell" }
+tmf-skin = { path = "../tmf-skin" }
+tmf-tmx = { path = "../tmf-tmx" }
+tmf-mood = { path = "../tmf-mood" }
+tmf-track3d = { path = "../tmf-track3d" }
+tmf-fx = { path = "../tmf-fx" }
+tmf-editor = { path = "../tmf-editor", default-features = false }
+tmf-modes = { path = "../tmf-modes" }
+tmf-editor-app = { path = "../tmf-editor-app", default-features = false }
+tmf-menu = { path = "../tmf-menu", default-features = false }
+tmf-gbx = { path = "../tmf-gbx", optional = true }
+tmf-media = { path = "../tmf-media", optional = true }
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
+winit = "0.30"
+glam = "0.34"
+egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+gilrs = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+toml = "1"
+tmf-plugins = { path = "../tmf-plugins" }
+tmf-place = { path = "../tmf-place" }
+tmf-kart = { path = "../tmf-kart" }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# The names in compare photos (photo_labels.rs).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+# Pictures of the pages without a window.
+tmf-menu = { path = "../tmf-menu" }
+
+[build-dependencies]
+embed-resource = "3"

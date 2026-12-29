@@ -22,6 +22,8 @@ pub struct Helpers {
     /// Direction arrow of the test mode.
     pub arrow: DynamicMeshId,
     pub car: Option<CarHandle>,
+    /// Its coarser levels, once a crowd needs them.
+    pub coarse_cars: Option<Vec<CarHandle>>,
 }
 
 /// Window surface of the standalone editor; an embedded editor draws into the host's target instead.
@@ -63,11 +65,15 @@ pub struct Gfx {
     format: wgpu::TextureFormat,
     size: (u32, u32),
     pub scene: SceneRenderer,
+    /// Goes up when the dynamic meshes are taken away for a new scene.
+    pub mesh_round: u32,
     pub overlay: Overlay,
     pub helpers: Helpers,
     pub adapter_info: String,
     /// Number of scene loads (each drops the dynamic meshes).
     pub loads: u64,
+    /// The scene makes the pictures of a video: the window shows only the interface.
+    pub hold: bool,
 }
 
 pub struct Screenshot {
@@ -120,13 +126,7 @@ impl Gfx {
         }))
         .map_err(|e| format!("device: {e}"))?;
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| *f != f.remove_srgb_suffix())
-            .or_else(|| caps.formats.first().copied())
-            .ok_or("surface without format")?;
+        let format = tmf_render::surface_format(&caps.formats).ok_or("surface without format")?;
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or("surface not configurable")?;
@@ -150,7 +150,7 @@ impl Gfx {
         let helpers = add_helpers(&mut scene, grid, tmf_editor::map::BASE_GROUND_Y, None);
         let size = (config.width, config.height);
         let presenter = Some(Presenter { window, surface, config });
-        Ok(Gfx { presenter, device, queue, format, size, scene, overlay, helpers, adapter_info, loads: 0 })
+        Ok(Gfx { presenter, device, queue, format, size, scene, overlay, helpers, adapter_info, loads: 0, mesh_round: 0, hold: false })
     }
 
     /// Editor inside a host's window: renders into the host's colour target (see [`Gfx::draw`]).
@@ -171,7 +171,18 @@ impl Gfx {
         scene.load_scene(&empty_scene(), Arc::new(tmf_render::NoTextures));
         let helpers = add_helpers(&mut scene, grid, tmf_editor::map::BASE_GROUND_Y, None);
         let adapter_info = adapter.map_or_else(|| "host".to_string(), |a| a.get_info().name);
-        Gfx { presenter: None, device, queue, format, size, scene, overlay, helpers, adapter_info, loads: 0 }
+        Gfx { presenter: None, device, queue, format, size, scene, overlay, helpers, adapter_info, loads: 0, mesh_round: 0, hold: false }
+    }
+
+    pub(crate) fn device(&self) -> (&wgpu::Device, &wgpu::Queue, wgpu::TextureFormat) {
+        (&self.device, &self.queue, self.format)
+    }
+
+    /// The scene is the window's again.
+    pub(crate) fn release_scene(&mut self) {
+        self.hold = false;
+        self.scene.set_time(None);
+        self.scene.resize(self.size.0, self.size.1);
     }
 
     pub fn window(&self) -> Option<&Window> {
@@ -196,7 +207,9 @@ impl Gfx {
             p.config.height = h;
             p.surface.configure(&self.device, &p.config);
         }
-        self.scene.resize(w, h);
+        if !self.hold {
+            self.scene.resize(w, h);
+        }
         self.overlay.resize(w, h);
     }
 
@@ -231,6 +244,7 @@ impl Gfx {
         lightmap: Option<(&tmf_render::SceneExtras, &tmf_render::LightmapData)>,
     ) -> Option<String> {
         self.scene.clear_dynamic_meshes();
+        self.mesh_round += 1;
         if let Some(e) = extras {
             if e.mesh_uv_sets.iter().any(|s| !s.is_empty()) {
                 self.scene.set_mesh_uv_sets(e.mesh_uv_sets.clone());
@@ -238,6 +252,7 @@ impl Gfx {
                 self.scene.set_texture_uv1(e.mesh_uv1.clone());
             }
             self.scene.set_sprites(e.sprites.clone());
+            self.scene.set_instance_blocks(backdrop_marks(scene, whole, e));
         }
         // As the race does (`tmf-client` `Gfx::load_track`): the lamps' light and their halos.
         let lamps = extras.map(|e| shown_corpora(whole, e));
@@ -270,11 +285,27 @@ impl Gfx {
 
     pub fn set_car(&mut self, car: &CarModel) {
         self.helpers.car = Some(self.scene.add_car_model(car)).filter(|h| h.part_count() > 0);
+        self.helpers.coarse_cars = None;
+    }
+
+    pub fn load_coarse_cars(&mut self, car: &CarModel) {
+        if self.helpers.coarse_cars.is_none() {
+            self.helpers.coarse_cars = Some(self.scene.add_coarse_car(car));
+        }
+    }
+
+    /// An editor of its own draws in [`Gfx::render`], an embedded one in [`Gfx::draw`].
+    pub fn has_window(&self) -> bool {
+        self.presenter.is_some()
     }
 
     fn encode(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, cam: &Camera, dynamic: &[DynamicObject]) {
-        self.scene.look_frame();
-        self.scene.render(enc, view, cam, dynamic);
+        if self.hold {
+            clear(enc, view);
+        } else {
+            self.scene.look_frame();
+            self.scene.render(enc, view, cam, dynamic);
+        }
         self.overlay.render(enc, view);
     }
 
@@ -311,17 +342,22 @@ impl Gfx {
         true
     }
 
-    /// Like [`Gfx::capture`] but without the interface (the track's preview picture).
-    pub fn capture_scene(&mut self, cam: &Camera, dynamic: &[DynamicObject]) -> Result<Screenshot, String> {
-        self.capture_with(cam, dynamic, false)
+    /// Like [`Gfx::capture`] but without the interface; `over` draws over the scene.
+    pub fn capture_scene(&mut self, cam: &Camera, dynamic: &[DynamicObject], over: Option<&mut tmf_render::video::Over>) -> Result<Screenshot, String> {
+        self.capture_with(|g, enc, view| {
+            g.scene.render(enc, view, cam, dynamic);
+            if let Some(over) = over {
+                over(enc, view);
+            }
+        })
     }
 
     /// Renders the same frame into an own texture and reads it back (never the desktop).
     pub fn capture(&mut self, cam: &Camera, dynamic: &[DynamicObject]) -> Result<Screenshot, String> {
-        self.capture_with(cam, dynamic, true)
+        self.capture_with(|g, enc, view| g.encode(enc, view, cam, dynamic))
     }
 
-    fn capture_with(&mut self, cam: &Camera, dynamic: &[DynamicObject], overlay: bool) -> Result<Screenshot, String> {
+    fn capture_with(&mut self, draw: impl FnOnce(&mut Gfx, &mut wgpu::CommandEncoder, &wgpu::TextureView)) -> Result<Screenshot, String> {
         let (w, h) = self.size();
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("editor-shot"),
@@ -336,14 +372,33 @@ impl Gfx {
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("editor-shot") });
-        if overlay {
-            self.encode(&mut enc, &view, cam, dynamic);
-        } else {
-            self.scene.render(&mut enc, &view, cam, dynamic);
-        }
+        draw(self, &mut enc, &view);
         let rgba = tmf_render::read_back(&self.device, &self.queue, enc, &tex, self.format)?;
         Ok(Screenshot { width: w, height: h, rgba })
     }
+}
+
+fn clear(enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("editor-black"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+/// `tmf_render::backdrop_marks` for `scene`, whose instances are those of `whole` in the same order with some left out.
+fn backdrop_marks(scene: &RenderScene, whole: &RenderScene, e: &RenderSceneExtras) -> Vec<u32> {
+    let mut all = whole.instances.iter().zip(tmf_render::backdrop_marks(e));
+    let same = |a: &tmf_scene::Instance, b: &tmf_scene::Instance| a.mesh == b.mesh && a.material == b.material && a.transform == b.transform;
+    scene.instances.iter().map(|i| all.find(|(w, _)| same(w, i)).map_or(0, |(_, m)| m)).collect()
 }
 
 /// The corpora of the instances that are drawn: the start put in for the lighting is hidden and has no lamps.
@@ -393,7 +448,7 @@ fn add_helpers(scene: &mut SceneRenderer, grid: &tmf_editor::catalog::Grid, grou
     let s = grid.square_size;
     let arrow = scene.add_dynamic_mesh(&view::arrow_mesh(s, s * 0.2 * 0.2, s * 0.8, s * 0.2), plain_arrow());
     let car = car.map(|m| scene.add_car_model(m)).filter(|h| h.part_count() > 0);
-    Helpers { grid: grid_id, cube, glass, quad, arrow, car }
+    Helpers { grid: grid_id, cube, glass, quad, arrow, car, coarse_cars: None }
 }
 
 #[cfg(all(test, feature = "fv"))]
@@ -408,7 +463,7 @@ mod tests {
         let packs = tmf_paths::find_packs(None).expect("packs");
         let cat = tmf_editor::BlockCatalog::load(&tmf_pak::PackSet::open(&packs).unwrap(), Some("Stadium")).unwrap();
         let start = crate::blockmesh::start_block(&cat);
-        let (scene, extras) = crate::blockmesh::probe_scene(&packs, "Stadium", &[], start.as_ref()).unwrap();
+        let (scene, extras) = crate::blockmesh::probe_scene(&packs, "Stadium", false, &[], start.as_ref()).unwrap();
         let (src, e) = (tmf_render::pak::PakTextureSource::open(&packs).unwrap(), shown_corpora(&scene, &extras.unwrap()));
         let flares = tmf_render::blocklight::place_flares(&scene, &e, &|p| src.solid_lights(p));
         let lights = tmf_render::blocklight::place(&scene, &e, &|p| src.solid_lights(p)).0;

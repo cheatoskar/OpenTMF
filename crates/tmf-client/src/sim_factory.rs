@@ -36,6 +36,9 @@ pub struct RunOutcome {
 /// Set while the result screen plays the driven run again on the same simulation: that playback must not be
 /// recorded as a new attempt (autosave, records). Cleared by the next real restart.
 #[cfg_attr(not(feature = "fv"), allow(dead_code))]
+/// How many attempts of a track are kept as replays of their own (`tmf_replay::tries`); 0: none.
+pub static KEEP_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub static RECORDING_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Horn presses of the player so far and whether the horn key is still held (main thread); the recorder writes
@@ -74,7 +77,7 @@ impl TrackRequest {
             packs,
             mock: args.mock,
             autopilot: args.autopilot,
-            record: record_automated_run(args),
+            record: record_automated_run(args) || !args.automated() && !args.mock && args.split.is_none(),
             match_run: false,
         }
     }
@@ -108,13 +111,28 @@ pub fn fv_path(path: &Path) -> PathBuf {
     }
 }
 
+/// A track without a run on it: for the walls and the replays a network server checks.
+#[cfg(feature = "fv")]
+pub fn open_track(packs: &Path, track: &Path) -> SimResult<Box<dyn Simulation>> {
+    Ok(Box::new(tmf_physics::ForeverSimulation::open(packs, track, Mode::Live)?))
+}
+
 pub fn create(req: &TrackRequest) -> SimResult<Created> {
-    create_with(req, None)
+    create_with(req, None, None)
+}
+
+/// A player of a race with others whose attempts are kept ("Save every attempt"). With mods `mod_tape` does it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Attempts {
+    /// In split screen, from 0.
+    pub seat: Option<usize>,
+    /// Empty: the player of the game's profile, or of a further seat nobody known.
+    pub name: String,
 }
 
 /// `physics_file`: opened by the physics in place of the track (`laps::track_with_laps`).
 #[cfg_attr(not(feature = "fv"), allow(unused_variables))]
-pub fn create_with(req: &TrackRequest, physics_file: Option<&Path>) -> SimResult<Created> {
+pub fn create_with(req: &TrackRequest, physics_file: Option<&Path>, attempts: Option<&Attempts>) -> SimResult<Created> {
     #[cfg(feature = "fv")]
     if !req.mock {
         use tmf_scene::SimError;
@@ -152,11 +170,14 @@ pub fn create_with(req: &TrackRequest, physics_file: Option<&Path>) -> SimResult
             },
             None => sim,
         };
-        let drive = if mode == Mode::Live { std::env::var("TMF_DRIVE").ok() } else { None };
+        let drive = if mode == Mode::Live { std::env::var("TMF_DRIVE").ok().filter(|d| !d.starts_with("run ")) } else { None };
         let wrap = |s: Box<dyn Simulation>| -> SimResult<Box<dyn Simulation>> {
             let s = crate::net_sim::tapped(s);
             match &drive {
                 Some(p) => {
+                    if let Some(times) = crate::scripted::ScriptedSim::gas_times(p) {
+                        return Ok(Box::new(crate::scripted::ScriptedSim::gas(s, times)));
+                    }
                     let open = |f: &str| tmf_physics::ForeverSimulation::open(packs, &fv_path(Path::new(f)), Mode::Replay);
                     let replays = p.split(';').map(open).collect::<Result<Vec<_>, _>>()?;
                     Ok(Box::new(crate::scripted::ScriptedSim::new(s, &replays)?))
@@ -164,12 +185,26 @@ pub fn create_with(req: &TrackRequest, physics_file: Option<&Path>) -> SimResult
                 None => Ok(s),
             }
         };
-        if mode == Mode::Live && req.record && !crate::experiment::any() {
-            let player = crate::player::current(packs, path);
+        // A file with another lap count is another race than the track's.
+        let attempts = attempts.filter(|_| !req.record && physics_file.is_none());
+        if mode == Mode::Live && (req.record || attempts.is_some()) && !crate::experiment::any() {
+            let mut player = crate::player::current(packs, path);
+            if let Some(a) = attempts {
+                let guest = a.seat.unwrap_or(0) > 0;
+                if guest {
+                    player = tmf_replay::Player { nickname: format!("P{}", a.seat.unwrap_or(0) + 1), ..Default::default() };
+                }
+                if !a.name.is_empty() {
+                    player.nickname = a.name.clone();
+                }
+            }
             match crate::recording::RecordingSim::new(sim, &fv, player) {
                 Ok((mut rec, slot)) => {
                     rec.set_autosave(!req.match_run);
-                    return Ok(Created { sim: wrap(Box::new(rec))?, outcome: Some(slot), warnings });
+                    if let Some(a) = attempts {
+                        rec.set_attempts_only(a.seat);
+                    }
+                    return Ok(Created { sim: wrap(Box::new(rec))?, outcome: attempts.is_none().then_some(slot), warnings });
                 }
                 Err((sim, e)) => {
                     let mut warnings = warnings;
@@ -218,6 +253,8 @@ mod tests {
         let a = Args { replay: Some("r.Replay.Gbx".into()), live: true, ..Default::default() };
         let r = TrackRequest::from_args(&a, None);
         assert_eq!(effective_mode(&r), Mode::Live);
-        assert!(!r.record);
+        assert!(r.record, "a track started from outside is a race like any other");
+        let automated = Args { frames: Some(1), ..a };
+        assert!(!TrackRequest::from_args(&automated, None).record);
     }
 }

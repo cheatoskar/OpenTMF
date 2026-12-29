@@ -7,7 +7,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
-pub const FV_SHIM_ABI_VERSION: u32 = 10;
+pub const FV_SHIM_ABI_VERSION: u32 = 18;
 
 pub const FV_OK: i32 = 0;
 pub const FV_ERR_INVALID_SANDBOX: i32 = 1;
@@ -422,7 +422,7 @@ pub struct FvWheelSuspension {
     /// ABI 6: lateral slip per wheel, see `fv_shim.h`.
     pub slip_ratio: [f32; 4],
     pub slip_speed: [f32; 4],
-    /// ABI 7: feedback springs that tilt the body in the game, see `fv_shim.h`.
+    /// ABI 7: feedback springs that tilt the driver's head in the game, see `fv_shim.h`.
     pub body_side_spring: f32,
     pub body_forward_spring: f32,
 }
@@ -664,6 +664,156 @@ impl TriggerApi {
     }
 }
 
+/// A portal as a hole for the car; see `fv_shim.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FvPortal {
+    pub center: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub normal: [f32; 3],
+    pub half: [f32; 2],
+    pub open: u32,
+}
+
+// Checked against the same number in fv_shim_portal.cpp.
+const _: () = assert!(size_of::<FvPortal>() == 60);
+
+/// The functions of ABI 11, looked up like [`TriggerApi`].
+#[derive(Clone, Copy)]
+pub struct PortalApi {
+    pub set: unsafe extern "C" fn(*mut FvSandbox, *const FvPortal, usize) -> i32,
+    pub inside: unsafe extern "C" fn(*const FvSandbox, *mut i32) -> i32,
+    pub hook_active: unsafe extern "C" fn() -> i32,
+}
+
+impl PortalApi {
+    /// `None`: the loaded library is older.
+    pub fn load() -> Option<PortalApi> {
+        // SAFETY: the version is read by a linked function; from 11 on the names have these signatures.
+        unsafe {
+            if fv_abi_version() < 11 {
+                return None;
+            }
+            let set = symbol(c"fv_sandbox_set_portals")?;
+            let inside = symbol(c"fv_sandbox_portal_inside")?;
+            let active = symbol(c"fv_portal_hook_active")?;
+            Some(PortalApi {
+                set: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut FvSandbox, *const FvPortal, usize) -> i32>(set),
+                inside: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const FvSandbox, *mut i32) -> i32>(inside),
+                hook_active: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(active),
+            })
+        }
+    }
+}
+
+/// The function of ABI 12, looked up like [`TriggerApi`].
+#[derive(Clone, Copy)]
+pub struct TurboApi {
+    pub progress: unsafe extern "C" fn(*const FvSandbox, *mut f32) -> i32,
+}
+
+impl TurboApi {
+    /// `None`: the loaded library is older.
+    pub fn load() -> Option<TurboApi> {
+        // SAFETY: the version is read by a linked function; from 12 on the name has this signature.
+        unsafe {
+            if fv_abi_version() < 12 {
+                return None;
+            }
+            let progress = symbol(c"fv_sandbox_turbo_progress")?;
+            Some(TurboApi { progress: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const FvSandbox, *mut f32) -> i32>(progress) })
+        }
+    }
+}
+
+/// A platform that carries the car; see `fv_shim.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FvLift {
+    pub center: [f32; 3],
+    pub forward: [f32; 3],
+    pub half: [f32; 3],
+    pub velocity: [f32; 3],
+    pub surface: u32,
+}
+
+// Checked against the same number in fv_shim_lift.cpp.
+const _: () = assert!(size_of::<FvLift>() == 52);
+
+/// The functions of ABI 14, looked up like [`TriggerApi`].
+#[derive(Clone, Copy)]
+pub struct LiftApi {
+    pub set: unsafe extern "C" fn(*mut FvSandbox, *const FvLift, usize) -> i32,
+    pub under: unsafe extern "C" fn(*const FvSandbox, *mut i32) -> i32,
+}
+
+impl LiftApi {
+    /// `None`: the loaded library is older.
+    pub fn load() -> Option<LiftApi> {
+        // SAFETY: the version is read by a linked function; from 14 on the names have these signatures.
+        unsafe {
+            if fv_abi_version() < 14 {
+                return None;
+            }
+            let set = symbol(c"fv_sandbox_set_lifts")?;
+            let under = symbol(c"fv_sandbox_lift_under")?;
+            Some(LiftApi {
+                set: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut FvSandbox, *const FvLift, usize) -> i32>(set),
+                under: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const FvSandbox, *mut i32) -> i32>(under),
+            })
+        }
+    }
+}
+
+/// The function of ABI 16, looked up like [`TriggerApi`].
+#[derive(Clone, Copy)]
+pub struct AddedMeshApi {
+    pub set: unsafe extern "C" fn(*const FvStaticMesh) -> i32,
+}
+
+impl AddedMeshApi {
+    /// `None`: the loaded library is older.
+    pub fn load() -> Option<AddedMeshApi> {
+        // SAFETY: the version is read by a linked function; from 16 on the name has this signature.
+        unsafe {
+            if fv_abi_version() < 16 {
+                return None;
+            }
+            let set = symbol(c"fv_add_static_mesh")?;
+            Some(AddedMeshApi { set: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const FvStaticMesh) -> i32>(set) })
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FvCollisionTriangle {
+    pub corners: [[f32; 3]; 3],
+    /// `EPlugSurfaceMaterialId`
+    pub surface: u32,
+}
+
+/// The other function of ABI 16.
+#[derive(Clone, Copy)]
+pub struct TrianglesApi {
+    pub read: unsafe extern "C" fn(*const FvSandbox, *mut FvCollisionTriangle, usize, *mut usize) -> i32,
+}
+
+impl TrianglesApi {
+    /// `None`: the loaded library is older.
+    pub fn load() -> Option<TrianglesApi> {
+        // SAFETY: as in `AddedMeshApi::load`.
+        unsafe {
+            if fv_abi_version() < 16 {
+                return None;
+            }
+            let read = symbol(c"fv_sandbox_collision_triangles")?;
+            Some(TrianglesApi { read: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const FvSandbox, *mut FvCollisionTriangle, usize, *mut usize) -> i32>(read) })
+        }
+    }
+}
+
 #[cfg(windows)]
 unsafe fn symbol(name: &CStr) -> Option<*mut c_void> {
     #[link(name = "kernel32")]
@@ -723,6 +873,6 @@ mod tests {
                 assert_eq!(fv_struct_size(id), rust, "structure ID {id}");
             }
         }
-        assert!(TriggerApi::load().is_some());
+        assert!(TriggerApi::load().is_some() && PortalApi::load().is_some() && LiftApi::load().is_some());
     }
 }

@@ -33,23 +33,38 @@ mod painter_3d;
 mod skinrules;
 mod trackfiles;
 mod blockmesh;
+mod carried;
 mod clipkit;
 mod compose;
+pub mod cubes;
+pub mod cutting;
+mod cutting_run;
+mod cutting_ui;
+pub mod tunneling;
+mod tunneling_run;
+mod tunneling_ui;
+mod device_panel;
 mod drive;
 mod gfx;
+mod ground_look;
 mod icons;
 pub use icons::{Icon, block_icon};
 mod look;
 mod preview;
 mod racehud;
 mod costcount;
+mod chooser;
+mod filedlg;
 mod savedlg;
 mod pylon;
 mod replay;
+mod film;
 mod script;
+mod script_pieces;
 #[cfg(feature = "fv")]
 mod mediafiles;
 mod shadows;
+pub mod shot;
 mod simple;
 mod openmap;
 pub mod panel;
@@ -57,13 +72,34 @@ pub mod placing;
 mod object_icons;
 mod placing_run;
 mod placing_ui;
+pub mod pieces;
+mod pieces_look;
+mod pieces_run;
+mod pieces_ui;
+pub use pieces_look::PieceTextures;
+pub use ground_look::lay as lay_ground;
 pub use placing_run::DriveAsk;
 pub use openmap::OpenMap;
 pub mod keys;
+#[cfg(test)]
+mod key_overview;
+mod mirror;
+pub mod models;
+mod region;
+mod region_run;
+mod region_ui;
 mod state;
+mod symbols;
+pub mod tags;
+mod toolbox;
 pub mod touch;
 mod ui;
+mod undo;
+pub mod video;
 mod view;
+
+/// The feature `mods`; the tests need no switch.
+const MODS: bool = cfg!(any(test, feature = "mods"));
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -72,6 +108,7 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 use tmf_editor::catalog::BlockCatalog;
 use tmf_render::{DynamicObject, TextureSource};
+use tmf_scene::Ground;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::Window;
@@ -95,6 +132,9 @@ pub struct Args {
     pub author: Option<String>,
     /// Mood of a new track (`Sunrise`, `Day`, `Sunset`, `Night`), chosen in the menu's "Select a decoration".
     pub decoration: Option<String>,
+    /// A new Stadium track on open ground of this many cells per side ([`open_ground`]), without the stadium. Own addition, only offered
+    /// for the editor "OpenTMF"; the original cannot load such a track.
+    pub open_ground: Option<(u32, Ground)>,
     /// Mod of a new track (`Skins\<Environment>\Mod\<name>.zip`), chosen in the menu's "Select a skin" after the mood.
     pub mod_pack: Option<String>,
     pub name: String,
@@ -133,6 +173,9 @@ pub struct Args {
     pub host_drives: bool,
     /// Language of the game's texts (`GameData\Translations\<lang>`); `TMF_LANG` or `de`.
     pub lang: String,
+    /// Volumes and the player's horn (WAV or OGG) for the sound of a video.
+    pub volumes: tmf_audio::Volumes,
+    pub horn: Option<PathBuf>,
 }
 
 /// Wraps the simulation of a built track (opened from the given file), so that a finish writes the replay with the
@@ -159,6 +202,7 @@ impl Default for Args {
             name: "Unnamed".into(),
             author: None,
             decoration: None,
+            open_ground: None,
             mod_pack: None,
             script: None,
             packs: None,
@@ -180,6 +224,8 @@ impl Default for Args {
             objects: placing::Tools::default(),
             host_drives: false,
             lang: tmf_ui::lang::selected(tmf_paths::find_packs(None).map(|p| tmf_paths::game_dir_of(&p)).as_deref()),
+            volumes: tmf_audio::Volumes { master: 0.8, engine: 0.9, effects: 1.0, music: 0.5 },
+            horn: None,
         }
     }
 }
@@ -212,13 +258,16 @@ pub fn environment_id(name: &str) -> Option<String> {
 
 /// Environment of a map file (`Stadium` if unreadable; opening reports the real error).
 fn environment_of(p: &std::path::Path) -> String {
-    let Ok(b) = std::fs::read(p) else { return "Stadium".into() };
-    tmf_mood::ident::ident_of_file(&b)
+    std::fs::read(p).map_or_else(|_| "Stadium".into(), |b| environment_of_bytes(&b))
+}
+
+fn environment_of_bytes(b: &[u8]) -> String {
+    tmf_mood::ident::ident_of_file(b)
         .ok()
         .and_then(|id| environment_id(&id.environment))
         // TMU-era files: the editor's own reader knows their legacy ids.
         .or_else(|| {
-            let bytes = tmf_editor::challenge::challenge_bytes(&b).ok()?;
+            let bytes = tmf_editor::challenge::challenge_bytes(b).ok()?;
             environment_id(&tmf_editor::challenge::Challenge::parse(&bytes).ok()?.environment())
         })
         .unwrap_or_else(|| "Stadium".into())
@@ -249,9 +298,22 @@ fn start_textures(packs: Option<PathBuf>) -> SharedTextures {
             }
         };
         println!("textures: pack catalog in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        let src: Arc<dyn TextureSource> = Arc::new(PieceTextures(src));
         let _ = out.set(src);
     });
     cell
+}
+
+/// Cells per side and ground of a new track on open ground: `64` or `64:moon`.
+pub fn open_ground(text: &str) -> Result<(u32, Ground), String> {
+    let (cells, name) = text.split_once(':').unwrap_or((text, ""));
+    let cells = cells.parse().ok().filter(|n| (16..=255).contains(n)).ok_or("open ground: 16 to 255 cells per side")?;
+    Ok((cells, Ground::from_name(name).ok_or_else(|| format!("open ground: `{name}` is unknown"))?))
+}
+
+/// What [`open_ground`] reads.
+pub fn open_ground_arg((cells, ground): (u32, Ground)) -> String {
+    format!("{cells}:{}", ground.name())
 }
 
 /// The texture source of the view: the game's, below the mod of the track shown.
@@ -260,17 +322,18 @@ struct Textures {
     shown: SharedTextures,
     /// Stored path of the mod in `shown`.
     mod_pack: Option<String>,
+    ground: Ground,
     note: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Textures {
     fn start(packs: Option<PathBuf>) -> Textures {
         let game = start_textures(packs);
-        Textures { shown: game.clone(), game, mod_pack: None, note: Default::default() }
+        Textures { shown: game.clone(), game, mod_pack: None, ground: Ground::Grass, note: Default::default() }
     }
 
     fn get(&self) -> Option<Arc<dyn TextureSource>> {
-        self.shown.get().cloned()
+        self.shown.get().cloned().map(|t| ground_look::lay(t, self.ground))
     }
 
     /// Puts the mod stored as `path` over the game's textures, without waiting; `true` if it is another one than before.
@@ -343,6 +406,8 @@ pub struct App {
     pointer_inside: bool,
     /// Left Ctrl held: the game's select mode (cyan cursor on the block under the mouse, a click picks it).
     select_mode: bool,
+    /// Our button for the same: until the next click.
+    taking: bool,
     /// The game's test mode (`EnterTestMode`, car button of the advanced editor): no block at the cursor, a cyan cell
     /// box and the direction arrow. Starting there needs FV support; the toggle belongs to the toolbar.
     pub test_mode: bool,
@@ -389,6 +454,7 @@ pub struct App {
     /// the app state the editor enters on a change (the quit dialog is only reached in that state, and a
     /// playfield modification notifies the app); an unchanged track leaves at once.
     clean_revision: u64,
+    clean_details: state::Details,
     /// Cell grid on the ground (G); off like in the original.
     pub show_grid: bool,
     /// Height of the cursor plane when the mouse is not over a block (PageUp/PageDown).
@@ -405,17 +471,39 @@ pub struct App {
     pub exit_code: i32,
     /// Replay editor mode (`--replay`).
     pub replay: Option<replay::ReplayMode>,
+    /// A video of the clip that is being made, and how the last one ended.
+    film: Option<film::Film>,
+    film_result: Option<Result<tmf_video::ExportReport, String>>,
     /// Car painter screen (the editor's paint mode).
     pub painter: Option<painter::PainterMode>,
     /// Objects of the added game modes; `None` without an add-on and without objects in the track.
     placing: Option<placing::Placing>,
+    /// Own blocks; `None` without our additions and without any in the track.
+    pub(crate) pieces: Option<pieces::OwnBlocks>,
+    pieces_shown: pieces_run::Shown,
+    models: models::Known,
+    region: region_run::Region,
+    order: undo::Order,
+    /// The player knows that this track is only for OpenTMF.
+    open_ground_told: bool,
     drive_ask: Option<DriveAsk>,
+    /// The host drives the state with this number; a validation run brings its time back.
+    host_drive: Option<(u64, bool)>,
+    /// The next test drive starts at this place instead of the start.
+    drive_from: Option<tmf_modes::objects::Spot>,
 }
 
 impl App {
     pub fn new(mut args: Args) -> Result<App, String> {
+        if !MODS {
+            args.open_ground = None;
+            args.objects = Default::default();
+        }
+        // Test drives and the shadow computation open the track with its own blocks.
+        #[cfg(all(feature = "fv", any(test, feature = "mods")))]
+        tmf_track3d::pieces::physics::install();
         let packs = tmf_paths::find_packs(args.packs.as_deref());
-        let replay = match &args.replay {
+        let mut replay = match &args.replay {
             Some(p) => {
                 args.open = Some(replay::extract_map(p, &preview::work_dir())?);
                 Some(replay::ReplayMode::open(p, packs.as_deref())?)
@@ -453,13 +541,24 @@ impl App {
         };
         if args.objects.any() {
             icons.extend(object_icons::all());
+            icons.extend(script_pieces::folder_icon().map(|i| (ui::OWN_FOLDER.to_string(), i)));
+            icons.extend(cubes::folder_icon().map(|i| (cubes::FOLDER_ICON.to_string(), i)));
         }
         let cat = Arc::new(cat);
         let mut state = match &args.open {
-            Some(p) => EditorState::open(cat, p)?,
+            Some(p) => {
+                let s = EditorState::open(cat, p);
+                if replay.is_some() {
+                    let _ = std::fs::remove_file(p);
+                }
+                s?
+            }
             None => {
                 let base = packs.as_deref().and_then(|p| state::base_map_path(&tmf_paths::game_dir_of(p), &env));
                 let mut s = EditorState::new_track(cat, &env, &args.name, args.author.as_deref().unwrap_or("tmnf-rust"), base.as_deref(), args.decoration.as_deref());
+                if let Some((cells, ground)) = args.open_ground.filter(|_| env == "Stadium" && !args.simple) {
+                    s.start_on_open_ground(cells, ground);
+                }
                 set_mod_pack(&mut s, args.mod_pack.as_deref(), &trackfiles::roots(packs.as_deref()));
                 s
             }
@@ -474,13 +573,16 @@ impl App {
                 Err(e) => println!("puzzle solution not restored: {e}"),
             }
         }
+        if let Some(r) = replay.as_mut() {
+            r.neutral_names = args.script.is_some();
+        }
         let script = match &args.script {
             Some(p) => Some(script::Runner::load(p)?),
             None => None,
         };
         let cam = start_camera(&state);
         let ground_y = state.ground_y;
-        let mut meshes = BlockMeshes::start(state.cat.clone(), &env, packs.clone());
+        let mut meshes = BlockMeshes::start_on(state.cat.clone(), &env, packs.clone(), state.map.challenge.open_ground());
         for l in meshes.log.drain(..) {
             println!("{l}");
         }
@@ -489,7 +591,7 @@ impl App {
             meshes.request(blockmesh::terrain_keys(&state.cat));
             meshes.request(blockmesh::all_keys(&state.cat));
         }
-        let clean_revision = state.revision;
+        let (clean_revision, clean_details) = (state.revision, state.details());
         #[cfg(feature = "fv")]
         let previewer = Previewer::start(packs.clone(), args.recorder.clone());
         #[cfg(not(feature = "fv"))]
@@ -509,6 +611,7 @@ impl App {
             edge_scroll: view::EdgeScroll::default(),
             pointer_inside: false,
             select_mode: false,
+            taking: false,
             test_mode: false,
             drive_record: false,
             env,
@@ -530,7 +633,8 @@ impl App {
             drive_requested: false,
             finishes: Vec::new(),
             shadows: None,
-            shadows_wanted: false,
+            // A replay is shown in the light of its track, without asking (MediaTracker reference 01).
+            shadows_wanted: replay.is_some(),
             shadow_scene: None,
             lit: None,
             mods: ModifiersState::empty(),
@@ -539,6 +643,7 @@ impl App {
             painter_only: false,
             quit_now: false,
             clean_revision,
+            clean_details,
             show_grid: false,
             plane_y: ground_y,
             occupied: (u64::MAX, Default::default()),
@@ -550,9 +655,19 @@ impl App {
             script,
             exit_code: 0,
             replay,
+            film: None,
+            film_result: None,
             painter: None,
             placing: None,
+            pieces: None,
+            pieces_shown: Default::default(),
+            models: Default::default(),
+            region: Default::default(),
+            order: Default::default(),
+            open_ground_told: false,
             drive_ask: None,
+            host_drive: None,
+            drive_from: None,
         };
         if app.args.painter.is_some() {
             let game = app.packs.as_deref().map(tmf_paths::game_dir_of).unwrap_or_default();
@@ -564,6 +679,7 @@ impl App {
             app.painter_only = true;
         }
         app.begin_placing();
+        app.begin_pieces();
         Ok(app)
     }
 
@@ -586,21 +702,40 @@ impl App {
     pub fn new_track(&self, name: &str) -> EditorState {
         let base = self.packs.as_deref().and_then(|p| state::base_map_path(&tmf_paths::game_dir_of(p), &self.env));
         let mut s = EditorState::new_track(self.state.cat.clone(), &self.env, name, self.args.author.as_deref().unwrap_or("tmnf-rust"), base.as_deref(), self.args.decoration.as_deref());
+        if let Some((cells, ground)) = self.args.open_ground.filter(|_| self.env == "Stadium") {
+            s.start_on_open_ground(cells, ground);
+        }
         set_mod_pack(&mut s, self.args.mod_pack.as_deref(), &trackfiles::roots(self.packs.as_deref()));
         s
     }
 
     pub fn replace_state(&mut self, s: EditorState) {
         let rev = self.state.revision + 1;
+        let before = (self.state.map.challenge.open_ground(), self.state.map.grid.size);
+        let now = (s.map.challenge.open_ground(), s.map.grid.size);
         self.state = s;
+        if before.0 != now.0 && self.packs.is_some() {
+            self.meshes = BlockMeshes::start_on(self.state.cat.clone(), &self.env, self.packs.clone(), now.0);
+            self.meshes.request(self.state.map.blocks().iter().map(blockmesh::Key::of));
+            self.meshes.request(blockmesh::terrain_keys(&self.state.cat));
+        }
+        if before != now {
+            self.decoration_loaded = false;
+        }
         // Revisions keep increasing across maps so stale simulations are never taken for current.
         self.state.renumber(rev);
         self.clean_revision = rev;
+        self.clean_details = self.state.details();
         self.state.changed_at = Some(Instant::now());
         self.cost_revision = None;
         self.sim = None;
         self.cam = start_camera(&self.state);
+        self.region = Default::default();
+        self.order = Default::default();
+        self.taking = false;
+        self.open_ground_told = false;
         self.begin_placing();
+        self.begin_pieces();
     }
 
     /// Loads the current map in ForeverValidator (test drive) unless already requested.
@@ -683,7 +818,8 @@ impl App {
             println!("{l}");
         }
         let mod_path = self.state.map.challenge.mod_pack.as_ref().map(|f| f.path.as_str()).filter(|p| !p.is_empty());
-        if self.textures.choose(mod_path, self.packs.as_deref()) {
+        let ground = self.state.map.challenge.ground();
+        if self.textures.choose(mod_path, self.packs.as_deref()) | (std::mem::replace(&mut self.textures.ground, ground) != ground) {
             self.lit = None;
             self.decoration_loaded = false;
         }
@@ -705,7 +841,10 @@ impl App {
         {
             let grid = self.state.map.grid;
             let t0 = Instant::now();
-            let (mut stat, terrain) = compose::split_decoration(&d.0, &grid, blockmesh::start_cell(&grid, self.state.ground_y).map(i32::from));
+            // The empty map of open ground has the size of the environment, whatever the track's.
+            let base = if self.state.map.challenge.open_ground() { tmf_editor::catalog::Grid::for_environment(&self.env) } else { grid };
+            let (mut stat, terrain) = compose::split_decoration(&d.0, &base, blockmesh::start_cell(&base, self.state.ground_y).map(i32::from));
+            let terrain = compose::spread_ground(terrain, &base, &grid);
             let env = self.state.map.environment();
             if self.view.pylons.as_ref().is_none_or(|k| k.env != env)
                 && let Some(set) = self.packs.as_deref().and_then(|p| tmf_pak::PackSet::open(p).ok())
@@ -753,6 +892,8 @@ impl App {
             // A scene load drops the dynamic meshes: the old ids would name other models.
             self.cursor_block.clear();
         }
+        self.update_paste(self.gfx.is_some() && self.decoration_loaded && self.lit.is_none());
+        self.show_pieces();
     }
 
     /// Whether the view shows every block of the current revision.
@@ -760,7 +901,7 @@ impl App {
         self.lit.is_some()
             || self.decoration_loaded
                 && self.gfx.as_ref().is_some_and(|g| self.view.is_current(&self.state, &self.meshes, g.loads))
-                && self.view.pending_cells.is_empty()
+                && !self.view.loading
     }
 
     /// "Compute shadows": starts the bake once the simulation of the current revision exists, and shows its result.
@@ -769,6 +910,9 @@ impl App {
             println!("shadows: {why}");
             app.shadows_wanted = false;
             app.shadows = None;
+            if app.replay.is_some() {
+                return;
+            }
             if let Some(f) = app.ui_flags() {
                 f.dialog = Some(dialogs::Kind::ShadowsOff);
             }
@@ -791,7 +935,8 @@ impl App {
             let Ok(bytes) = self.state.file_bytes() else { return fail(self, "map not readable") };
             let mood = self.packs.as_deref().and_then(|p| preview::mood_for(p, &bytes, &mut None));
             self.shadows_wanted = false;
-            match shadows::Job::start(rev, scene, extras, bytes, mood, textures) {
+            let stored = self.replay.as_ref().and(self.packs.as_deref()).map(tmf_paths::game_dir_of);
+            match shadows::Job::start(rev, scene, extras, bytes, mood, textures, stored) {
                 Ok(j) => self.shadows = Some(j),
                 Err(e) => return fail(self, &e),
             }
@@ -845,7 +990,10 @@ impl App {
         match self.sim.take() {
             Some((rev, sim)) if rev == self.state.revision => {
                 self.requested_revision = None;
-                self.drive = Some(Drive::new(sim)?);
+                self.drive = Some(match self.drive_from.take() {
+                    Some(spot) => Drive::from_spot(sim, &spot)?,
+                    None => Drive::new(sim)?,
+                });
                 self.drive_requested = false;
                 self.state.status.clear();
                 Ok(true)
@@ -917,11 +1065,7 @@ impl App {
     /// (the renderer's viewport); colour correction and bloom of the playhead's frame apply (texts and the fade the
     /// panel paints itself, inside the 3D view).
     fn sync_media_fx(&mut self) {
-        let fx = self.replay.as_ref().map(|rm| {
-            let mut fx = tmf_render::MediaFx::from_frame(&rm.frame());
-            fx.fade = None;
-            fx
-        });
+        let fx = self.media_fx();
         let view = self.gfx.as_ref().and_then(|g| g.overlay.scene_view());
         let Some(g) = self.gfx.as_mut() else { return };
         let viewport = view.map(|(_, c)| replay::view_pixels(c, g.size()));
@@ -977,6 +1121,11 @@ impl App {
     /// and not the car (a map part taken for the car darkened a square of grass). Cursor, grid
     /// and other helpers cast nothing.
     pub fn dynamic_objects(&self) -> (Vec<DynamicObject>, tmf_render::ShadowRoles) {
+        self.objects_for(&self.camera(), false)
+    }
+
+    /// [`App::dynamic_objects`] seen by `cam`; `finest`: no car is drawn coarser.
+    fn objects_for(&self, cam: &tmf_render::Camera, finest: bool) -> (Vec<DynamicObject>, tmf_render::ShadowRoles) {
         let map: &[DynamicObject] = if self.lit.is_some() || self.painter.is_some() { &[] } else { &self.view.objects };
         let Some(g) = self.gfx.as_ref() else { return (map.to_vec(), tmf_render::ShadowRoles { cars: 0..0, map: 0..map.len() }) };
         let mut out = Vec::with_capacity(map.len() + 64);
@@ -986,8 +1135,16 @@ impl App {
                 car.objects(&st, None, [1.0; 4], &mut out);
             }
         } else if let Some(rm) = &self.replay {
-            if let (Some(car), Some(state)) = (&g.helpers.car, rm.car_state()) {
-                car.objects(&state, None, [1.0; 4], &mut out);
+            if let Some(car) = &g.helpers.car {
+                let cars: Vec<tmf_scene::CarState> = rm.car_state().into_iter().chain(rm.other_cars()).collect();
+                let at: Vec<Vec3> = cars.iter().map(|c| Vec3::from_array(c.position)).collect();
+                // The sphere around the box of a car, which is about half as wide as long.
+                let radius = car.half_extent() * 1.3;
+                let coarse = g.helpers.coarse_cars.as_deref().unwrap_or(&[]);
+                for c in g.scene.pick_crowd(&at, radius, cam, finest) {
+                    let level = c.level.min(coarse.len()).checked_sub(1).map_or(car, |l| &coarse[l]);
+                    level.objects(&cars[c.index], None, [1.0; 4], &mut out);
+                }
             }
         } else if let Some(d) = &self.drive
             && let Some(car) = &g.helpers.car
@@ -996,7 +1153,11 @@ impl App {
         }
         let cars = out.len();
         out.extend_from_slice(map);
+        out.extend_from_slice(self.piece_objects());
         let roles = tmf_render::ShadowRoles { cars: 0..cars, map: cars..out.len() };
+        if !map.is_empty() {
+            self.view.near_ground(cam.position, &self.state.map.grid, &mut out);
+        }
         if self.painter.is_some() || self.replay.is_some() || self.drive.is_some() {
             return (out, roles);
         }
@@ -1008,7 +1169,9 @@ impl App {
             out.push(DynamicObject { mesh: h.cube, transform: view::cell_transform(&self.state.map.grid, *c), tint: [0.75, 0.75, 0.8, 0.55] });
         }
         self.draw_placed(&mut out);
-        if self.hides_cursor() {
+        out.extend_from_slice(&self.pieces_shown.ghost);
+        self.draw_piece_boxes(&mut out);
+        if self.hides_cursor() || self.draw_region(&mut out) {
             return (out, roles);
         }
         let mut check = self.state.cursor_check();
@@ -1018,7 +1181,7 @@ impl App {
             check.valid = true;
         } else if self.test_mode {
             check.cells = vec![self.state.cursor.cell];
-        } else if self.select_mode {
+        } else if self.picks() {
             let c = self.state.cursor.cell;
             check.cells = self.state.block_at(c).map_or(vec![c], |i| self.state.footprint(&self.state.map.blocks()[i]));
         } else if !self.state.erase && self.state.candidate().is_some_and(|b| self.pillared.contains(&b.name)) {
@@ -1046,7 +1209,7 @@ impl App {
         } else {
             if self.test_mode {
                 self.push_test_arrow(&mut out);
-            } else if !self.state.erase && !self.select_mode {
+            } else if !self.state.erase && !self.picks() {
                 out.extend(self.cursor_block.iter().copied());
             }
             self.push_outline(&check.cells, color, &mut out);
@@ -1063,7 +1226,7 @@ impl App {
             [0.17, 0.0, 0.15]
         } else if self.state.erase {
             [0.17, 0.17, 0.17]
-        } else if self.select_mode || self.test_mode || self.state.copy_anchor.is_some() {
+        } else if self.picks() || self.test_mode || self.state.copy_anchor.is_some() {
             [0.0, 0.17, 0.15]
         } else if valid {
             [0.05, 0.17, 0.05]
@@ -1103,8 +1266,11 @@ impl App {
     /// lines along its bends with five times that colour (`UpdateCursorColor`), both additive. Lines hidden behind the
     /// box (both faces turned away) are left out, as the game's depth test does; lines are about 1.5 pixels wide.
     fn push_outline(&self, cells: &[[i32; 3]], color: [f32; 3], out: &mut Vec<DynamicObject>) {
+        self.push_lines(&view::outline(&self.state.map.grid, cells), color, out);
+    }
+
+    fn push_lines(&self, ol: &view::Outline, color: [f32; 3], out: &mut Vec<DynamicObject>) {
         let Some(g) = self.gfx.as_ref() else { return };
-        let ol = view::outline(&self.state.map.grid, cells);
         let eye = self.cam.eye();
         let px = 2.0 * (self.cam.fov_y_deg.to_radians() * 0.5).tan() / g.size().1.max(1) as f32;
         let (face, line) = cursor_tints(color);
@@ -1171,7 +1337,7 @@ impl App {
         let occ = &self.occupied.1;
         // Placing, the cursor stays at its height (`GetMouseCoordsAtLevel` with the level only the wheel and
         // PageUp/PageDown change); eraser and select mode take the block under the mouse (`GetCurrentPickableBlock`).
-        if (self.state.erase || self.select_mode)
+        if (self.state.erase || self.picks())
             && let Some((hit, _)) = view::pick_block(&grid, s, o, d, |c| occ.contains(&c))
             && (0..3).all(|k| (0..s[k]).contains(&hit[k]))
         {
@@ -1193,11 +1359,15 @@ impl App {
         if self.painter_only || self.replay.is_some() || !self.scene_ready() {
             return;
         }
+        // The picture goes into the track and with it to others.
+        if self.pieces.as_ref().is_some_and(pieces::OwnBlocks::shows_foreign_pictures) {
+            return;
+        }
         let cam = self.camera();
         let Some(g) = self.gfx.as_mut() else { return };
         // No cursor and no helpers: the picture shows the track only.
-        let _ = g.capture_scene(&cam, &[]);
-        let Ok(shot) = g.capture_scene(&cam, &[]) else { return };
+        let _ = g.capture_scene(&cam, &[], None);
+        let Ok(shot) = g.capture_scene(&cam, &[], None) else { return };
         let Some(rgba) = image::RgbaImage::from_raw(shot.width, shot.height, shot.rgba) else { return };
         let side = rgba.width().min(rgba.height());
         let (x, y) = ((rgba.width() - side) / 2, (rgba.height() - side) / 2);
@@ -1211,12 +1381,32 @@ impl App {
     }
 
     pub fn handle_action(&mut self, a: UiAction) {
-        if self.placing_action(&a) {
+        if self.pieces_action(&a) || self.placing_action(&a) {
             return;
+        }
+        match a {
+            UiAction::Tab(t) => return self.choose_tab(t),
+            UiAction::Take => {
+                let on = !self.taking;
+                self.close_block_tools();
+                self.taking = on;
+                return;
+            }
+            UiAction::Undo | UiAction::Redo if self.args.objects.any() => return self.undo_step(matches!(a, UiAction::Undo)),
+            // The brush of one tool is not in the hand of another.
+            UiAction::ToggleErase | UiAction::ToggleSkin | UiAction::ToggleTestMode | UiAction::Entry(state::Entry::Block(..)) => {
+                self.taking = false;
+                if self.args.objects.any() {
+                    self.freelook = false;
+                    self.sync_free_look();
+                }
+            }
+            _ => {}
         }
         if matches!(a, UiAction::Save | UiAction::QuitKeep) {
             self.grab_thumbnail();
         }
+        let saves = matches!(a, UiAction::Save);
         let st = &mut self.state;
         let r: Result<(), String> = match a {
             UiAction::Rename(name) => {
@@ -1232,8 +1422,12 @@ impl App {
                 Some(d) => st.save(&d).map(|_| {
                     println!("saved \"{}\"", state::display_name(&st.map.challenge.name));
                     self.clean_revision = st.revision;
+                    self.clean_details = st.details();
                     if let Some(p) = self.placing.as_mut() {
                         p.mark_saved();
+                    }
+                    if let Some(o) = self.pieces.as_mut() {
+                        o.mark_saved();
                     }
                 }),
                 None => Err("no data folder".into()),
@@ -1279,10 +1473,7 @@ impl App {
                 self.test_mode = !self.test_mode;
                 Ok(())
             }
-            UiAction::TestDrive => {
-                self.drive_record = false;
-                self.try_start_drive().map(|_| ())
-            }
+            UiAction::TestDrive => self.test_drive(None),
             UiAction::Validate => {
                 if let Some(msg) = state::validate_refusal(&st.map.completeness(&st.cat))
                     && let Some(f) = self.ui_flags()
@@ -1290,8 +1481,7 @@ impl App {
                     f.dialog = Some(dialogs::Kind::Message(msg));
                     return;
                 }
-                self.drive_record = true;
-                self.try_start_drive().map(|_| ())
+                self.validation_run()
             }
             UiAction::Underground => {
                 self.underground = !self.underground;
@@ -1395,8 +1585,7 @@ impl App {
                 Ok(())
             }
             UiAction::Quit => {
-                let objects = self.placing.as_ref().is_some_and(placing::Placing::unsaved);
-                if st.revision == self.clean_revision && !objects || self.args.solo_puzzle {
+                if !self.unsaved() {
                     self.quit_now = true;
                     return;
                 }
@@ -1437,6 +1626,8 @@ impl App {
                 self.shadows = None;
                 self.shadow_scene = None;
                 self.requested_revision = None;
+                // Loaded already, it came without its scene, and `request_sim` would leave it at that.
+                self.sim = None;
                 self.request_sim();
                 Ok(())
             }
@@ -1447,10 +1638,19 @@ impl App {
                 Ok(())
             }
             // Done above.
-            UiAction::Objects(_) => Ok(()),
+            UiAction::Objects(_) | UiAction::Region(_) | UiAction::Own(_) | UiAction::Tab(_) | UiAction::Take => Ok(()),
         };
+        let saved = saves && r.is_ok();
         if let Err(e) = r {
             self.state.status = e;
+        }
+        // Once per track, not at every Ctrl+S.
+        if saved
+            && (self.state.map.challenge.open_ground() || self.pieces.as_ref().is_some_and(|o| !o.pieces.is_empty()))
+            && !std::mem::replace(&mut self.open_ground_told, true)
+            && let Some(f) = self.ui_flags()
+        {
+            f.dialog = Some(dialogs::Kind::Message(panel::OPEN_GROUND_NOTE));
         }
     }
 
@@ -1539,31 +1739,24 @@ impl App {
             }
             return;
         }
-        if self.placing_key(code) {
+        if self.pieces_key(code) || self.placing_key(code) || self.region_key(code) {
+            return;
+        }
+        if code == KeyCode::Escape && self.step_back() {
             return;
         }
         let st = &mut self.state;
         match code {
-            KeyCode::KeyZ if ctrl && shift => {
-                st.redo();
-            }
-            KeyCode::KeyZ if ctrl => {
-                st.undo();
-            }
-            KeyCode::KeyY if ctrl => {
-                st.redo();
-            }
+            KeyCode::KeyZ if ctrl && shift => self.undo_step(false),
+            KeyCode::KeyZ if ctrl => self.undo_step(true),
+            KeyCode::KeyY if ctrl => self.undo_step(false),
             // The game answers the save key with its save dialog (`savedlg.rs`).
             KeyCode::KeyS => match self.ui_flags() {
                 Some(f) => f.save_as = true,
                 None => self.handle_action(UiAction::Save),
             },
-            KeyCode::KeyU if !ctrl => {
-                st.undo();
-            }
-            KeyCode::KeyR if !ctrl => {
-                st.redo();
-            }
+            KeyCode::KeyU if !ctrl => self.undo_step(true),
+            KeyCode::KeyR if !ctrl => self.undo_step(false),
             // The game's manual (keyboard controls of the editor): arrows move the cursor, right Ctrl turns the block.
             KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight => {
                 let (fwd, right) = match code {
@@ -1592,29 +1785,15 @@ impl App {
                 st.select_puzzle_slot((i + if shift { -1 } else { 1 }).rem_euclid(n) as usize);
             }
             KeyCode::Tab => st.toolbar.step_block(if shift { -1 } else { 1 }),
-            KeyCode::Digit1
-            | KeyCode::Digit2
-            | KeyCode::Digit3
-            | KeyCode::Digit4
-            | KeyCode::Digit5
-            | KeyCode::Digit6
-            | KeyCode::Digit7
-            | KeyCode::Digit8
-            | KeyCode::Digit9
-                if !ctrl =>
-            {
-                let n = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9]
-                    .iter()
-                    .position(|k| *k == code)
-                    .unwrap_or(0);
+            _ if !ctrl && let Some(n) = placing_run::digit(code).filter(|n| *n < 9 || self.args.objects.any()) => {
                 if st.simple.is_some() {
                     st.select_simple_slot(n);
                 } else if st.puzzle.is_some() {
                     st.select_puzzle_slot(n);
                 } else if let Some(e) = st.toolbar.entries().get(n).copied() {
                     st.toolbar.activate(e);
-                } else if st.toolbar.depth == 0 && n == st.toolbar.categories.len() && self.placing.as_ref().is_some_and(placing::Placing::offered) {
-                    self.handle_action(UiAction::Objects(placing::Act::Open(true)));
+                } else {
+                    self.extra_folder(n);
                 }
             }
             // "²" (the key left of 1) goes up in the block hierarchy; Backspace erases all blocks (one undo step).
@@ -1657,6 +1836,113 @@ impl App {
             KeyCode::Escape => self.handle_action(UiAction::Quit),
             _ => {}
         }
+    }
+
+    /// The next click takes the block under the pointer into the hand.
+    fn picks(&self) -> bool {
+        self.select_mode || self.taking
+    }
+
+    /// Undoes or brings back the last change, whether of blocks, objects or own blocks.
+    pub(crate) fn undo_step(&mut self, back: bool) {
+        self.note_steps();
+        self.cut_leave();
+        let mut action = None;
+        while let Some((kind, number)) = self.order.next(back, |k| self.can(k)[usize::from(!back)]).filter(|n| action.is_none_or(|a| a == n.1)) {
+            action = Some(number);
+            match (kind, self.placing.as_mut(), self.pieces.as_mut()) {
+                (undo::Kind::Objects, Some(p), _) => p.undo(back),
+                (undo::Kind::Own, _, Some(o)) => o.undo(back),
+                _ if back => _ = self.state.undo(),
+                _ => _ = self.state.redo(),
+            }
+            self.order.moved(kind, back);
+        }
+    }
+
+    fn note_steps(&mut self) {
+        let (objects, own) = (self.placing.as_ref().map_or(0, placing::Placing::steps), self.pieces.as_ref().map_or(0, pieces::OwnBlocks::steps));
+        self.order.note([self.state.steps, objects, own]);
+    }
+
+    /// Undo and redo of one kind.
+    fn can(&self, kind: undo::Kind) -> [bool; 2] {
+        match kind {
+            undo::Kind::Blocks => [self.state.can_undo(), self.state.can_redo()],
+            undo::Kind::Objects => self.placing.as_ref().map_or([false; 2], placing::Placing::can),
+            undo::Kind::Own => self.pieces.as_ref().map_or([false; 2], pieces::OwnBlocks::can),
+        }
+    }
+
+    /// The group of the added tools that is in use.
+    pub(crate) fn tab(&self) -> toolbox::Tab {
+        use toolbox::Tab;
+        if self.pieces_open() {
+            Tab::Free
+        } else if self.hides_cursor() {
+            Tab::Objects
+        } else if self.region_active() {
+            Tab::Area
+        } else {
+            Tab::Blocks
+        }
+    }
+
+    /// Opens a group and puts away what the others had in the hand; a click on the open one only does the latter.
+    pub(crate) fn choose_tab(&mut self, t: toolbox::Tab) {
+        use toolbox::Tab;
+        if !self.args.objects.any() {
+            return;
+        }
+        self.handle_action(UiAction::Own(pieces::Act::Open(false)));
+        self.handle_action(UiAction::Objects(placing::Act::Open(false)));
+        self.unmark(region_run::Mark::Off);
+        (self.taking, self.test_mode, self.state.erase, self.state.skin_tool) = (false, false, false, false);
+        // It would hold the cursor and whatever is in the hand where they are.
+        self.freelook = false;
+        self.sync_free_look();
+        (self.state.area, self.state.copy_anchor, self.state.skin_target) = (None, None, None);
+        match t {
+            Tab::Blocks => {}
+            Tab::Area => self.region_act(region_run::Act::Select),
+            Tab::Objects => self.handle_action(UiAction::Objects(placing::Act::Open(true))),
+            Tab::Free => {
+                self.handle_action(UiAction::Own(pieces::Act::Open(true)));
+                if self.packs.is_some() && self.state.toolbar.selected().is_some() {
+                    self.take_chosen();
+                }
+            }
+        }
+    }
+
+    /// Escape in the editor with our additions: one step from the tool in the hand over the open folder to the question
+    /// whether to leave. `false`: there is nothing left to put away.
+    fn step_back(&mut self) -> bool {
+        if !self.args.objects.any() {
+            return false;
+        }
+        if let Some(f) = self.ui_flags().filter(|f| f.objectives) {
+            f.objectives = false;
+            return true;
+        }
+        let st = &mut self.state;
+        if st.skin_target.take().is_some() || st.area.take().is_some() || st.copy_anchor.take().is_some() {
+            return true;
+        }
+        let tool = [&mut self.taking, &mut self.test_mode, &mut st.erase, &mut st.skin_tool, &mut self.freelook].into_iter().find(|on| **on);
+        if tool.map(|on| *on = false).is_some() {
+            self.sync_free_look();
+            return true;
+        }
+        if self.underground {
+            self.handle_action(UiAction::Underground);
+            return true;
+        }
+        let folder = self.state.toolbar.depth > 0;
+        if folder {
+            self.state.toolbar.up();
+        }
+        folder
     }
 
     /// Alt held or the free-look toggle on.
@@ -1721,6 +2007,7 @@ impl App {
                 script::Step::Continue => self.script = Some(r),
                 script::Step::Done(code) => {
                     self.exit_code = code;
+                    self.film = None;
                     return Status::Exit;
                 }
             }
@@ -1751,12 +2038,20 @@ impl App {
         self.cam.tick(dt);
         self.replay_frame(dt);
         self.placing_frame();
+        self.pieces_frame();
 
         let actions = self.run_overlay();
         for a in actions {
             self.handle_action(a);
         }
+        self.sync_pieces();
         self.sync_objects();
+        self.sync_models();
+        self.sync_portals();
+        self.film_frame();
+        if !self.gfx.as_ref().is_some_and(Gfx::has_window) {
+            return Status::Running;
+        }
         self.sync_media_fx();
         let cam = self.camera();
         let (dynamic, roles) = self.dynamic_objects();
@@ -1775,25 +2070,23 @@ impl App {
         let aspect = self.view_aspect();
         let Some(rm) = self.replay.as_mut() else { return };
         rm.tick(dt);
-        if let Some(p) = rm.pose() {
-            let car = Vec3::from_array(p.position);
-            if !rm.ghost_framed {
-                rm.ghost_framed = true;
-                self.cam.target = car;
-                self.cam.distance = 45.0;
-                self.cam.pitch = 0.35;
-            } else if rm.follow_car {
-                self.cam.target = car;
-            }
-        }
-        let shown = match rm.clip_camera(aspect) {
-            Some((_, state)) => state,
-            None =>
-            replay::ReplayMode::state_of(&self.cam.camera(aspect), self.cam.fov_y_deg),
-        };
+        self.follow_car();
+        let Some(rm) = self.replay.as_mut() else { return };
+        let (eye, shown) = rm.clip_camera(aspect).unwrap_or_else(|| {
+            let cam = self.cam.camera(aspect);
+            let state = replay::ReplayMode::state_of(&cam, self.cam.fov_y_deg);
+            (cam, state)
+        });
         rm.shown_camera = Some(shown);
-        if rm.want_quit {
-            self.quit_now = true;
+        rm.eye = Some(eye);
+        if std::mem::take(&mut rm.want_quit) {
+            rm.leave_or_ask(self.gfx.as_ref().is_some_and(|g| g.overlay.mt_asks()));
+        }
+        self.quit_now |= rm.leave == replay::Leave::Now;
+        if rm.others.len() >= tmf_render::crowd::PLAIN_CARS
+            && let (Some(g), Some(car)) = (self.gfx.as_mut(), self.car_model.as_ref())
+        {
+            g.load_coarse_cars(car);
         }
     }
 
@@ -1925,6 +2218,11 @@ impl App {
         self.attach(g);
     }
 
+    /// The renderer, once a window or a GPU is attached.
+    pub fn renderer(&mut self) -> Option<&mut tmf_render::SceneRenderer> {
+        self.gfx.as_mut().map(|g| &mut g.scene)
+    }
+
     fn attach(&mut self, mut g: Gfx) {
         g.overlay.set_icons(std::mem::take(&mut self.icons));
         g.overlay.set_layout(self.layout.take());
@@ -1955,6 +2253,37 @@ impl App {
         self.gfx.as_mut().map(|g| &mut g.overlay.view)
     }
 
+    /// Leaving now would lose something of the track.
+    pub fn unsaved(&self) -> bool {
+        let objects = self.placing.as_ref().is_some_and(placing::Placing::unsaved);
+        let changed = self.state.revision != self.clean_revision || self.state.details() != self.clean_details;
+        !self.args.solo_puzzle && !self.painter_only && self.replay.is_none() && (changed || objects)
+    }
+
+    /// The window is about to close; `true`: not yet, the player is asked first. Asked already, it closes.
+    pub fn holds_close(&mut self) -> bool {
+        if self.replay.is_some() {
+            // Nothing half written stays, whatever the answer.
+            self.abort_video();
+            let asks = self.gfx.as_ref().is_some_and(|g| g.overlay.mt_asks());
+            return self.replay.as_mut().is_some_and(|rm| {
+                let asked = rm.leave == replay::Leave::Asked;
+                rm.leave_or_ask(asks && !asked);
+                rm.leave == replay::Leave::Asked
+            });
+        }
+        // Without the game's interface there is no question.
+        let asks = self.gfx.as_ref().is_some_and(|g| g.overlay.orig.is_some() && g.overlay.view.dialog != Some(dialogs::Kind::Quit));
+        if !asks || !self.unsaved() {
+            return false;
+        }
+        self.end_drive();
+        if let Some(f) = self.ui_flags() {
+            (f.dialog, f.save_as) = (Some(dialogs::Kind::Quit), false);
+        }
+        true
+    }
+
     pub fn has_gpu(&self) -> bool {
         self.gfx.is_some()
     }
@@ -1974,11 +2303,27 @@ impl App {
         if event_log() && !matches!(event, WindowEvent::RedrawRequested) {
             println!("event {event:?} -> ui_took {ui_took}");
         }
-        if self.placing_event(event, ui_took) {
+        if self.film.is_some() && !matches!(event, WindowEvent::CloseRequested | WindowEvent::Resized(_) | WindowEvent::ModifiersChanged(_)) {
+            // Nothing may move the camera; Escape ends it (the original looks for a pressed key at each analysis of the original executable).
+            if let WindowEvent::KeyboardInput { event, .. } = event
+                && event.state == ElementState::Pressed
+                && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+            {
+                self.abort_video();
+            }
+            return Status::Running;
+        }
+        if self.pieces_event(event, ui_took) || self.placing_event(event, ui_took) || self.region_event(event, ui_took) {
             return Status::Running;
         }
         match event {
-            WindowEvent::CloseRequested => return Status::Exit,
+            WindowEvent::CloseRequested => {
+                if self.replay.is_some() && self.holds_close() {
+                    return Status::Running;
+                }
+                self.film = None;
+                return Status::Exit;
+            }
             WindowEvent::Resized(s) => {
                 if let Some(g) = self.gfx.as_mut() {
                     g.resize(s.width, s.height);
@@ -2052,13 +2397,17 @@ impl App {
                     MouseButton::Left if pressed && !alt && self.replay.is_none() => {
                         self.update_cursor_from_mouse();
                         if self.test_mode {
-                            // The game starts the race here (`PrepareRaceMode` from the cursor); FV can only start at
-                            // the start block, so the drive starts there (deviation until FV can place the car).
+                            // The race starts here (analysis of the original executable takes the cursor as the start).
                             self.test_mode = false;
-                            self.handle_action(UiAction::TestDrive);
+                            self.sync_pieces();
+                            self.sync_objects();
+                            if let Err(e) = self.test_drive(Some(self.cursor_spot())) {
+                                self.state.status = e;
+                            }
                             return Status::Running;
                         }
-                        if self.select_mode {
+                        if self.picks() {
+                            self.taking = false;
                             // Select mode: the click takes the block under the cursor and its direction
                             // (`GetCurrentPickableBlock`, the editor interface's selection from a block info).
                             if let Err(e) = self.state.pipette() {
@@ -2103,7 +2452,16 @@ impl App {
         Status::Running
     }
 
+    fn own_shown(&self) -> Option<toolbox::Shown> {
+        let shown = self.args.objects.any() && self.drive.is_none() && self.replay.is_none() && self.painter.is_none();
+        let p = self.placing.as_ref().filter(|_| shown)?;
+        let offered = [true, true, p.offered(), self.pieces.as_ref().is_some_and(pieces::OwnBlocks::can_edit)];
+        Some(toolbox::Shown { tab: self.tab(), offered, taking: self.taking })
+    }
+
     pub fn run_overlay(&mut self) -> Vec<UiAction> {
+        self.note_steps();
+        script::clear_spots();
         let s = &self.view.stats;
         let mut preview = format!("{} objects, compose {:.1} ms (upload {:.0} ms)", s.objects, s.compose_ms, s.upload_ms);
         if let Some(l) = self.latencies.last() {
@@ -2132,11 +2490,13 @@ impl App {
             preview: &preview,
             drive,
             helpers: self.show_grid,
-            undo: self.placing.as_ref().filter(|p| p.open).map(placing::Placing::can),
+            undo: self.args.objects.any().then(|| [true, false].map(|back| self.order.next(back, |k| self.can(k)[usize::from(!back)]).is_some())),
             labels: self.object_labels(),
+            region: self.region_shown(),
+            own: self.own_shown(),
         };
         let actions = match self.gfx.as_mut() {
-            Some(g) => g.overlay.frame(&self.state, &hud, self.replay.as_mut(), self.painter.as_mut(), self.placing.as_mut()),
+            Some(g) => g.overlay.frame(&self.state, &hud, self.replay.as_mut(), self.painter.as_mut(), self.placing.as_mut(), self.pieces.as_mut()),
             None => Vec::new(),
         };
         if gfx::CAR_SKIN_PREVIEW
@@ -2220,7 +2580,11 @@ pub fn start_camera(s: &EditorState) -> OrbitCamera {
     let v = s.start_view();
     let g = s.map.grid;
     let pivot = Vec3::new((v.cell[0] as f32 + 0.5) * g.square_size, (v.cell[1] as f32 + 0.5) * g.square_height, (v.cell[2] as f32 + 0.5) * g.square_size);
-    OrbitCamera::start(pivot, v.h_angle, v.v_angle, v.distance)
+    let mut c = OrbitCamera::start(pivot, v.h_angle, v.v_angle, v.distance);
+    if s.map.challenge.open_ground() {
+        c.dist_max *= (g.size[0].max(g.size[2]) as f32 / 32.0).max(1.0);
+    }
+    c
 }
 
 pub fn cell_center(s: &EditorState, c: [i32; 3]) -> Vec3 {
@@ -2231,6 +2595,42 @@ pub fn cell_center(s: &EditorState, c: [i32; 3]) -> Vec3 {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs the game packs"]
+    fn a_release_always_ends_the_drag_and_moves_never_place() {
+        let mut app = App::new(Args::default()).unwrap();
+        app.state.toolbar.select_name("StadiumDirt");
+        app.state.cursor.cell = [10, 9, 10];
+        app.simulate_button(MouseButton::Left, true);
+        let before = app.state.map.blocks().len();
+        app.simulate_button(MouseButton::Left, false);
+        // Terrain is painted when the button is let go.
+        let n = app.state.map.blocks().len();
+        assert_eq!(n, before + 1);
+        for x in 0..5 {
+            app.state.cursor.cell = [12 + x, 9, 10];
+            app.simulate_pointer(100.0 + 40.0 * f64::from(x), 300.0);
+        }
+        assert_eq!(app.state.map.blocks().len(), n, "no placing without a click");
+        app.state.area = Some(state::AreaDrag { rect: false, start: [5, 9, 5], end: [5, 9, 5] });
+        app.simulate_button(MouseButton::Left, false);
+        assert!(app.state.area.is_none(), "the release reaches the drag");
+    }
+
+    #[test]
+    #[ignore = "needs the game packs"]
+    fn leaving_asks_about_everything_that_would_be_lost() {
+        let mut app = App::new(Args::default()).unwrap();
+        assert!(!app.unsaved());
+        app.handle_action(UiAction::SetComments("fast".into()));
+        assert!(app.unsaved());
+        app.handle_action(UiAction::SetComments(String::new()));
+        assert!(!app.unsaved());
+        app.state.set_author_time(7390);
+        assert!(app.unsaved(), "the author time of a validation");
+        assert!(!app.holds_close(), "without a window nobody can answer");
+    }
 
     /// A German keyboard: Z is where the game's Y is.
     #[test]
@@ -2248,23 +2648,214 @@ mod input_tests {
         assert_eq!(app.state.map.blocks().len(), n + 1, "redo");
     }
 
+    /// Own blocks from the first click to the file and back, with the keys of the window; the original's editors keep them.
     #[test]
     #[ignore = "needs the game packs"]
-    fn a_release_always_ends_the_drag_and_moves_never_place() {
-        let mut app = App::new(Args::default()).unwrap();
-        app.state.toolbar.select_name("StadiumDirt");
-        app.state.cursor.cell = [10, 9, 10];
-        app.simulate_button(MouseButton::Left, true);
-        let n = app.state.map.blocks().len();
-        app.simulate_button(MouseButton::Left, false);
-        for x in 0..5 {
-            app.state.cursor.cell = [12 + x, 9, 10];
-            app.simulate_pointer(100.0 + 40.0 * f64::from(x), 300.0);
+    fn own_blocks_go_into_the_track_and_come_back() {
+        use pieces::{Act, Entry};
+        let tap = |app: &mut App, code: KeyCode, ctrl: bool| {
+            app.on_window_event(&WindowEvent::ModifiersChanged(if ctrl { ModifiersState::CONTROL.into() } else { Default::default() }));
+            app.on_key(code, true, false);
+            app.on_key(code, false, false);
+        };
+        let mut plain = App::new(Args::default()).unwrap();
+        assert!(plain.pieces.is_none());
+        plain.pieces_act(Act::Open(true));
+        assert!(!plain.pieces_open());
+
+        let mut app = App::new(Args { objects: placing::Tools::ALL, ..Args::default() }).unwrap();
+        let before = app.state.file_bytes().unwrap();
+        app.pieces_act(Act::Open(true));
+        assert!(app.pieces_open() && app.hides_cursor());
+        let [(name, ramp), ..] = script_pieces::examples();
+        let file = tmf_track3d::pieces::ModelFile::new(name, tmf_track3d::glb_write::write(&ramp).unwrap()).unwrap();
+        let ready = tmf_track3d::pieces::folder::Ready::of(Arc::new(file)).unwrap();
+        let id = ready.shape.file.id;
+        let o = app.pieces.as_mut().unwrap();
+        o.entries.insert(0, Entry { name: name.into(), path: None, ready });
+        o.pick(id);
+        o.place(tmf_track3d::pieces::Pose { position: glam::Vec3::new(500.5, 9.0, 480.25), ..Default::default() });
+        app.frame();
+        let with = app.state.file_bytes().unwrap();
+        assert!(with != before && tmf_editor::pieces_chunk::read(&with).unwrap().is_some());
+        let text = tmf_editor::mode_chunk::read(&with).unwrap().unwrap();
+        assert!(text.contains("blocks own"), "{text}");
+        assert!(String::from_utf8_lossy(&with).contains(r#"blocks="own""#));
+        tap(&mut app, KeyCode::KeyZ, true);
+        app.frame();
+        // The cost in the header may be known only now, so not every byte is compared.
+        let back = app.state.file_bytes().unwrap();
+        assert_eq!(tmf_editor::pieces_chunk::read(&back).unwrap(), None);
+        assert_eq!(tmf_editor::mode_chunk::read(&back).unwrap(), tmf_editor::mode_chunk::read(&before).unwrap());
+        assert!(!String::from_utf8_lossy(&back).contains("<opentmf"));
+        tap(&mut app, KeyCode::KeyY, true);
+        app.frame();
+        assert_eq!(tmf_editor::pieces_chunk::read(&app.state.file_bytes().unwrap()).unwrap(), tmf_editor::pieces_chunk::read(&with).unwrap());
+
+        let path = std::env::temp_dir().join(format!("own-{}.Challenge.Gbx", std::process::id()));
+        std::fs::write(&path, &with).unwrap();
+        for objects in [placing::Tools::default(), placing::Tools::ALL] {
+            let offered = objects.any();
+            let mut again = App::new(Args { objects, open: Some(path.clone()), ..Args::default() }).unwrap();
+            again.frame();
+            let o = again.pieces.as_ref().unwrap();
+            assert_eq!((o.pieces.list.len(), o.can_edit()), (1, offered));
+            assert_eq!(tmf_editor::pieces_chunk::read(&again.state.file_bytes().unwrap()).unwrap(), tmf_editor::pieces_chunk::read(&with).unwrap());
         }
-        assert_eq!(app.state.map.blocks().len(), n, "no placing without a click");
-        app.state.area = Some(state::AreaDrag { rect: false, start: [5, 9, 5], end: [5, 9, 5] });
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The free tools keep the bar of the game's blocks, and nothing of them stays behind when they are left.
+    #[test]
+    #[ignore = "needs the game packs"]
+    fn free_is_a_switch_beside_the_bar() {
+        use pieces::Act;
+        use toolbox::Tab;
+        let tap = |app: &mut App, code: KeyCode| {
+            app.on_key(code, true, false);
+            app.on_key(code, false, false);
+        };
+        let mut app = App::new(Args { objects: placing::Tools::ALL, ..Args::default() }).unwrap();
+        app.choose_tab(Tab::Free);
+        assert!(app.pieces_open() && !app.pieces.as_ref().unwrap().listed);
+        app.handle_action(UiAction::Entry(app.state.toolbar.entries()[1]));
+        assert!(app.pieces_open() && app.state.toolbar.depth == 1, "a folder of the game opens");
+        app.handle_action(UiAction::FolderUp);
+        assert!(app.pieces_open() && app.state.toolbar.depth == 0);
+        // The ground has no shape: told, not placed.
+        let ground = app.state.cat.blocks.values().find(|b| b.is_terrain()).unwrap().name.clone();
+        app.state.toolbar.select_name(&ground);
+        app.take_chosen();
+        assert!(app.pieces.as_ref().unwrap().notice.is_some() && app.pieces.as_ref().unwrap().held.is_none());
+        while app.state.toolbar.depth > 0 {
+            app.state.toolbar.up();
+        }
+        let n = app.state.toolbar.categories.len();
+        app.extra_folder(n + 1);
+        assert!(app.pieces.as_ref().unwrap().listed);
+        tap(&mut app, KeyCode::Escape);
+        assert!(app.pieces_open() && !app.pieces.as_ref().unwrap().listed, "first out of the folder");
+        // Looking around holds the cursor where it is.
+        app.handle_action(UiAction::Freelook);
+        assert!(app.alt());
+        app.choose_tab(Tab::Blocks);
+        assert!(!app.alt() && !app.hides_cursor() && app.tab() == Tab::Blocks);
+        app.handle_action(UiAction::Own(Act::List(true)));
+        assert!(app.pieces_open() && app.pieces.as_ref().unwrap().listed);
+        app.extra_folder(n);
+        assert!(app.tab() == Tab::Objects && !app.pieces_open());
+    }
+
+    /// The area tool by mouse and keys, as the window sends them; another track starts with the bans on.
+    #[test]
+    #[ignore = "needs the game packs"]
+    fn an_area_by_mouse_and_keys() {
+        use region_run::Mark;
+        let ctrl = |app: &mut App, on: bool| app.on_window_event(&WindowEvent::ModifiersChanged(if on { ModifiersState::CONTROL.into() } else { Default::default() }));
+        let tap = |app: &mut App, code: KeyCode| {
+            app.on_key(code, true, false);
+            app.on_key(code, false, false);
+        };
+        let mut plain = App::new(Args::default()).unwrap();
+        plain.state.cursor.cell = [10, 9, 10];
+        tap(&mut plain, KeyCode::KeyF);
+        tap(&mut plain, KeyCode::KeyB);
+        assert!(!plain.state.free_build && plain.region.mark == Mark::Off, "nothing of it without our additions");
+
+        let mut app = App::new(Args { objects: placing::Tools::ALL, ..Args::default() }).unwrap();
+        app.state.toolbar.select_name("StadiumPlatformRoad");
+        let n = app.state.map.blocks().len();
+        tap(&mut app, KeyCode::KeyB);
+        assert_eq!(app.region.mark, Mark::First);
+        // A drag.
+        app.state.cursor.cell = [10, 2, 10];
+        app.simulate_button(MouseButton::Left, true);
+        app.state.cursor.cell = [12, 2, 11];
         app.simulate_button(MouseButton::Left, false);
-        assert!(app.state.area.is_none(), "the release reaches the drag");
+        let r = region::Cells { lo: [10, 2, 10], hi: [12, 2, 11] };
+        assert_eq!(app.region.mark, Mark::Done(r));
+        assert_eq!(app.state.map.blocks().len(), n, "marking places nothing");
+        tap(&mut app, KeyCode::KeyL);
+        assert_eq!(app.state.map.blocks().len(), n + 6);
+        // Another block out of the bar, by number and by click; the area stays.
+        let chosen = app.state.toolbar.selected().map(str::to_string);
+        let blocks: Vec<usize> = (0..app.state.toolbar.entries().len().min(9)).collect();
+        let digits = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9];
+        let mut other = false;
+        for i in blocks {
+            tap(&mut app, digits[i]);
+            other |= app.state.toolbar.selected().map(str::to_string) != chosen;
+            assert_eq!(app.region.mark, Mark::Done(r), "digit {}", i + 1);
+        }
+        assert!(other, "the digits choose");
+        let entry = app.state.toolbar.entries()[0];
+        app.handle_action(UiAction::Entry(entry));
+        assert_eq!(app.region.mark, Mark::Done(r));
+        app.state.toolbar.select_name("StadiumPlatformRoad");
+        ctrl(&mut app, true);
+        tap(&mut app, KeyCode::KeyX);
+        assert_eq!(app.state.map.blocks().len(), n);
+        assert!(!app.state.erase, "cutting is not the eraser");
+        tap(&mut app, KeyCode::KeyV);
+        ctrl(&mut app, false);
+        // Half over the border: the part inside is set, the copy stays at the cursor.
+        app.state.cursor.cell = [30, 2, 20];
+        app.simulate_button(MouseButton::Left, true);
+        app.simulate_button(MouseButton::Left, false);
+        assert_eq!(app.state.map.blocks().len(), n + 4);
+        assert!(app.region.pasting && app.region.note.is_some());
+        app.state.undo();
+        app.state.cursor.cell = [20, 2, 20];
+        app.simulate_button(MouseButton::Left, true);
+        app.simulate_button(MouseButton::Left, false);
+        assert_eq!(app.state.map.blocks().len(), n + 6);
+        tap(&mut app, KeyCode::Escape);
+        // Two clicks with the space key.
+        tap(&mut app, KeyCode::Space);
+        app.state.cursor.cell = [22, 2, 21];
+        tap(&mut app, KeyCode::Space);
+        tap(&mut app, KeyCode::Delete);
+        assert_eq!(app.state.map.blocks().len(), n);
+        tap(&mut app, KeyCode::KeyU);
+        assert_eq!(app.state.map.blocks().len(), n + 6, "undo as ever");
+        // Too many at once wait for a second press.
+        app.region.mark = Mark::Done(region::Cells { lo: [0, 3, 0], hi: [31, 7, 31] });
+        tap(&mut app, KeyCode::KeyL);
+        assert_eq!(app.state.map.blocks().len(), n + 6);
+        tap(&mut app, KeyCode::KeyL);
+        assert!(app.state.map.blocks().len() > n + 500);
+        // One step at a time: another area, no area, the open folder, the question.
+        tap(&mut app, KeyCode::Escape);
+        assert_eq!(app.region.mark, Mark::First);
+        tap(&mut app, KeyCode::Escape);
+        assert_eq!(app.region.mark, Mark::Off);
+        tap(&mut app, KeyCode::KeyX);
+        assert!(app.state.erase);
+        tap(&mut app, KeyCode::Escape);
+        assert!(!app.state.erase);
+        // Undo takes back the last change, whoever made it.
+        let n = app.state.map.blocks().len();
+        app.choose_tab(toolbox::Tab::Objects);
+        assert!(app.region.mark == Mark::Off && app.tab() == toolbox::Tab::Objects);
+        app.handle_action(UiAction::Objects(placing::Act::Collide(true)));
+        app.choose_tab(toolbox::Tab::Blocks);
+        app.note_steps();
+        let collides = |app: &App| app.placing.as_ref().unwrap().collides();
+        assert!(collides(&app));
+        app.undo_step(true);
+        assert!(!collides(&app) && app.state.map.blocks().len() == n);
+        app.undo_step(true);
+        assert!(app.state.map.blocks().len() < n);
+        app.undo_step(false);
+        app.undo_step(false);
+        assert!(collides(&app) && app.state.map.blocks().len() == n);
+        tap(&mut app, KeyCode::KeyX);
+        assert!(app.state.erase, "the eraser's key without an area");
+        tap(&mut app, KeyCode::KeyF);
+        assert!(app.state.free_build);
+        let other = app.new_track("Other");
+        app.replace_state(other);
+        assert!(!app.state.free_build && app.region.mark == Mark::Off);
     }
 }
 

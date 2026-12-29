@@ -1,4 +1,4 @@
-//! Mods page: tiles of the built-in add-ons and of everything installed or on offer, which gather into a list beside the
+//! Mods page: tiles of everything installed or on offer and of the built-in game modes, which gather into a list beside the
 //! details of the one that was clicked (`mod_details.rs`); sources and ZIP behind "Manage" (`mod_manage.rs`).
 //! docs/PLUGIN-API.md 11.3. Own feature of OpenTMF, no counterpart in the original.
 
@@ -6,24 +6,24 @@ use egui::{Align, Align2, Color32, Id, Layout, Pos2, Rect, Sense, Stroke, Stroke
 use tmf_update::Version;
 
 use super::{addons, mod_details, mod_manage};
-use crate::app::LauncherState;
+use crate::app::{LauncherState, notice_line};
 use crate::mods::index::Offer;
 use crate::mods::origin::Origin;
 use crate::mods::{Confirm, IndexState, ModsState, Status, host_version};
 use crate::strings::mods as S;
 use crate::theme::{
-    ACCENT, ACCENT_LIGHT, BAD, BORDER, CARD_GAP, GOOD, H_SMALL, R_CARD, R_CONTROL, R_ROW, ROW_PAD, SURFACE_CARD, SURFACE_HOVER,
-    SURFACE_ROW, TEXT, TEXT_DIM, TEXT_MUTED, WARN, ty,
+    ACCENT, ACCENT_LIGHT, BAD, BORDER, CARD_GAP, GOOD, H_SMALL, INK, R_CONTROL, R_ROW, SURFACE_HOVER, SURFACE_ROW, TEXT, TEXT_DIM, TEXT_MUTED,
+    WARN, ty,
 };
 use crate::widgets::{
-    BtnSize, activated, alpha, banner, button, button_width, chip, draw_focus_ring, elided, font, r, text, text_field, toggle,
+    BtnSize, activated, alpha, banner, button, button_width, chip, draw_focus_ring, elided, font, r, semi, text, text_field, toggle,
 };
 
 /// Duration of the change between tiles and details.
 const SECONDS: f32 = 0.23;
 const TILE: (f32, f32) = (222.0, 52.0);
 const LIST_ROW: f32 = 44.0;
-const TOGGLE: f32 = 50.0;
+const TOGGLE: f32 = 42.0;
 const EMPTY_LINE: f32 = 20.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -115,6 +115,7 @@ pub(super) enum Action {
     Network(String, bool),
     SafeMode(bool),
     AutoUpdate(bool),
+    GameMenu(bool),
     AskEnable(String),
     AskRemove(String),
     RemoveData(bool),
@@ -193,6 +194,7 @@ pub(super) fn apply(st: &mut LauncherState, a: Action) {
         }
         Action::Network(id, on) => m.set_network(&id, on),
         Action::SafeMode(on) => m.set_safe_mode(on),
+        Action::GameMenu(on) => st.settings.interface.mod_menu = on,
         Action::AutoUpdate(on) => st.updater.set_mods_auto_update(on),
         Action::AskEnable(id) => m.confirm = Some(Confirm::Enable(id)),
         Action::AskRemove(id) => {
@@ -221,6 +223,26 @@ pub(super) fn apply(st: &mut LauncherState, a: Action) {
     }
 }
 
+/// For the start page. Plugins first: those that are on, the other installed ones, those the hub offers for this version.
+/// Then the game modes: those that are on, those that were, the others.
+pub(super) fn plugins_first(st: &LauncherState) -> Vec<Entry> {
+    let [horizon, external, mut own] = entries(st, Shown::All, "");
+    let hub = horizon.into_iter().filter(|e| !matches!(e.end, End::Install(Err(_))));
+    let mut all: Vec<Entry> = hub.chain(external.into_iter().filter(|e| !matches!(e.end, End::Install(_)))).collect();
+    all.sort_by_key(|e| match e.end {
+        End::Install(_) => 2,
+        _ => u8::from(!e.on() || e.held),
+    });
+    own.sort_by_key(|e| (!e.on(), !matches!(e.key, ModKey::Addon(id) if st.settings.addons.was_used(id))));
+    all.extend(own);
+    all
+}
+
+/// The names of what the next start of the game has.
+pub fn names_on(st: &LauncherState) -> Vec<String> {
+    entries(st, Shown::On, "").into_iter().flatten().filter(|e| !e.held).map(|e| e.name).collect()
+}
+
 fn notices(ui: &mut Ui, m: &ModsState, act: &mut Vec<Action>) {
     if m.running {
         banner(ui, WARN, TEXT, S::GAME_RUNNING());
@@ -229,26 +251,16 @@ fn notices(ui: &mut Ui, m: &ModsState, act: &mut Vec<Action>) {
         banner(ui, BAD, TEXT, &format!("{}: {e}", S::PROFILE_ERR()));
     }
     if let Some((ok, msg)) = &m.message {
-        let tint = if *ok { GOOD } else { BAD };
-        egui::Frame::new()
-            .fill(alpha(tint, 22))
-            .stroke(Stroke::new(1.0, alpha(tint, 95)))
-            .corner_radius(r(R_ROW))
-            .inner_margin(ROW_PAD)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 96.0).max(160.0);
-                    ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::LEFT), |ui| {
-                        ui.set_width(w);
-                        text(ui, msg, ty::CONTROL, TEXT);
-                    });
-                    if button(ui, S::BTN_CLOSE(), BtnSize::Small, false, true) {
-                        act.push(Action::CloseMessage);
-                    }
-                });
-            });
-        ui.add_space(CARD_GAP);
+        if notice_line(ui, if *ok { GOOD } else { BAD }, msg, &[(S::BTN_CLOSE(), false)], None).is_some() {
+            act.push(Action::CloseMessage);
+        }
     }
+}
+
+/// The next start of the game has a mod, a game mode or First Person, and with it the menu on Insert
+/// (`PluginHost::allow_menu`).
+pub(super) fn any_on(st: &LauncherState) -> bool {
+    st.settings.addons.in_menu() || !st.mods.profile.safe_mode() && st.mods.packages.iter().any(|p| st.mods.is_enabled(p))
 }
 
 /// The line above both views: what is new, the switch, "Update all" and "Manage".
@@ -257,10 +269,8 @@ fn top_bar(ui: &mut Ui, st: &LauncherState, managing: bool, act: &mut Vec<Action
     let n = m.updates().len();
     let (msg, color) = state_line(m, n);
     let full = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(full, 48.0), Sense::hover());
-    ui.painter().rect(rect, r(R_CARD), SURFACE_CARD, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-    let inner = rect.shrink2(vec2(10.0, 8.0));
-    let area = UiBuilder::new().id_salt("mods-top").max_rect(inner).layout(Layout::right_to_left(Align::Center));
+    let (rect, _) = ui.allocate_exact_size(vec2(full, H_SMALL), Sense::hover());
+    let area = UiBuilder::new().id_salt("mods-top").max_rect(rect).layout(Layout::right_to_left(Align::Center));
     let left = ui
         .scope_builder(area, |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -268,8 +278,8 @@ fn top_bar(ui: &mut Ui, st: &LauncherState, managing: bool, act: &mut Vec<Action
                 act.push(Action::Manage);
             }
             let label = if n > 0 { format!("{} ({n})", S::BTN_UPDATE_ALL()) } else { S::BTN_UPDATE_ALL().to_string() };
-            let can = n > 0 && m.can_change_files() && !m.busy();
-            if button_hint(ui, &label, true, can, m.running.then(S::ONLY_GAME_CLOSED)) {
+            let can = n > 0 && m.can_install() && !m.busy();
+            if button_hint(ui, &label, true, can, m.running.then(S::UPDATE_WAITS)) {
                 act.push(Action::UpdateAll);
             }
             // TM Horizon manages the mods of an install it updates (install.json `updates`), so there is no switch then.
@@ -282,12 +292,23 @@ fn top_bar(ui: &mut Ui, st: &LauncherState, managing: bool, act: &mut Vec<Action
                 }
                 text(ui, S::AUTO_UPDATE(), ty::CONTROL, TEXT_DIM).on_hover_text(S::AUTO_UPDATE_HINT());
             }
+            let forced = any_on(st);
+            if forced {
+                // Nothing to switch, and the words say why.
+                text(ui, S::MOD_MENU_ON(), ty::CONTROL, TEXT_DIM).on_hover_text(S::MOD_MENU_FORCED());
+            } else {
+                let mut on = st.settings.interface.mod_menu;
+                if toggle(ui, &mut on) {
+                    act.push(Action::GameMenu(on));
+                }
+                text(ui, S::MOD_MENU(), ty::CONTROL, TEXT_DIM).on_hover_text(S::MOD_MENU_HINT());
+            }
             ui.min_rect().left()
         })
         .inner;
-    let line = elided(ui, &msg, ty::CONTROL, color, (left - rect.left() - 32.0).max(40.0));
-    ui.painter().galley(pos2(rect.left() + 16.0, rect.center().y - line.size().y / 2.0), line, color);
-    ui.add_space(CARD_GAP);
+    let line = elided(ui, &msg, ty::CONTROL, color, (left - rect.left() - 16.0).max(40.0));
+    ui.painter().galley(pos2(rect.left(), rect.center().y - line.size().y / 2.0), line, color);
+    ui.add_space(14.0);
 }
 
 fn state_line(m: &ModsState, updates: usize) -> (String, Color32) {
@@ -343,13 +364,7 @@ impl Entry {
     }
 }
 
-/// The two sections, filtered: what belongs to OpenTMF, then installed packages and what the index offers beyond them.
-/// What is there to switch, in the sections of the page.
-pub(super) fn installed(st: &LauncherState) -> [Vec<Entry>; 3] {
-    entries(st, Shown::All, "").map(|s| s.into_iter().filter(|e| !matches!(e.end, End::Install(_))).collect())
-}
-
-/// The three sections: built in, from the TM Horizon hub, from anywhere else.
+/// The three sections: from the TM Horizon hub, from anywhere else, the game modes of OpenTMF.
 fn entries(st: &LauncherState, shown: Shown, query: &str) -> [Vec<Entry>; 3] {
     let m = &st.mods;
     let query = query.trim().to_lowercase();
@@ -362,7 +377,7 @@ fn entries(st: &LauncherState, shown: Shown, query: &str) -> [Vec<Entry>; 3] {
         };
         by_state && e.name.to_lowercase().contains(&query)
     };
-    let own = tmf_ui::addons::ALL.iter().map(|a| Entry {
+    let own = tmf_ui::addons::modes().map(|a| Entry {
         key: ModKey::Addon(a.id),
         name: a.name.into(),
         face: Face::Addon(a.id),
@@ -376,6 +391,7 @@ fn entries(st: &LauncherState, shown: Shown, query: &str) -> [Vec<Entry>; 3] {
             Status::Failed(_) => Some((S::BADGE_FAILED(), BAD)),
             _ if m.asks.iter().any(|a| a.new.id == p.folder) => Some((S::NOTE_ASKS(), WARN)),
             Status::NeedsRestart => Some((S::BADGE_RESTART(), WARN)),
+            _ if m.waiting.contains_key(&p.folder) => Some((S::NOTE_WAITS(), WARN)),
             _ => m.update_for(p).map(|_| (S::NOTE_UPDATE(), ACCENT_LIGHT)),
         };
         Entry {
@@ -397,7 +413,7 @@ fn entries(st: &LauncherState, shown: Shown, query: &str) -> [Vec<Entry>; 3] {
         held: false,
     });
     let [horizon, external] = [true, false].map(|hub| installed(hub).chain(offered(hub)).filter(&fits).collect());
-    [own.filter(&fits).collect(), horizon, external]
+    [horizon, external, own.filter(&fits).collect()]
 }
 
 /// Places of the entries of all sections, of their headings and of the line that stands for an empty one, from the top left corner of the scrolled content.
@@ -453,11 +469,11 @@ fn views(ui: &mut Ui, body: Rect, st: &LauncherState, v: &mut ModsView, act: &mu
     let details = Rect::from_min_max(pos2(panel.right() + CARD_GAP, body.top()), body.max);
     // The tools change their place at once; everything else travels.
     let grid_area = Rect::from_min_max(pos2(body.left(), body.top() + H_SMALL + 10.0), body.max);
-    let list_area = Rect::from_min_max(pos2(panel.left() + 8.0, panel.top() + 2.0 * H_SMALL + 22.0), panel.max - vec2(8.0, 8.0));
+    let list_area = Rect::from_min_max(pos2(panel.left(), panel.top() + 2.0 * H_SMALL + 16.0), panel.max);
     let open = v.open.is_some();
     if open {
-        ui.painter().rect(panel, r(R_CARD), SURFACE_CARD, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-        tools(ui, panel.shrink(10.0), v, true, st, act);
+        ui.painter().vline(panel.right() + CARD_GAP / 2.0, panel.y_range(), Stroke::new(1.0, BORDER));
+        tools(ui, panel, v, true, st, act);
     } else {
         tools(ui, body, v, false, st, act);
     }
@@ -478,6 +494,7 @@ fn views(ui: &mut Ui, body: Rect, st: &LauncherState, v: &mut ModsView, act: &mu
 
     if v.t > 0.0 && v.t < 1.0 {
         moving(ui, body, st, v, &all, (&grid, grid_area), (&list, list_area), details);
+        crate::turning::hold(ui);
         return;
     }
     let (at, area, target_y, id) = if open { (&list, list_area, v.list_y, "mods-list") } else { (&grid, grid_area, v.grid_y, "mods-grid") };
@@ -507,10 +524,10 @@ fn views(ui: &mut Ui, body: Rect, st: &LauncherState, v: &mut ModsView, act: &mu
             })
         })
         .inner;
+    crate::turning::note(ui, &out);
     if open {
         v.list_y = out.state.clamped_offset().y;
         let area = UiBuilder::new().id_salt("mod-details").max_rect(details);
-        ui.painter().rect(details, r(R_CARD), SURFACE_CARD, Stroke::new(1.0, BORDER), StrokeKind::Inside);
         if let Some(key) = &v.open {
             ui.scope_builder(area, |ui| mod_details::show(ui, st, key, act));
         }
@@ -547,7 +564,7 @@ fn moving(ui: &mut Ui, body: Rect, st: &LauncherState, v: &ModsView, all: &[&Ent
     let mut inside = ui.new_child(UiBuilder::new().id_salt("mod-growing").max_rect(rect));
     inside.set_clip_rect(ui.clip_rect().intersect(rect));
     inside.set_opacity((v.t * 4.0).min(1.0));
-    inside.painter().rect(rect, r(R_CARD), crate::theme::BG_BOTTOM, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    inside.painter().rect(rect, r(R_ROW), INK, Stroke::new(1.0, BORDER.gamma_multiply(1.0 - t)), StrokeKind::Inside);
     // Laid out at its full size from the start, so no line of text breaks anew on the way.
     let area = UiBuilder::new().id_salt("mod-details").max_rect(Rect::from_min_size(rect.min, details.size()));
     inside.multiply_opacity(((v.t - 0.35) / 0.65).clamp(0.0, 1.0));
@@ -561,16 +578,16 @@ fn cell_id(key: &ModKey) -> Id {
 fn heads(ui: &Ui, min: Pos2, at: &Places, list: bool, m: &ModsState) {
     let p = ui.painter();
     let off = m.profile.safe_mode();
-    let notes = [(S::PREVIEW(), ACCENT_LIGHT), ("", TEXT_DIM), (S::UNCHECKED(), TEXT_DIM)];
-    for (i, (y, name)) in at.heads.iter().zip([S::SEC_OWN(), S::SEC_HORIZON(), S::SEC_EXTERNAL()]).enumerate() {
+    let notes = [(S::HORIZON_SUB(), TEXT_DIM), (S::UNCHECKED(), TEXT_DIM), (S::ADDON_SUB(), ACCENT_LIGHT)];
+    for (i, (y, name)) in at.heads.iter().zip([S::SEC_HORIZON(), S::SEC_EXTERNAL(), S::SEC_OWN()]).enumerate() {
         let Some(y) = y else { continue };
-        let (size, color, x) = if list { (ty::SMALL, TEXT_MUTED, 8.0) } else { (ty::BODY, TEXT, 0.0) };
-        let pos = min + vec2(x, y + if list { 8.0 } else { 4.0 });
-        let name = p.text(pos, Align2::LEFT_TOP, name, font(size), color);
-        let (note, tint) = if off && i > 0 { (S::ALL_OFF(), WARN) } else { notes[i] };
+        let (look, color, x) = if list { (font(ty::SMALL), TEXT_MUTED, 8.0) } else { (semi(ty::BODY), TEXT, 0.0) };
+        let pos = min + vec2(x, y + 4.0);
+        let name = p.text(pos, Align2::LEFT_TOP, name, look, color);
+        let (note, tint) = if off && i < 2 { (S::ALL_OFF(), WARN) } else { notes[i] };
         p.text(pos2(name.right() + 8.0, name.center().y), Align2::LEFT_CENTER, note, font(ty::SMALL), tint);
     }
-    for (y, line) in at.lines.iter().zip(["", empty_hub(m), S::EMPTY_EXTERNAL()]) {
+    for (y, line) in at.lines.iter().zip([empty_hub(m), S::EMPTY_EXTERNAL(), ""]) {
         if let Some(y) = y {
             p.text(min + vec2(0.0, *y), Align2::LEFT_TOP, line, font(ty::CONTROL), TEXT_MUTED);
         }
@@ -661,9 +678,8 @@ fn cell(ui: &mut Ui, rect: Rect, e: &Entry, selected: bool, list: f32, m: &ModsS
     let radius = if list > 0.5 { R_CONTROL } else { R_ROW };
     let p = ui.painter();
     p.rect_filled(rect, r(radius), SURFACE_ROW.gamma_multiply(1.0 - list));
-    p.rect_stroke(rect, r(radius), Stroke::new(1.0, BORDER.gamma_multiply(1.0 - list)), StrokeKind::Inside);
     if selected {
-        p.rect(rect, r(radius), alpha(ACCENT, (58.0 * list) as u8), Stroke::new(1.0, alpha(ACCENT_LIGHT, (110.0 * list) as u8)), StrokeKind::Inside);
+        p.rect_filled(rect, r(radius), alpha(ACCENT, (72.0 * list) as u8));
     } else if resp.hovered() {
         p.rect_filled(rect, r(radius), SURFACE_HOVER);
     }
@@ -731,9 +747,9 @@ pub(super) fn switch(key: &ModKey, on: bool) -> Action {
 pub(super) fn install_button<'a>(ui: &mut Ui, offer: Result<&'a Offer, &Version>, label: &str, m: &ModsState) -> Option<&'a Offer> {
     let hint = match &offer {
         Err(v) => Some(needs(v)),
-        Ok(_) => m.running.then(|| S::ONLY_GAME_CLOSED().to_string()),
+        Ok(o) => (m.running && m.installed(&o.id).is_some()).then(|| S::UPDATE_WAITS().to_string()),
     };
-    let can = offer.is_ok() && m.can_change_files() && !m.busy();
+    let can = offer.is_ok() && m.can_install() && !m.busy();
     let clicked = button_hint(ui, label, true, can, hint.as_deref());
     offer.ok().filter(|_| clicked)
 }
@@ -847,7 +863,8 @@ mod tests {
         fn new() -> Page {
             let mut st = LauncherState::new(true);
             sample(&mut st.mods);
-            let mut p = Page { ctx: egui::Context::default(), st, now: 0.0 };
+            st.set_edition(crate::edition::Edition::Mods);
+            let mut p = Page { ctx: crate::theme::context(), st, now: 0.0 };
             p.frames(3);
             p
         }
@@ -923,7 +940,7 @@ mod tests {
 
     #[test]
     fn the_change_takes_its_time_can_be_turned_around_and_then_rests() {
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::context();
         let mut v = ModsView::default();
         let mut now = 0.0;
         let mut frame = |v: &mut ModsView, animate: bool| {
@@ -957,22 +974,68 @@ mod tests {
         let mut st = LauncherState::new(true);
         sample(&mut st.mods);
         let names = |st: &LauncherState, shown, q: &str| entries(st, shown, q).map(|s| s.into_iter().map(|e| e.name).collect::<Vec<_>>());
-        let [own, horizon, external] = names(&st, Shown::All, "");
-        assert_eq!(own.len(), tmf_ui::addons::ALL.len());
+        let [horizon, external, own] = names(&st, Shown::All, "");
+        assert_eq!(own, ["Kart Items", "Portals", "Co-op", "Car Football"]);
         assert_eq!(horizon, ["Input View", "Checkpoint Splits and Best Times", "Evening Look", "Track Map"], "not installed ones last");
         assert_eq!(external, ["Random Tracks", "Old Plugin", "Wet Road"]);
-        assert_eq!(names(&st, Shown::Updates, ""), [vec![], vec!["Input View".to_string(), "Checkpoint Splits and Best Times".into()], vec![]]);
-        assert_eq!(names(&st, Shown::All, " track "), [vec!["3D Tracks".to_string()], vec!["Track Map".into()], vec!["Random Tracks".into()]]);
+        assert_eq!(names(&st, Shown::Updates, ""), [vec!["Input View".to_string(), "Checkpoint Splits and Best Times".into()], vec![], vec![]]);
+        assert_eq!(names(&st, Shown::All, " track "), [vec!["Track Map".to_string()], vec!["Random Tracks".into()], vec![]]);
+        assert_eq!(names(&st, Shown::All, "portal")[2], ["Portals"]);
         st.settings.addons.set("coop", true);
-        assert_eq!(names(&st, Shown::On, "")[0], ["Co-op"]);
-        assert_eq!(names(&st, Shown::Off, "")[2], ["Random Tracks"]);
+        assert_eq!(names(&st, Shown::On, "")[2], ["Co-op"]);
+        assert_eq!(names(&st, Shown::Off, "")[1], ["Random Tracks"]);
         // Switched off together they keep their choices; the built-in ones go on.
         let choices = |st: &LauncherState| entries(st, Shown::On, "").map(|s| s.into_iter().map(|e| (e.name, e.held)).collect::<Vec<_>>());
         let before = choices(&st);
         st.mods.profile.set_safe_mode(true);
         let after = choices(&st);
-        assert_eq!(after[0], before[0]);
-        assert_eq!(after[1], before[1].iter().map(|(name, _)| (name.clone(), true)).collect::<Vec<_>>());
+        assert_eq!(after[2], before[2]);
+        assert_eq!(after[0], before[0].iter().map(|(name, _)| (name.clone(), true)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_start_page_has_plugins_first_and_only_modes_after_them() {
+        let mut st = LauncherState::new(true);
+        let names = |st: &LauncherState| plugins_first(st).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(&st), ["Kart Items", "Portals", "Co-op", "Car Football"], "no plugins at all");
+        st.settings.addons.set("portal", true);
+        st.settings.addons.set("portal", false);
+        st.settings.addons.set("football", true);
+        let modes = ["Car Football", "Portals", "Kart Items", "Co-op"];
+        assert_eq!(names(&st), modes);
+        sample(&mut st.mods);
+        let plugins = ["Input View", "Checkpoint Splits and Best Times", "Evening Look", "Random Tracks", "Old Plugin", "Track Map"];
+        assert_eq!(names(&st), [&plugins[..], &modes].concat(), "on, off or failed, then what only the hub has");
+        st.mods.offers.iter_mut().for_each(|o| o.min_host = Version::parse("99.0.0"));
+        assert!(!names(&st).iter().any(|n| n == "Track Map"), "nothing that needs a newer OpenTMF");
+        st.mods.packages.clear();
+        assert_eq!(names(&st), modes);
+    }
+
+    #[test]
+    fn only_mods_and_game_modes_are_counted() {
+        let mut st = LauncherState::new(true);
+        for id in ["machines", "track3d", "collision", "firstperson"] {
+            st.settings.addons.set(id, true);
+        }
+        assert!(names_on(&st).is_empty());
+        st.settings.addons.set("kart", true);
+        sample(&mut st.mods);
+        assert_eq!(names_on(&st), ["Input View", "Checkpoint Splits and Best Times", "Evening Look", "Kart Items"]);
+    }
+
+    #[test]
+    fn the_menu_in_the_game_comes_with_the_first_mod() {
+        let mut st = LauncherState::new(true);
+        assert!(!any_on(&st) && !st.settings.interface.mod_menu, "plain by default");
+        st.settings.addons.set("kart", true);
+        assert!(any_on(&st));
+        st.settings.addons.set("kart", false);
+        assert!(!any_on(&st), "used once is not on");
+        sample(&mut st.mods);
+        assert!(any_on(&st));
+        st.mods.profile.set_safe_mode(true);
+        assert!(!any_on(&st), "all switched off above the tiles");
     }
 
     #[test]
@@ -981,7 +1044,12 @@ mod tests {
         p.st.mods.profile.set_enabled("old", "0.1.0", false);
         p.st.mods_view.open(ModKey::Mod("old".into()));
         p.frames(30);
-        p.click(egui::pos2(980.0 - 43.0, 91.0));
+        // The switch stands at the right end of the header, below the line about updates.
+        for y in (50..130).step_by(10) {
+            if p.st.mods.confirm.is_none() {
+                p.click(egui::pos2(980.0 - 24.0, y as f32));
+            }
+        }
         assert_eq!(p.st.mods.confirm, Some(Confirm::Enable("old".into())));
     }
 
@@ -993,6 +1061,9 @@ mod tests {
             p.st.mods_view.open(key);
             p.frames(2);
         }
+        p.st.mods_view.open(ModKey::Mod("old".into()));
+        p.frames(2);
+        assert!(p.st.mods_view.open.is_some());
         p.st.mods.packages.clear();
         p.st.mods.offers.clear();
         p.frames(2);

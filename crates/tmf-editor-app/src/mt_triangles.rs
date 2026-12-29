@@ -6,6 +6,7 @@ use egui::{Color32, Pos2, Rect, Sense, Vec2};
 use tmf_gbx::mediatracker::{Block, Triangles};
 use tmf_media::edit;
 
+use crate::chooser;
 use crate::painter::{hsv, to_hsv};
 use crate::replay::ReplayMode;
 
@@ -49,10 +50,6 @@ fn block(rm: &mut ReplayMode, at: At) -> Option<&mut Triangles> {
         Block::Triangles2D(t) => Some(t),
         _ => None,
     }
-}
-
-fn to_color(c: [f32; 4]) -> [u8; 3] {
-    [0, 1, 2].map(|i| (c[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
 }
 
 fn to_view(p: Pos2, view: Rect) -> [f32; 2] {
@@ -102,7 +99,7 @@ impl View {
         if let [one] = self.selected[..]
             && let Some(c) = tri.colors.get(one)
         {
-            self.hsv = to_hsv(to_color(*c));
+            self.hsv = to_hsv(chooser::to_bytes(c));
         }
     }
 
@@ -111,9 +108,7 @@ impl View {
         let c = hsv(self.hsv.0, self.hsv.1, self.hsv.2);
         for &i in &self.selected {
             if let Some(v) = tri.colors.get_mut(i) {
-                for (a, b) in v.iter_mut().zip(c) {
-                    *a = f32::from(b) / 255.0;
-                }
+                v[..3].copy_from_slice(&chooser::to_floats(c));
             }
         }
     }
@@ -146,7 +141,7 @@ impl View {
         let resp = ui.interact(view, egui::Id::unique("mt-triangles"), Sense::click_and_drag());
         let (pos, down, up, right, add, take) = ui.input(|i| {
             let p = &i.pointer;
-            (p.interact_pos(), p.primary_pressed(), p.primary_released(), p.secondary_pressed(), i.modifiers.shift || i.modifiers.ctrl, i.modifiers.alt)
+            (p.interact_pos(), p.primary_pressed(), p.primary_released(), p.secondary_pressed(), i.modifiers.shift, i.modifiers.alt)
         });
         let over = resp.contains_pointer();
         if let Some(p) = pos {
@@ -171,8 +166,8 @@ impl View {
         self.draw(ui, rm, at, view, pos.filter(|_| over));
     }
 
-    /// analysis of the original executable: a click on a corner or a box selects, replacing, adding (Shift or
-    /// Ctrl; which of them the original takes is not read) or removing (Alt); in delete mode the selection goes.
+    /// analysis of the original executable: a click on a corner or a box selects, replacing, adding (Shift) or
+    /// removing (Alt); in delete mode the selection goes.
     fn select_ui(&mut self, rm: &mut ReplayMode, at: At, view: Rect, p: Pos2, (down, up): (bool, bool), (add, take): (bool, bool)) {
         let q = to_view(p, view);
         let Some(tri) = block(rm, at) else { return };
@@ -284,34 +279,26 @@ impl View {
         }
     }
 
-    /// Colour chooser (`CControlColorChooser2`) of the selected corners: hue bar and saturation/value field.
-    pub fn chooser_ui(&mut self, ui: &mut egui::Ui, rm: &mut ReplayMode, at: At, hue: Rect, sv: Rect) {
+    /// Colour chooser of the selected corners.
+    pub fn chooser_ui(&mut self, ui: &mut egui::Ui, rm: &mut ReplayMode, at: At, parts: (Rect, Rect)) {
         if self.selected.is_empty() {
             return;
         }
-        let unit = Vec2::new(sv.width() / 0.25, sv.height() / 0.175);
-        crate::painter::draw_chooser(ui.painter(), hue, sv, unit, self.hsv);
-        let mut hit = false;
-        for (rect, id) in [(hue, "mt-tri-hue"), (sv, "mt-tri-sv")] {
-            let r = ui.interact(rect, egui::Id::unique(id), Sense::click_and_drag());
-            if r.drag_started() || r.clicked() {
-                rm.checkpoint();
-            }
-            if (r.dragged() || r.clicked())
-                && let Some(q) = r.interact_pointer_pos()
-            {
-                let x = ((q.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                if id == "mt-tri-hue" {
-                    self.hsv.0 = x;
-                } else {
-                    self.hsv.1 = x;
-                    self.hsv.2 = 1.0 - ((q.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-                }
-                hit = true;
-            }
+        let c = chooser::ui(ui, parts, &mut self.hsv, "mt-tri-colour", true);
+        if c.begins {
+            rm.checkpoint();
         }
-        if hit && let Some(tri) = block(rm, at) {
+        if c.changed && let Some(tri) = block(rm, at) {
             self.paint(tri);
+        }
+    }
+
+    /// The line under the time line while the pointer is in the view (msgids of analysis of the original executable).
+    pub fn tip(&self) -> &'static str {
+        match self.mode {
+            Mode::Move => "$ff0LeftClick$fff to select & move, $ff0Shift+LeftClick$fff to add,  $ff0Alt+LeftClick$fff to remove",
+            Mode::Delete => "$ff0LeftClick$fff to delete",
+            Mode::Create => "$ff0Left click$fff add vertex, ",
         }
     }
 

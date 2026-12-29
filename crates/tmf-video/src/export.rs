@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::accum::Accumulator;
+use crate::accum::{Accumulator, OutputFormat};
 use crate::audio::AudioTrack;
 use crate::encoder::{VideoEncoder, open_encoder, open_encoder_or_fallback};
 use crate::error::{Result, VideoError};
 use crate::settings::ExportSettings;
 use crate::source::{ConvertSpec, FrameBuffer, FrameSource};
-use crate::timing::FramePlan;
+use crate::timing::{FramePlan, SubFrame};
 use crate::worker::EncodeWorker;
 
 /// Converted frames a source may have queued on the GPU before the export waits for the oldest: the CPU
@@ -52,139 +52,189 @@ pub struct ExportReport {
     pub note: Option<String>,
 }
 
-/// Runs a complete export. `audio` is cut or zero-padded to the video's exact length.
-pub fn run_export(
-    settings: &ExportSettings,
-    source: &mut dyn FrameSource,
-    mut audio: Option<AudioTrack>,
-    mut ctl: ExportControl,
-) -> Result<ExportReport> {
-    settings.validate()?;
-    if let Some(a) = audio.as_mut() {
-        if a.sample_rate == 0 || a.channels == 0 {
-            return Err(VideoError::Settings("audio track has no sample rate or channels".into()));
-        }
-        a.fit_to(settings.audio_frames(a.sample_rate));
-    }
-    let (encoder, settings, note): (Box<dyn VideoEncoder>, ExportSettings, Option<String>) = if ctl.fallback_to_png {
-        open_encoder_or_fallback(settings, audio)?
-    } else {
-        (open_encoder(settings, audio)?, settings.clone(), None)
-    };
-    let mut report = drive(&settings, source, encoder, &mut ctl)?;
-    report.note = note;
-    Ok(report)
+/// A running export that is driven from outside, one video frame at a time, so that a window keeps answering meanwhile.
+/// Dropped before [`Export::finish`] it stops and removes what it has written.
+pub struct Export {
+    settings: ExportSettings,
+    worker: EncodeWorker,
+    out_format: OutputFormat,
+    plan: FramePlan,
+    note: Option<String>,
+    opened: Instant,
+    started: Option<Instant>,
+    /// The source averages and converts itself.
+    converted: bool,
+    next: u64,
+    done: u64,
+    sub_frames: u64,
+    subs: Vec<SubFrame>,
+    cpu: Option<(Accumulator, FrameBuffer)>,
 }
 
-fn drive(
-    settings: &ExportSettings,
-    source: &mut dyn FrameSource,
-    encoder: Box<dyn VideoEncoder>,
-    ctl: &mut ExportControl,
-) -> Result<ExportReport> {
-    let format = source.format();
-    let out_format = encoder.input_format();
-    let frame_bytes = out_format.frame_bytes(settings.width, settings.height);
-    let mut worker = EncodeWorker::spawn(encoder, frame_bytes, settings.queue_depth);
-    let plan = FramePlan::new(settings);
-    let mut converted = false;
-    let mut run = || -> Result<u64> {
-        source.prepare(settings.width, settings.height)?;
-        let started = Instant::now();
-        let total = plan.frames();
-        let mut report = |done: u64| {
-            if let Some(cb) = ctl.on_progress.as_mut() {
-                let elapsed = started.elapsed();
-                let fps = done as f64 / elapsed.as_secs_f64().max(1e-9);
-                cb(&Progress {
-                    frame: done,
-                    total_frames: total,
-                    elapsed,
-                    frames_per_s: fps,
-                    eta: Duration::from_secs_f64((total - done) as f64 / fps.max(1e-9)),
-                });
+impl Export {
+    /// Opens the encoder; that tries out the graphics card's encoders and can take a second. `audio` is cut or
+    /// zero-padded to the video's exact length.
+    pub fn open(settings: &ExportSettings, mut audio: Option<AudioTrack>, fallback_to_png: bool) -> Result<Export> {
+        settings.validate()?;
+        if let Some(a) = audio.as_mut() {
+            if a.sample_rate == 0 || a.channels == 0 {
+                return Err(VideoError::Settings("audio track has no sample rate or channels".into()));
             }
-        };
-        let cancelled = || ctl.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
-        let mut sub_total = 0u64;
-        let spec = ConvertSpec {
-            width: settings.width,
-            height: settings.height,
-            format: out_format,
-            dither: settings.dither,
-            average_in_linear: settings.average_in_linear,
-        };
-        if settings.source_converts && source.begin_converted(&spec)? {
-            converted = true;
-            let mut received = 0u64;
-            let mut receive = |source: &mut dyn FrameSource| -> Result<()> {
-                let mut out = worker.acquire()?;
-                let n = source.receive_frame(&mut out)?;
-                if n != received {
-                    return Err(VideoError::Source(format!("frame {n} arrived, {received} expected")));
-                }
-                worker.submit(out)?;
-                received += 1;
-                report(received);
-                Ok(())
-            };
-            let mut subs = Vec::new();
-            for frame in 0..total {
-                if cancelled() {
-                    return Err(VideoError::Cancelled);
-                }
-                subs.clear();
-                subs.extend(plan.sub_frames(frame));
-                source.submit_frame(frame, &subs)?;
-                sub_total += subs.len() as u64;
-                while source.frames_in_flight() > FRAMES_IN_FLIGHT {
-                    receive(source)?;
-                }
-            }
-            while source.frames_in_flight() > 0 {
-                receive(source)?;
-            }
-            return Ok(sub_total);
+            a.fit_to(settings.audio_frames(a.sample_rate));
         }
-        let mut accum = Accumulator::new(settings.width, settings.height, settings.average_in_linear);
-        let mut buf = FrameBuffer::new(settings.width, settings.height, format.pixel);
-        for frame in 0..total {
-            if cancelled() {
+        let (encoder, settings, note): (Box<dyn VideoEncoder>, ExportSettings, Option<String>) = if fallback_to_png {
+            open_encoder_or_fallback(settings, audio)?
+        } else {
+            (open_encoder(settings, audio)?, settings.clone(), None)
+        };
+        let out_format = encoder.input_format();
+        let frame_bytes = out_format.frame_bytes(settings.width, settings.height);
+        let worker = EncodeWorker::spawn(encoder, frame_bytes, settings.queue_depth);
+        Ok(Export {
+            plan: FramePlan::new(&settings),
+            settings,
+            worker,
+            out_format,
+            note,
+            opened: Instant::now(),
+            started: None,
+            converted: false,
+            next: 0,
+            done: 0,
+            sub_frames: 0,
+            subs: Vec::new(),
+            cpu: None,
+        })
+    }
+
+    pub fn settings(&self) -> &ExportSettings {
+        &self.settings
+    }
+
+    pub fn progress(&self) -> Progress {
+        let total = self.plan.frames();
+        let elapsed = self.started.map_or(Duration::ZERO, |s| s.elapsed());
+        let fps = self.done as f64 / elapsed.as_secs_f64().max(1e-9);
+        Progress {
+            frame: self.done,
+            total_frames: total,
+            elapsed,
+            frames_per_s: fps,
+            eta: Duration::from_secs_f64((total - self.done) as f64 / fps.max(1e-9)),
+        }
+    }
+
+    fn start(&mut self, source: &mut dyn FrameSource) -> Result<()> {
+        let s = &self.settings;
+        source.prepare(s.width, s.height)?;
+        self.started = Some(Instant::now());
+        let spec = ConvertSpec {
+            width: s.width,
+            height: s.height,
+            format: self.out_format,
+            dither: s.dither,
+            average_in_linear: s.average_in_linear,
+        };
+        self.converted = s.source_converts && source.begin_converted(&spec)?;
+        if !self.converted {
+            self.cpu = Some((Accumulator::new(s.width, s.height, s.average_in_linear), FrameBuffer::new(s.width, s.height, source.format().pixel)));
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, source: &mut dyn FrameSource) -> Result<()> {
+        let mut out = self.worker.acquire()?;
+        let n = source.receive_frame(&mut out)?;
+        if n != self.done {
+            return Err(VideoError::Source(format!("frame {n} arrived, {} expected", self.done)));
+        }
+        self.worker.submit(out)?;
+        self.done += 1;
+        Ok(())
+    }
+
+    /// Renders the next video frame, or fetches one the source still works on. `false`: the encoder has them all.
+    pub fn step(&mut self, source: &mut dyn FrameSource) -> Result<bool> {
+        if self.started.is_none() {
+            self.start(source)?;
+        }
+        let frame = self.next;
+        if frame >= self.plan.frames() {
+            if self.converted && source.frames_in_flight() > 0 {
+                self.receive(source)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        self.next += 1;
+        self.subs.clear();
+        self.subs.extend(self.plan.sub_frames(frame));
+        self.sub_frames += self.subs.len() as u64;
+        let Some((accum, buf)) = self.cpu.as_mut() else {
+            source.submit_frame(frame, &self.subs)?;
+            while source.frames_in_flight() > FRAMES_IN_FLIGHT {
+                self.receive(source)?;
+            }
+            return Ok(true);
+        };
+        accum.clear();
+        let format = source.format();
+        for sub in &self.subs {
+            source.render(sub, buf)?;
+            accum.add(buf, format)?;
+        }
+        let mut out = self.worker.acquire()?;
+        accum.resolve(self.out_format, self.settings.dither, frame, &mut out)?;
+        self.worker.submit(out)?;
+        self.done += 1;
+        Ok(true)
+    }
+
+    /// Waits for the encoder and closes the file (with sound: joins picture and sound).
+    pub fn finish(self) -> Result<ExportReport> {
+        let s = self.worker.finish()?;
+        let description = if self.converted { format!("{}, averaged and converted on the GPU", s.description) } else { s.description };
+        Ok(ExportReport {
+            frames: s.frames,
+            sub_frames: self.sub_frames,
+            output: s.output,
+            description,
+            command: s.command,
+            bytes: s.bytes,
+            elapsed: self.opened.elapsed(),
+            note: self.note,
+        })
+    }
+
+    /// Stops and removes what was written.
+    pub fn abort(self) {
+        self.worker.abort();
+    }
+}
+
+/// Runs a complete export. `audio` is cut or zero-padded to the video's exact length.
+pub fn run_export(settings: &ExportSettings, source: &mut dyn FrameSource, audio: Option<AudioTrack>, mut ctl: ExportControl) -> Result<ExportReport> {
+    let mut export = Export::open(settings, audio, ctl.fallback_to_png)?;
+    let mut run = || -> Result<()> {
+        loop {
+            if ctl.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(VideoError::Cancelled);
             }
-            accum.clear();
-            for sub in plan.sub_frames(frame) {
-                source.render(&sub, &mut buf)?;
-                accum.add(&buf, format)?;
-                sub_total += 1;
+            let before = export.done;
+            if !export.step(source)? {
+                return Ok(());
             }
-            let mut out = worker.acquire()?;
-            accum.resolve(out_format, settings.dither, frame, &mut out)?;
-            worker.submit(out)?;
-            report(frame + 1);
+            if let Some(cb) = ctl.on_progress.as_mut().filter(|_| export.done > before) {
+                cb(&export.progress());
+            }
         }
-        Ok(sub_total)
     };
-    let started = Instant::now();
     let result = run();
     source.finish();
     match result {
-        Ok(sub_frames) => {
-            let s = worker.finish()?;
-            let description = if converted { format!("{}, averaged and converted on the GPU", s.description) } else { s.description };
-            Ok(ExportReport {
-                frames: s.frames,
-                sub_frames,
-                output: s.output,
-                description,
-                command: s.command,
-                bytes: s.bytes,
-                elapsed: started.elapsed(),
-                note: None,
-            })
-        }
+        Ok(()) => export.finish(),
         Err(e) => {
-            worker.abort();
+            export.abort();
             Err(e)
         }
     }
@@ -196,7 +246,6 @@ mod tests {
     use crate::half::f32_to_f16;
     use crate::settings::{Container, MotionBlur, Rational, ShutterPhase};
     use crate::source::{Encoding, FrameFormat, PixelFormat};
-    use crate::timing::SubFrame;
     use std::fs;
 
     /// Brightness encodes the sample time so the average is checkable.
@@ -294,14 +343,56 @@ mod tests {
     }
 
     #[test]
-    fn cancel_removes_nothing_but_reports_cancelled() {
+    fn a_cancelled_export_leaves_nothing() {
         let (s, dir) = png_settings("cancel");
         let flag = Arc::new(AtomicBool::new(true));
         let mut src = Ramp { times: vec![], f16: false };
         let ctl = ExportControl { cancel: Some(flag), ..Default::default() };
         assert!(matches!(run_export(&s, &mut src, None, ctl), Err(VideoError::Cancelled)));
-        assert!(src.times.is_empty());
+        assert!(src.times.is_empty() && !dir.exists());
+    }
+
+    #[test]
+    fn an_export_dropped_halfway_leaves_nothing() {
+        let (s, dir) = png_settings("dropped");
+        let mut src = Ramp { times: vec![], f16: false };
+        let mut e = Export::open(&s, Some(AudioTrack::stereo(48000, vec![0.1; 960])), false).unwrap();
+        for _ in 0..3 {
+            assert!(e.step(&mut src).unwrap());
+        }
+        assert_eq!((e.progress().frame, e.progress().total_frames), (3, 5));
+        assert!(dir.join("audio.wav").is_file());
+        drop(e);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn an_aborted_export_keeps_foreign_files() {
+        let (s, dir) = png_settings("foreign");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("notes.txt"), "x").unwrap();
+        let mut src = Ramp { times: vec![], f16: false };
+        let mut e = Export::open(&s, None, false).unwrap();
+        e.step(&mut src).unwrap();
+        e.abort();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_by_step_gives_the_same_files() {
+        let (s, dir) = png_settings("steps");
+        let mut src = Ramp { times: vec![], f16: true };
+        let mut e = Export::open(&s, None, false).unwrap();
+        while e.step(&mut src).unwrap() {}
+        assert_eq!(e.finish().unwrap().frames, 5);
+        let read = |d: &PathBuf| (1..=5).map(|n| fs::read(d.join(format!("frame_{n:06}.png"))).unwrap()).collect::<Vec<_>>();
+        let steps = read(&dir);
+        let (s, whole) = png_settings("whole");
+        run_export(&s, &mut Ramp { times: vec![], f16: true }, None, ExportControl::default()).unwrap();
+        assert_eq!(steps, read(&whole));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&whole);
     }
 
     #[test]

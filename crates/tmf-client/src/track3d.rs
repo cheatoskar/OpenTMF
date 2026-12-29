@@ -252,23 +252,32 @@ pub fn detach(mut loaded: Loaded, track_path: Option<PathBuf>) -> (Loaded, Optio
 
 pub fn wrap(inner: Arc<dyn TextureSource>, track: Option<&Path>) -> Arc<dyn TextureSource> {
     let loaded = lock(&LOADED).as_ref().map(|(_, t)| t.clone());
-    let gun = crate::sicht::portals_on().then(crate::portal_gun::get).flatten();
-    match (loaded.filter(|_| applies(track)), gun) {
-        (None, None) => inner,
-        (track, gun) => Arc::new(Textures { inner, visual: track.map(|t| t.visual.clone()).unwrap_or_default(), gun }),
+    let gun = crate::modes::portal::on().then(crate::modes::portal::gun::get).flatten();
+    let panels = crate::modes::portal::on();
+    match loaded.filter(|_| applies(track)) {
+        None if !panels => inner,
+        track => Arc::new(Textures { inner, visual: track.map(|t| t.visual.clone()).unwrap_or_default(), gun, panels }),
     }
+}
+
+/// `inner` with the look of the surfaces that take portals.
+#[cfg(test)]
+pub fn with_panels(inner: Arc<dyn TextureSource>) -> Arc<dyn TextureSource> {
+    Arc::new(Textures { inner, visual: Arc::default(), gun: None, panels: true })
 }
 
 /// `inner` with the materials and images of a model.
 pub fn textures(inner: Arc<dyn TextureSource>, visual: Arc<Visual>) -> Arc<dyn TextureSource> {
-    Arc::new(Textures { inner, visual, gun: None })
+    Arc::new(Textures { inner, visual, gun: None, panels: false })
 }
 
-/// The model's materials and images and the portal gun's; everything else (sky, car, effects) comes from the game.
+/// The model's materials and images, the portal gun's and those of the portal panels; everything else (sky, car, effects)
+/// comes from the game.
 struct Textures {
     inner: Arc<dyn TextureSource>,
     visual: Arc<Visual>,
-    gun: Option<Arc<crate::portal_gun::Gun>>,
+    gun: Option<Arc<crate::modes::portal::gun::Gun>>,
+    panels: bool,
 }
 
 /// Shader flags the renderer reads the class from: alpha used, alpha blended.
@@ -277,7 +286,8 @@ const FLAG_BLENDED: u32 = 0x100;
 
 impl TextureSource for Textures {
     fn load(&self, path: &str) -> Result<TextureImage, TextureError> {
-        if let Some(t) = self.gun.as_ref().and_then(|g| g.texture(path)) {
+        let panel = self.panels.then(|| crate::modes::portal::panel::texture(path)).flatten();
+        if let Some(t) = panel.or_else(|| self.gun.as_ref().and_then(|g| g.texture(path))) {
             return Ok(t);
         }
         match self.visual.texture(path) {
@@ -290,6 +300,9 @@ impl TextureSource for Textures {
     }
 
     fn describe_material(&self, source_path: &str) -> Option<MaterialDesc> {
+        if let Some(d) = self.panels.then(|| crate::modes::portal::panel::describe(source_path)).flatten() {
+            return Some(d);
+        }
         let Some(m) = self.visual.material(source_path) else { return self.inner.describe_material(source_path) };
         let shader_flags = match m.alpha {
             Alpha::Opaque => 0,
@@ -301,7 +314,7 @@ impl TextureSource for Textures {
 
     fn for_mood(&self, mood: &tmf_mood::MoodParams) -> Option<Arc<dyn TextureSource>> {
         let inner = self.inner.for_mood(mood)?;
-        Some(Arc::new(Textures { inner, visual: self.visual.clone(), gun: self.gun.clone() }))
+        Some(Arc::new(Textures { inner, visual: self.visual.clone(), gun: self.gun.clone(), panels: self.panels }))
     }
 
     fn headlight(&self, environment: &str) -> Option<tmf_render::Headlight> {
@@ -366,7 +379,7 @@ mod tests {
     #[test]
     fn model_materials_reach_the_renderer() {
         let track = Track::circuit(None).unwrap();
-        let t = Textures { inner: Arc::new(Inner), visual: track.visual.clone(), gun: None };
+        let t = Textures { inner: Arc::new(Inner), visual: track.visual.clone(), gun: None, panels: false };
         for m in &track.visual.materials {
             let (class, diffuse) = tmf_render::material_setup(&t, m);
             assert_eq!(class, Some(tmf_render::MaterialClass::Opaque), "{}", m.source_path);

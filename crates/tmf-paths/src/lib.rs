@@ -15,8 +15,9 @@
 //! | `cache_dir` | `TMF_CACHE_DIR` | our cache (library index) |
 //! | `extract_dir` | `TMF_EXTRACT_DIR` | output of the extraction tools |
 //! | `fv_dist` | `TMF_FV_DIST` | folder with the built physics shim (`fv_shim.dll`/`libfv_shim.so`/`libfv_shim.dylib`) |
+//! | `minecraft_dir` | `TMF_MINECRAFT_DIR` | the player's Minecraft folder ([`minecraft_jars`]) |
 //! | – | `TMF_CAMPAIGNS_DIR` | `GameData/Tracks/Campaigns` ([`campaigns_dir`]) |
-//! | – | `TMF_DATA_DIR` | our data (settings, replays, `paths.toml`) |
+//! | – | `TMF_DATA_DIR` | our data (settings, replays, `paths.toml`); the mods edition keeps its own in `mods` below it |
 //! | – | `TMF_PATHS_CONFIG` | the config file itself |
 //!
 //! | – | `TMF_ANDROID_FILES`, `TMF_ANDROID_INTERNAL` | Android: the app's external and private files folders |
@@ -35,6 +36,10 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+mod edition;
+pub mod pads;
+pub use edition::{Edition, data_dir_of, edition, set_edition, take_over_data};
 
 /// Folder name of our own data.
 pub const APP_DIR: &str = "tmnf-rust";
@@ -220,6 +225,19 @@ impl Probe<'_> {
             Os::Mac => self.home().map(|h| h.join("Library").join("Caches").join(APP_DIR)),
             Os::Unix => self.xdg("XDG_CACHE_HOME", &[".cache"]).map(|b| b.join(APP_DIR)),
             Os::Android => self.android_internal().and_then(|f| f.parent().map(|p| p.join("cache").join(APP_DIR))),
+        }
+    }
+
+    fn minecraft_dirs(&self) -> Vec<PathBuf> {
+        if let Some(d) = self.setting("TMF_MINECRAFT_DIR", "minecraft_dir") {
+            return vec![d];
+        }
+        let home = self.home();
+        match self.os {
+            Os::Windows => self.var_path("APPDATA").or_else(|| home.map(|h| h.join("AppData").join("Roaming"))).map(|d| d.join(".minecraft")).into_iter().collect(),
+            Os::Mac => home.map(|h| h.join("Library").join("Application Support").join("minecraft")).into_iter().collect(),
+            Os::Unix => home.map_or(Vec::new(), |h| vec![h.join(".minecraft"), h.join(".var/app/com.mojang.Minecraft/.minecraft")]),
+            Os::Android => Vec::new(),
         }
     }
 
@@ -482,15 +500,27 @@ pub fn lightmap_cache_dirs(game_dir: &Path) -> Vec<PathBuf> {
     system().lightmap_cache_dirs(game_dir)
 }
 
-/// Our own data: `%LOCALAPPDATA%\tmnf-rust`, `$XDG_DATA_HOME/tmnf-rust`,
-/// `~/Library/Application Support/tmnf-rust`.
+/// What belongs to this [`Edition`] alone: settings, profiles, records, replays, logs. The original has it in
+/// [`shared_dir`] itself, the mods in a folder below.
 pub fn data_dir() -> Option<PathBuf> {
+    data_dir_of(edition())
+}
+
+/// Our data for both editions: `%LOCALAPPDATA%\tmnf-rust`, `$XDG_DATA_HOME/tmnf-rust`,
+/// `~/Library/Application Support/tmnf-rust`. The player's identity, servers, downloads, tracks, and the folders only the
+/// mods read.
+pub fn shared_dir() -> Option<PathBuf> {
     system().data_dir()
 }
 
-/// Our downloads (`<data dir>/downloads`), laid out like the game's user folder (`Skins`, `ChallengeMusics`, `Tracks`).
+/// Our downloads (`<shared dir>/downloads`), laid out like the game's user folder (`Skins`, `ChallengeMusics`, `Tracks`).
 pub fn downloads_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("downloads"))
+    shared_dir().map(|d| d.join("downloads"))
+}
+
+/// Tracks the player saved in our editor.
+pub fn editor_tracks_dir() -> Option<PathBuf> {
+    shared_dir().map(|d| d.join("editor").join("Tracks"))
 }
 
 /// Our cache: on Windows the data folder, else `$XDG_CACHE_HOME/tmnf-rust` or `~/Library/Caches/tmnf-rust`.
@@ -520,36 +550,70 @@ pub fn logs_dir() -> Option<PathBuf> {
 
 /// Native plugins and shader packs, one folder per package (docs/PLUGIN-API.md 3).
 pub fn plugins_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("plugins"))
+    shared_dir().map(|d| d.join("plugins"))
 }
 
 /// Script packages (docs/PLUGIN-API.md 3, 7).
 pub fn scripts_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("scripts"))
+    shared_dir().map(|d| d.join("scripts"))
 }
 
 /// Modes and objects of tracks that are not saved yet, one text file per track uid (`tmf_modes::objects`).
 pub fn modes_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("modes"))
+    shared_dir().map(|d| d.join("modes"))
 }
 
 /// Tracks made of 3D models, one folder per track (`tmf_track3d::library`).
 pub fn tracks3d_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("tracks3d"))
+    shared_dir().map(|d| d.join("tracks3d"))
+}
+
+/// 3D models of the player for the track editor (`tmf_track3d::pieces::folder`).
+pub fn models_dir() -> Option<PathBuf> {
+    shared_dir().map(|d| d.join("editor").join("Models"))
+}
+
+/// The game files of the versions the player has in the Minecraft folder, the newest release first. Nothing else in that
+/// folder is looked at: accounts and sign-ins lie beside them.
+pub fn minecraft_jars() -> Vec<PathBuf> {
+    system().minecraft_dirs().iter().flat_map(|d| game_files(&d.join("versions"))).collect()
+}
+
+fn game_files(versions: &Path) -> Vec<PathBuf> {
+    let Ok(all) = std::fs::read_dir(versions) else { return Vec::new() };
+    // A release is only numbers; snapshots and changed versions come after all of them.
+    let number = |name: &str| name.split('.').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>();
+    let mut found: Vec<_> = all
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let jar = e.path().join(format!("{name}.jar"));
+            jar.is_file().then(|| (number(&name), name, jar))
+        })
+        .collect();
+    found.sort_by(|a, b| b.cmp(a));
+    found.into_iter().map(|f| f.2).collect()
 }
 
 /// Cups put together by the player, one folder per cup (`tmf_library::cups`).
 pub fn cups_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("cups"))
+    shared_dir().map(|d| d.join("cups"))
+}
+
+/// Campaigns anybody made, one folder each (`tmf_library::campaign_folders`). [`campaigns_dir`] has the game's.
+pub fn own_campaigns_dir() -> Option<PathBuf> {
+    shared_dir().map(|d| d.join("campaigns"))
 }
 
 /// `install.json`, read by the TM Horizon launcher to find this install (docs/PLUGIN-API.md 12).
 pub fn install_file() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("install.json"))
+    shared_dir().map(|d| d.join("install.json"))
 }
 
+/// One each: the editions look into different folders.
 pub fn library_cache_file() -> Option<PathBuf> {
-    cache_dir().map(|d| d.join("library.bin"))
+    let name = if data_dir() == shared_dir() { "library.bin" } else { "library-mods.bin" };
+    cache_dir().map(|d| d.join(name))
 }
 
 pub fn config_file() -> Option<PathBuf> {
@@ -571,7 +635,7 @@ pub fn extract_dir() -> Option<PathBuf> {
 
 /// Output folder of the video export: `<data>/video`.
 pub fn video_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("video"))
+    shared_dir().map(|d| d.join("video"))
 }
 
 /// Where a user-provided `ffmpeg` may live, most specific first: `TMF_FFMPEG`, config `ffmpeg`,
@@ -830,6 +894,31 @@ mod tests {
     fn config_keeps_single_backslashes() {
         let c = Config::parse("packs = \"C:\\Program Files (x86)\\TmUnitedForever\\Packs\"\n");
         assert_eq!(c.get("packs"), Some(r"C:\Program Files (x86)\TmUnitedForever\Packs"));
+    }
+
+    #[test]
+    fn minecraft_per_platform_and_the_newest_release_first() {
+        let cfg = Config::default();
+        let vars: HashMap<&str, OsString> = [("APPDATA", "/r".into()), ("HOME", "/home/a".into())].into();
+        let dirs = |os| probe_with(os, &vars, &cfg).minecraft_dirs();
+        assert_eq!(dirs(Os::Windows), [PathBuf::from("/r/.minecraft")]);
+        assert_eq!(dirs(Os::Mac), [PathBuf::from("/home/a/Library/Application Support/minecraft")]);
+        assert_eq!(dirs(Os::Unix)[0], PathBuf::from("/home/a/.minecraft"));
+        let named: HashMap<&str, OsString> = [("HOME", "/home/a".into()), ("TMF_MINECRAFT_DIR", "/mc".into())].into();
+        assert_eq!(probe_with(Os::Unix, &named, &cfg).minecraft_dirs(), [PathBuf::from("/mc")]);
+
+        let dir = std::env::temp_dir().join(format!("tmf-paths-versions-{}", std::process::id()));
+        for name in ["1.9.4", "1.21.11", "26.2", "26w01a", "loader-0.19-26.3", "26.4"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            // The newest was never started: its file is not there yet.
+            if name != "26.4" {
+                std::fs::write(dir.join(name).join(format!("{name}.jar")), b"").unwrap();
+            }
+        }
+        std::fs::write(dir.join("accounts.json"), b"").unwrap();
+        let names: Vec<_> = game_files(&dir).iter().map(|p| p.file_stem().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["26.2", "1.21.11", "1.9.4", "loader-0.19-26.3", "26w01a"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

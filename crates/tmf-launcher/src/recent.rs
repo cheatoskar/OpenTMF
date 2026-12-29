@@ -1,9 +1,11 @@
-//! What the start page lists: the latest replays, the tracks the player drove last and the latest tracks.
+//! What the start page lists: the latest replays and the tracks the player drove last.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use tmf_library::{Library, MapEntry, MapQuery, MapSort, MapType, ReplayEntry, ReplayQuery, ReplaySort, Thumbnail, TrackRef};
+use tmf_library::bests::{Bests, Limits, is_own_replay};
+use tmf_library::{Library, MapEntry, ReplayEntry, ReplayQuery, ReplaySort, Thumbnail, TrackRef};
+use tmf_rules::Score;
 
 use crate::fonts::Extra;
 use crate::strings::play as S;
@@ -22,22 +24,13 @@ pub struct RecentReplay {
     pub picture: Option<Source>,
 }
 
-pub struct RecentMap {
-    pub name: String,
-    pub env: String,
-    pub author: String,
-    pub author_ms: Option<u32>,
-    pub path: PathBuf,
-    pub picture: Option<Source>,
-}
-
 /// A track of an own run that is still on the disk.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Driven {
     pub name: String,
     pub path: PathBuf,
     pub picture: Option<Source>,
-    /// The fastest own run that is still there; `None`: only runs with game modes, or points and respawns.
+    /// `None`: only runs with game modes, or points and respawns.
     pub best_ms: Option<u32>,
     /// 0 none, 1 bronze to 4 author.
     pub medal: u8,
@@ -47,7 +40,6 @@ pub struct Driven {
 pub struct Recent {
     pub replays: Vec<RecentReplay>,
     pub driven: Vec<Driven>,
-    pub maps: Vec<RecentMap>,
     /// Fonts for names the built-in ones cannot write.
     pub fonts: Extra,
 }
@@ -57,34 +49,21 @@ struct Known {
     name: String,
     path: PathBuf,
     thumbnail: Option<Thumbnail>,
-    timed: bool,
-    /// Bronze, silver, gold, author.
-    limits: [Option<u32>; 4],
+    limits: Limits,
 }
 
 impl Known {
     fn of_map(m: &MapEntry) -> Known {
-        let limits = [m.bronze_ms, m.silver_ms, m.gold_ms, m.author_ms];
-        Known { name: m.name_clean.clone(), path: m.file.path().to_path_buf(), thumbnail: m.thumbnail, timed: is_timed(m.map_type), limits }
+        Known { name: m.name_clean.clone(), path: m.file.path().to_path_buf(), thumbnail: m.thumbnail, limits: m.into() }
     }
 
     fn of_campaign(t: &TrackRef) -> Known {
-        let limits = [t.bronze_ms, t.silver_ms, t.gold_ms, t.author_ms];
-        Known { name: t.name_clean.clone(), path: PathBuf::from(&t.path), thumbnail: t.thumbnail, timed: is_timed(t.map_type), limits }
+        Known { name: t.name_clean.clone(), path: PathBuf::from(&t.path), thumbnail: t.thumbnail, limits: t.into() }
     }
 
     fn picture(&self) -> Option<Source> {
         self.thumbnail.map(|t| Source::Track { path: self.path.clone(), offset: t.offset, len: t.len })
     }
-
-    fn medal(&self, ms: u32) -> u8 {
-        self.limits.iter().rposition(|l| l.is_some_and(|l| ms <= l)).map_or(0, |i| i as u8 + 1)
-    }
-}
-
-/// Platform counts respawns and Stunts points, their limits are no times.
-fn is_timed(t: MapType) -> bool {
-    !matches!(t, MapType::Platform | MapType::Stunts)
 }
 
 struct Tracks<'a> {
@@ -98,33 +77,23 @@ impl Tracks<'_> {
         let own = self.lib.maps_by_uid(uid).into_iter().find(|m| m.file.path().is_file()).map(Known::of_map);
         own.or_else(|| {
             let k = self.campaigns.get(uid)?;
-            Some(Known { name: k.name.clone(), path: k.path.clone(), limits: k.limits, ..*k })
+            Some(Known { name: k.name.clone(), path: k.path.clone(), ..*k })
         })
     }
 }
 
-/// The rule of the game's own lists (`tmf-client/src/catalog.rs`): what the game saved by itself, and everything in
-/// our replay folder.
-fn is_own(r: &ReplayEntry, own_root: Option<&Path>) -> bool {
-    r.autosave || own_root.is_some_and(|d| r.file.path().starts_with(d))
-}
-
 /// Newest first, every track once.
-fn driven(lib: &Library, own_root: Option<&Path>, find: impl Fn(&str) -> Option<Known>) -> Vec<Driven> {
+fn driven(lib: &Library, own_root: Option<&Path>, bests: &Bests, find: impl Fn(&str) -> Option<Known>) -> Vec<Driven> {
     let newest_first = ReplayQuery { sort: ReplaySort::Date, descending: true, ..Default::default() };
-    let mut order: Vec<&str> = Vec::new();
-    let mut best: HashMap<&str, Option<u32>> = HashMap::new();
-    for r in lib.query_replays(&newest_first).into_iter().filter(|r| is_own(r, own_root)) {
-        let b = best.entry(&r.map_uid).or_insert_with(|| {
-            order.push(&r.map_uid);
-            None
-        });
-        *b = b.iter().copied().chain(r.time_ms).min();
-    }
-    let tracks = order.into_iter().filter_map(|uid| {
-        let k = find(uid)?;
-        let best_ms = best[uid].filter(|_| k.timed);
-        Some(Driven { medal: best_ms.map_or(0, |ms| k.medal(ms)), best_ms, picture: k.picture(), name: k.name, path: k.path })
+    let mut seen: HashSet<&str> = HashSet::new();
+    let own = lib.query_replays(&newest_first).into_iter().filter(|r| r.environment.can_be_raced() && is_own_replay(r.autosave, r.file.path(), own_root));
+    let tracks = own.filter(|r| seen.insert(&r.map_uid)).filter_map(|r| {
+        let k = find(&r.map_uid)?;
+        let best_ms = match bests.score(&r.map_uid, &k.limits) {
+            Some(Score::Time { time_ms }) => Some(time_ms),
+            _ => None,
+        };
+        Some(Driven { medal: bests.medal(&r.map_uid, &k.limits) as u8, best_ms, picture: k.picture(), name: k.name, path: k.path })
     });
     tracks.take(MAX).collect()
 }
@@ -150,8 +119,8 @@ pub fn load() -> Recent {
     let campaigns = scan.campaigns.iter().flat_map(|c| c.tracks()).map(|t| (t.uid.clone(), Known::of_campaign(t))).collect();
     let tracks = Tracks { lib: &lib, campaigns };
 
-    let q = ReplayQuery { sort: ReplaySort::Date, descending: true, limit: Some(MAX), ..Default::default() };
-    let replays = lib.query_replays(&q).into_iter().map(|e| {
+    let q = ReplayQuery { sort: ReplaySort::Date, descending: true, ..Default::default() };
+    let replays = lib.query_replays(&q).into_iter().filter(|e| e.environment.can_be_raced() && !tmf_library::is_try(e.file.path())).take(MAX).map(|e| {
         let track = tracks.find(&e.map_uid);
         RecentReplay {
             picture: track.as_ref().and_then(Known::picture),
@@ -161,17 +130,8 @@ pub fn load() -> Recent {
             path: e.file.path().to_path_buf(),
         }
     });
-    let q = MapQuery { sort: MapSort::Date, descending: true, unique_uid: true, limit: Some(MAX), ..Default::default() };
-    let maps = lib.query_maps(&q).into_iter().map(|m| RecentMap {
-        picture: Known::of_map(m).picture(),
-        name: m.name_clean.clone(),
-        env: m.environment.name().to_string(),
-        author: m.author.clone(),
-        author_ms: m.author_ms,
-        path: m.file.path().to_path_buf(),
-    });
-    let driven = driven(&lib, tmf_paths::own_replays_dir().as_deref(), |uid| tracks.find(uid));
-    Recent { replays: replays.collect(), driven, maps: maps.collect(), fonts: Extra::default() }.readable()
+    let driven = driven(&lib, tmf_paths::own_replays_dir().as_deref(), &crate::library::bests(&lib), |uid| tracks.find(uid));
+    Recent { replays: replays.collect(), driven, fonts: Extra::default() }.readable()
 }
 
 impl Recent {
@@ -182,11 +142,18 @@ impl Recent {
             names.extend([&mut r.map, &mut r.player]);
         }
         names.extend(self.driven.iter_mut().map(|d| &mut d.name));
-        for m in &mut self.maps {
-            names.extend([&mut m.name, &mut m.author]);
-        }
         self.fonts = Extra::for_names(&mut names);
         self
+    }
+
+    /// Pictures of the pages only: names and pictures of these tracks for the made-up ones.
+    pub fn dress(&mut self, with: &[(String, Source)]) {
+        for (d, (name, picture)) in self.driven.iter_mut().zip(with) {
+            (d.name, d.picture) = (name.clone(), Some(picture.clone()));
+        }
+        for (r, (name, picture)) in self.replays.iter_mut().zip(with.iter().skip(3).step_by(2)) {
+            (r.map, r.picture) = (name.clone(), Some(picture.clone()));
+        }
     }
 
     /// Made-up rows for pictures of the page.
@@ -214,66 +181,27 @@ impl Recent {
             best_ms: Some(40_000 + i * 2_345),
             medal: (i % 5) as u8,
         });
-        let maps = (1..=6).map(|i| RecentMap {
-            name: format!("Sample track {i:02}"),
-            env: "Stadium".into(),
-            author: "Author".into(),
-            author_ms: Some(38_000 + i * 1_111),
-            path: PathBuf::new(),
-            picture: None,
-        });
-        Recent { replays: replays.collect(), driven: driven.collect(), maps: maps.collect(), fonts: Extra::default() }.readable()
+        Recent { replays: replays.collect(), driven: driven.collect(), fonts: Extra::default() }.readable()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tmf_library::{Environment, FileMeta, OpenOptions};
+    use tmf_library::OpenOptions;
+    use tmf_rules::GameMode;
 
-    fn known(name: &str, timed: bool) -> Known {
-        Known { name: name.into(), path: name.into(), thumbnail: None, timed, limits: [Some(400), Some(300), Some(200), Some(100)] }
-    }
-
-    fn replay(path: &str, autosave: bool) -> ReplayEntry {
-        ReplayEntry {
-            file: FileMeta { path: path.into(), size: 1, mtime_ns: 0 },
-            map_uid: "U".into(),
-            time_ms: Some(1),
-            player_raw: String::new(),
-            player_clean: String::new(),
-            login: String::new(),
-            environment: Environment::Stadium,
-            map_author: String::new(),
-            autosave,
-            mods: None,
-        }
-    }
-
-    #[test]
-    fn own_runs_are_those_of_the_game_and_of_our_folder() {
-        let root = Path::new("C:/data/replays");
-        assert!(is_own(&replay("C:/data/replays/a.Replay.Gbx", false), Some(root)));
-        assert!(is_own(&replay("C:/game/Replays/Autosaves/a.Replay.Gbx", true), Some(root)));
-        assert!(!is_own(&replay("C:/game/Replays/Downloaded/a.Replay.Gbx", false), Some(root)));
-        assert!(!is_own(&replay("C:/data/replays2/a.Replay.Gbx", false), Some(root)));
-        assert!(!is_own(&replay("C:/data/replays/a.Replay.Gbx", false), None));
-    }
-
-    #[test]
-    fn a_medal_needs_its_time() {
-        let k = known("a", true);
-        assert_eq!([401, 400, 250, 200, 100, 1].map(|t| k.medal(t)), [0, 1, 2, 3, 4, 4]);
-        let none = Known { limits: [None; 4], ..known("b", true) };
-        assert_eq!(none.medal(1), 0);
+    fn known(name: &str, mode: tmf_rules::GameMode) -> Known {
+        let medals = tmf_rules::MedalTargets::from_header(mode, [Some(400), Some(300), Some(200)], Some(100), None);
+        Known { name: name.into(), path: name.into(), thumbnail: None, limits: Limits { medals, own_blocks: false } }
     }
 
     /// Header of a replay: the info chunk with track, time and player.
-    fn replay_file(uid: &str, time: u32) -> Vec<u8> {
+    fn replay_file(uid: &str, environment: &str, time: u32) -> Vec<u8> {
         let string = |s: &str| [&(s.len() as u32).to_le_bytes()[..], s.as_bytes()].concat();
         let mut chunk = [6u32.to_le_bytes(), 3u32.to_le_bytes(), 0x4000_0000u32.to_le_bytes()].concat();
         chunk.extend(string(uid));
-        for s in ["Stadium", "Author"] {
+        for s in [environment, "Author"] {
             chunk.extend(0x4000_0000u32.to_le_bytes());
             chunk.extend(string(s));
         }
@@ -297,7 +225,7 @@ mod tests {
         let at = |p: &str, uid: &str, time: u32, day: u64| {
             let p = t.0.join(p);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, replay_file(uid, time)).unwrap();
+            std::fs::write(&p, replay_file(uid, if uid == "HIGH" { "Highlands" } else { "Stadium" }, time)).unwrap();
             let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(day * 86_400);
             std::fs::File::options().write(true).open(&p).unwrap().set_modified(when).unwrap();
         };
@@ -309,9 +237,14 @@ mod tests {
         at("game/Downloaded/d.Replay.Gbx", "D", 50, 60);
         at("own/gone.Replay.Gbx", "GONE", 50, 70);
         at("own/jump.Replay.Gbx", "JUMP", 50, 5);
+        at("own/high.Replay.Gbx", "HIGH", 50, 80);
         let lib = Library::open_with(&[t.0.clone()], &t.0.join("index.bin"), &OpenOptions::default());
-        assert_eq!(lib.replays().len(), 8, "{:?}", lib.failures());
-        let list = driven(&lib, Some(&own), |uid| (uid != "GONE").then(|| known(uid, uid != "JUMP")));
+        assert_eq!(lib.replays().len(), 9, "{:?}", lib.failures());
+        let bests = Bests { replays: tmf_library::bests::own_times(lib.replays(), Some(&own)), ..Default::default() };
+        let list = driven(&lib, Some(&own), &bests, |uid| {
+            let mode = if uid == "JUMP" { GameMode::Platform } else { GameMode::Race };
+            (uid != "GONE").then(|| known(uid, mode))
+        });
         let short: Vec<_> = list.iter().map(|d| (d.name.as_str(), d.best_ms, d.medal)).collect();
         assert_eq!(short, [("C", Some(350), 1), ("A", Some(150), 3), ("B", Some(90), 4), ("JUMP", None, 0)]);
     }
@@ -319,7 +252,7 @@ mod tests {
     #[test]
     fn junk_has_no_name_inside() {
         assert_eq!(name_inside(b"GBX\x06\x00"), None);
-        assert_eq!(name_inside(&replay_file("A", 1)), None);
+        assert_eq!(name_inside(&replay_file("A", "Stadium", 1)), None);
     }
 
     #[test]

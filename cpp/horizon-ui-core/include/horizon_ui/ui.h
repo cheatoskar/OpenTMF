@@ -240,7 +240,8 @@ struct ToastView {
     float alpha = 1.0f;  // fade
 };
 // The toast stack, top right (foreground draw list, no input).
-void drawToasts(const std::vector<ToastView>& toasts);
+// atBottom: from the bottom edge upwards, so that they do not cover the head of an open menu.
+void drawToasts(const std::vector<ToastView>& toasts, bool atBottom = false);
 
 struct Actions {
     std::function<void(const std::string& id, bool enabled)> setPluginEnabled;

@@ -11,8 +11,8 @@ use tmf_update::sums;
 
 pub const LAUNCHER_EXE: &str = "OpenTMF.exe";
 pub const STAGING_PREFIX: &str = ".opentmf-update-";
-/// A running copy of these blocks the update (tmf-client and render-bench load fv_shim.dll).
-pub const BLOCKING: [&str; 3] = ["tmf-client.exe", "render-bench.exe", "fv_shim.dll"];
+/// A running copy of these blocks the update (the clients and render-bench load fv_shim.dll).
+pub const BLOCKING: [&str; 4] = ["tmf-client.exe", "tmf-client-mods.exe", "render-bench.exe", "fv_shim.dll"];
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_FILE: u64 = 1 << 30;

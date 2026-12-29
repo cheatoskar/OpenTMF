@@ -14,11 +14,13 @@ pub mod collision;
 pub mod portal;
 pub mod rules;
 
+use crate::MAX_PLAYERS;
 use crate::flow::Mode;
 use crate::state::Stamped;
 use crate::walls::Solid;
 use crate::wire::{Reader, Wire, Writer};
 use std::sync::Arc;
+use tmf_modes::cubes::Placed;
 use tmf_modes::objects::Course;
 use tmf_modes::options::Options;
 
@@ -36,8 +38,18 @@ pub struct Setup<'a> {
     /// Session time of the start signal.
     pub start_ms: u64,
     pub seed: u64,
+    /// A track in Stadium, whose car the server knows.
+    pub stadium: bool,
     /// The faces of the track, if the server knows them.
     pub walls: Option<Arc<Solid>>,
+    /// Who plays for whom and who only watches, of every seat, where that is drawn ([`crate::lineup`]).
+    pub teams: Option<Teams>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Teams {
+    pub of: [Option<u8>; MAX_PLAYERS],
+    pub sits: [bool; MAX_PLAYERS],
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -56,13 +68,31 @@ pub trait ServerMode: Send {
     fn leave(&mut self, _player: u8, _gone: bool, _out: &mut Out) {}
     /// Newer than all before from this player, already checked for its time.
     fn state(&mut self, _player: u8, _s: &Stamped, _now_ms: u64) {}
+    /// The clock of a player's run starts at `_start_ms` (session time), which may lie ahead. The low byte of `_run` is
+    /// [`Stamped::run`].
+    fn run_started(&mut self, _player: u8, _run: u16, _start_ms: u64, _out: &mut Out) {}
     fn finished(&mut self, _player: u8, _time_ms: u32) {}
+    /// Goes to the spectators by their own wish, or wants to play again.
+    fn sits(&mut self, _player: u8, _sits: bool) {}
+    /// Of a match that [`ServerMode::is_over`]: the team that has won, and the points of a player.
+    fn result(&self) -> Option<(Option<u8>, [u32; MAX_PLAYERS])> {
+        None
+    }
     /// `Err` counts as a broken packet of that player.
     fn message(&mut self, _player: u8, _data: &[u8], _now_ms: u64, _out: &mut Out) -> Wire<()> {
         Ok(())
     }
     /// Every few milliseconds.
     fn tick(&mut self, _now_ms: u64, _out: &mut Out) {}
+    /// The match is decided and has been looked at: the race may end.
+    fn is_over(&mut self, _now_ms: u64) -> bool {
+        false
+    }
+    /// The portals, if this mode keeps them; the others are given them before the race.
+    fn board(&self) -> Option<Placed> {
+        None
+    }
+    fn set_board(&mut self, _: &Placed) {}
     /// Everything a player has to know who sees nothing yet.
     fn news(&self) -> Vec<Vec<u8>> {
         Vec::new()
@@ -80,7 +110,7 @@ pub struct Def {
     pub start: fn(&Setup) -> Box<dyn ServerMode>,
 }
 
-pub static DEFS: [Def; 4] = [
+pub static DEFS: [Def; 6] = [
     // Boxes, projectiles, traps and hits are decided by the server from the states of all cars at one common time.
     Def { name: "items", version: 3, moves_cars: true, numbers: String::new, start: rules::items },
     // The same for plates, gates and joins.
@@ -89,7 +119,19 @@ pub static DEFS: [Def; 4] = [
     Def { name: "collision", version: 1, moves_cars: true, numbers: collision::numbers, start: collision::start },
     // The server keeps the board of placed gates; going through one is the own client's business.
     Def { name: "portal", version: 1, moves_cars: true, numbers: String::new, start: portal::start },
+    // The server alone moves the ball, from the states of all cars at one common time.
+    Def { name: "football", version: 4, moves_cars: true, numbers: String::new, start: rules::football },
+    // The server says when a gate or lift starts to move; every client moves its own by whole numbers, for its own car.
+    Def { name: "machines", version: 2, moves_cars: true, numbers: String::new, start: rules::machines },
 ];
+
+/// Before the race: one mode keeps the portals, others let things go through them.
+pub fn share_board<'a>(all: impl Iterator<Item = &'a mut Box<dyn ServerMode>>) {
+    let mut all: Vec<_> = all.collect();
+    if let Some(b) = all.iter().find_map(|m| m.board()) {
+        all.iter_mut().for_each(|m| m.set_board(&b));
+    }
+}
 
 pub fn def(name: &str) -> Option<&'static Def> {
     DEFS.iter().find(|d| d.name == name)
@@ -144,9 +186,9 @@ mod tests {
     /// Whatever arrives: an error or not, but never a panic, and the mode goes on.
     #[test]
     fn garbage_for_every_mode() {
-        let course = Course::parse("opentmf-mode 1\nitembox 0 0 0\nplate 0 0 9 0 8 4 1 hold\ngate 0 0 90 0 8 4 1").unwrap();
+        let course = Course::parse("opentmf-mode 2\nitembox 0 0 0\nplate 0 0 9 0 8 4 1 hold\ngate 0 0 90 0 8 4 1 iris\nlift 0 0 50 0 8 8 0 5 0 5 beat 1 1").unwrap();
         for d in &DEFS {
-            let mut m = (d.start)(&Setup { session: Mode::Cup, course: &course, options: Options::default(), start_ms: 1000, seed: 1, walls: None });
+            let mut m = (d.start)(&Setup { session: Mode::Cup, course: &course, options: Options::default(), start_ms: 1000, seed: 1, stadium: false, walls: None, teams: None });
             let mut out = Out::default();
             (0..3).for_each(|p| m.enter(p, &mut out));
             let mut x = 77u32;

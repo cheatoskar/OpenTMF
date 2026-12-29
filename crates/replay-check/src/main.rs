@@ -18,6 +18,7 @@ use tmf_scene::{Input, InputAction, Mode, RaceCamera, RenderLayer, SimSnapshot, 
 const PROBE_TIMES_MS: [u64; 3] = [1_000, 20_000, 40_000];
 
 fn main() -> ExitCode {
+    tmf_track3d::pieces::physics::install();
     let mut positional = Vec::new();
     let mut live_smoke = false;
     let mut options = Options::default();

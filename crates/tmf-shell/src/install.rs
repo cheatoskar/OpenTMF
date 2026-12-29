@@ -27,8 +27,11 @@ fn launcher_name() -> &'static str {
     if cfg!(windows) { "OpenTMF.exe" } else { "opentmf" }
 }
 
-fn client_name() -> &'static str {
-    if cfg!(windows) { "tmf-client.exe" } else { "tmf-client" }
+/// The program that loads plugins. Up to 0.4 there was one for everything.
+fn client_name(dir: &Path) -> &'static str {
+    let mods = if cfg!(windows) { "tmf-client-mods.exe" } else { "tmf-client-mods" };
+    let one = if cfg!(windows) { "tmf-client.exe" } else { "tmf-client" };
+    if dir.join(mods).is_file() { mods } else { one }
 }
 
 /// The install folder of the running program, when it is one: the launcher sits next to it. `None` for build
@@ -86,7 +89,7 @@ pub fn content(info: &InstallInfo, previous: Option<&Map<String, Value>>) -> Map
     set("plugins", json!(path_text(&info.data_dir.join("plugins"))));
     set("abi", json!(PLUGIN_ABI));
     set("installed_at", json!(installed_at));
-    set("client_exe", json!(path_text(&info.dir.join(client_name()))));
+    set("client_exe", json!(path_text(&info.dir.join(client_name(&info.dir)))));
     set("abi_minor", json!(PLUGIN_ABI_MINOR));
     set("script_abi", json!(1));
     set("shader_abi", json!(1));

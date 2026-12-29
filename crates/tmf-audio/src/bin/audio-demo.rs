@@ -3,7 +3,7 @@
 //! `audio-demo --wav out.wav` renders offline (no sound device). Without `--wav` it plays on the
 //! default output device at `--volume` (default 0.25); do not use that in automated runs.
 //! `--fv --replay <file>` renders the engine of a whole replay lap (feature `fv`); `--no-wheels` turns the
-//! physics' per-wheel slip data off (sideways-speed estimate instead).
+//! physics' per-wheel data off (sideways-speed estimate instead).
 //! `--levels` renders every sound event and loop alone and compares its level with the volumes of the
 //! description files.
 
@@ -29,7 +29,6 @@ struct Args {
     info: bool,
     levels: bool,
     no_wheels: bool,
-    flag_only: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -43,7 +42,6 @@ fn parse_args() -> Result<Args, String> {
         info: false,
         levels: false,
         no_wheels: false,
-        flag_only: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -58,7 +56,6 @@ fn parse_args() -> Result<Args, String> {
             "--info" => a.info = true,
             "--levels" => a.levels = true,
             "--no-wheels" => a.no_wheels = true,
-            "--flag-only" => a.flag_only = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -217,26 +214,20 @@ fn print_bank(bank: &SoundBank) {
 }
 
 type Ground = [(u16, bool); 4];
-type Slip = [tmf_scene::WheelSlip; 4];
-type ReplayRun = (Vec<SimSnapshot>, Vec<Option<Ground>>, Vec<Option<Slip>>);
+type ReplayRun = (Vec<SimSnapshot>, Vec<Option<Ground>>);
 
 fn drive(
     engine: &mut OfflineEngine,
     snaps: &[SimSnapshot],
     grounds: &[Option<Ground>],
-    slips: &[Option<[tmf_scene::WheelSlip; 4]>],
     countdown_ticks: usize,
     out: &mut Vec<f32>,
 ) {
     let per_tick = (RATE as f32 * TICK_S) as usize;
     for (i, s) in snaps.iter().enumerate() {
         match grounds.get(i).copied().flatten() {
-            Some(g) => engine.set_wheels(&g, &s.car.wheel_contact),
+            Some(g) => engine.set_wheels(&g, &s.car),
             None => engine.clear_wheels(),
-        }
-        match slips.get(i).copied().flatten() {
-            Some(sl) => engine.set_wheel_slip(&sl),
-            None => engine.clear_wheel_slip(),
         }
         if i % 100 == 0 && i < countdown_ticks {
             engine.countdown(3 - (i / 100) as u8);
@@ -259,7 +250,6 @@ fn replay_snapshots(
     let mut sim = ForeverSimulation::open(packs, replay, Mode::Replay).map_err(|e| e.to_string())?;
     let mut out = vec![sim.snapshot().map_err(|e| e.to_string())?];
     let mut grounds = vec![sim.wheel_ground()];
-    let mut slips = vec![sim.wheel_slip()];
     let (mut turbo_prev, mut turbo_starts) = (0u8, Vec::new());
     loop {
         let s = sim.step(1).map_err(|e| e.to_string())?;
@@ -271,7 +261,6 @@ fn replay_snapshots(
         let done = s.race_completed;
         out.push(s);
         grounds.push(sim.wheel_ground());
-        slips.push(sim.wheel_slip());
         if done || out.len() > 60_000 {
             break;
         }
@@ -289,15 +278,13 @@ fn replay_snapshots(
     }
     let last = out.last().cloned().unwrap();
     let last_ground = grounds.last().copied().flatten();
-    let last_slip = slips.last().copied().flatten();
     for k in 1..=200u64 {
         let mut s = last.clone();
         s.tick += k;
         out.push(s);
         grounds.push(last_ground);
-        slips.push(last_slip);
     }
-    Ok((out, grounds, slips))
+    Ok((out, grounds))
 }
 
 /// How the physics' slip flags behave over a run: share of ticks per wheel and in total, at which speeds.
@@ -391,74 +378,23 @@ fn surface_stats(bank: &SoundBank, snaps: &[SimSnapshot], grounds: &[Option<Grou
     }
 }
 
-/// How loud the skid would be per tick: flag only (audio3: a flagged wheel above 1 m/s car speed is fully
-/// audible) against the slip envelope (ratio gate, sideways speed loudness); the latter only when slip data is on.
+/// How loud the front and the rear skid loop are over a run (share of the ticks by the description's fade).
 #[cfg(feature = "fv")]
-fn skid_stats(
-    snaps: &[SimSnapshot],
-    grounds: &[Option<Ground>],
-    slips: &[Option<[tmf_scene::WheelSlip; 4]>],
-    fade: [f32; 4],
-) {
-    let mut env = [tmf_audio::model::WheelSkid::default(); 4];
-    let mut flag_levels = Vec::new();
-    let mut new_levels = Vec::new();
-    let (mut ratios, mut speeds) = (Vec::new(), Vec::new());
-    let mut zones = [0usize; 4];
-    for ((s, g), sl) in snaps.iter().zip(grounds).zip(slips) {
-        let moving = s.car.signed_speed.abs() > 1.0;
-        let mut flag_sum = 0.0f32;
-        let mut new_sum = 0.0f32;
-        for w in 0..4 {
-            let touching = moving && s.car.wheel_contact[w] && g.is_some_and(|g| g[w].0 != u16::MAX);
-            let flagged = touching && g.is_some_and(|g| g[w].1);
-            flag_sum += f32::from(u8::from(flagged));
-            let (ratio, speed) = sl.map_or((0.0, 0.0), |sl| (sl[w].ratio, sl[w].speed));
-            new_sum += env[w].step(TICK_S, touching, ratio, speed, fade);
-            if flagged && sl.is_some() {
-                ratios.push(ratio);
-                speeds.push(speed);
-                let x = speed / tmf_audio::model::SKID_SPEED_UNIT;
-                zones[if x < fade[0] { 0 } else if x < fade[1] { 1 } else if x <= fade[2] { 2 } else { 3 }] += 1;
-            }
-        }
-        flag_levels.push(flag_sum);
-        new_levels.push(new_sum);
-    }
-    let n = snaps.len().max(1) as f32;
-    let share = |v: &[f32], t: f32| 100.0 * v.iter().filter(|&&x| x > t).count() as f32 / n;
-    let q = |v: &mut Vec<f32>, p: f32| {
-        v.sort_by(f32::total_cmp);
-        if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f32 * p) as usize] }
-    };
-    println!("skid, ticks with total wheel level above 0.1 / 0.5 / 1.0 (of 4 wheels): flag only {:.1} / {:.1} / {:.1} %", share(&flag_levels, 0.1), share(&flag_levels, 0.5), share(&flag_levels, 1.0));
-    if slips.iter().any(Option::is_some) {
-        println!("skid, same with slip envelope: {:.1} / {:.1} / {:.1} %", share(&new_levels, 0.1), share(&new_levels, 0.5), share(&new_levels, 1.0));
-        let mut nl: Vec<f32> = new_levels.iter().copied().filter(|&x| x > 0.1).collect();
-        let mut fl: Vec<f32> = flag_levels.iter().copied().filter(|&x| x > 0.1).collect();
-        println!(
-            "skid level while audible (sum over wheels), p10/p50/p90: flag only {:.2}/{:.2}/{:.2}, envelope {:.2}/{:.2}/{:.2}",
-            q(&mut fl, 0.1), q(&mut fl, 0.5), q(&mut fl, 0.9), q(&mut nl, 0.1), q(&mut nl, 0.5), q(&mut nl, 0.9)
-        );
-        let total: usize = zones.iter().sum();
-        let z = |i: usize| 100.0 * zones[i] as f32 / total.max(1) as f32;
-        println!(
-            "flagged wheel-ticks by fade zone of speed/{} (fade {:?}): silent {:.1} %, ramp {:.1} %, full {:.1} %, fade-out range {:.1} % (not applied)",
-            tmf_audio::model::SKID_SPEED_UNIT, fade, z(0), z(1), z(2), z(3)
-        );
-        let bucket = |v: &[f32]| {
-            let edges = [0.0f32, 0.1, 0.5, 1.5, 3.0, f32::MAX];
-            (0..5)
-                .map(|i| format!("{:.1}", 100.0 * v.iter().filter(|&&x| x > edges[i] && x <= edges[i + 1] || i == 0 && x <= 0.0).count() as f32 / n))
-                .collect::<Vec<_>>()
-                .join(" / ")
-        };
-        println!("tick share by summed wheel level <=0.1 / 0.1-0.5 / 0.5-1.5 / 1.5-3 / >3 (%): flag only {}", bucket(&flag_levels));
-        println!("  same, envelope {}", bucket(&new_levels));
-        println!(
-            "flagged wheel-ticks: sideways speed p10/p50/p90 {:.2}/{:.2}/{:.2} m/s, ratio p10/p50/p90 {:.2}/{:.2}/{:.2}",
-            q(&mut speeds, 0.1), q(&mut speeds, 0.5), q(&mut speeds, 0.9), q(&mut ratios, 0.1), q(&mut ratios, 0.5), q(&mut ratios, 0.9)
-        );
+fn skid_stats(bank: &SoundBank, snaps: &[SimSnapshot], grounds: &[Option<Ground>]) {
+    let loops = [bank.skid_front.get(16).and_then(Option::as_ref), bank.surfaces.get(16).and_then(|s| s.skid.as_ref())];
+    for (axle, layer) in loops.into_iter().enumerate() {
+        let Some(l) = layer else { continue };
+        let levels: Vec<f32> = snaps
+            .iter()
+            .zip(grounds)
+            .map(|(s, g)| {
+                let sliding = g.map_or([false; 4], |g| g.map(|w| w.1 || s.car.burnout));
+                tmf_audio::model::trapezoid(l.comp.fade, tmf_audio::model::skid_shares(sliding, s.car.wheel_contact)[axle])
+            })
+            .collect();
+        let share = |t: f32| 100.0 * levels.iter().filter(|&&x| x > t).count() as f32 / levels.len().max(1) as f32;
+        let name = ["front", "rear"][axle];
+        println!("skid {name}, fade {:?}: ticks above 0 / 0.5 / 0.99 of the volume: {:.1} / {:.1} / {:.1} %", l.comp.fade, share(0.0), share(0.5), share(0.99));
     }
 }
 
@@ -506,14 +442,11 @@ fn main() -> Result<(), String> {
         {
             let replay = args.replay.clone().ok_or("--fv needs --replay")?;
             let wav = args.wav.clone().ok_or("--fv needs --wav")?;
-            let (snaps, mut grounds, mut slips) = replay_snapshots(&args.packs, &replay)?;
+            let (snaps, mut grounds) = replay_snapshots(&args.packs, &replay)?;
             if args.no_wheels {
                 grounds.iter_mut().for_each(|g| *g = None);
             }
-            if args.flag_only || args.no_wheels {
-                slips.iter_mut().for_each(|s| *s = None);
-            }
-            skid_stats(&snaps, &grounds, &slips, bank.skid_fade());
+            skid_stats(&bank, &snaps, &grounds);
             println!("{} ticks from the replay", snaps.len());
             slip_stats(&snaps, &grounds);
             surface_stats(&bank, &snaps, &grounds);
@@ -529,7 +462,7 @@ fn main() -> Result<(), String> {
             engine.set_auto_events(true);
             let mut out = Vec::new();
             let start_ticks = 0;
-            drive(&mut engine, &snaps, &grounds, &slips, start_ticks, &mut out);
+            drive(&mut engine, &snaps, &grounds, start_ticks, &mut out);
             report(&out);
             event_log(&snaps, &out);
             write_wav(&wav, &out).map_err(|e| e.to_string())?;
@@ -544,7 +477,7 @@ fn main() -> Result<(), String> {
     if let Some(wav) = &args.wav {
         let mut engine = OfflineEngine::from_bank(bank, RATE);
         let mut out = Vec::new();
-        drive(&mut engine, &run.snapshots, &[], &[], run.countdown_ticks, &mut out);
+        drive(&mut engine, &run.snapshots, &[], run.countdown_ticks, &mut out);
         report(&out);
         write_wav(wav, &out).map_err(|e| e.to_string())?;
         println!("wrote {}", wav.display());

@@ -18,6 +18,8 @@ pub enum Kind {
     Tile { on: bool, picture: u64 },
     /// A switch as a flat tile with the icon of this plugin. A click beside the switch has step [`OPEN`].
     Package { on: bool, id: String },
+    /// Keys or combinations side by side, then buttons of a gamepad; nothing to click.
+    Keys { keys: Vec<String>, pad: Vec<String> },
 }
 
 pub const OPEN: i32 = 2;
@@ -55,6 +57,10 @@ pub fn set(name: &str, rows: &[Row]) {
     let rows: Vec<ffi::OtmfUiHostRow> = rows
         .iter()
         .map(|r| {
+            let keys = match &r.kind {
+                Kind::Keys { keys, pad } => keys.iter().cloned().chain(pad.iter().map(|b| format!("\t{b}"))).collect::<Vec<_>>().join("\n"),
+                _ => String::new(),
+            };
             let (kind, on, value, picture) = match &r.kind {
                 Kind::Heading => (0, false, "", 0),
                 Kind::Switch(on) => (1, *on, "", 0),
@@ -63,6 +69,7 @@ pub fn set(name: &str, rows: &[Row]) {
                 Kind::Note => (4, false, "", 0),
                 Kind::Tile { on, picture } => (5, *on, "", *picture),
                 Kind::Package { on, id } => (6, *on, id.as_str(), 0),
+                Kind::Keys { .. } => (7, false, keys.as_str(), 0),
             };
             ffi::OtmfUiHostRow {
                 label: c(&r.label),

@@ -10,7 +10,7 @@ use tmf_fx::{
 use tmf_render::{Camera, ParticleBatch, ParticleBlend, ParticleTextureId, RibbonBatch, SceneRenderer};
 use tmf_scene::{CarModel, CarWheel, SimSnapshot, WheelState};
 
-use crate::item_fx::Puffs;
+use crate::modes::items::fx::Puffs;
 
 /// Asphalt, for the fallback without surface data.
 const FALLBACK_SURFACE: u16 = 16;
@@ -148,7 +148,6 @@ impl ClientFx {
         let vel = glam::Vec3::from_array(car.linear_velocity);
         let side = rot * glam::Vec3::X;
         let guess_slide = vel.dot(side).abs() > FALLBACK_SLIDE_SPEED;
-        let mut car_sliding = false;
         let wheel_inputs: [WheelInput; 4] = std::array::from_fn(|i| {
             let w = self.wheels[i];
             let susp = wheels.map_or(0.0, |s| s[i].suspension);
@@ -158,7 +157,6 @@ impl ClientFx {
                 Some(g) => g[i],
                 None => (FALLBACK_SURFACE, guess_slide),
             };
-            car_sliding |= contact && sliding;
             WheelInput { contact_pos: (pos + rot * local).to_array(), contact, surface, sliding }
         });
         let time_ms = (snap.tick * 10) as i64;
@@ -168,7 +166,7 @@ impl ClientFx {
             rotation: car.rotation,
             velocity: car.linear_velocity,
             wheels: wheel_inputs,
-            sliding: car_sliding,
+            burnout: car.burnout,
             lights_on: self.lights_on,
         });
         self.prev_ms = if self.last_tick.is_some() { self.curr_ms } else { time_ms as f64 };
@@ -211,7 +209,7 @@ impl ClientFx {
             bb_ids.extend(frame.billboards.iter().map(|b| car.texture(renderer, &b.texture)));
             frames.push(frame);
         }
-        let items = items.filter(|p| !p.is_empty()).and_then(|p| match uploaded(renderer, "kart", |r| r.add_particle_texture(crate::item_fx::picture())) {
+        let items = items.filter(|p| !p.is_empty()).and_then(|p| match uploaded(renderer, "kart", |r| r.add_particle_texture(crate::modes::items::fx::picture())) {
             Ok(id) => Some((p, p.seen(camera.position), id)),
             Err(e) => {
                 eprintln!("Particles of the items: {e}");

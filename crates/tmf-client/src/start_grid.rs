@@ -2,14 +2,14 @@
 //! Without a mode every car keeps the start of the track, as in the original. A cup always has them, as over the network.
 
 use glam::Vec3;
-use tmf_scene::{CarMotion, RenderScene, Simulation};
+use tmf_scene::{CarMotion, Mode, RenderScene, Simulation};
 use tmf_modes::objects::Spot;
-use tmf_track3d::grid::{Placed, Surroundings, listed, places};
+use tmf_track3d::grid::{Placed, Surroundings, dropped, listed, places};
 
-use crate::{experiment, modes, track3d};
+use crate::{modes, track3d};
 
 fn wanted() -> bool {
-    modes::kind().is_some() || experiment::on("collision") || experiment::on("coop") || track3d::running()
+    modes::registry::running().any(|m| m.places) || track3d::running()
 }
 
 fn find(sim: &dyn Simulation, scene: &RenderScene, named: &[Spot], count: usize) -> Option<Vec<CarMotion>> {
@@ -35,13 +35,15 @@ pub fn online(sim: &dyn Simulation, scene: &RenderScene, named: &[Spot]) -> Vec<
 /// `named`: start places an ordinary track brings along (`Objects::grid`); a 3D track knows its own.
 ///
 /// The players on their places; also their simulations' restarts and respawns at the start lead there. `order`: that of
-/// a cup, the player on the first place first; `None`: players 1..N.
+/// a cup, the player on the first place first; `None`: players 1..N. On a pitch everybody stands as at a kickoff.
 pub fn line_up(first: Box<dyn Simulation>, others: Vec<Box<dyn Simulation>>, scene: &RenderScene, named: &[Spot], order: Option<Vec<u8>>) -> (Box<dyn Simulation>, Vec<Box<dyn Simulation>>) {
-    if others.is_empty() || order.is_none() && !wanted() {
+    let count = others.len() + 1;
+    let kickoff = modes::football::start::pitch().filter(|_| first.mode() == Mode::Live).map(|p| modes::football::start::line_up(&p, count));
+    if kickoff.is_none() && (others.is_empty() || order.is_none() && !wanted()) {
         return (first, others);
     }
-    let count = others.len() + 1;
-    let Some(found) = find(&*first, scene, named, count) else {
+    let order = order.filter(|_| kickoff.is_none());
+    let Some(found) = kickoff.or_else(|| find(&*first, scene, named, count)) else {
         println!("Start grid: no room for {count} cars, common start");
         return (first, others);
     };
@@ -61,6 +63,18 @@ pub fn line_up(first: Box<dyn Simulation>, others: Vec<Box<dyn Simulation>>, sce
         .collect();
     let first = sims.remove(0);
     (first, sims)
+}
+
+/// A test drive of the track editor from the ground under `spot`; respawns without a checkpoint lead there too.
+pub fn from_spot(sim: Box<dyn Simulation>, scene: &RenderScene, spot: &Spot) -> Box<dyn Simulation> {
+    let Ok(s) = sim.snapshot() else { return sim };
+    let start = CarMotion { position: s.car.position, rotation: s.car.rotation, ..Default::default() };
+    let Some(place) = dropped(scene, &start, spot) else { return sim };
+    let (sim, error) = Placed::put(sim, place);
+    if let Some(e) = error {
+        eprintln!("Test drive: the car stays at the start: {e}");
+    }
+    sim
 }
 
 fn place_of(order: Option<&[u8]>, player: usize) -> usize {

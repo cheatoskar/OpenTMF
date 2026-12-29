@@ -572,17 +572,77 @@ fn key_drag_and_insert_rules() {
     assert_eq!(crate::overview::key_times(&b), [0.0, 1.5]);
     // KeyInsert copies the shown key's values; blocks with only start and end take no keys.
     let mut s = new_block(BlockKind::Stereo3d, 0.0, 2.0);
-    assert_eq!(insert_key_copy(&mut s, 1.0, 0), Some(1));
-    assert_eq!(insert_key_copy(&mut s, 3.0, 0), None, "outside the block");
+    assert_eq!(insert_key(&mut s, 1.0), Some(1));
+    assert_eq!(insert_key(&mut s, 3.0), None, "outside the block");
     assert_eq!(crate::overview::key_times(&s), [0.0, 1.0, 2.0]);
     for kind in BlockKind::ALL {
         let mut b = new_block(kind, 0.0, 2.0);
         let n = crate::overview::key_times(&b).len();
-        let added = insert_key_copy(&mut b, 1.0, 0).is_some();
+        let added = insert_key(&mut b, 1.0).is_some();
         assert_eq!(crate::overview::key_times(&b).len(), n + usize::from(added), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_cut_end_holds_the_value_of_that_moment() {
+    use crate::edit::*;
+    let mut b = Block::Fade { keys: vec![FadeKey { time: 0.0, opacity: 0.0 }, FadeKey { time: 4.0, opacity: 1.0 }], color: [0.0; 3], unknown: 0.0 };
+    assert!(cut(&mut b, 1.0, 3.0));
+    let Block::Fade { keys, .. } = &b else { unreachable!() };
+    assert_eq!(keys.iter().map(|k| (k.time, k.opacity)).collect::<Vec<_>>(), [(1.0, 0.25), (3.0, 0.75)]);
+    assert!(!cut(&mut b.clone(), 5.0, 6.0));
+    extend(&mut b, 9.0);
+    assert_eq!(b.range(), (1.0, 9.0));
+    for kind in BlockKind::ALL {
+        let mut b = new_block(kind, 0.0, 4.0);
+        assert!(cut(&mut b, 1.0, 3.0));
+        assert_eq!(b.range(), (1.0, 3.0), "{kind:?}");
+        extend(&mut b, 5.0);
+        assert_eq!(b.range(), (1.0, 5.0), "{kind:?}");
     }
 }
 
 fn tmf_media_key_count(b: &Block) -> usize {
     crate::overview::key_times(b).len()
+}
+
+#[test]
+fn a_cut_camera_keeps_its_path_with_fixed_tangents() {
+    use tmf_gbx::mediatracker::{CameraKey, Interpolation};
+    let key = |time: f32, x: f32, z: f32| CameraKey { time, position: [x, 2.0 * x, z], anchor: -1, target: -1, fov: 60.0, ..Default::default() };
+    let keys = vec![key(0.0, 0.0, 5.0), key(2.0, 10.0, 0.0), key(5.0, 4.0, 9.0), key(6.0, 0.0, 1.0)];
+    let whole = Block::CameraCustom { keys };
+    let place = |b: &Block, t: f32| match crate::edit::at(b, t) {
+        Some(Block::CameraCustom { keys }) => keys[0].position,
+        other => panic!("{other:?}"),
+    };
+    let mut part = whole.clone();
+    assert!(crate::edit::cut(&mut part, 1.0, 4.0));
+    assert_eq!(part.range(), (1.0, 4.0));
+    for i in 0..=30 {
+        let t = 1.0 + 0.1 * i as f32;
+        let (a, b) = (place(&whole, t), place(&part, t));
+        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3), "{t}: {a:?} {b:?}");
+    }
+    let Block::CameraCustom { keys } = &part else { unreachable!() };
+    assert!(keys.iter().all(|k| k.interpolation == Interpolation::FixedTangent), "reference 02 shows the first cut camera so");
+    let mut same = whole.clone();
+    assert!(crate::edit::cut(&mut same, 0.0, 9.0));
+    assert_eq!(same, whole);
+}
+
+#[test]
+fn zones_passed_again_and_again_bring_no_endless_clip() {
+    use crate::from_replay::{Ghost, Names, clip as made};
+    use tmf_gbx::mediatracker::{ClipGroup, ClipTrigger};
+    let mut group = ClipGroup::default();
+    for x in 0..2 {
+        group.clips.push(clip(vec![vec![Block::Trails { start: 0.0, end: 1.0 }]; 10]));
+        group.triggers.push(ClipTrigger { coords: vec![[x, 0, 0]], ..Default::default() });
+    }
+    let positions = (0..100_000).map(|i| [16.0 + 32.0 * (i % 2) as f32, 1.0, 16.0]).collect();
+    let ghost = Ghost { positions, period: 0.1, ..Default::default() };
+    let names = Names { time: "T".into(), camera: "C".into(), ghost: "%1".into() };
+    let n = made(&[ghost], Some(&group), [32.0, 8.0, 32.0], &names).unwrap().tracks.len();
+    assert!((1000..100_000).contains(&n), "{n}");
 }

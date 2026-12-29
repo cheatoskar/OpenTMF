@@ -187,7 +187,7 @@ impl Edit {
             history: History::new((settings.clone(), plan.clone())),
             settings,
             needs,
-            placer: Placer::new(Arc::new(o.world), plan),
+            placer: Placer::new(Arc::new(o.world), plan).fitting(crate::modes::portal::placed),
             view: View::over(lo, hi),
             surfaces: false,
             reach: Reach::Material,
@@ -776,8 +776,7 @@ impl Workshop {
             let ray = self.pointer.filter(|_| free).map(|px| e.view.ray(px, size));
             e.placer.facing = e.view.heading();
             e.part = ray.filter(|_| e.surfaces).and_then(|(eye, d)| e.placer.world.pick(eye, d, REACH)).map(|h| h.tag as usize);
-            let hit = ray.filter(|_| !e.surfaces).and_then(|(eye, d)| e.placer.world.ray(eye, d, REACH));
-            e.placer.point_at(hit);
+            e.placer.aim(ray.filter(|_| !e.surfaces));
         }
         workshop_ui::frame(self);
         self.show();

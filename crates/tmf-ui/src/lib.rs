@@ -8,9 +8,11 @@
 pub mod addons;
 pub mod colorcode;
 pub mod input;
+pub mod key_list;
 pub mod lang;
 pub mod mock;
 pub mod model;
+pub mod player_keys;
 pub mod settings;
 
 mod painter;
@@ -54,6 +56,8 @@ pub struct UiLayer {
     keys: Vec<NavKey>,
     captured_key: Option<String>,
     captured_pad: Option<GpButton>,
+    /// `Controls::menu_buttons`.
+    menu_buttons: Vec<GpButton>,
     size_px: [u32; 2],
     size_known: bool,
     ppp: f32,
@@ -85,6 +89,7 @@ impl UiLayer {
             keys: Vec::new(),
             captured_key: None,
             captured_pad: None,
+            menu_buttons: vec![GpButton::Start],
             size_px: [1280, 720],
             size_known: false,
             ppp: 0.0,
@@ -294,13 +299,13 @@ impl UiLayer {
         if race {
             if pressed {
                 match b {
-                    GpButton::Start => self.keys.push(NavKey::Pause),
+                    b if self.menu_buttons.contains(&b) => self.keys.push(NavKey::Pause),
                     GpButton::South if self.menus.finished => self.keys.push(NavKey::Confirm),
                     _ => return false,
                 }
                 return true;
             }
-            return b == GpButton::Start;
+            return self.menu_buttons.contains(&b);
         }
         if self.menus.capturing() {
             if pressed {
@@ -363,6 +368,7 @@ impl UiLayer {
 
     /// Computes the UI for this frame (layout, tessellation, texture upload) and returns the requests to the client.
     pub fn frame(&mut self, state: &UiState) -> Vec<UiAction> {
+        self.menu_buttons = state.settings.controls.menu_buttons();
         let t0 = Instant::now();
         let time = self.start.elapsed().as_secs_f64();
 

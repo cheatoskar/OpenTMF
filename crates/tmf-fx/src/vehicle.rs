@@ -7,10 +7,10 @@
 //! same values typed in, for when the file cannot be read.
 //!
 //! Runtime behaviour as observed in the original (described, not ported):
-//! a wheel emitter runs while the wheel's surface is in its group and, if `needs_skid`, the wheel
-//! (or the whole car) slides. With `(a, b)` = the car-local x and z ground speed:
-//! `intensity = i0 + i1·|a| + i3·|b| + (1 if i4 ≠ 0 and the car slides)` and
-//! `emit speed = s0..2 + (s3·a, 0, s5·b) + slide·(s6·a, 0, s8·b)` in car space.
+//! a wheel emitter runs while the wheel's surface is in its group and, if `needs_skid`, this very wheel
+//! slides or the car does a burnout (analysis of the original executable). With `(a, b)` = the car-local x and z ground speed:
+//! `intensity = i0 + i1·|a| + i3·|b| + (1 if i4 ≠ 0 in a burnout)` and
+//! `emit speed = s0..2 + (s3·a, 0, s5·b) + burnout·(s6·a, 0, s8·b)` in car space.
 
 use tmf_gbx::archive::{Archive, Value, open_verified};
 use tmf_pak::PackSet;
@@ -85,9 +85,9 @@ pub struct EmitterDef {
     pub light: Option<usize>,
     /// Surface ids (`EPlugSurfaceMaterialId`) the wheel must be on; `None` = any.
     pub surfaces: Option<Vec<u16>>,
-    /// Only while the wheel or the car slides.
+    /// Only while the wheel slides, or in a burnout.
     pub needs_skid: bool,
-    /// Only while the car slides (chunk 0x005; unused by the installed cars).
+    /// Only while all four wheels slide, or in a burnout (chunk 0x005).
     pub needs_sliding: bool,
     /// Frame follows the car (else world-fixed: water).
     pub move_with_car: bool,
@@ -237,6 +237,7 @@ impl EmitterTable {
                 wheel: Some(w),
                 surfaces: Some(road.clone()),
                 needs_skid: true,
+                needs_sliding: vehicle == VehicleStruct::TmCarsSunrise,
                 align_to_speed: true,
                 loc_pos: [0.0, if stadium { 0.04 } else { 0.02 }, 0.0],
                 ..base.clone()
@@ -318,6 +319,21 @@ impl EmitterTable {
     }
 }
 
+impl EmitterDef {
+    /// Whether a wheel emitter runs: its wheel's ground is in the group, and the sliding it asks for is there.
+    pub fn wheel_runs(&self, input: &VehicleInput) -> bool {
+        let slides = |w: &WheelInput| w.contact && w.sliding;
+        let wheel = self.wheel.and_then(|i| input.wheels.get(i));
+        let on_surface = match (wheel, &self.surfaces) {
+            (Some(w), Some(list)) => w.contact && list.contains(&w.surface),
+            _ => true,
+        };
+        on_surface
+            && (!self.needs_skid || input.burnout || wheel.is_some_and(slides))
+            && (!self.needs_sliding || input.burnout || input.wheels.iter().all(slides))
+    }
+}
+
 /// One wheel as the physics reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WheelInput {
@@ -341,8 +357,8 @@ pub struct VehicleInput {
     pub velocity: V3,
     /// FL, FR, RR, RL (FV order).
     pub wheels: [WheelInput; 4],
-    /// Car-level sliding (FV `sliding`).
-    pub sliding: bool,
+    /// `CarState::burnout`.
+    pub burnout: bool,
     /// Light-trail emitters run (MediaTracker `Trails`, Stunts master jump; not the mood).
     pub lights_on: bool,
 }
@@ -444,7 +460,7 @@ impl VehicleFx {
         let car = quat_to_m3(input.rotation);
         let local_v = [dot(car[0], input.velocity), dot(car[1], input.velocity), dot(car[2], input.velocity)];
         let (a, b) = (local_v[0], local_v[2]);
-        let slide = if input.sliding { 1.0 } else { 0.0 };
+        let burnout = if input.burnout { 1.0 } else { 0.0 };
         let in_water: Vec<&WheelInput> = input.wheels.iter().filter(|w| w.contact && w.surface == WATER).collect();
         let entered = !in_water.is_empty() && !self.was_in_water;
         self.was_in_water = !in_water.is_empty();
@@ -455,26 +471,19 @@ impl VehicleFx {
             let wheel = d.wheel.and_then(|i| input.wheels.get(i));
             let active = match d.kind {
                 EmitterKind::Off => false,
-                EmitterKind::Wheel => {
-                    let on_surface = match (wheel, &d.surfaces) {
-                        (Some(w), Some(list)) => w.contact && list.contains(&w.surface),
-                        _ => true,
-                    };
-                    let skid = wheel.is_some_and(|w| w.sliding) || input.sliding;
-                    on_surface && (!d.needs_sliding || input.sliding) && (!d.needs_skid || skid)
-                }
+                EmitterKind::Wheel => d.wheel_runs(input),
                 EmitterKind::Water => water_pos.is_some() && len(input.velocity) >= WATER_MIN_SPEED,
                 EmitterKind::WaterEntry => false,
                 EmitterKind::Light => input.lights_on,
             };
             let i = d.intensity;
-            let bonus = if i[4] * slide != 0.0 { 1.0 } else { 0.0 };
+            let bonus = if i[4] * burnout != 0.0 { 1.0 } else { 0.0 };
             let intensity = i[0] + i[1] * a.abs() + i[3] * b.abs() + bonus;
             let sp = d.speed;
             let speed_local = [
-                sp[0] + sp[3] * a + slide * sp[6] * a,
+                sp[0] + sp[3] * a + burnout * sp[6] * a,
                 sp[1],
-                sp[2] + sp[5] * b + slide * sp[8] * b,
+                sp[2] + sp[5] * b + burnout * sp[8] * b,
             ];
             let local_rot = if d.align_to_speed && a * a + b * b > 1e-4 {
                 let n = (a * a + b * b).sqrt();
@@ -540,6 +549,30 @@ mod tests {
         let t = EmitterTable::stand_in(VehicleStruct::TmCars);
         assert_eq!(t.emitters.len(), 10);
         assert_eq!(t.emitters.iter().filter(|e| e.kind == EmitterKind::Light).count(), 2);
+    }
+
+    #[test]
+    fn only_the_wheel_that_slides_leaves_marks() {
+        let table = EmitterTable::stand_in(VehicleStruct::TmCars);
+        let running = |sliding: [bool; 4], contact: [bool; 4], burnout: bool, model: &str| -> Vec<usize> {
+            let wheels = std::array::from_fn(|i| WheelInput { contact: contact[i], surface: 16, sliding: sliding[i], ..Default::default() });
+            let input = VehicleInput { wheels, burnout, ..Default::default() };
+            let of = |e: &&EmitterDef| e.models[1].as_deref().is_some_and(|m| m.contains(model));
+            table.emitters.iter().filter(of).filter(|e| e.wheel_runs(&input)).filter_map(|e| e.wheel).collect()
+        };
+        let (on, off) = ([true; 4], [false; 4]);
+        let front = [true, true, false, false];
+        assert_eq!(running(off, on, false, "AsphaltMarks"), [0usize; 0]);
+        assert_eq!(running(front, on, false, "AsphaltMarks"), [0, 1]);
+        assert_eq!(running(front, on, false, "AsphaltSmoke"), [0usize; 0], "the smoke comes from the rear wheels");
+        assert_eq!(running(on, on, false, "AsphaltSmoke"), [2, 3]);
+        // A wheel in the air keeps its flag in recorded samples.
+        assert_eq!(running(on, front, false, "AsphaltMarks"), [0, 1]);
+        assert_eq!(running(off, on, true, "AsphaltMarks"), [0, 1, 2, 3], "burnout");
+        // An emitter that asks for a sliding car waits for all four wheels.
+        let all = EmitterDef { needs_sliding: true, ..table.emitters[0].clone() };
+        let with = |sliding: [bool; 4]| all.wheel_runs(&VehicleInput { wheels: sliding.map(|sliding| WheelInput { contact: true, surface: 16, sliding, ..Default::default() }), ..Default::default() });
+        assert!(!with([true, true, true, false]) && with(on));
     }
 
     #[test]

@@ -1,21 +1,25 @@
-//! Co-op: plates switch channels, gates are open while their channel is on, and a join waits until everyone is there.
-//! The race counts when all have finished.
+//! Co-op: plates switch channels, gates are open while their channel is on, and a join waits until everyone is there
+//! ([`crate::signals`]). The race counts when all have finished.
 //!
-//! Nobody is locked in for good, and no gate closes on a car:
+//! No gate closes on a car, and in co-op nobody is locked in for good:
 //! * a gate is closed for each car on its own, and only once the car is clear of it;
 //! * who has driven through a gate need not do it again after a respawn, up to the next checkpoint;
 //! * after three respawns ([`CoopOptions::help_after`]) without getting on, the gates are open for that player until the
 //!   next checkpoint or gate;
 //! * with fewer than two cars in the race every gate is open.
+//!
+//! Without co-op the gates are machines of the track ([`Coop::machines`]): the last three do not hold, so that they stand
+//! in the way of somebody who drives alone.
 
+use crate::doorway::Frame;
 use crate::math::{self, V3};
-use crate::objects::{Object, Objects, Press, Spot};
+use crate::machines::{Glide, SHUTTER};
+use crate::objects::{GateKind, Object, Objects, Spot};
 use crate::options::CoopOptions;
 use crate::race::{Race, Seat};
+use crate::signals::{Signals, crosses, racing};
 use crate::{Effect, Event, Outcome, TICK_S, View};
 
-/// Heights of the car's middle above a plate at which it stands on it.
-const ON_PLATE: [f32; 2] = [-1.0, 3.0];
 /// Depth of a gate; it goes this far into the ground as well, so that no gap is left on uneven road.
 pub const GATE_DEPTH: f32 = 1.0;
 /// Room between the middle of a car and a gate that closes, and how far ahead of the car it is looked for. The effect
@@ -24,57 +28,9 @@ const CLEAR: f32 = 4.0;
 const CLEAR_S: f32 = 0.4;
 /// The same for a car that was put there: a checkpoint may be close to a gate.
 const CLEAR_PLACED: f32 = 3.0;
-
-#[derive(Clone, Copy, Debug)]
-struct Area {
-    spot: Spot,
-    /// Across the heading and along it.
-    size: [f32; 2],
-    channel: u8,
-}
-
-impl Area {
-    /// The car's way in this tick touches the area; a fast car presses a plate for one tick.
-    fn touched(&self, seat: &Seat) -> bool {
-        let Some(p) = seat.now.filter(|p| seat.racing() && p.wheels_down() > 0) else { return false };
-        let half = [0.5 * self.size[0], 0.5 * self.size[1]];
-        crosses(self.spot.local(seat.before), self.spot.local(p.motion.position), [-half[0], ON_PLATE[0], -half[1]], [half[0], ON_PLATE[1], half[1]])
-    }
-}
-
-/// Whether the way from `a` to `b` touches the box.
-fn crosses(a: V3, b: V3, low: V3, high: V3) -> bool {
-    let (mut from, mut to) = (0.0f32, 1.0f32);
-    for i in 0..3 {
-        let way = b[i] - a[i];
-        if way == 0.0 {
-            if a[i] < low[i] || a[i] > high[i] {
-                return false;
-            }
-            continue;
-        }
-        let (x, y) = ((low[i] - a[i]) / way, (high[i] - a[i]) / way);
-        from = from.max(x.min(y));
-        to = to.min(x.max(y));
-    }
-    from <= to
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Plate {
-    area: Area,
-    press: Press,
-    cars: u8,
-    latched: bool,
-    here: u8,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Join {
-    area: Area,
-    here: u8,
-    done: bool,
-}
+/// Room around the middle of a car in which a gate that is still closing opens again. Less than [`CLEAR`], so that it
+/// does not begin to close with the car in there.
+const IN_THE_WAY: f32 = 3.2;
 
 /// A gate as a box in the world: middle, horizontal direction, half of width, height and depth.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,6 +46,8 @@ struct Gate {
     width: f32,
     height: f32,
     channel: u8,
+    kind: GateKind,
+    frame: Frame,
 }
 
 impl Gate {
@@ -101,21 +59,23 @@ impl Gate {
     }
 
     fn distance(&self, p: V3) -> f32 {
-        let l = self.spot.local(p);
+        let l = self.frame.local(p);
         let out = |v: f32, low: f32, high: f32| (low - v).max(v - high).max(0.0);
         let w = 0.5 * self.width;
         math::length([out(l[0], -w, w), out(l[1], -GATE_DEPTH, self.height), out(l[2], -0.5 * GATE_DEPTH, 0.5 * GATE_DEPTH)])
     }
 
     fn passed(&self, seat: &Seat, at: V3) -> bool {
-        let (a, b) = (self.spot.local(seat.before), self.spot.local(at));
+        let (a, b) = (self.frame.local(seat.before), self.frame.local(at));
         let w = 0.5 * self.width + 1.0;
         a[2] * b[2] <= 0.0 && a[2] != b[2] && crosses(a, b, [-w, -GATE_DEPTH, -0.01], [w, self.height + 1.0, 0.01])
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Car {
+    /// How far the gates have closed, those that take their time ([`GateKind::moves`]).
+    shut: Vec<Glide>,
     /// Gates that are closed for this car.
     solid: u64,
     /// What its simulation was told last.
@@ -128,14 +88,10 @@ struct Car {
 
 #[derive(Clone, Debug)]
 pub struct Coop {
-    plates: Vec<Plate>,
-    joins: Vec<Join>,
     gates: Vec<Gate>,
     cars: Vec<Car>,
-    /// Channels that are on.
-    on: u64,
-    /// Cars in the race.
-    racing: u8,
+    /// The players help each other: see the top of this file.
+    together: bool,
     /// Respawns until the gates open for a player, `None` = never.
     help_after: Option<u32>,
 }
@@ -147,63 +103,45 @@ pub fn gate_boxes(objects: &Objects) -> Vec<GateBox> {
 
 fn gates(objects: &Objects) -> impl Iterator<Item = Gate> {
     objects.iter().filter_map(|o| match *o {
-        Object::Gate { spot, width, height, channel } => Some(Gate { spot, width, height, channel }),
+        Object::Gate { spot, width, height, channel, kind, fit, .. } => Some(Gate { spot, width, height, channel, kind, frame: Frame::of(&spot, fit) }),
         _ => None,
     })
 }
 
 impl Coop {
     pub fn new(players: usize, objects: &Objects, options: &CoopOptions) -> Coop {
-        let (mut plates, mut joins) = (Vec::new(), Vec::new());
-        for o in objects.iter() {
-            match *o {
-                Object::Plate { spot, width, depth, channel, press, cars } => {
-                    plates.push(Plate { area: Area { spot, size: [width, depth], channel }, press, cars, latched: false, here: 0 });
-                }
-                Object::Join { spot, width, depth, channel } => {
-                    joins.push(Join { area: Area { spot, size: [width, depth], channel }, here: 0, done: false });
-                }
-                _ => {}
-            }
-        }
-        Coop { plates, joins, gates: gates(objects).collect(), cars: vec![Car::default(); players], on: 0, racing: 0, help_after: options.limit() }
+        let gates: Vec<_> = gates(objects).collect();
+        let shut = if gates.iter().any(|g| g.kind.moves()) { vec![Glide::default(); gates.len()] } else { Vec::new() };
+        Coop { gates, cars: vec![Car { shut, ..Car::default() }; players], together: true, help_after: options.limit() }
+    }
+
+    /// The gates of a track that is not about co-op.
+    pub fn machines(players: usize, objects: &Objects) -> Coop {
+        Coop { together: false, help_after: None, ..Coop::new(players, objects, &CoopOptions::default()) }
+    }
+
+    /// Somebody else keeps them.
+    pub fn leave_gates(&mut self) {
+        self.gates.clear();
+        self.cars.iter_mut().for_each(|c| c.shut.clear());
+    }
+
+    pub fn together(&self) -> bool {
+        self.together
     }
 
     pub fn reset(&mut self) {
-        self.cars.fill(Car::default());
-        self.plates.iter_mut().for_each(|p| (p.latched, p.here) = (false, 0));
-        self.joins.iter_mut().for_each(|j| (j.done, j.here) = (false, 0));
-        self.on = 0;
+        (0..self.cars.len()).for_each(|k| self.restart(k));
     }
 
     pub fn restart(&mut self, k: usize) {
-        self.cars[k] = Car::default();
+        let shut = std::mem::take(&mut self.cars[k].shut);
+        self.cars[k] = Car { shut, ..Car::default() };
     }
 
-    /// Channels first, from all cars; then the gates of each car.
-    pub fn tick(&mut self, race: &Race, out: &mut Outcome) {
-        self.racing = race.seats.iter().filter(|s| s.racing()).count() as u8;
-        let racing = self.racing;
-        let count = |a: &Area| race.seats.iter().filter(|s| a.touched(s)).count() as u8;
-        self.on = 0;
-        for p in &mut self.plates {
-            p.here = count(&p.area);
-            let pressed = p.here >= needed(p.cars, racing);
-            p.latched |= pressed && p.press == Press::Latch;
-            if pressed || p.latched {
-                self.on |= 1 << p.area.channel;
-            }
-        }
-        for (i, j) in self.joins.iter_mut().enumerate() {
-            j.here = count(&j.area);
-            if !j.done && racing > 0 && j.here >= racing {
-                j.done = true;
-                out.events.push(Event::Together { join: i });
-            }
-            if j.done {
-                self.on |= 1 << j.area.channel;
-            }
-        }
+    /// The channels of this tick are known; the gates of each car.
+    pub fn tick(&mut self, race: &Race, signals: &Signals, out: &mut Outcome) {
+        let alone = self.together && racing(race) < 2;
         for (k, (car, seat)) in self.cars.iter_mut().zip(&race.seats).enumerate() {
             let Some(p) = seat.now else { continue };
             let at = p.motion.position;
@@ -218,14 +156,18 @@ impl Coop {
             }
             let ahead = math::add(at, math::scale(p.motion.velocity, CLEAR_S));
             let mut solid = 0;
-            let free = !seat.racing() || racing < 2 || self.help_after.is_some_and(|n| car.lost >= n);
+            let free = !seat.racing() || alone || self.help_after.is_some_and(|n| car.lost >= n);
             for (i, g) in self.gates.iter().enumerate() {
                 let bit = 1 << i;
-                if !seat.jumped && g.passed(seat, at) {
+                if self.together && !seat.jumped && g.passed(seat, at) {
                     car.passed |= bit;
                     car.lost = 0;
                 }
-                if free || self.on & 1 << g.channel != 0 || car.passed & bit != 0 {
+                if free || signals.opens(i, g.channel) || car.passed & bit != 0 {
+                    continue;
+                }
+                let closing = g.kind.moves() && car.sent.is_some() && car.shut[i] != SHUTTER.end(true);
+                if closing && g.distance(at) < IN_THE_WAY {
                     continue;
                 }
                 let stays = car.solid & bit != 0 && !(seat.jumped && g.distance(at) < CLEAR_PLACED);
@@ -241,6 +183,11 @@ impl Coop {
                 }
             }
             car.solid = solid;
+            for (i, s) in car.shut.iter_mut().enumerate() {
+                let shut = solid & 1 << i != 0;
+                // As in `machines::Shop`: where they belong at the start.
+                if car.sent.is_none() { *s = SHUTTER.end(shut) } else { SHUTTER.step(s, shut) }
+            }
             if car.sent != Some(solid) {
                 car.sent = Some(solid);
                 out.effects.push((k, Effect::Blocks(solid)));
@@ -249,14 +196,8 @@ impl Coop {
     }
 
     pub fn view(&self, race: &Race, v: &mut View) {
-        v.plates = self.plates.iter().map(|p| self.on & 1 << p.area.channel != 0).collect();
-        v.joins = self.joins.iter().map(|j| j.done).collect();
         for (k, c) in v.cars.iter_mut().enumerate() {
             c.closed = self.cars[k].solid;
-            // Where it waits for others: how many are there, and how many it takes.
-            let waits = |a: &Area, here: u8, needed: u8| (here < needed && a.touched(&race.seats[k])).then_some((here, needed));
-            let plate = self.plates.iter().filter(|p| !p.latched).find_map(|p| waits(&p.area, p.here, needed(p.cars, self.racing)));
-            c.waits = plate.or_else(|| self.joins.iter().filter(|j| !j.done).find_map(|j| waits(&j.area, j.here, self.racing)));
             // Right in front of a closed gate.
             let at = race.seats[k].position();
             c.at_gate = at.is_some_and(|p| self.gates.iter().enumerate().any(|(i, g)| c.closed & 1 << i != 0 && g.distance(p) < AT_GATE));
@@ -266,11 +207,6 @@ impl Coop {
 
 /// So close to a closed gate the player is told.
 const AT_GATE: f32 = 25.0;
-
-/// A plate never asks for more cars than still drive.
-fn needed(cars: u8, racing: u8) -> u8 {
-    cars.min(racing).max(1)
-}
 
 const _: () = assert!(CLEAR_S > 10.0 * crate::lockstep::DELAY as f32 * TICK_S);
 
@@ -429,18 +365,6 @@ mod tests {
         t.put(1, 2.0, 280.0);
         t.run(3);
         assert_eq!(t.solid[0] & 0b100, 0);
-    }
-
-    #[test]
-    fn a_car_at_full_speed_still_presses_a_plate() {
-        // 277 m/s: 2.8 m per tick, so a 0.5 m deep plate lies between two of them.
-        let a = Area { spot: Spot { ground: [0.0, 0.0, 1.0], heading: 0.0 }, size: [4.0, 0.5], channel: 0 };
-        let seat = Seat { now: Some(at(0.0, 2.8, 277.0)), before: [0.0, 0.5, 0.0], ..Seat::default() };
-        assert!(a.touched(&seat));
-        assert!(!a.touched(&Seat { before: [9.0, 0.5, 0.0], now: Some(at(9.0, 2.8, 277.0)), ..Seat::default() }), "beside it");
-        let mut air = at(0.0, 2.8, 277.0);
-        air.ground = [None; 4];
-        assert!(!a.touched(&Seat { now: Some(air), ..seat }), "in the air");
     }
 
     #[test]

@@ -4,30 +4,70 @@
 //! Layout of the body's end: `... ghosts, u32 0, u32 0, 0x03093015, clip node or 0xFFFFFFFF, FACADE01`. Only that
 //! chunk is replaced; the ghost data, the embedded map and with them the physics inputs stay byte for byte as they
 //! were, so the replay simulates exactly as before.
+//!
+//! Replays of game version 0.1.9 (`TMr.6`, ghost list 0x03093004) end in `... ghosts, u32 0, u32 0, 0x03093007, 0x0309300C clip
+//! node or 0xFFFFFFFF, 0x0309300E, 0x03093011, 0x03093013, FACADE01`. TmForever reads each chunk on its own and both clip
+//! chunks into the same field (analysis of the original executable), but once it has seen 0x0309300C it adds a track for
+//! every ghost to the clip (analysis of the original executable). So a clip goes into 0x03093015 here too and the empty old chunk goes.
 
 use tmf_gbx::mediatracker::{self, Clip, decode_clip_at};
 
-use crate::gbx::{Container, FACADE, FormatError, Result, err, normalize_class};
+use crate::file::ReplayFile;
+use crate::gbx::{Container, FACADE, FormatError, Result, SKIP, err, normalize_class};
 
 const CLIP_CHUNK: u32 = 0x0309_3015;
 const REPLAY_GHOSTS_CHUNK: u32 = 0x0309_3014;
+const OLD_GHOSTS_CHUNK: u32 = 0x0309_3004;
+const OLD_CLIP_CHUNK: u32 = 0x0309_300C;
 
-/// The clip a replay carries (`None` for the usual "no clip" replay).
+/// The clip a replay carries (`None` for the usual "no clip" replay). A clip in the chunk of older game versions counts as
+/// none, see [`read_old_clip`]; [`with_clip`] refuses such a replay.
 pub fn read_clip(replay: &[u8]) -> Result<Option<Clip>> {
     let c = Container::parse(replay)?;
-    let at = clip_chunk(&c.body)?;
+    let at = match old_ghost_list(&c.body) {
+        Some(_) => match old_tail(replay, &c.body) {
+            Ok(OldTail { clip: Some(at), .. }) => at,
+            _ => return Ok(None),
+        },
+        None => clip_chunk(&c.body)?,
+    };
     if word(&c.body, at + 4) == Some(u32::MAX) {
         return Ok(None);
     }
     decode_clip_at(&c.body, at + 4).map(Some).map_err(|e| FormatError(format!("Replay-Clip: {e}")))
 }
 
+/// The clip in the chunk of game version 0.1.9, as it lies in the file: the tracks of the ghosts are not in it.
+pub fn read_old_clip(replay: &[u8]) -> Result<Option<Clip>> {
+    let c = Container::parse(replay)?;
+    if old_ghost_list(&c.body).is_none() {
+        return Ok(None);
+    }
+    // Two zero words end the ghost list.
+    let mut at = c.body.len() - ReplayFile::parse_current(replay)?.body_tail.len() + 8;
+    if (word(&c.body, at).map(normalize_class), word(&c.body, at + 4)) == (Some(0x0309_3007), Some(SKIP)) {
+        at += 12 + word(&c.body, at + 8).ok_or_else(|| FormatError("replay truncated".into()))? as usize;
+    }
+    if word(&c.body, at).map(normalize_class) != Some(OLD_CLIP_CHUNK) || word(&c.body, at + 4) == Some(u32::MAX) {
+        return Ok(None);
+    }
+    decode_clip_at(&c.body, at + 4).map(Some).map_err(|e| FormatError(format!("old replay clip: {e}")))
+}
+
 /// The replay with its clip replaced (or removed with `None`). Everything else is copied unchanged.
 pub fn with_clip(replay: &[u8], clip: Option<&Clip>) -> Result<Vec<u8>> {
     let mut c = Container::parse(replay)?;
-    let at = clip_chunk(&c.body)?;
-    c.body.truncate(at);
     let nodes = ghost_count(&c.body)? + 1;
+    if old_ghost_list(&c.body).is_some() {
+        let tail = old_tail(replay, &c.body)?;
+        c.body.truncate(tail.clip.unwrap_or(c.body.len() - 4));
+        if let Some(at) = tail.empty {
+            c.body.drain(at..at + 8);
+        }
+    } else {
+        let at = clip_chunk(&c.body)?;
+        c.body.truncate(at);
+    }
     c.body.extend_from_slice(&CLIP_CHUNK.to_le_bytes());
     match clip {
         Some(clip) => {
@@ -67,13 +107,61 @@ fn clip_chunk(body: &[u8]) -> Result<usize> {
     err("clip chunk 0x03093015 not found")
 }
 
-/// Number of ghosts from chunk 0x03093014 (`u32 version, u32 count`).
+/// The end of a replay with the old ghost list.
+struct OldTail {
+    /// Offset of the old clip chunk, which holds none.
+    empty: Option<usize>,
+    /// Offset of chunk 0x03093015, always the last one.
+    clip: Option<usize>,
+}
+
+/// Fails for every end that is not known through and through.
+fn old_tail(replay: &[u8], body: &[u8]) -> Result<OldTail> {
+    let mut at = body.len() - ReplayFile::parse_current(replay)?.body_tail.len();
+    let mut tail = OldTail { empty: None, clip: None };
+    if (word(body, at), word(body, at + 4)) != (Some(0), Some(0)) || word(body, body.len() - 4) != Some(FACADE) {
+        return err("unknown end of the ghost list");
+    }
+    at += 8;
+    loop {
+        let id = word(body, at).map(normalize_class).ok_or_else(|| FormatError("replay truncated".into()))?;
+        let next = word(body, at + 4);
+        match id {
+            FACADE if at + 4 == body.len() => return Ok(tail),
+            CLIP_CHUNK => {
+                tail.clip = Some(at);
+                return Ok(tail);
+            }
+            0x0309_3011 => at += 4,
+            OLD_CLIP_CHUNK if next == Some(u32::MAX) && tail.empty.is_none() => {
+                tail.empty = Some(at);
+                at += 8;
+            }
+            0x0309_300E if next == Some(u32::MAX) => at += 8,
+            0x0309_3007 | 0x0309_3013 if next == Some(SKIP) => at += 12 + word(body, at + 8).ok_or_else(|| FormatError("replay truncated".into()))? as usize,
+            _ => return err(format!("replay chunk {id:08x} behind the ghosts")),
+        }
+    }
+}
+
+/// Offset of the version of a ghost list of older game versions (`u32 version, u32 10, u32 count`).
+fn old_ghost_list(body: &[u8]) -> Option<usize> {
+    ghost_list(body).ok().filter(|(id, _)| *id == OLD_GHOSTS_CHUNK).map(|(_, at)| at)
+}
+
 fn ghost_count(body: &[u8]) -> Result<u32> {
+    let (id, at) = ghost_list(body)?;
+    // The current list has no version of its own before the 10.
+    word(body, at + if id == OLD_GHOSTS_CHUNK { 8 } else { 4 }).ok_or_else(|| FormatError("replay ghost list truncated".into()))
+}
+
+/// Id of the ghost list and the offset behind it.
+fn ghost_list(body: &[u8]) -> Result<(u32, usize)> {
     let mut at = 0;
     for _ in 0..64 {
         let Some(id) = word(body, at).map(normalize_class) else { break };
-        if id == REPLAY_GHOSTS_CHUNK {
-            return word(body, at + 8).ok_or_else(|| FormatError("replay ghost list truncated".into()));
+        if matches!(id, REPLAY_GHOSTS_CHUNK | OLD_GHOSTS_CHUNK) {
+            return Ok((id, at + 4));
         }
         at += 4;
         if id == 0x0309_3002 {
@@ -136,6 +224,43 @@ mod tests {
         let mut other = clip();
         other.name = "Second".into();
         assert_eq!(read_clip(&with_clip(&with, Some(&other)).unwrap()).unwrap(), Some(other));
+    }
+
+    /// A `TMr.6` replay: `clip` is the node of its old clip chunk.
+    fn old_replay(clip: &[u32]) -> Vec<u8> {
+        let mut words = vec![0x2403_F002, 4, 0xDEAD_BEEF, 0x2403_F004, 6, 10, 1, 1, 0x2401_B000, FACADE, 0, 0, 0x2403_F007, SKIP, 4, u32::MAX, 0x2403_F00C];
+        words.extend(clip);
+        words.extend([0x2403_F00E, u32::MAX, 0x2403_F011, 0x2403_F013, SKIP, 4, 0, FACADE]);
+        let body = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        Container { version: 6, format: *b"BUCR", class_id: 0x2403_F000, header_chunks: Vec::new(), num_nodes: 2, body }.write().unwrap()
+    }
+
+    #[test]
+    fn an_old_replay_takes_a_clip_in_the_chunk_of_today() {
+        let original = old_replay(&[u32::MAX]);
+        assert_eq!(read_clip(&original).unwrap(), None);
+        let with = with_clip(&original, Some(&clip())).unwrap();
+        assert_eq!(read_clip(&with).unwrap(), Some(clip()));
+        let (a, b) = (Container::parse(&original).unwrap().body, Container::parse(&with).unwrap().body);
+        // Up to the old clip chunk, and from behind it to the end marker.
+        let old = 16 * 4;
+        assert_eq!(a[..old], b[..old]);
+        let rest = &a[old + 8..a.len() - 4];
+        assert_eq!(rest, &b[old..old + rest.len()]);
+        assert_eq!(word(&b, old + rest.len()), Some(CLIP_CHUNK));
+        assert_eq!(with_clip(&with, Some(&clip())).unwrap(), with, "saving again changes nothing");
+        assert_eq!(read_clip(&with_clip(&with, None).unwrap()).unwrap(), None);
+        assert!(ReplayFile::parse(&with).is_ok());
+    }
+
+    #[test]
+    fn an_old_replay_with_a_clip_of_its_own_is_not_written() {
+        let own = old_replay(&[2, 0x2407_6000, FACADE]);
+        assert_eq!(read_clip(&own).unwrap(), None);
+        assert_eq!(read_old_clip(&own).unwrap(), Some(Clip { local_player_clip_ent_index: -1, ..Default::default() }));
+        assert_eq!(read_old_clip(&old_replay(&[u32::MAX])).unwrap(), None);
+        assert_eq!(read_old_clip(&tiny_replay()).unwrap(), None);
+        assert!(with_clip(&own, Some(&clip())).is_err());
     }
 
     #[test]

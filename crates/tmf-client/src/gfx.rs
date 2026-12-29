@@ -8,6 +8,11 @@ use tmf_scene::{CarModel, RenderScene, RenderSceneExtras};
 use tmf_ui::UiLayer;
 use winit::window::Window;
 
+/// What the plugins draw and ask for.
+#[cfg_attr(feature = "mods", path = "gfx_plugins.rs")]
+#[cfg_attr(not(feature = "mods"), path = "original/gfx_plugins.rs")]
+mod plugins;
+
 /// Background of the menus while no track is loaded (from ui-demo).
 const MENU_CLEAR: wgpu::Color = wgpu::Color { r: 0.012, g: 0.030, b: 0.062, a: 1.0 };
 
@@ -22,6 +27,7 @@ impl Embedded for tmf_editor_app::App {
     }
 }
 
+#[cfg(feature = "mods")]
 impl Embedded for crate::workshop::Workshop {
     fn draw(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
         crate::workshop::Workshop::draw(self, enc, view);
@@ -130,6 +136,7 @@ pub struct SceneView<'a> {
     pub ghost_glass: std::ops::Range<usize>,
     /// Entries of `dynamic` that belong to ghost cars, own and opponents (`SceneRenderer::set_ghost_cars`).
     pub ghost_cars: std::ops::Range<usize>,
+    pub cuts: &'a [(std::ops::Range<usize>, glam::Vec4)],
 }
 
 /// One player's picture of a split-screen frame: its scene and its rectangle `[x, y, w, h]` of the frame.
@@ -189,10 +196,13 @@ pub struct Gfx {
     /// Original menus (menu_gfx), drawn between the scene/clear pass and tmf-ui.
     pub menu: crate::menu_gfx::MenuPainter,
     /// Dear ImGui of the plugin host, drawn last; only when plugins are installed (`plugin_host.rs`).
+    #[cfg(feature = "mods")]
     pub plugins: Option<crate::plugin_gfx::ImGuiPainter>,
     /// The frame under it as a texture (menu glass), made with the plugin host.
+    #[cfg(feature = "mods")]
     plugin_view: Option<crate::plugin_view::PluginView>,
     /// While a plugin asks for GPU times.
+    #[cfg(feature = "mods")]
     plugin_times: Option<crate::plugin_times::PluginTimes>,
     /// Planet behind the menu pages (`tmf_render::menu_bg`), once its data is loaded.
     pub menu_bg: Option<tmf_render::menu_bg::MenuBackground>,
@@ -228,7 +238,7 @@ pub struct Gfx {
     pub compare: Option<Compare>,
     compare_gpu: Option<CompareGpu>,
     /// Portals of the next frames (experiment `portal`).
-    pub portals: crate::portal_view::PortalFrame,
+    pub portals: crate::modes::portal::view::PortalFrame,
 }
 
 /// The size the frame is drawn at in a `window` sized window: `res` if it is smaller with the window's aspect ratio
@@ -402,13 +412,7 @@ impl Gfx {
         });
 
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| *f != f.remove_srgb_suffix())
-            .or_else(|| caps.formats.first().copied())
-            .ok_or("Surface without a format")?;
+        let format = tmf_render::surface_format(&caps.formats).ok_or("Surface without a format")?;
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or("Surface cannot be configured")?;
@@ -454,8 +458,11 @@ impl Gfx {
             scene,
             ui,
             menu,
+            #[cfg(feature = "mods")]
             plugins: None,
+            #[cfg(feature = "mods")]
             plugin_view: None,
+            #[cfg(feature = "mods")]
             plugin_times: None,
             menu_bg: None,
             menu_bg_on: false,
@@ -479,106 +486,6 @@ impl Gfx {
             compare_gpu: None,
             portals: Default::default(),
         })
-    }
-
-    /// The plugin host's painter, created on first use.
-    pub fn plugin_painter(&mut self) -> &mut crate::plugin_gfx::ImGuiPainter {
-        let (device, queue, format) = (&self.device, &self.queue, self.config.format);
-        self.plugins.get_or_insert_with(|| crate::plugin_gfx::ImGuiPainter::new(device, queue, format))
-    }
-
-    /// Creates what the plugin host needs beside the painter, so that opening its menu compiles nothing.
-    pub fn plugin_view(&mut self) -> &mut crate::plugin_view::PluginView {
-        if self.plugin_view.is_none() {
-            self.allow_raw_views();
-        }
-        let (device, queue, format) = (&self.device, &self.queue, self.config.format);
-        self.plugin_view.get_or_insert_with(|| {
-            tmf_plugins::gfx::set_gpu_times_supported(device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
-            crate::plugin_view::PluginView::new(device, queue, format)
-        })
-    }
-
-    /// Lets the swapchain images be drawn on without the sRGB conversion, for the plugin ImGui. Vulkan on Android cannot:
-    /// there the frame goes through the plugin view's own target while plugins draw.
-    fn allow_raw_views(&mut self) {
-        let plain = self.config.format.remove_srgb_suffix();
-        // `TMF_NO_RAW_VIEWS=1`: the way without them on any device, for tests.
-        let can = self.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS)
-            && std::env::var_os("TMF_NO_RAW_VIEWS").is_none();
-        if can && plain != self.config.format && !self.config.view_formats.contains(&plain) {
-            self.pending = None;
-            self.config.view_formats.push(plain);
-            self.configure();
-        }
-    }
-
-    /// The window's image (or a screenshot's, made with the same `view_formats`) without the sRGB conversion.
-    fn raw_view(&self, tex: &wgpu::Texture) -> Option<wgpu::TextureView> {
-        let plain = self.config.format.remove_srgb_suffix();
-        (plain == self.config.format || self.config.view_formats.contains(&plain))
-            .then(|| tex.create_view(&wgpu::TextureViewDescriptor { format: Some(plain), ..Default::default() }))
-    }
-
-    /// `Some`: the frame goes into this target first and [`Self::end_plugin_view`] brings it to the window.
-    /// `scene`: the frame shows the 3D view. `raw`: the window has a [`Self::raw_view`].
-    fn begin_plugin_view(&mut self, scene: bool, raw: bool) -> Option<(wgpu::Texture, wgpu::TextureView)> {
-        let size = (self.config.width, self.config.height);
-        let pv = self.plugin_view.as_mut()?;
-        if !scene {
-            for r in tmf_plugins::gfx::take_view_requests() {
-                tmf_plugins::gfx::finish_view(r.id, Err(tmf_plugins::abi::ERR_WRONG_STATE));
-            }
-        }
-        let painter = self.plugins.as_mut().filter(|p| p.draws());
-        let blur = painter.as_ref().is_some_and(|p| p.wants_blur());
-        if !blur && (raw || painter.is_none()) && !tmf_plugins::gfx::view_wanted() {
-            pv.idle();
-            return None;
-        }
-        let target = pv.begin(size);
-        if !blur {
-            pv.drop_glass();
-        } else if let Some(p) = painter
-            && let Some(blurred) = pv.ensure_glass()
-        {
-            p.set_view(tmf_plugins::gfx::MENU_BLUR_TEXTURE, &blurred);
-        }
-        Some(target)
-    }
-
-    /// The 3D view is drawn, menus and HUD are not: pictures for plugins.
-    fn shoot_plugin_views(&mut self, enc: &mut wgpu::CommandEncoder) {
-        if let Some(pv) = self.plugin_view.as_mut() {
-            for r in tmf_plugins::gfx::take_view_requests() {
-                pv.shoot(enc, r);
-            }
-        }
-    }
-
-    /// End of a frame, after its submit: finished pictures to their plugins.
-    pub fn deliver_plugin_views(&mut self) {
-        if let Some(pv) = self.plugin_view.as_mut() {
-            pv.deliver();
-        }
-    }
-
-    /// The plugin ImGui on top of the frame, which is in the own target (`own`) or in the window.
-    fn end_plugin_view(&self, enc: &mut wgpu::CommandEncoder, own: bool, window: &wgpu::TextureView, raw: Option<&wgpu::TextureView>) {
-        match self.plugin_view.as_ref().filter(|_| own) {
-            Some(pv) => {
-                pv.draw_glass(enc);
-                if let (Some(p), Some(target)) = (&self.plugins, pv.paint()) {
-                    p.render(enc, target);
-                }
-                pv.to_window(enc, window);
-            }
-            None => {
-                if let (Some(p), Some(raw)) = (&self.plugins, raw) {
-                    p.render(enc, raw);
-                }
-            }
-        }
     }
 
     /// Android suspend: the native window goes away, nothing may still hold an image of its swapchain.
@@ -615,30 +522,11 @@ impl Gfx {
     pub fn take_gpu_timings(&mut self) -> Option<tmf_render::GpuTimings> {
         self.poll_plugin_times();
         let t = self.scene.take_gpu_timings().filter(|t| t.frames > 0)?;
-        if let Some(p) = self.plugin_times.as_mut() {
-            p.add(&t);
-        }
+        self.note_plugin_times(&t);
         if self.scene.settings().gpu_timing {
             self.gpu_log.push(&t, &self.scene.stats);
         }
         Some(t)
-    }
-
-    /// Measures only while a plugin asks (`gpu_times`).
-    fn poll_plugin_times(&mut self) {
-        if self.plugin_view.is_none() {
-            return;
-        }
-        let on = tmf_plugins::gfx::gpu_times_wanted();
-        if on != self.plugin_times.is_some() {
-            self.scene.set_gpu_timing(on || self.scene.settings().gpu_timing);
-            self.scene.set_tmvs_timing(on);
-            self.plugin_times = on.then(crate::plugin_times::PluginTimes::new);
-        }
-        let scene = &mut self.scene;
-        if let Some(passes) = self.plugin_times.as_mut().and_then(|p| p.take(|| scene.take_tmvs_timings())) {
-            tmf_plugins::gfx::set_gpu_times(&passes);
-        }
     }
 
     pub fn msaa_samples(&self) -> u32 {
@@ -809,6 +697,7 @@ impl Gfx {
     }
 
     fn draw_main_portals(&mut self, scene: Option<&SceneView>) {
+        self.scene.set_cuts(scene.map_or_else(Vec::new, |s| s.cuts.to_vec()));
         if let Some(s) = scene.filter(|_| self.has_track && !self.blank) {
             self.draw_portals(0, &s.camera, s.dynamic);
         }
@@ -1028,6 +917,7 @@ impl Gfx {
             self.scene.select_view(k);
             self.scene.skip_frame_updates(k > 0);
             before(&mut self.scene, k);
+            self.scene.set_cuts(v.scene.cuts.to_vec());
             self.draw_portals(k, &v.scene.camera, v.scene.dynamic);
             let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("split view") });
             self.scene.set_ghost_glass(v.scene.ghost_glass.clone());
@@ -1217,6 +1107,7 @@ impl Gfx {
         ed.attach_gpu(self.device.clone(), self.queue.clone(), self.config.format, self.size(), Some(&self.adapter));
     }
 
+    #[cfg(feature = "mods")]
     pub fn attach_workshop(&self, w: &mut crate::workshop::Workshop, textures: Arc<dyn tmf_render::TextureSource>) {
         w.attach_gpu(&self.device, &self.queue, self.config.format, self.size(), &self.adapter, self.scene.settings(), textures);
     }
@@ -1258,6 +1149,7 @@ impl Gfx {
     }
 
     /// The scene alone, without HUD, menus and plugin windows (photo mode).
+    #[cfg(feature = "mods")]
     pub fn capture_scene(&mut self, scene: &SceneView) -> Result<Screenshot, String> {
         let visible = std::mem::replace(&mut self.menu.visible, false);
         let plugins = self.plugins.take();

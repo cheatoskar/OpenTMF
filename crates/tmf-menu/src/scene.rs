@@ -6,13 +6,15 @@
 //! atlases come from the control styles ([`crate::style`]).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::archive::{Archive, Library, Value};
 use crate::classes;
 use crate::draw::{Blend, DrawList, Quad};
+use crate::effect::{self, FocusClock, Since};
 use crate::model::Item;
-use crate::style::{self, Atlas, Shading, Style, StyleSheet, TextState};
+use crate::style::{self, Atlas, Shading, Style, StyleSheet, TextSize, TextState};
 use crate::texture::Textures;
 
 #[path = "font_audit.rs"]
@@ -82,10 +84,6 @@ pub struct Font {
     /// square but the pages store glyphs narrower (`M`: 1536x1536 units, 24x32 px).
     pub aspect: f32,
     pub metrics: FontMetrics,
-    /// Glyphs stretch with the menu space like the controls. Measured for the race HUD's
-    /// `Led.Font` (clock 1.40x wider at 2553x1368, the 4:3 stretch); the menu font keeps the
-    /// page aspect.
-    pub stretched: bool,
 }
 
 /// Vertical metrics of a bitmap font as fractions of the text size (one glyph cell is
@@ -211,7 +209,8 @@ impl Font {
             let h = |k: usize| i16::from_le_bytes(rec[20 + 2 * k..22 + 2 * k].try_into().unwrap()) as f32;
             let glyph = Glyph {
                 uv: [f(0), f(1), f(2), f(3)],
-                width: h(2),
+                // The record holds the right edge, counted from the pen like `xoff`: a "J" reaches left of it.
+                width: h(2) - h(1),
                 xoff: h(1),
                 advance: h(0),
                 yoff: h(3),
@@ -262,7 +261,7 @@ impl Font {
         if let Some(m) = glyphs.get(&('M' as u32)) {
             metrics.cell_shift = (metrics.ascent_ratio - 1.0) - m.yoff / FONT_LINE;
         }
-        Some(Font { glyphs, pages, aspect, metrics, stretched: false })
+        Some(Font { glyphs, pages, aspect, metrics })
     }
 
     pub fn measure(&self, s: &str) -> f32 {
@@ -324,9 +323,10 @@ pub struct Runtime {
     pub disabled: HashSet<String>,
     /// Text colours the original sets (checkpoint delta), keyed like [`Runtime::texts`].
     pub colors: HashMap<String, [f32; 4]>,
-    /// Running control effects on quads (3-2-1-Go): scale about the centre and opacity, keyed
-    /// like [`Runtime::texts`].
+    /// Scale about the centre and opacity of quads, keyed like [`Runtime::texts`].
     pub effects: HashMap<String, (f32, f32)>,
+    /// Seconds since a quad was shown, for the effect its style has for that (3-2-1-Go), keyed like [`Runtime::texts`].
+    pub shown_for: HashMap<String, f32>,
     /// Extra height (menu units) a box gets at its bottom edge, keyed `<parent id>><id>`: dialog windows the original
     /// sizes to their text.
     pub grow: HashMap<String, f32>,
@@ -496,6 +496,11 @@ struct Ctx<'a> {
     assets: &'a Assets,
     runtime: &'a Runtime,
     visuals: &'a HashMap<ItemPath, Visual>,
+    clock: &'a FocusClock,
+    /// Focus change of the control being drawn or of the card it is on.
+    since: Option<Since>,
+    /// An effect drawn so far still changes.
+    running: bool,
     out: Vec<(f32, Quad)>,
     background: Option<usize>,
     root_id: Option<&'a str>,
@@ -506,6 +511,37 @@ struct Ctx<'a> {
     /// Controls whose drawn extent is wanted ([`draw_over_scene_extents`]), and what was found.
     wanted: &'a [&'a str],
     extents: Vec<[f32; 4]>,
+    /// See [`View::shifts`].
+    shifts: &'a [Shift<'a>],
+    /// Quads of each control with a `BackgroundLayerBlur` material, and whether it is a dialog's window.
+    blurred: Vec<(Range<usize>, bool)>,
+    /// The control being drawn is in [`Runtime::backdrops`].
+    dialog: bool,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(vp: Viewport, assets: &'a Assets, runtime: &'a Runtime, visuals: &'a HashMap<ItemPath, Visual>) -> Ctx<'a> {
+        static STILL: std::sync::LazyLock<FocusClock> = std::sync::LazyLock::new(FocusClock::default);
+        Ctx {
+            vp,
+            assets,
+            runtime,
+            visuals,
+            clock: &STILL,
+            since: None,
+            running: false,
+            out: Vec::new(),
+            background: None,
+            root_id: None,
+            chosen: false,
+            chosen_above: false,
+            wanted: &[],
+            extents: Vec::new(),
+            shifts: &[],
+            blurred: Vec::new(),
+            dialog: false,
+        }
+    }
 }
 
 pub fn style_of<'a>(assets: &'a Assets, it: &Item) -> Option<&'a Arc<Style>> {
@@ -534,7 +570,45 @@ pub fn draw_with(
     h: u32,
     visuals: &HashMap<ItemPath, Visual>,
 ) -> DrawList {
-    draw_impl(root, assets, runtime, w, h, visuals, runtime.background.or(assets.background), &[]).0
+    draw_view(root, assets, runtime, w, h, &View { visuals, clock: &FocusClock::default(), over: false, wanted: &[], shifts: &[] }).list
+}
+
+/// How [`draw_view`] shows a screen.
+pub struct View<'a> {
+    pub visuals: &'a HashMap<ItemPath, Visual>,
+    pub clock: &'a FocusClock,
+    /// Over the running race ([`draw_over_scene`]).
+    pub over: bool,
+    /// See [`draw_over_scene_extents`].
+    pub wanted: &'a [&'a str],
+    pub shifts: &'a [Shift<'a>],
+}
+
+/// A control drawn away from its place, with all it holds.
+#[derive(Debug, Clone, Copy)]
+pub struct Shift<'a> {
+    pub id: &'a str,
+    /// Menu units (x to the left, y up).
+    pub by: [f32; 2],
+    /// Only what lies in the control's box at its place is seen.
+    pub window: bool,
+}
+
+pub struct Drawn {
+    pub list: DrawList,
+    pub extents: Vec<[f32; 4]>,
+    /// A control effect goes on: the list is another one a moment later.
+    pub running: bool,
+}
+
+/// [`draw_with`] or [`draw_over_scene_extents`] with running control effects.
+pub fn draw_view(root: &Item, assets: &Assets, runtime: &Runtime, w: u32, h: u32, view: &View) -> Drawn {
+    let background = runtime.background.or(assets.background).filter(|_| !view.over);
+    let mut d = draw_impl(root, assets, runtime, w, h, view, background);
+    if view.over {
+        d.list.clear = [0.0; 4];
+    }
+    d
 }
 
 /// Like [`draw_with`] for a dialog over the running race: no still background (behind a window
@@ -561,9 +635,8 @@ pub fn draw_over_scene_extents(
     visuals: &HashMap<ItemPath, Visual>,
     wanted: &[&str],
 ) -> (DrawList, Vec<[f32; 4]>) {
-    let (mut list, extents) = draw_impl(root, assets, runtime, w, h, visuals, None, wanted);
-    list.clear = [0.0; 4];
-    (list, extents)
+    let d = draw_view(root, assets, runtime, w, h, &View { visuals, clock: &FocusClock::default(), over: true, wanted, shifts: &[] });
+    (d.list, d.extents)
 }
 
 fn extent(quads: &[(f32, Quad)]) -> Option<[f32; 4]> {
@@ -586,18 +659,8 @@ fn load_screen_uv() -> [f32; 4] {
     [0.0, 0.125, 1.0, 0.875]
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_impl(
-    root: &Item,
-    assets: &Assets,
-    runtime: &Runtime,
-    w: u32,
-    h: u32,
-    visuals: &HashMap<ItemPath, Visual>,
-    background: Option<usize>,
-    wanted: &[&str],
-) -> (DrawList, Vec<[f32; 4]>) {
-    let mut cx = Ctx { vp: Viewport::new(w, h), assets, runtime, visuals, out: Vec::new(), background, root_id: root.id.as_deref(), chosen: false, chosen_above: false, wanted, extents: Vec::new() };
+fn draw_impl(root: &Item, assets: &Assets, runtime: &Runtime, w: u32, h: u32, view: &View, background: Option<usize>) -> Drawn {
+    let mut cx = Ctx { background, root_id: root.id.as_deref(), wanted: view.wanted, clock: view.clock, shifts: view.shifts, ..Ctx::new(Viewport::new(w, h), assets, runtime, view.visuals) };
     if let Some(bg) = background {
         // Placeholder for the planet video (BgPlanete.bik): the still background, tinted.
         let (w, h) = (cx.vp.w, cx.vp.h);
@@ -610,15 +673,66 @@ fn draw_impl(
     // One list for the whole menu, far first, as the original draws an overlay zone: every blended
     // visual is keyed by its view depth and that one list is sorted by depth;
     // frames are not drawn as blocks. Stable for equal depth (tree order).
-    cx.out.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let first = usize::from(background.is_some());
     let list = DrawList {
         width: w,
         height: h,
         clear: [0.08, 0.0, 0.0, 1.0],
         textures: Vec::new(),
-        quads: cx.out.into_iter().map(|(_, q)| q).collect(),
+        quads: blur_first(&cx.out, &cx.blurred, first),
     };
-    (list, cx.extents)
+    Drawn { list, extents: cx.extents, running: cx.running }
+}
+
+/// `out` far first, with the blurred scene copied in before anything else is drawn
+/// (analysis of the original executable): a first pass over the zone copies it into the shapes of the
+/// `BackgroundLayerBlur` controls, the second draws all controls with plain alpha blending. So the soft edge of a focused
+/// card tints the picture under it. A control inside the box of one that has copied already copies nothing.
+/// A dialog is an overlay zone of its own and covers its page. `first`: quads before the first zone.
+fn blur_first(out: &[(f32, Quad)], blurred: &[(Range<usize>, bool)], first: usize) -> Vec<Quad> {
+    const NONE: usize = usize::MAX;
+    let mut owner = vec![NONE; out.len()];
+    for (k, (r, _)) in blurred.iter().enumerate() {
+        owner[r.clone()].fill(k);
+    }
+    let mut order: Vec<usize> = (0..out.len()).collect();
+    order.sort_by(|&a, &b| out[b].0.partial_cmp(&out[a].0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut quads: Vec<Quad> = Vec::with_capacity(out.len() * 2);
+    let (mut start, mut copies, mut boxes): (usize, Vec<Quad>, Vec<[f32; 4]>) = (first, Vec::new(), Vec::new());
+    let mut seen = vec![false; blurred.len()];
+    for i in order {
+        let k = owner[i];
+        if k != NONE && !std::mem::replace(&mut seen[k], true) {
+            let (range, dialog) = &blurred[k];
+            if *dialog {
+                quads.splice(start..start, copies.drain(..));
+                start = quads.len();
+                boxes.clear();
+            }
+            let own = &out[range.clone()];
+            let b = own.iter().map(|(_, q)| q.rect).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+            if let Some(b) = b
+                && !boxes.iter().any(|o| inside(b, *o))
+            {
+                boxes.push(b);
+                copies.extend(own.iter().map(|(_, q)| q).filter(|q| q.blend == Blend::Blur && q.mask.is_none()));
+            }
+        }
+        let mut q = out[i].1;
+        if q.blend == Blend::Blur {
+            q.blend = Blend::Alpha;
+        }
+        quads.push(q);
+    }
+    quads.splice(start..start, copies);
+    quads
+}
+
+fn inside(b: [f32; 4], outer: [f32; 4]) -> bool {
+    // Boxes of equal size differ by rounding.
+    const EPS: f32 = 0.01;
+    b[0] >= outer[0] - EPS && b[1] >= outer[1] - EPS && b[2] <= outer[2] + EPS && b[3] <= outer[3] + EPS
 }
 
 /// Card id that runtime values of the children of `it` are keyed by.
@@ -639,6 +753,8 @@ fn draw_tree(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
         frame
     };
     let mut visual = cx.visuals.get(path.as_slice()).copied().unwrap_or(visual);
+    let since_above = cx.since;
+    cx.since = cx.clock.since(path).or(cx.since);
     cx.chosen = cx.chosen_above;
     if let Some(id) = it.id.as_deref() {
         let scoped = |set: &HashSet<String>| {
@@ -653,7 +769,8 @@ fn draw_tree(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
             visual = Visual::Selected;
         }
     }
-    if parent.is_some_and(|p| it.id.as_deref().is_some_and(|id| cx.runtime.backdrops.contains(&format!("{p}>{id}"))))
+    cx.dialog = parent.is_some_and(|p| it.id.as_deref().is_some_and(|id| cx.runtime.backdrops.contains(&format!("{p}>{id}"))));
+    if cx.dialog
         && let Some((c, half)) = grown_geometry(cx.runtime, it, parent)
     {
         // Bgs1 is BackgroundLayerBlur: a window shows the (blurred) 3D scene behind it, not the
@@ -680,6 +797,14 @@ fn draw_tree(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
         path.pop();
     }
     cx.chosen_above = above;
+    cx.since = since_above;
+    if let Some(s) = cx.shifts.iter().find(|s| it.id.as_deref() == Some(s.id)) {
+        let (o, p) = (cx.vp.px(0.0, 0.0), cx.vp.px(s.by[0], s.by[1]));
+        shift_quads(&mut cx.out[start..], [p[0] - o[0], p[1] - o[1]]);
+        if let Some((c, half)) = geometry(it).filter(|_| s.window) {
+            clip_quads(&mut cx.out[start..], cx.vp.rect(c, half));
+        }
+    }
     if it.id.as_deref().is_some_and(|id| cx.wanted.contains(&id))
         && let Some(r) = extent(&cx.out[start..])
     {
@@ -696,6 +821,24 @@ fn draw_tree(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
         for (_, q) in &mut cx.out[start..] {
             q.color[3] *= DISABLED_CARD_ALPHA;
         }
+    }
+}
+
+/// `quads` moved by `by` pixels.
+fn shift_quads(quads: &mut [(f32, Quad)], by: [f32; 2]) {
+    for (_, q) in quads {
+        for r in std::iter::once(&mut q.rect).chain(q.clip.as_mut()) {
+            for (i, v) in r.iter_mut().enumerate() {
+                *v += by[i % 2];
+            }
+        }
+    }
+}
+
+fn clip_quads(quads: &mut [(f32, Quad)], to: [f32; 4]) {
+    for (_, q) in quads {
+        let c = q.clip.unwrap_or(to);
+        q.clip = Some([c[0].max(to[0]), c[1].max(to[1]), c[2].min(to[2]), c[3].min(to[3])]);
     }
 }
 
@@ -885,7 +1028,7 @@ fn draw_list_rows(cx: &mut Ctx, it: &Item, frame: Option<&str>, path: &[usize]) 
                 (false, 0) => LIST_COL1 - 0.02,
                 _ => 0.85,
             };
-            draw_text(cx, font, (z - 0.001, [x, y]), align, text, style.text_size.unwrap_or(0.04), Some(width), &ts, None);
+            draw_text(cx, font, (z - 0.001, [x, y]), align, text, style.letters(), Some(width), &ts, None);
         }
     }
 }
@@ -960,7 +1103,8 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
             return;
         }
         if let Some(atlas) = style.as_ref().and_then(|s| s.atlas.clone()) {
-            let (scale, alpha) = cx.runtime.effects.get(&key).copied().unwrap_or((1.0, 1.0));
+            let shown = cx.runtime.shown_for.get(&key).and_then(|t| style.as_ref()?.effect.as_ref()?.shown.as_ref()?.sample(*t));
+            let (scale, alpha) = shown.map(|k| (k.scale[0], k.alpha)).or_else(|| cx.runtime.effects.get(&key).copied()).unwrap_or((1.0, 1.0));
             let first = cx.out.len();
             // A negative width turns the picture over the control's place (the card behind the own rank on servers; reference:
             // the original on a server, 14.11.2026).
@@ -1070,12 +1214,6 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
     if !label_first_state && let Some(normal) = style.text.get(Visual::Normal.text_state()) {
         ts.format = normal.format.clone();
     }
-    // Styles whose focus state has no colour of its own (`TextButtonNav`: white in all three states) turn blue on a
-    // focused card in the original (reference shots of the focused first entry and of the hovered quit entry; the original
-    // does it through the control effect, which is not in the data we read).
-    if visual == Visual::Focus && card.is_some() && ts.color[..3] == style.normal_text().map_or(ts.color, |n| n.color)[..3] {
-        ts.color = [FOCUS_TEXT[0], FOCUS_TEXT[1], FOCUS_TEXT[2], ts.color[3]];
-    }
     // A focused control that is also the chosen one keeps the selection colour (reference: the focused profile card).
     let chosen = visual == Visual::Focus
         && (cx.chosen || cx.runtime.selected.contains(&format!("{}/{}", card.unwrap_or(""), it.id.as_deref().unwrap_or(""))));
@@ -1085,7 +1223,7 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
     if let Some(c) = cx.runtime.colors.get(&format!("{}/{}", card.unwrap_or(""), it.id.as_deref().unwrap_or(""))) {
         ts.color = *c;
     }
-    let size = style.text_size.unwrap_or(0.04);
+    let size = style.letters();
     let max_width = it.field("text_max_width").and_then(Value::as_f32).filter(|w| *w > 0.0);
     let align = Align::of(it);
     let anchor = text_anchor(align, [it.pos[0], it.pos[1]], c, half);
@@ -1094,15 +1232,50 @@ fn draw_item(cx: &mut Ctx, it: &Item, card: Option<&str>, parent: Option<&str>, 
     // texts break at spaces into at most that many lines (reference: the editor choice hint
     // breaks after "einfachen Editor." in a 1.0625 wide box with MaxLine 3).
     let max_lines = it.field("text_128").and_then(Value::as_u32).filter(|n| (1..=64).contains(n));
-    let text = match (font, max_width, max_lines, marks.is_none()) {
-        (Some(f), Some(w), Some(n), true) => wrap_text(f, cx.vp, &text, size, ts.bold(), w, n as usize),
-        _ => text,
-    };
-    let (text, marks) = match (font, max_width, cx.runtime.tail.get(&key)) {
-        (Some(f), Some(w), Some(n)) => last_lines(&text, &wrap_text(f, cx.vp, &text, size, ts.bold(), w, usize::MAX), marks, *n),
+    let (text, marks) = match (font, max_width, max_lines) {
+        (Some(f), Some(w), Some(n)) => {
+            let wrapped = wrap_text(f, &text, size, ts.bold(), w, n as usize);
+            let marks = marks.map(|m| marks_of(&text, &m, &wrapped));
+            (wrapped, marks)
+        }
         _ => (text, marks),
     };
+    let (text, marks) = match (font, max_width, cx.runtime.tail.get(&key)) {
+        (Some(f), Some(w), Some(n)) => last_lines(&text, &wrap_text(f, &text, size, ts.bold(), w, usize::MAX), marks, *n),
+        _ => (text, marks),
+    };
+    let first = cx.out.len();
     draw_text(cx, font, (z - 0.001, anchor), align, &text, size, max_width, &ts, marks.as_deref());
+    // A chosen card keeps its parts in the focused look (analysis of the original executable).
+    let lit = matches!(visual, Visual::Focus | Visual::Pressed) || card.is_some() && (visual == Visual::Selected || chosen);
+    if visual != Visual::Disabled
+        && let Some((k, running)) = style.effect.as_ref().and_then(|e| e.text(lit, cx.since, cx.clock.now()))
+    {
+        cx.running |= running;
+        apply_effect(&mut cx.out[first..], &k);
+    }
+}
+
+/// The key `k` on the text drawn as `quads` (analysis of the original executable): scaled about the middle of its
+/// box, the letters towards the key's colour. The shadow stays black.
+fn apply_effect(quads: &mut [(f32, Quad)], k: &effect::Key) {
+    let Some(b) = extent(quads) else { return };
+    let mid = [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5];
+    for (_, q) in quads {
+        for (i, v) in q.rect.iter_mut().enumerate() {
+            *v = mid[i % 2] + (*v - mid[i % 2]) * k.scale[i % 2];
+        }
+        q.skew *= k.scale[0];
+        let shadow = q.color[..3] == [0.0; 3];
+        q.color = if shadow { [0.0, 0.0, 0.0, q.color[3] * k.alpha] } else { k.tint(q.color) };
+    }
+}
+
+/// The marks of `text` for its wrapped form: a break stands for the space it replaces, spaces at a break are gone.
+fn marks_of(text: &str, marks: &[crate::codes::Mark], wrapped: &str) -> Vec<crate::codes::Mark> {
+    let mut from = text.chars().zip(marks);
+    let same = |c: char, w: char| c == w || w == '\n' && c == ' ';
+    wrapped.chars().map(|w| from.find(|(c, _)| same(*c, w)).map(|(_, m)| *m).unwrap_or_default()).collect()
 }
 
 /// The last `n` lines of `wrapped`, and the marks of `text` that belong to them. Wrapping turns spaces into line ends
@@ -1120,8 +1293,8 @@ fn last_lines(text: &str, wrapped: &str, marks: Option<Vec<crate::codes::Mark>>,
 
 /// Breaks `text` at spaces so that each line fits `max_width` (greedy, explicit `\n` kept), at
 /// most `max_lines` lines; a single word wider than the box stays on its own line (squeezed).
-pub fn wrap_text(font: &Font, vp: Viewport, text: &str, size: f32, bold: bool, max_width: f32, max_lines: usize) -> String {
-    let fits = |s: &str| text_width(font, vp, s, size, bold, None).0 <= max_width;
+pub fn wrap_text(font: &Font, text: &str, size: TextSize, bold: bool, max_width: f32, max_lines: usize) -> String {
+    let fits = |s: &str| text_width(font, s, size, bold, None).0 <= max_width;
     let mut lines: Vec<String> = Vec::new();
     for para in text.split('\n') {
         let mut line = String::new();
@@ -1239,11 +1412,17 @@ fn draw_icon(cx: &mut Ctx, z: f32, c: [f32; 2], half: [f32; 2], atlas: &Atlas, n
         Visual::Normal | Visual::Selected => 0,
     } + usize::from(visual == Visual::Selected || cx.chosen);
     let texture = atlas.texture_for(state);
-    if icon.border > 0.0 {
-        let bpx = (icon.border / 1.5 * cx.vp.h).min((rect[2] - rect[0]) * 0.5).min((rect[3] - rect[1]) * 0.5);
-        nine_slice(cx, z, rect, uv, atlas, texture, bpx);
+    let first = cx.out.len();
+    if icon.border != [0.0; 2] {
+        // analysis of the original executable: each axis in its own menu units, at most half the box.
+        let bx = (icon.border[0] * 0.5 * cx.vp.w).min((rect[2] - rect[0]) * 0.5);
+        let by = (icon.border[1] / 1.5 * cx.vp.h).min((rect[3] - rect[1]) * 0.5);
+        nine_slice(cx, z, rect, uv, atlas, texture, [bx, by]);
     } else {
         let mut q = atlas_quad(rect, uv, atlas, texture);
+        for (c, t) in q.color.iter_mut().zip(atlas.tint_for(state)) {
+            *c *= t;
+        }
         // A disabled icon without a picture of its own (no disabled texture, same cell as normal) is drawn darker:
         // MediaTracker reference 11 shows such buttons at 102/191 of their normal brightness.
         let own = atlas.states.get(4).copied().flatten().is_some() || icon.cell(2 + 3 * chosen) != icon.cell(3 * chosen);
@@ -1253,6 +1432,9 @@ fn draw_icon(cx: &mut Ctx, z: f32, c: [f32; 2], half: [f32; 2], atlas: &Atlas, n
             }
         }
         cx.out.push((z, q));
+    }
+    if atlas.shading == Shading::BackgroundLayer {
+        cx.blurred.push((first..cx.out.len(), cx.dialog));
     }
 }
 
@@ -1265,8 +1447,7 @@ fn mirror(q: &mut Quad, sum: f32) {
 const DISABLED_DIM: f32 = 102.0 / 191.0;
 
 fn atlas_quad(rect: [f32; 4], uv: [f32; 4], atlas: &Atlas, texture: Option<usize>) -> Quad {
-    // `BackgroundLayerBlur` (Bgs1): the shader comment says the blur is copied into the shape and
-    // the control is then blended "classically" over it; every other atlas is texture x colour.
+    // `BackgroundLayerBlur`: see `blur_first`. Every other atlas is texture x colour.
     let mut q = quad(rect, uv, [1.0; 4], texture);
     if atlas.shading == Shading::BackgroundLayer {
         q.blend = Blend::Blur;
@@ -1274,14 +1455,16 @@ fn atlas_quad(rect: [f32; 4], uv: [f32; 4], atlas: &Atlas, texture: Option<usize
     q
 }
 
-/// Atlas cell drawn as a 9-slice: the four quadrants of the cell become the corners (`bpx`
-/// pixels), the centre lines stretch.
-fn nine_slice(cx: &mut Ctx, z: f32, r: [f32; 4], uv: [f32; 4], atlas: &Atlas, texture: Option<usize>, bpx: f32) {
-    let (um, vm) = ((uv[0] + uv[2]) * 0.5, (uv[1] + uv[3]) * 0.5);
-    let xs = [r[0], r[0] + bpx, r[2] - bpx, r[2]];
-    let ys = [r[1], r[1] + bpx, r[3] - bpx, r[3]];
-    let us = [uv[0], um, um, uv[2]];
-    let vs = [uv[1], vm, vm, uv[3]];
+/// Atlas cell drawn as a 9-slice: the four quadrants of the cell become the corners (`bx` x `by`
+/// pixels), the centre lines stretch. An axis without a border shows the whole cell (`BgPlayerCard`, `BgButton`: their
+/// split of the picture, the icon's fields before the border, is 0 there and 100 % where a border is).
+fn nine_slice(cx: &mut Ctx, z: f32, r: [f32; 4], uv: [f32; 4], atlas: &Atlas, texture: Option<usize>, [bx, by]: [f32; 2]) {
+    let cuts = |r0: f32, r1: f32, t0: f32, t1: f32, b: f32| {
+        let mid = [t0, t1].map(|t| if b > 0.0 { (t0 + t1) * 0.5 } else { t });
+        ([r0, r0 + b, r1 - b, r1], [t0, mid[0], mid[1], t1])
+    };
+    let (xs, us) = cuts(r[0], r[2], uv[0], uv[2], bx);
+    let (ys, vs) = cuts(r[1], r[3], uv[1], uv[3], by);
     for j in 0..3 {
         for i in 0..3 {
             if xs[i + 1] <= xs[i] || ys[j + 1] <= ys[j] {
@@ -1293,30 +1476,30 @@ fn nine_slice(cx: &mut Ctx, z: f32, r: [f32; 4], uv: [f32; 4], atlas: &Atlas, te
     }
 }
 
-/// Horizontal menu units per font unit for a text of `size`. Glyphs keep the aspect of the font
-/// pages on screen (normal text matches the reference shot at 2555x1367 to 1 %; stretching them
-/// with the menu space would make them 1.4x too wide there). Bold ($o) text is wider: 1.1x the
-/// square metric width instead of the page aspect 0.75 (fitted to "ManiaZones", "Ihre
-/// Freunde", "Entdecken Sie").
-pub fn glyph_scale_x(font: &Font, vp: Viewport, size: f32, bold: bool) -> f32 {
-    let aspect = if bold { BOLD_ASPECT } else { font.aspect };
-    let px_per_unit = if font.stretched { vp.w / 2.0 } else { vp.h / 1.5 };
-    size * font.metrics.cell_scale / FONT_LINE * aspect * px_per_unit / (vp.w / 2.0)
+/// Menu x units per font unit (analysis of the original executable): letters are measured against `FontHeight` and
+/// stretch with the window like the controls; bold ones are wider (analysis of the original executable).
+fn glyph_scale_x(font: &Font, size: TextSize, bold: bool) -> f32 {
+    // `cell_scale` is measured against `FontAscent`.
+    let per_height = font.metrics.cell_scale * font.metrics.ascent_ratio / FONT_LINE;
+    size.height * size.width * if bold { BOLD_WIDTH } else { 1.0 } * per_height
 }
 
-const BOLD_ASPECT: f32 = 1.1;
+const BOLD_WIDTH: f32 = 1.3;
+
+/// Letter width of a line that is not part of a menu page: the letters keep the shape they have on the font's pages.
+fn page_letters(font: &Font, vp: Viewport, height: f32) -> TextSize {
+    TextSize { height, width: font.aspect * (vp.h / 1.5) / (vp.w / 2.0) / font.metrics.ascent_ratio }
+}
 
 /// Colour of the chosen entry's text (difficulty, vehicle, skin). Not in the text styles; the
 /// original colours it in code. Sampled from the reference shots (22, 157, 247).
 const SELECTED_TEXT: [f32; 3] = [0.086, 0.616, 0.969];
 
-/// Colour of a focused navigation card's text, sampled from the reference shots (31, 146, 250).
-const FOCUS_TEXT: [f32; 3] = [0.122, 0.573, 0.98];
 
 /// Width of `text` in menu x units and the x scale used. A text wider than `max_width` (the
 /// control's text width = its box width, `FitTextSize`) is squeezed horizontally.
-pub fn text_width(font: &Font, vp: Viewport, text: &str, size: f32, bold: bool, max_width: Option<f32>) -> (f32, f32) {
-    let mut sx = glyph_scale_x(font, vp, size, bold);
+pub fn text_width(font: &Font, text: &str, size: TextSize, bold: bool, max_width: Option<f32>) -> (f32, f32) {
+    let mut sx = glyph_scale_x(font, size, bold);
     let units = font.measure(text);
     if let Some(m) = max_width
         && units * sx > m
@@ -1333,7 +1516,7 @@ fn draw_text(
     (z, anchor): (f32, [f32; 2]),
     align: Align,
     text: &str,
-    size: f32,
+    size: TextSize,
     max_width: Option<f32>,
     ts: &TextState,
     marks: Option<&[crate::codes::Mark]>,
@@ -1343,7 +1526,7 @@ fn draw_text(
         let lines: Vec<&str> = text.split('\n').collect();
         // One text size per line: credits names on the reference shot are 20.3 px apart at
         // 607 px height, TextCredits 0.05 gives 20.2 px.
-        let lh = size;
+        let lh = size.height;
         let span = lh * (lines.len() - 1) as f32;
         let top = anchor[1] + match align.v {
             1 => span * 0.5,
@@ -1357,53 +1540,60 @@ fn draw_text(
         }
         return;
     }
-    let s = size * font.metrics.cell_scale / FONT_LINE;
-    let (width, sx) = text_width(font, cx.vp, text, size, ts.bold(), max_width);
+    let s = size.height * font.metrics.cell_scale / FONT_LINE;
+    let (width, sx) = text_width(font, text, size, ts.bold(), max_width);
     let x0 = text_start(align.h, anchor[0], width);
-    let base_y = baseline(align.v, anchor[1], size, &font.metrics);
-    let px_per_unit = cx.vp.h / 1.5;
-    // Passes: shadow, the letters, an offset copy for bold; a coded text decides per character (`marks`).
-    #[derive(Clone, Copy, PartialEq)]
-    enum Pass {
-        Shadow,
-        Letters,
-        Bold,
-    }
-    let mut passes: Vec<([f32; 2], [f32; 4], Pass)> = Vec::new();
-    let o = (size * 0.05).max(1.5 / px_per_unit);
-    passes.push(([-o, -o], [0.0, 0.0, 0.0, ts.color[3] * 0.8], Pass::Shadow));
-    passes.push(([0.0, 0.0], ts.color, Pass::Letters));
-    passes.push(([-size * 0.035 * (cx.vp.h / 1.5) / (cx.vp.w / 2.0), 0.0], ts.color, Pass::Bold));
-    for (off, base_color, pass) in passes {
-        let mut x = x0 + off[0];
-        for (k, ch) in text.chars().enumerate() {
-            let m = marks.and_then(|m| m.get(k)).copied().unwrap_or_default();
-            let drawn = match pass {
-                Pass::Shadow => ts.shadow() || m.shadow,
-                Pass::Letters => true,
-                Pass::Bold => ts.bold() || m.bold,
-            };
-            let color = match m.color {
-                Some(rgb) if pass != Pass::Shadow => {
-                    [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0, base_color[3]]
-                }
-                _ => base_color,
-            };
-            let skew = if ts.italic() || m.italic { 0.18 * size * px_per_unit } else { 0.0 };
-            let Some(g) = font.glyphs.get(&(ch as u32)) else { continue };
-            let gx = x - g.xoff * sx;
-            let y_bottom = base_y + off[1] + (g.yoff + font.metrics.cell_shift * FONT_LINE) * s;
-            let r0 = cx.vp.px(gx, y_bottom + g.height * s);
-            let r1 = cx.vp.px(gx - g.width * sx, y_bottom);
-            let tex = font.pages.get(g.page).copied().flatten();
-            if tex.is_some() && drawn {
-                let mut q = quad([r0[0], r0[1], r1[0], r1[1]], [g.uv[0], 1.0 - g.uv[1], g.uv[2], 1.0 - g.uv[3]], color, tex);
-                q.skew = skew * (r1[1] - r0[1]) / (size * px_per_unit).max(1.0);
+    let base_y = baseline(align.v, anchor[1], size.height, &font.metrics);
+    let shade = shadow_color(ts.color);
+    let mut x = x0;
+    for (k, ch) in text.chars().enumerate() {
+        let m = marks.and_then(|m| m.get(k)).copied().unwrap_or_default();
+        let color = m.color.map_or(ts.color, |c| {
+            let [r, g, b] = c.map(|v| f32::from(v) / 255.0);
+            [r, g, b, ts.color[3]]
+        });
+        let Some(g) = font.glyphs.get(&(ch as u32)) else { continue };
+        if let Some(tex) = font.pages.get(g.page).copied().flatten() {
+            let y_bottom = base_y + (g.yoff + font.metrics.cell_shift * FONT_LINE) * s;
+            let (left, width) = (x - g.xoff * sx, g.width * sx);
+            let mut copy = |[dx, dy]: [f32; 2], wider: f32, color: [f32; 4]| {
+                let more = width * (wider - 1.0) * 0.5;
+                let r0 = cx.vp.px(left + dx + more, y_bottom + dy + g.height * s);
+                let r1 = cx.vp.px(left + dx - width - more, y_bottom + dy);
+                let mut q = quad([r0[0], r0[1], r1[0], r1[1]], [g.uv[0], 1.0 - g.uv[1], g.uv[2], 1.0 - g.uv[3]], color, Some(tex));
+                q.skew = if ts.italic() || m.italic { ITALIC * size.height * cx.vp.w * 0.5 } else { 0.0 };
                 cx.out.push((z, q));
+            };
+            let shadow = ts.shadow() || m.shadow;
+            if ts.bold() || m.bold {
+                let [ox, low, high] = [BOLD_X * size.height * size.width, -BOLD_LOW * size.height, 2.0 * BOLD_LOW * size.height];
+                copy([ox, low], BOLD_COPY, color);
+                copy([-ox, low], BOLD_COPY, if shadow { shade } else { color });
+                copy([0.0, high], BOLD_COPY, color);
+            } else {
+                if shadow {
+                    copy([-SHADOW * size.height; 2], 1.0, shade);
+                }
+                copy([0.0; 2], 1.0, color);
             }
-            x -= g.advance * sx;
         }
+        x -= g.advance * sx;
     }
+}
+
+// Letters of analysis of the original executable in text sizes. A bold letter is three copies, each a little wider;
+// with a shadow the second one takes its colour.
+const BOLD_X: f32 = 0.015_155_4;
+const BOLD_LOW: f32 = 0.008_75;
+const BOLD_COPY: f32 = 1.075;
+const SHADOW: f32 = 1.0 / 30.0;
+/// The top edge of a letter against its bottom edge.
+const ITALIC: f32 = 0.2;
+
+/// Black behind a light text, white behind a dark one (`CreateVisual`).
+fn shadow_color(text: [f32; 4]) -> [f32; 4] {
+    let v = if text[..3].iter().any(|c| *c >= 0.5) { 0.0 } else { 1.0 };
+    [v, v, v, text[3]]
 }
 
 /// A name tag over an opponent in the race (analysis of the original executable).
@@ -1454,10 +1644,9 @@ const TAG_ICON_GAP: f32 = 0.1;
 pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<Quad> {
     let runtime = Runtime::default();
     let visuals = HashMap::new();
-    let mut cx = Ctx { vp: Viewport::new(w, h), assets, runtime: &runtime, visuals: &visuals, out: Vec::new(), background: None, root_id: None, chosen: false, chosen_above: false, wanted: &[], extents: Vec::new() };
+    let mut cx = Ctx::new(Viewport::new(w, h), assets, &runtime, &visuals);
     let atlas = assets.styles.get("BgsPlayerCard").and_then(|s| s.atlas.clone());
-    let font = assets.font.as_ref().filter(|_| !tags.is_empty()).map(|f| Font { aspect: f.aspect * TAG_TEXT_STRETCH, ..f.clone() });
-    let font = font.as_ref();
+    let font = assets.font.as_ref();
     let u = cx.vp.h * 0.5;
     let half_w = cx.vp.w * 0.5;
     let to_menu_x = |px: f32| px / half_w;
@@ -1468,9 +1657,12 @@ pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<
         // Later tags in front, all of them behind the HUD.
         let z = 1e6 - k as f32;
         let first = cx.out.len();
-        let size = TAG_TEXT * u / (cx.vp.h / 1.5);
-        let text_w = font.map_or(0.0, |f| text_width(f, cx.vp, &t.text, size, false, Some(to_menu_x(TAG_CLIP_RATIO * TAG_TEXT * u))).0 * cx.vp.w * 0.5);
-        let border = atlas.as_ref().and_then(|a| a.icons.get("BgRacePlayerName")).map_or(0.0, |i| i.border);
+        let mut size = TextSize { height: TAG_TEXT * u / (cx.vp.h / 1.5), width: 1.0 };
+        if let Some(f) = font {
+            size.width = page_letters(f, cx.vp, size.height).width * TAG_TEXT_STRETCH;
+        }
+        let text_w = font.map_or(0.0, |f| text_width(f, &t.text, size, false, Some(to_menu_x(TAG_CLIP_RATIO * TAG_TEXT * u))).0 * cx.vp.w * 0.5);
+        let border = atlas.as_ref().and_then(|a| a.icons.get("BgRacePlayerName")).map_or(0.0, |i| i.border[0]);
         let icon = t.icon.map(|tex| (tex, TAG_TEXT * half_w, TAG_TEXT * 4.0 / 3.0 * u));
         let icon_w = icon.map_or(0.0, |(_, iw, _)| iw * if t.text.is_empty() { 1.0 } else { 1.0 + TAG_ICON_GAP });
         let (bw, bh) = (icon_w + text_w + 2.0 * TAG_PAD * u, (TAG_BOX + border) * u);
@@ -1480,7 +1672,7 @@ pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<
         let cy = bottom - bh * 0.5;
         if let Some(a) = atlas.as_ref() {
             if let Some(cell) = a.icons.get("BgRacePlayerName").and_then(|i| i.cell(0)) {
-                nine_slice(&mut cx, z, rect, a.cell_uv_inset(cell), a, a.texture_for(0), (border * u).min(bw * 0.5).min(bh * 0.5));
+                nine_slice(&mut cx, z, rect, a.cell_uv_inset(cell), a, a.texture_for(0), [(border * u).min(bw * 0.5).min(bh * 0.5); 2]);
             }
             if let Some(cell) = a.icons.get("BgRacePlayerLine").and_then(|i| i.cell(0))
                 && t.anchor[1] > rect[3]
@@ -1511,18 +1703,40 @@ pub fn draw_name_tags(assets: &Assets, tags: &[NameTag], w: u32, h: u32) -> Vec<
 pub fn text_quads(assets: &Assets, w: u32, h: u32, text: &str, anchor: [f32; 2], size_px: f32, align: Align, color: [f32; 4]) -> Vec<Quad> {
     let runtime = Runtime::default();
     let visuals = HashMap::new();
-    let mut cx = Ctx { vp: Viewport::new(w, h), assets, runtime: &runtime, visuals: &visuals, out: Vec::new(), background: None, root_id: None, chosen: false, chosen_above: false, wanted: &[], extents: Vec::new() };
-    let size = size_px / (cx.vp.h / 1.5);
+    let mut cx = Ctx::new(Viewport::new(w, h), assets, &runtime, &visuals);
+    let Some(font) = assets.font.as_ref() else { return Vec::new() };
+    let size = page_letters(font, cx.vp, size_px / (cx.vp.h / 1.5));
     let anchor = cx.vp.menu(anchor[0], anchor[1]);
     let ts = TextState { flags: 0, color, format: String::new() };
-    draw_text(&mut cx, assets.font.as_ref(), (0.0, anchor), align, text, size, None, &ts, None);
+    draw_text(&mut cx, Some(font), (0.0, anchor), align, text, size, None, &ts, None);
     cx.out.into_iter().map(|(_, q)| q).collect()
+}
+
+/// [`text_quads`] for a line with format codes ([`crate::codes`]), squeezed where it is wider than `most` pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn coded_quads(assets: &Assets, w: u32, h: u32, text: &str, anchor: [f32; 2], size_px: f32, align: Align, color: [f32; 4], most: f32) -> Vec<Quad> {
+    let (text, marks) = crate::codes::parse(text);
+    let runtime = Runtime::default();
+    let visuals = HashMap::new();
+    let mut cx = Ctx::new(Viewport::new(w, h), assets, &runtime, &visuals);
+    let Some(font) = assets.font.as_ref() else { return Vec::new() };
+    let size = page_letters(font, cx.vp, size_px / (cx.vp.h / 1.5));
+    let anchor = cx.vp.menu(anchor[0], anchor[1]);
+    let ts = TextState { flags: 0, color, format: String::new() };
+    let most = most.max(1.0) * 2.0 / cx.vp.w;
+    draw_text(&mut cx, Some(font), (0.0, anchor), align, &text, size, Some(most), &ts, Some(&marks));
+    cx.out.into_iter().map(|(_, q)| q).collect()
+}
+
+/// Width in pixels of `text` drawn by [`coded_quads`] with room enough.
+pub fn coded_width_px(assets: &Assets, w: u32, h: u32, text: &str, size_px: f32) -> f32 {
+    text_width_px(assets, w, h, &crate::codes::parse(text).0, size_px)
 }
 
 /// Width in pixels of `text` drawn by [`text_quads`].
 pub fn text_width_px(assets: &Assets, w: u32, h: u32, text: &str, size_px: f32) -> f32 {
     let vp = Viewport::new(w, h);
-    assets.font.as_ref().map_or(0.0, |f| text_width(f, vp, text, size_px / (vp.h / 1.5), false, None).0 * vp.w * 0.5)
+    assets.font.as_ref().map_or(0.0, |f| text_width(f, text, page_letters(f, vp, size_px / (vp.h / 1.5)), false, None).0 * vp.w * 0.5)
 }
 
 #[cfg(test)]
@@ -1531,7 +1745,7 @@ mod tests {
 
     #[test]
     fn style_without_font_path_uses_main_font() {
-        let font = Font { glyphs: HashMap::new(), pages: Vec::new(), aspect: 1.0, metrics: M, stretched: false };
+        let font = Font { glyphs: HashMap::new(), pages: Vec::new(), aspect: 1.0, metrics: M };
         let assets = Assets {
             font: Some(font),
             fonts: HashMap::new(),
@@ -1544,6 +1758,37 @@ mod tests {
         assert!(assets.font_of(None).is_none());
         assert!(assets.font_or_main(None).is_some());
         assert!(assets.font_or_main(Some("other\\missing.font.gbx")).is_some());
+    }
+
+    #[test]
+    fn an_effect_scales_the_text_about_its_middle_and_leaves_the_shadow_black() {
+        let q = |r: [f32; 4], c: [f32; 4]| (0.0, quad(r, [0.0; 4], c, None));
+        let mut quads = [q([10.0, 10.0, 20.0, 30.0], [1.0; 4]), q([20.0, 10.0, 30.0, 30.0], [0.0, 0.0, 0.0, 0.8])];
+        let k = effect::Key { time: 0.0, scale: [1.5, 1.1], alpha: 0.5, weight: 1.0, color: [0.0, 0.5, 1.0] };
+        apply_effect(&mut quads, &k);
+        assert_eq!(quads[0].1.rect.map(|v| v.round()), [5.0, 9.0, 20.0, 31.0]);
+        assert_eq!(quads[1].1.rect.map(|v| v.round()), [20.0, 9.0, 35.0, 31.0]);
+        assert_eq!((quads[0].1.color, quads[1].1.color), ([0.0, 0.5, 1.0, 0.5], [0.0, 0.0, 0.0, 0.4]));
+    }
+
+    #[test]
+    fn shifted_quads_take_their_clip_along() {
+        let mut q = quad([1.0, 2.0, 3.0, 4.0], [0.0; 4], [1.0; 4], None);
+        q.clip = Some([0.0, 0.0, 5.0, 5.0]);
+        let mut quads = [(0.0, q)];
+        shift_quads(&mut quads, [10.0, -20.0]);
+        assert_eq!((quads[0].1.rect, quads[0].1.clip), ([11.0, -18.0, 13.0, -16.0], Some([10.0, -20.0, 15.0, -15.0])));
+        clip_quads(&mut quads, [12.0, -30.0, 20.0, -17.0]);
+        assert_eq!(quads[0].1.clip, Some([12.0, -20.0, 15.0, -17.0]));
+    }
+
+    #[test]
+    fn a_wrapped_text_keeps_its_colours() {
+        let (text, marks) = crate::codes::parse("$f00aa $0f0bb  $00fcc dd");
+        let colour = |w: &str| w.chars().zip(marks_of(&text, &marks, w)).filter(|(c, _)| c.is_alphabetic()).map(|(c, m)| (c, m.color.unwrap())).collect::<Vec<_>>();
+        let (r, g, b) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+        assert_eq!(colour("aa\nbb\ncc dd"), [('a', r), ('a', r), ('b', g), ('b', g), ('c', b), ('c', b), ('d', b), ('d', b)]);
+        assert_eq!(colour("aa bb"), [('a', r), ('a', r), ('b', g), ('b', g)]);
     }
 
     #[test]
@@ -1561,12 +1806,71 @@ mod tests {
     fn wrap_breaks_at_spaces_up_to_max_lines() {
         let g = Glyph { uv: [0.0; 4], width: 100.0, xoff: 0.0, advance: 100.0, yoff: 0.0, height: 100.0, page: 0 };
         let glyphs: HashMap<u32, Glyph> = [('a' as u32, g), (' ' as u32, g)].into_iter().collect();
-        let font = Font { glyphs, pages: Vec::new(), aspect: 1.0, metrics: M, stretched: false };
-        let vp = Viewport::new(800, 600);
-        let w = text_width(&font, vp, "aa aa", 0.04, false, None).0;
-        assert_eq!(wrap_text(&font, vp, "aa aa aa aa", 0.04, false, w, 3), "aa aa\naa aa");
-        assert_eq!(wrap_text(&font, vp, "aa aa aa aa aa", 0.04, false, w * 0.5, 2), "aa\naa");
-        assert_eq!(wrap_text(&font, vp, "aa\n", 0.04, false, w, 3), "aa");
+        let font = Font { glyphs, pages: Vec::new(), aspect: 1.0, metrics: M };
+        let size = TextSize { height: 0.04, width: 0.8 };
+        let w = text_width(&font, "aa aa", size, false, None).0;
+        assert_eq!(wrap_text(&font, "aa aa aa aa", size, false, w, 3), "aa aa\naa aa");
+        assert_eq!(wrap_text(&font, "aa aa aa aa aa", size, false, w * 0.5, 2), "aa\naa");
+        assert_eq!(wrap_text(&font, "aa\n", size, false, w, 3), "aa");
+    }
+
+    #[test]
+    fn letters_are_as_wide_as_in_the_original() {
+        // "Gold-Medaille" of the opponent window: 11456 units of `United`, 209 px in a 2553 px wide window (29.12.2026).
+        let g = Glyph { uv: [0.0; 4], width: 0.0, xoff: 0.0, advance: 11456.0, yoff: 0.0, height: 0.0, page: 0 };
+        let font = Font { glyphs: [('x' as u32, g)].into_iter().collect(), pages: Vec::new(), aspect: 0.75, metrics: FontMetrics::default() };
+        let style = Style { text_size: Some(0.04), text_width: Some(1.0), ..Style::default() };
+        let px = |bold| text_width(&font, "x", style.letters(), bold, None).0 * 2553.0 / 2.0;
+        assert!((px(false) - 209.0).abs() < 2.0, "{}", px(false));
+        assert!((px(true) / px(false) - 1.3).abs() < 1e-5);
+        let own = Style { font: Some("Interface/Media/Font/Led.Font.Gbx".into()), ..style.clone() };
+        assert_eq!((own.letters().width, style.letters().width), (1.0, 0.8));
+        let resource = Style { font: Some("resource:5".into()), ..style };
+        assert_eq!(resource.letters().width, 0.8);
+    }
+
+    #[test]
+    fn an_axis_without_a_border_shows_the_whole_cell() {
+        let atlas = Atlas {
+            name: String::new(),
+            texture: None,
+            columns: 1,
+            rows: 1,
+            uv0: [0.0; 2],
+            uv1: [1.0; 2],
+            icons: HashMap::new(),
+            order: Vec::new(),
+            shading: Shading::Plain,
+            texel: [0.0; 2],
+            states: Vec::new(),
+            tints: Vec::new(),
+        };
+        let assets = Assets {
+            font: None,
+            fonts: HashMap::new(),
+            styles: StyleSheet::default(),
+            inline_styles: HashMap::new(),
+            background: None,
+            background_tint: [1.0; 4],
+            catalog: Catalog::default(),
+        };
+        let (runtime, visuals) = (Runtime::default(), HashMap::new());
+        let quads = |border: [f32; 2]| {
+            let mut cx = Ctx::new(Viewport::new(100, 100), &assets, &runtime, &visuals);
+            nine_slice(&mut cx, 0.0, [0.0, 0.0, 100.0, 20.0], [0.0, 0.0, 1.0, 1.0], &atlas, None, border);
+            cx.out.into_iter().map(|(_, q)| (q.rect, q.uv)).collect::<Vec<_>>()
+        };
+        let card = quads([30.0, 0.0]);
+        assert_eq!(card.len(), 3);
+        assert_eq!(card[0], ([0.0, 0.0, 30.0, 20.0], [0.0, 0.0, 0.5, 1.0]));
+        assert_eq!(card[1], ([30.0, 0.0, 70.0, 20.0], [0.5, 0.0, 0.5, 1.0]));
+        assert_eq!(quads([30.0, 5.0]).len(), 9);
+    }
+
+    #[test]
+    fn the_shadow_stands_out_from_the_text() {
+        assert_eq!(shadow_color([0.2, 0.5, 0.1, 0.7]), [0.0, 0.0, 0.0, 0.7]);
+        assert_eq!(shadow_color([0.2, 0.2, 0.1, 1.0]), [1.0; 4]);
     }
 
     #[test]

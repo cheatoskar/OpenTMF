@@ -2,7 +2,8 @@
 
 use crate::menu::MenuFront;
 use glam::{Mat4, Vec3};
-use tmf_menu::scene::{NameTag, name_tag_alpha};
+use tmf_editor_app::tags::place;
+use tmf_menu::scene::NameTag;
 
 /// Where the picture left of the name comes from.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,17 +24,6 @@ pub struct Source {
     /// `name` is a text of the game's catalogue.
     pub msgid: bool,
     pub avatar: Avatar,
-}
-
-/// Window pixel, fade and up part of a tag at `pos`; behind the camera none.
-fn place(pos: Vec3, proj: &Mat4, view: &Mat4, eye: Vec3, size: (f32, f32)) -> Option<([f32; 2], f32, f32)> {
-    let c = *proj * *view * pos.extend(1.0);
-    if c.w <= 1e-3 {
-        return None;
-    }
-    let alpha = name_tag_alpha(pos.distance(eye));
-    let anchor = [(c.x / c.w + 1.0) * 0.5 * size.0, (1.0 - c.y / c.w) * 0.5 * size.1];
-    (alpha > 0.0).then_some((anchor, alpha, view.y_axis.y))
 }
 
 pub fn tags(sources: &[Source], proj: &Mat4, view: &Mat4, eye: Vec3, size: (f32, f32), menu: &mut MenuFront) -> Vec<NameTag> {

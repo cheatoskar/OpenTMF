@@ -102,7 +102,7 @@ fn main() -> anyhow::Result<()> {
     if let Some((n, p)) = std::env::var("TMF_MENU_BAR_ATLAS").ok().as_deref().and_then(|v| v.split_once('='))
         && let Some(a) = set.assets.styles.get(n).and_then(|s| s.bar_atlas.clone())
     {
-        let mut icons: Vec<_> = a.icons.iter().map(|(n, i)| format!("{n}={:?}/{}", i.cells.map(|c| c as i32), i.border)).collect();
+        let mut icons: Vec<_> = a.icons.iter().map(|(n, i)| format!("{n}={:?}/{:?}", i.cells.map(|c| c as i32), i.border)).collect();
         icons.sort();
         println!("bar atlas {} {}x{}: {}", a.name, a.columns, a.rows, icons.join(" "));
         if let Some(tex) = a.texture.and_then(|t| set.textures.get(t)) {
@@ -163,7 +163,7 @@ fn print_styles(set: &MenuSet) {
         let a = st.atlas.as_ref().map(|a| (a.name.clone(), a.columns, a.rows, a.icons.len(), a.texture, a.shading));
         eprintln!("style {k}: size {:?} width {:?} text {:?} atlas {a:?}", st.text_size, st.text_width, st.text);
         if let Some(at) = &st.atlas {
-            let mut icons: Vec<_> = at.icons.iter().map(|(n, i)| format!("{n}={:?}/{}", i.cells.map(|c| c as i32), i.border)).collect();
+            let mut icons: Vec<_> = at.icons.iter().map(|(n, i)| format!("{n}={:?}/{:?}", i.cells.map(|c| c as i32), i.border)).collect();
             icons.sort();
             eprintln!("  icons {}", icons.join(" "));
         }

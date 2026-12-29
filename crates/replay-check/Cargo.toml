@@ -11,3 +11,4 @@ tmf-scene = { path = "../tmf-scene" }
 tmf-physics = { path = "../tmf-physics" }
 tmf-paths = { path = "../tmf-paths" }
 tmf-replay = { path = "../tmf-replay" }
+tmf-track3d = { path = "../tmf-track3d", features = ["fv"] }

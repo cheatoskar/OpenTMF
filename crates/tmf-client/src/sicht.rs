@@ -5,22 +5,24 @@ use super::{App, Phase};
 use crate::camera::{self, CamMode, Camera};
 use crate::experiment;
 use crate::input::{self, Pad};
+use crate::interp::InterpolatedCar;
 use crate::look::{self, Look, LookInput};
-use crate::portal::{self, Portal, World};
-use crate::portal_gun;
-use crate::portal_sim::{Jumps, PortalSim, Shared, lock};
-use crate::portal_view::{self, Aim, PortalFrame};
+use crate::modes::portal::{self, Portal, World};
+use crate::modes::portal::gun as portal_gun;
+use crate::modes::portal::sim::{Jumps, PortalSim, Shared, lock, moved_pose};
+use crate::modes::portal::view::{self as portal_view, Aim, Cuts, PortalFrame};
 use crate::sim_thread::SimView;
 use crate::split::{Device, MAX_PLAYERS, Match};
 use glam::{Mat4, Quat, Vec3};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use tmf_modes::portals::{Answer, Board, Change, Gate};
+use tmf_modes::portals::{Answer, Board, Change, Gate, Refused};
 use tmf_render::{DynamicObject, SceneRenderer};
 use tmf_scene::{CameraPose, CarState, Mode, RenderScene, Simulation};
 use tmf_menu::screens::Crosshair;
 use tmf_ui::Screen;
+use tmf_ui::player_keys::PlayerAction;
 use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
 use winit::keyboard::KeyCode;
 
@@ -34,12 +36,11 @@ pub fn seat_on() -> bool {
     experiment::on("firstperson")
 }
 
-pub fn portals_on() -> bool {
-    experiment::on("portal")
-}
+/// How far a car is in front of a portal when the view no longer follows it through (m).
+const FOLLOWED: f32 = 40.0;
 
 fn look_on() -> bool {
-    seat_on() || portals_on()
+    seat_on() || portal::on()
 }
 
 /// Looking around and the seat of one player.
@@ -60,20 +61,34 @@ pub struct Sight {
     of: Option<(CamMode, u64)>,
     /// The car of a recorded race, which also jumps where another attempt begins.
     recorded: bool,
+    /// The car stands in a portal, and the pair it stands in or stood in last: the eye may still be on the other side.
+    in_portal: bool,
+    through: Option<(Portal, Portal)>,
 }
 
 impl Sight {
-    fn new(seat: Vec3, jumps: Jumps, portals: Shared) -> Sight {
+    pub(crate) fn new(seat: Vec3, jumps: Jumps, portals: Shared) -> Sight {
         Sight { seat, jumps, portals, ..Default::default() }
     }
 
     /// After `SimView::refresh` with a new snapshot; `true` if the car went through a portal.
     pub fn refreshed(&mut self, view: &mut SimView, cam: &mut Camera) -> bool {
-        if !(portals_on() || self.recorded) || !self.jumps.join(view, &mut self.jumps_seen) {
+        if !(portal::on() || self.recorded) {
+            return false;
+        }
+        let jumped = self.jumps.join(view, &mut self.jumps_seen);
+        self.in_portal = view.curr.in_portal;
+        if self.in_portal
+            && let Some(pair) = portal_view::stands_in(&self.portals, &view.curr.snap.car)
+        {
+            self.through = Some(pair);
+        }
+        if !jumped {
             return false;
         }
         cam.snap_chase();
         self.steady.drop_hold();
+        self.look.moved();
         true
     }
 
@@ -104,6 +119,7 @@ impl Sight {
         }
         if self.of.replace((cam.shown_mode(), run)) != Some((cam.shown_mode(), run)) {
             self.look = Look::default();
+            self.through = None;
         }
         let inside = cam.shown_mode() == CamMode::Race(camera::CAM3_INTERNAL);
         let aim = if self.input.zoom { ZOOM - 1.0 } else { 0.0 };
@@ -112,8 +128,6 @@ impl Sight {
             self.closer = aim;
         }
         let zoom = 1.0 + self.closer;
-        self.look.update(dt, &LookInput { inside, aim: portals_on(), mouse: self.input.mouse.map(|m| m / zoom), ..self.input });
-        self.input = LookInput::default();
         let posed = matches!(cam.shown_mode(), CamMode::Race(_));
         let (eye, rot, fov_deg) = if posed {
             cam.eye_pose()
@@ -130,8 +144,15 @@ impl Sight {
             near: Some(cam.near),
             far: Some(cam.far),
         };
+        self.look.keep(&pose, inside);
+        self.look.update(dt, &LookInput { inside, aim: portal::on(), mouse: self.input.mouse.map(|m| m / zoom), ..self.input });
+        self.input = LookInput::default();
         let mut turned = self.look.turn(&pose, car, inside);
-        if portals_on() && !inside {
+        self.look.saw(&turned);
+        if let Some(m) = self.carried(Vec3::from_array(turned.position), car) {
+            turned = moved_pose(&turned, &m);
+            self.eye = m.point(self.eye);
+        } else if portal::on() && !inside {
             for g in lock(&self.portals).gates() {
                 turned.position = portal::pull_camera(&Portal::from(g), Vec3::from_array(turned.position), car + Vec3::Y).to_array();
             }
@@ -149,6 +170,16 @@ impl Sight {
             cam.yaw = f.x.atan2(f.z);
             cam.pitch = f.y.clamp(-1.0, 1.0).asin();
         }
+    }
+
+    /// Takes the eye to its side of the portal the car stands in, or went through a moment ago.
+    fn carried(&mut self, eye: Vec3, car: Vec3) -> Option<portal::Rigid> {
+        let (a, b) = self.through?;
+        if !self.in_portal && (a.height(eye) >= 0.0 || a.height(car) > FOLLOWED) {
+            self.through = None;
+            return None;
+        }
+        portal::carry_camera(&a, &b, eye, car)
     }
 }
 
@@ -168,11 +199,15 @@ pub struct Sicht {
     mouse: [f32; 2],
     /// Mouse buttons pressed since the last frame.
     clicks: [bool; 2],
+    /// Portal keys per player.
+    keys: [[bool; 2]; crate::split::MAX_PLAYERS],
     /// The zoom key is held.
     zoom: bool,
     portals: Shared,
     /// The track's own portals, set before the race is loaded.
     fixed: Vec<[Gate; 2]>,
+    /// Those that take portals; set together with `fixed`.
+    surfaces: tmf_modes::portals::Surfaces,
     /// Built on its own thread after the track is loaded.
     world: Arc<OnceLock<World>>,
     /// Where a portal of each player would go now.
@@ -185,8 +220,12 @@ pub struct Sicht {
     reach: f32,
     /// The player at the main camera, for their simulation.
     driver: Arc<AtomicU8>,
+    /// Portals an automated run has placed.
+    piloted: Arc<Mutex<Vec<Change>>>,
     since: Option<Instant>,
     gun: Option<portal_gun::Shapes>,
+    /// The portals of recorded runs that drive along, for the coming frame.
+    pub past: Vec<portal_view::Door>,
     /// The last portal each player of this screen placed: which of the two, and when.
     shots: [Option<(u8, Instant)>; MAX_PLAYERS],
     /// Set in a network race.
@@ -207,6 +246,7 @@ struct NetPortals {
 impl Sicht {
     /// The `portal` lines of the track that is about to be loaded (`tmf_modes::objects::Course::portals`).
     pub fn track_portals(&mut self, lines: &[String]) {
+        self.surfaces = tmf_modes::portals::surfaces(lines);
         self.fixed = tmf_modes::portals::parse(lines).map_or_else(
             |e| {
                 eprintln!("Track: {e}; it runs without its portals");
@@ -220,6 +260,7 @@ impl Sicht {
     pub fn online(&mut self, me: u8) {
         self.net = Some(NetPortals { me, ..Default::default() });
         self.driver.store(me, Ordering::Relaxed);
+        lock(&self.portals).hold(me);
     }
 
     /// The next race on the same track begins without the portals of the last one.
@@ -227,12 +268,15 @@ impl Sicht {
         lock(&self.portals).clear();
         if let Some(n) = self.net.as_mut() {
             n.waiting.clear();
+            n.out.clear();
         }
     }
 
     /// Requests for the server since the last call.
     pub fn take_placed(&mut self) -> Vec<Change> {
-        self.net.as_mut().map(|n| std::mem::take(&mut n.out)).unwrap_or_default()
+        let mut all = std::mem::take(&mut *lock(&self.piloted));
+        all.extend(self.net.iter_mut().flat_map(|n| std::mem::take(&mut n.out)));
+        all
     }
 
     /// What the server said about any player's portals.
@@ -258,15 +302,54 @@ impl Sicht {
 
     /// Player `k` of this screen places a portal. It stands at once; a server may take it back.
     fn place(&mut self, k: usize, slot: u8, at: &Portal, car: [f32; 3]) {
-        if let Some(s) = self.shots.get_mut(k) {
+        let now_ms = self.since.get_or_insert_with(Instant::now).elapsed().as_millis() as u64;
+        self.ask(k, slot, at, car, now_ms);
+    }
+
+    fn ask(&mut self, k: usize, slot: u8, at: &Portal, car: [f32; 3], now_ms: u64) -> Answer {
+        self.tick += 1;
+        let c = Change { owner: self.owner(k), slot, tick: self.tick, gate: Some(at.gate()) };
+        let answer = lock(&self.portals).ask(&c, car, now_ms, |_| true);
+        if let Some(s) = self.shots.get_mut(k).filter(|_| !matches!(answer, Answer::Owner(_, Refused::NotStarted))) {
             *s = Some((slot, Instant::now()));
         }
-        self.tick += 1;
-        let now_ms = self.since.get_or_insert_with(Instant::now).elapsed().as_millis() as u64;
-        let c = Change { owner: self.owner(k), slot, tick: self.tick, gate: Some(at.gate()) };
-        if let (Answer::All(c), Some(n)) = (lock(&self.portals).ask(&c, car, now_ms, |_| true), &mut self.net) {
-            n.out.push(c);
+        if let (Answer::All(c), Some(n)) = (&answer, &mut self.net) {
+            n.out.push(*c);
         }
+        answer
+    }
+
+    /// Where a shot of player `k` from `eye` puts a portal. Only on a track where players place them.
+    #[cfg(feature = "fv")]
+    pub fn would_place(&self, k: usize, eye: Vec3, dir: Vec3) -> Option<portal::Shot> {
+        let placing = portal::on() && lock(&self.portals).fixed().is_empty();
+        placing.then(|| portal::shot(self.world.wait(), &self.ways(k), eye, dir, 0.0, self.reach)).flatten()
+    }
+
+    /// A shot of player `k` along `dir` without anybody who aims (`modes::service`), else as in [`App::update_portals`].
+    /// `hidden`: something solid of a mode is in the way.
+    #[cfg(feature = "fv")]
+    pub fn shoot(&mut self, k: usize, slot: u8, [eye, dir]: [Vec3; 2], car: [f32; 3], now_ms: u64, hidden: bool) -> Result<Portal, String> {
+        if !portal::on() {
+            return Err("nobody can place portals on this track, `text needs portal` allows it".into());
+        }
+        // The world is only built where portals can be placed.
+        if !lock(&self.portals).fixed().is_empty() {
+            return Err("the track has portals of its own, nobody can place others".into());
+        }
+        let at = self.would_place(k, eye, dir).ok_or("no surface there that takes a portal and has room for it")?.portal;
+        if hidden {
+            return Err("a gate, a lift, a cube or a tower is in the way".into());
+        }
+        match self.ask(k, slot, &at, car, now_ms) {
+            Answer::All(_) => Ok(at),
+            Answer::Owner(_, why) => Err(format!("refused: {why:?}")),
+        }
+    }
+
+    /// The pairs a shot of player `k` goes through.
+    fn ways(&self, k: usize) -> Vec<[Gate; 2]> {
+        lock(&self.portals).pairs_for(self.owner(k)).collect()
     }
 
     /// The owner number of player `k` of this screen.
@@ -277,7 +360,7 @@ impl Sicht {
     fn aim(&self, k: usize, at: Portal) -> Aim {
         let (owner, gate) = (self.owner(k), at.gate());
         let board = lock(&self.portals);
-        Aim { at, color: portal_view::player_look(owner).0[0], taken: (0..2).all(|slot| board.taken(owner, slot, &gate)) }
+        Aim { at, color: portal_view::player_look(owner).0[0], taken: board.held(owner) || (0..2).all(|slot| board.taken(owner, slot, &gate)) }
     }
 
     /// The crosshair of player `k` of this screen; `None` while they cannot aim.
@@ -301,12 +384,12 @@ impl Sicht {
         }
         let options = crate::experiment::options().portal;
         // The shapes are in the renderer already.
-        *self = Sicht { captured: self.captured, fixed: std::mem::take(&mut self.fixed), env, reach: options.reach(), gun: self.gun.take(), ..Default::default() };
-        if portals_on() && sim.mode() == Mode::Live {
+        *self = Sicht { captured: self.captured, fixed: std::mem::take(&mut self.fixed), surfaces: std::mem::take(&mut self.surfaces), env, reach: options.reach(), gun: self.gun.take(), ..Default::default() };
+        if portal::on() && sim.mode() == Mode::Live {
             let fixed = std::mem::take(&mut self.fixed);
             // Only placing portals needs the world.
             if fixed.is_empty() {
-                let (triangles, world) = (portal::Triangles::of(scene), self.world.clone());
+                let (triangles, world) = (portal::Triangles::with_portals_on(scene, &self.surfaces), self.world.clone());
                 std::thread::spawn(move || {
                     let _ = world.set(World::build(triangles));
                 });
@@ -347,10 +430,13 @@ impl Sicht {
 
     fn sight(&self, sim: Box<dyn Simulation>, driver: Arc<AtomicU8>) -> (Box<dyn Simulation>, Sight) {
         let seat = look::seat(self.env);
-        if !portals_on() || sim.mode() != Mode::Live {
+        if !portal::on() || sim.mode() != Mode::Live {
             return (sim, Sight::new(seat, Jumps::default(), self.portals.clone()));
         }
-        let (sim, jumps) = PortalSim::new(sim, self.portals.clone(), driver);
+        let (mut sim, jumps) = PortalSim::new(sim, self.portals.clone(), driver.clone());
+        if lock(&self.portals).fixed().is_empty() {
+            sim.pilot = portal::run::Pilot::next(driver, self.piloted.clone(), &self.world, seat, self.reach);
+        }
         (Box::new(sim), Sight::new(seat, jumps, self.portals.clone()))
     }
 
@@ -381,46 +467,62 @@ impl Sicht {
 
     /// After every load of a track, which drops the meshes of the one before.
     pub fn load_shapes(&mut self, scene: &mut SceneRenderer) {
-        self.gun = portals_on().then(|| portal_gun::Shapes::load(scene)).flatten();
+        self.gun = portal::on().then(|| portal_gun::Shapes::load(scene)).flatten();
     }
 
     /// The portal guns of `players` as player `viewer` sees them. The light has the colour of the last portal.
-    pub fn guns(&self, players: &[(&Camera, &CarState)], viewer: usize, now: Instant, out: &mut Vec<DynamicObject>) {
-        let Some(gun) = &self.gun else { return };
+    pub fn guns(&self, players: &[(&Camera, &CarState)], viewer: usize, now: Instant, out: &mut Vec<DynamicObject>, cuts: &mut Cuts) {
         for (k, (cam, car)) in players.iter().enumerate() {
-            let shot = self.shots.get(k).copied().flatten();
-            let color = portal_view::player_look(self.owner(k)).0[usize::from(shot.map_or(0, |s| s.0))];
-            let kick = portal_gun::kick(shot.map(|s| s.1), now);
-            let (eye, rot, _) = cam.eye_pose();
-            // A clip shows the car from outside in camera 3 too.
-            let inside = cam.shown_mode() == CamMode::Race(camera::CAM3_INTERNAL) && eye.distance(Vec3::from_array(car.position)) < 3.0;
-            let at = if inside && k == viewer {
-                portal_gun::unzoomed(portal_gun::held(eye, rot, kick), eye, rot, cam.zoom)
-            } else {
-                let looks = matches!(cam.shown_mode(), CamMode::Race(_)) && !cam.intro_active();
-                portal_gun::mounted(car, looks.then(|| rot * Vec3::Z), kick)
-            };
-            gun.push(at, color, out);
+            self.gun(k, cam, car, k == viewer, now, out, cuts);
+        }
+    }
+
+    /// That of player `k`; `own`: in the view of this player.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gun(&self, k: usize, cam: &Camera, car: &CarState, own: bool, now: Instant, out: &mut Vec<DynamicObject>, cuts: &mut Cuts) {
+        let Some(gun) = &self.gun else { return };
+        let shot = self.shots.get(k).copied().flatten();
+        let color = portal_view::player_look(self.owner(k)).0[usize::from(shot.map_or(0, |s| s.0))];
+        let kick = portal_gun::kick(shot.map(|s| s.1), now);
+        let (eye, rot, _) = cam.eye_pose();
+        // A clip shows the car from outside in camera 3 too.
+        let inside = cam.shown_mode() == CamMode::Race(camera::CAM3_INTERNAL) && portal_view::near(&self.portals, eye, car.position.into(), 3.0);
+        let first = out.len();
+        let held = inside && own;
+        let at = if held {
+            portal_gun::unzoomed(portal_gun::held(eye, rot, kick), eye, rot, cam.zoom)
+        } else {
+            let looks = matches!(cam.shown_mode(), CamMode::Race(_)) && !cam.intro_active();
+            portal_gun::mounted(car, looks.then(|| rot * Vec3::Z), kick)
+        };
+        gun.push(at, color, out);
+        if !held {
+            portal_view::draw_halves(&self.portals, car, first, out, cuts);
         }
     }
 
     /// The guns on the cars of a recorded race, which does not know where their drivers looked. `skip`: seen from inside.
-    pub fn recorded_guns<'a>(&self, cars: impl Iterator<Item = &'a CarState>, skip: Option<usize>, out: &mut Vec<DynamicObject>) {
+    pub fn recorded_guns<'a>(&self, cars: impl Iterator<Item = &'a InterpolatedCar>, skip: Option<usize>, out: &mut Vec<DynamicObject>, cuts: &mut Cuts) {
         let Some(gun) = &self.gun else { return };
         for (k, car) in cars.enumerate().filter(|(k, _)| Some(*k) != skip) {
-            gun.push(portal_gun::mounted(car, None, 0.0), portal_view::player_look(k as u8).0[0], out);
+            let first = out.len();
+            gun.push(portal_gun::mounted(&car.car, None, 0.0), portal_view::player_look(k as u8).0[0], out);
+            if car.in_portal {
+                portal_view::draw_halves(&self.portals, &car.car, first, out, cuts);
+            }
         }
     }
 
     /// What the renderer draws for the views of the players `shown`; none without a race.
     pub fn frame(&self, shown: &[usize]) -> PortalFrame {
-        if !portals_on() {
+        if !portal::on() {
             return PortalFrame::default();
         }
         let doors = if shown.is_empty() { Vec::new() } else { portal_view::doors(&lock(&self.portals)) };
         PortalFrame {
             on: true,
             doors,
+            past: if shown.is_empty() { Vec::new() } else { self.past.clone() },
             aims: shown.iter().map(|k| self.aims.get(*k).copied().flatten()).collect(),
         }
     }
@@ -454,10 +556,13 @@ impl App {
         }
         // A key the player gave to something else keeps doing that.
         self.sicht.zoom = self.sicht.captured
-            && portals_on()
+            && portal::on()
             && self.keys.is_held(ZOOM_KEY)
             && self.keys.map().actions(ZOOM_KEY).all(|a| a == input::Action::ToggleChat)
-            && !matches!(&self.phase, Phase::Race(r) if r.split.as_deref().is_some_and(|m| m.setup.devices.contains(&Device::Wasd)));
+            && !crate::modes::is_mode_key(ZOOM_KEY, &[Device::Keyboard], self.keys.map())
+            && !matches!(&self.phase, Phase::Race(r) if r.split.as_deref().is_some_and(|m| {
+                crate::split::half_key(&m.setup.devices, ZOOM_KEY, self.keys.map()) || crate::modes::is_mode_key(ZOOM_KEY, &m.setup.devices, self.keys.map())
+            }));
         let mine = match &self.phase {
             Phase::Race(r) => {
                 r.mode == Mode::Live
@@ -520,13 +625,28 @@ impl App {
         }
     }
 
+    /// A key a player chose for a portal went down.
+    pub(super) fn portal_key(&mut self, code: KeyCode) {
+        let Phase::Race(race) = &self.phase else { return };
+        if !portal::on() {
+            return;
+        }
+        let devices = race.split.as_deref().map_or(&[Device::Keyboard][..], |m| &m.setup.devices);
+        for (d, press) in devices.iter().zip(&mut self.sicht.keys) {
+            for (i, a) in [PlayerAction::Portal1, PlayerAction::Portal2].into_iter().enumerate() {
+                press[i] |= crate::modes::keys::keys(a, *d, self.keys.map()).contains(&code);
+            }
+        }
+    }
+
     /// Aims with this frame's cameras and places the portals the players asked for.
     pub(super) fn update_portals(&mut self) {
-        if !portals_on() {
+        if !portal::on() {
             return;
         }
         self.sicht.take_received();
         let clicks = std::mem::take(&mut self.sicht.clicks);
+        let keys = std::mem::take(&mut self.sicht.keys);
         self.sicht.aims.clear();
         self.sicht.aiming.clear();
         let Phase::Race(race) = &self.phase else { return };
@@ -543,6 +663,8 @@ impl App {
             if split.is_none_or(|m| mouse_player(&m.setup.devices) == Some(k)) {
                 press = [press[0] || clicks[0], press[1] || clicks[1]];
             }
+            let key = keys.get(k).copied().unwrap_or_default();
+            press = [press[0] || key[0], press[1] || key[1]];
             let rider = k.checked_sub(1).and_then(|j| split.and_then(|m| m.riders.get(j)));
             let (cam, car) = rider.map_or((&self.camera, &self.interp.car), |r| (&r.camera, &r.interp.car));
             let free = cam.mode == CamMode::Free || split.is_some_and(|m| m.spectator_full);
@@ -551,7 +673,9 @@ impl App {
                 let (eye, rot, _) = cam.eye_pose();
                 // From outside the view passes the car first.
                 let skip = if cam.shown_mode() == CamMode::Race(camera::CAM3_INTERNAL) { 0.0 } else { eye.distance(Vec3::from_array(car.position)) };
-                portal::place(w, eye, rot * Vec3::Z, skip, self.sicht.reach)
+                let shot = portal::shot(w, &self.sicht.ways(k), eye, rot * Vec3::Z, skip, self.sicht.reach)?;
+                let modes = [race.modes.as_ref(), split.and_then(|m| m.modes.as_ref()), self.net.as_ref().and_then(|n| n.modes.as_ref())];
+                shot.is_clear(|from, to| modes.into_iter().flatten().any(|m| m.hides(k, from, to))).then_some(shot.portal)
             });
             if let Some(p) = &aim {
                 let car = car.position;
@@ -612,6 +736,48 @@ mod tests {
     }
 
     #[test]
+    fn the_view_follows_the_car_through_the_portal() {
+        let (a, b) = (Portal::new(Vec3::new(0.0, 3.0, 50.0), Vec3::NEG_Z, Vec3::Y), Portal::new(Vec3::new(40.0, 3.0, 0.0), Vec3::X, Vec3::Y));
+        let mut s = Sight { in_portal: true, through: Some((a, b)), ..Default::default() };
+        let eye = |x: f32| Vec3::new(x - 7.0, 4.0, 0.0);
+        assert!(s.carried(Vec3::new(0.0, 4.0, 42.0), Vec3::new(0.0, 0.5, 49.0)).is_none(), "both are before it");
+        // The car is through.
+        s.through = Some((b, a));
+        let mut last = s.carried(eye(40.1), Vec3::new(40.1, 0.5, 0.0)).unwrap().point(eye(40.1));
+        s.in_portal = false;
+        for i in 1..65 {
+            let x = 40.1 + 0.1 * i as f32;
+            let at = s.carried(eye(x), Vec3::new(x, 0.5, 0.0)).unwrap().point(eye(x));
+            assert!((at - last - Vec3::Z * 0.1).length() < 1e-3 && at.z < 50.0, "{at}");
+            last = at;
+        }
+        assert!(s.carried(eye(47.5), Vec3::new(47.5, 0.5, 0.0)).is_none() && s.through.is_none());
+    }
+
+    #[test]
+    fn before_the_start_signal_nobody_shoots() {
+        let mut s = Sicht { aiming: vec![true], ..Default::default() };
+        s.online(4);
+        let at = Portal::new(Vec3::new(5.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
+        let fits = |s: &mut Sicht| {
+            s.aims = vec![Some(s.aim(0, at))];
+            s.crosshair(0).unwrap().fits
+        };
+        assert!(!fits(&mut s), "the crosshair says so");
+        s.place(0, 0, &at, [0.0; 3]);
+        assert!(s.take_placed().is_empty() && s.shots[0].is_none() && lock(&s.portals).placed().next().is_none());
+        lock(&s.portals).go(4);
+        assert!(fits(&mut s));
+        s.place(0, 0, &at, [0.0; 3]);
+        assert!(s.take_placed().len() == 1 && s.shots[0].is_some());
+        // What was not sent before the next race is not sent at all.
+        s.place(0, 1, &at, [0.0; 3]);
+        s.place(0, 1, &Portal::new(Vec3::new(50.0, 0.0, 0.0), Vec3::Y, Vec3::Z), [0.0; 3]);
+        s.clear_placed();
+        assert!(s.take_placed().is_empty());
+    }
+
+    #[test]
     fn each_player_of_the_screen_places_an_own_pair() {
         let mut s = Sicht::default();
         let at = |x: f32| Portal::new(Vec3::new(x, 0.0, 0.0), Vec3::Y, Vec3::Z);
@@ -629,6 +795,7 @@ mod tests {
     fn online_the_server_has_the_last_word() {
         let mut s = Sicht::default();
         s.online(5);
+        lock(&s.portals).go(5);
         let at = |x: f32| Portal::new(Vec3::new(x, 0.0, 0.0), Vec3::Y, Vec3::Z);
         s.place(0, 0, &at(0.0), [0.0; 3]);
         let sent = s.take_placed();

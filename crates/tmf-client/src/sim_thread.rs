@@ -124,6 +124,8 @@ pub struct Frame {
     pub tilt: Option<tmf_scene::BodyTilt>,
     /// Indexed by [`cam_index`].
     pub cams: [Option<CameraPose>; 3],
+    /// The car stands in a portal, partly on its other side (`Simulation::portal_inside`).
+    pub in_portal: bool,
 }
 
 pub const RACE_CAMERAS: [RaceCamera; 3] = [RaceCamera::Close, RaceCamera::Far, RaceCamera::Cockpit];
@@ -139,7 +141,7 @@ pub fn cam_index(c: RaceCamera) -> usize {
 impl Frame {
     /// Must be called right after the step that produced `snap`.
     pub fn capture(sim: &dyn Simulation, snap: SimSnapshot) -> Frame {
-        Frame { snap, wheels: sim.wheel_states(), ground: sim.wheel_ground(), slip: sim.wheel_slip(), turbo: sim.turbo_type(), tilt: sim.body_tilt(), cams: RACE_CAMERAS.map(|c| sim.race_camera(c)) }
+        Frame { snap, wheels: sim.wheel_states(), ground: sim.wheel_ground(), slip: sim.wheel_slip(), turbo: sim.turbo_type(), tilt: sim.body_tilt(), cams: RACE_CAMERAS.map(|c| sim.race_camera(c)), in_portal: sim.portal_inside().is_some() }
     }
 }
 
@@ -681,7 +683,7 @@ fn run(
                     feed_all(sim, &mut buffered, &mut stats);
                 }
                 clock.reset();
-                last = crate::collision::clock_start(Instant::now());
+                last = crate::modes::collision::clock_start(Instant::now());
             }
             _ => {}
         }
@@ -691,7 +693,7 @@ fn run(
             begin_countdown(&mut go_at, &mut running);
             if running {
                 clock.reset();
-                last = crate::collision::clock_start(Instant::now());
+                last = crate::modes::collision::clock_start(Instant::now());
             }
         }
 
@@ -724,7 +726,7 @@ fn run(
                         // Same start state every attempt, so the same resting pose.
                         curr = r.clone();
                     }
-                    last = crate::collision::clock_start(Instant::now());
+                    last = crate::modes::collision::clock_start(Instant::now());
                     publish_restart(sh, curr.clone(), last, RaceStatus { hud: tracker.hud(), result: None });
                 }
                 Err(e) => {
@@ -763,7 +765,7 @@ fn run(
             sh.set_go(None);
             feed_all(sim, &mut buffered, &mut stats);
             clock.reset();
-            last = crate::collision::clock_start(Instant::now());
+            last = crate::modes::collision::clock_start(Instant::now());
             continue;
         }
         if !running {
@@ -771,7 +773,7 @@ fn run(
         }
 
         let now = Instant::now();
-        if let Some(at) = crate::collision::clock_restart(last, now, MAX_LAG_NS) {
+        if let Some(at) = crate::modes::collision::clock_restart(last, now, MAX_LAG_NS) {
             clock.reset();
             last = at;
         }
@@ -787,7 +789,7 @@ fn run(
         if n >= 2 {
             stats.catch_up_wakes += 1;
         }
-        crate::collision::announce_ticks(now, clock.leftover_ns(), n);
+        crate::modes::collision::announce_ticks(now, clock.leftover_ns(), n);
 
         let time_before = curr.snap.race_time_ms;
         // At most two snapshots are published: the second to last (only if n >= 2) and the last. Every tick is
@@ -867,6 +869,11 @@ impl SimView {
             speed: 1.0,
             max_lock_wait: Duration::ZERO,
         }
+    }
+
+    #[cfg(any(test, feature = "fv"))]
+    pub(crate) fn still(frame: Arc<Frame>) -> SimView {
+        SimView { seen: 0, prev: frame.clone(), curr: frame, curr_time: Instant::now(), error: None, generation: 0, race: RaceStatus::default(), run_id: 0, speed: 1.0, max_lock_wait: Duration::ZERO }
     }
 
     pub fn refresh(&mut self, shared: &Shared) -> bool {

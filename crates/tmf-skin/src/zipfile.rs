@@ -115,7 +115,7 @@ fn all_entries<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<
 
 /// `<data dir>/Skins/Vehicles`, where our own skins live.
 pub fn own_skins_root() -> Option<PathBuf> {
-    tmf_paths::data_dir().map(|d| d.join("Skins").join("Vehicles"))
+    tmf_paths::shared_dir().map(|d| d.join("Skins").join("Vehicles"))
 }
 
 fn plain_name(s: &str) -> bool {

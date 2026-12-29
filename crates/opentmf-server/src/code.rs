@@ -20,6 +20,11 @@ impl CodeFile {
         f
     }
 
+    #[cfg(unix)]
+    pub fn folder(&self) -> &Path {
+        self.0.parent().unwrap_or(Path::new(""))
+    }
+
     fn write(&self, code: &str) -> std::io::Result<()> {
         // Always a new file: an existing one could have other rights or lead elsewhere.
         self.remove();

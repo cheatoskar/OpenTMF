@@ -97,22 +97,27 @@ fn replay_with_changed_clip_keeps_its_physics() {
     assert_eq!(Container::parse(&removed).unwrap().body, ca.body);
 }
 
-/// All 446 campaign replays: the clip chunk is found, a clip can be written into each and reads back.
+/// All campaign replays (446, some installs have fewer): the clip chunk is found, a clip can be written into each and
+/// reads back. The one with a clip in the chunk of older game versions stays as it is.
 #[test]
 #[ignore = "needs the TMUF game data"]
 fn campaign_replays_take_a_clip() {
     let clip = edited_clip();
     let files = campaign_files(".replay.gbx");
-    assert!(files.len() > 400);
-    let (mut with_own_clip, mut done, mut old_format) = (0, 0, 0);
+    assert!(files.len() > 350, "{} replays", files.len());
+    let (mut with_own_clip, mut done, mut old_format, mut refused) = (0, 0, 0, Vec::new());
     for f in &files {
         let bytes = std::fs::read(f).unwrap();
-        let Ok(before) = ReplayFile::parse(&bytes) else {
-            // Replays of older game versions (no 0x03093014 ghost list) are not touched.
-            assert!(with_clip(&bytes, Some(&clip)).is_err(), "{}", f.display());
-            old_format += 1;
+        let before = ReplayFile::parse(&bytes).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        let old = before.body_chunk_ids.last() == Some(&0x0309_3004);
+        old_format += usize::from(old);
+        // The old clip chunk 0x0309300C with a node instead of null.
+        let own = [0x0Cu8, 0xF0, 0x03, 0x24, 5, 0, 0, 0];
+        if old && before.body_tail.windows(8).any(|w| w == own) {
+            assert!(read_clip(&bytes).unwrap().is_none() && with_clip(&bytes, Some(&clip)).is_err(), "{}", f.display());
+            refused.push(f.file_name().unwrap().to_owned());
             continue;
-        };
+        }
         let existing = read_clip(&bytes).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
         with_own_clip += usize::from(existing.is_some());
         let out = with_clip(&bytes, Some(&clip)).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
@@ -120,6 +125,11 @@ fn campaign_replays_take_a_clip() {
         let parsed = ReplayFile::parse(&out).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
         assert_eq!(parsed.ghost.race_time_ms, before.ghost.race_time_ms);
         assert_eq!(parsed.ghost.checkpoints, before.ghost.checkpoints);
+        // Track and ghosts are the same bytes.
+        let (a, b) = (Container::parse(&bytes).unwrap(), Container::parse(&out).unwrap());
+        let ghosts = a.body.len() - before.body_tail.len();
+        assert!(a.body[..ghosts] == b.body[..ghosts] && a.header_chunks == b.header_chunks, "{}", f.display());
+        assert!(with_clip(&out, Some(&clip)).unwrap() == out, "{}: saving again changes nothing", f.display());
         // The embedded challenge keeps its own intro and in-game clips.
         let (m0, m1) = (tmf_gbx::media_clips(&bytes).unwrap(), tmf_gbx::media_clips(&out).unwrap());
         assert_eq!(m0.intro, m1.intro, "{}", f.display());
@@ -127,5 +137,6 @@ fn campaign_replays_take_a_clip() {
         done += 1;
     }
     assert!(done > 250, "only {done} replays took a clip");
-    println!("{} replays: {done} took a clip, {old_format} of an older format, {with_own_clip} had a clip of their own", files.len());
+    println!("{} replays: {done} took a clip, {old_format} of an older format, {with_own_clip} had a clip of their own, not written: {refused:?}", files.len());
+    assert!(refused.len() <= 1);
 }

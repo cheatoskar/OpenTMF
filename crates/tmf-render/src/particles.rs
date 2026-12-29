@@ -156,6 +156,18 @@ struct Pipes {
     lamp: wgpu::RenderPipeline,
 }
 
+/// Blending of the particles, trails and lens flares. The target's alpha holds what shines by itself (improved.wgsl
+/// `imp_em`): added light leaves it alone, else a lamp's flare puts out the glow of the neon strips behind its whole quad.
+fn particle_blend(additive: bool) -> wgpu::BlendState {
+    use wgpu::{BlendComponent, BlendFactor, BlendOperation};
+    let add = |src_factor, dst_factor| BlendComponent { src_factor, dst_factor, operation: BlendOperation::Add };
+    if additive {
+        wgpu::BlendState { color: add(BlendFactor::SrcAlpha, BlendFactor::One), alpha: add(BlendFactor::Zero, BlendFactor::One) }
+    } else {
+        wgpu::BlendState { color: add(BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha), alpha: BlendComponent::OVER }
+    }
+}
+
 /// The particle shader: the scene shader's globals block (same uniform buffer) and particles.wgsl.
 pub(crate) fn source() -> String {
     let scene = include_str!("shader.wgsl");
@@ -373,18 +385,7 @@ impl Particles {
                     targets: &[
                         Some(wgpu::ColorTargetState {
                             format: t.format,
-                            blend: Some(wgpu::BlendState {
-                                color: wgpu::BlendComponent {
-                                    src_factor: wgpu::BlendFactor::SrcAlpha,
-                                    dst_factor: if additive {
-                                        wgpu::BlendFactor::One
-                                    } else {
-                                        wgpu::BlendFactor::OneMinusSrcAlpha
-                                    },
-                                    operation: wgpu::BlendOperation::Add,
-                                },
-                                alpha: wgpu::BlendComponent::OVER,
-                            }),
+                            blend: Some(particle_blend(additive)),
                             write_mask: wgpu::ColorWrites::ALL,
                         }),
                         // Additive with the depth test marks added light (plugin.cpp:7020); the lens flares
@@ -565,5 +566,18 @@ impl Particles {
             }
         }
         n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn added_light_keeps_the_glow_behind_it() {
+        let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        assert_eq!(particle_blend(true).alpha, keep);
+        // Smoke in front of a strip covers its glow by its own share.
+        assert_eq!(particle_blend(false).alpha, wgpu::BlendComponent::OVER);
     }
 }

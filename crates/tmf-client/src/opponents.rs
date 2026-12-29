@@ -4,8 +4,8 @@ use crate::ghost;
 use std::path::{Path, PathBuf};
 use tmf_ui::ReplayEntry;
 
-/// Ghosts driven at once (the car models and their tints are limited, the original shows four).
-pub const MAX_GHOSTS: usize = 4;
+/// Opponents driven against at once; the original has four (`TmMaxOpponents` and the first ghost).
+pub const MAX_GHOSTS: usize = tmf_ui::settings::MAX_OPPONENTS as usize;
 
 /// Replays of the opponent list per page (`tmf_menu::screens::GHOST_PAGE`).
 pub use tmf_menu::screens::GHOST_PAGE as LIST_PAGE;
@@ -29,6 +29,18 @@ pub struct ListEntry {
 }
 
 impl ListEntry {
+    /// Row of a replay from anywhere.
+    pub fn of_file(path: &Path) -> Option<ListEntry> {
+        let meta = tmf_library::FileMeta { path: path.to_string_lossy().into_owned(), size: 0, mtime_ns: 0 };
+        match tmf_library::read_record(meta) {
+            tmf_library::Record::Replay(r) => {
+                let time_ms = crate::mod_ghost::time(&r, &crate::course::asked(path))?;
+                Some(ListEntry { source: ghost::GhostSource::from(path.to_path_buf()), name: r.player_raw, time_ms })
+            }
+            _ => None,
+        }
+    }
+
     /// Whether `s` (a ghost in the race) is this row's ghost.
     pub fn is(&self, s: &ghost::GhostSource) -> bool {
         s.path == self.source.path && s.medal == self.source.medal
@@ -84,6 +96,21 @@ impl Opponents {
     }
 }
 
+/// Puts the ghosts that race now and are not in the list (replays from outside the library) in their place.
+pub fn add_racing(rows: &mut Vec<ListEntry>, racing: &[ghost::GhostSource]) {
+    let new: Vec<ListEntry> = racing.iter().filter(|s| !s.own && !rows.iter().any(|r| r.is(s))).filter_map(|s| ListEntry::of_file(&s.path)).collect();
+    rows.extend(new);
+    rows.sort_by_key(|r| std::cmp::Reverse(r.time_ms));
+}
+
+/// Of dropped or marked replays (UID of the track, time) those on `uid`, the fastest first: that one sets the splits.
+pub fn on_track(files: Vec<(PathBuf, Option<(String, Option<u32>)>)>, uid: &str) -> Vec<PathBuf> {
+    let mut fit: Vec<(Option<u32>, PathBuf)> = files.into_iter().filter_map(|(p, r)| r.filter(|r| r.0 == uid).map(|r| (r.1, p))).collect();
+    fit.sort_by_key(|(t, _)| t.unwrap_or(u32::MAX));
+    fit.truncate(MAX_GHOSTS);
+    fit.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Pages of a list of `n` rows.
 pub fn pages(n: usize) -> usize {
     n.div_ceil(LIST_PAGE).max(1)
@@ -124,6 +151,15 @@ mod tests {
         assert_eq!(o.author.as_ref().map(|a| a.time_ms), Some(45_000));
         assert_eq!(o.others.iter().map(|r| r.time_ms).collect::<Vec<_>>(), [47_000, 50_000]);
         assert_eq!(pages(o.others.len()), 1);
+    }
+
+    #[test]
+    fn marked_replays_of_other_tracks_stay_out_and_the_fastest_leads() {
+        let f = |n: &str, uid: &str, t: Option<u32>| (PathBuf::from(n), Some((uid.to_string(), t)));
+        let files = vec![f("slow", "U", Some(9)), f("other", "V", Some(1)), f("open", "U", None), f("fast", "U", Some(3)), (PathBuf::from("junk"), None)];
+        assert_eq!(on_track(files, "U"), ["fast", "slow", "open"].map(PathBuf::from));
+        let many = (0..20).map(|i| f(&i.to_string(), "U", Some(i))).collect();
+        assert_eq!(on_track(many, "U").len(), MAX_GHOSTS);
     }
 
     #[test]

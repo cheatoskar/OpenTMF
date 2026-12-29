@@ -7,6 +7,7 @@
 //! - [`map`]: editing model on top of [`challenge::Challenge`]: placement, validation, completeness.
 //! - [`ids`]: lookback strings and file references.
 //! - [`mode_chunk`]: text of the added game modes inside the track file.
+//! - [`pieces_chunk`]: own blocks (3D models) inside the track file.
 //! - [`terrain`]: painted terrain and its border blocks.
 //! - [`puzzle`]: block stock of Puzzle maps and its counters.
 //! - [`demo`]: tracks built with the API (probe, tests).
@@ -18,6 +19,7 @@ pub mod demo;
 pub mod ids;
 pub mod map;
 pub mod mode_chunk;
+pub mod pieces_chunk;
 pub mod puzzle;
 pub mod terrain;
 

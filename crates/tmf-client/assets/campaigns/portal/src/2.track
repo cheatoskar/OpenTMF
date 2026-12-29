@@ -1,0 +1,34 @@
+# Islands: small platforms on the water. Each has a panel to come out of and one at its side to leave by, and in front
+# of the car is nothing but water and the next island.
+name Portals 2 - Islands
+uid OpenTMF_Portals_02
+mood Day
+medals 52610 36240 27180 20110
+text needs portal
+text portal on StadiumCircuit StadiumRoadTurbo
+water 2 1 27 20
+
+block StadiumRoadMainStartLine 6 3 2 N
+block StadiumPlatformToRoadMain 6 2 3 S
+block StadiumPlatformRoad 6 2 4 N
+block StadiumCircuitBase 5 3 4 N
+
+block StadiumCircuitBase 9 3 13 N to 9 4 13
+block StadiumPlatformCheckpoint 9 2 12 S
+block StadiumPlatformRoad 9 2 11 N
+block StadiumCircuitBase 10 3 11 N
+
+block StadiumCircuitBase 12 3 3 N to 12 4 3
+block StadiumPlatformCheckpoint 12 2 4 N
+block StadiumPlatformRoad 12 2 5 N
+block StadiumCircuitBase 13 3 5 N
+
+block StadiumCircuitBase 15 3 15 N to 15 4 15
+block StadiumPlatformCheckpoint 15 2 14 S
+block StadiumPlatformRoad 15 2 13 N
+block StadiumCircuitBase 16 3 13 N
+
+block StadiumCircuitBase 18 3 5 N to 18 4 5
+block StadiumPlatformRoad 18 2 6 N
+block StadiumPlatformToRoadMain 18 2 7 N
+block StadiumRoadMainFinishLine 18 3 8 N

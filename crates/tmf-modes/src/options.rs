@@ -28,6 +28,33 @@ pub struct Options {
     pub portal: PortalOptions,
     pub coop: CoopOptions,
     pub collision: CollisionOptions,
+    /// Left out while nobody set anything: versions before it know no such field.
+    #[serde(skip_serializing_if = "FootballOptions::is_default")]
+    pub football: FootballOptions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FootballOptions {
+    /// Length of a match, 0: without end. A draw goes on until the next goal.
+    pub minutes: u8,
+    /// So many goals win at once; 0: only the time counts.
+    pub goals: u8,
+    /// On a server, which of the two pitches that come with the game ([`crate::football::arena::WORDS`]).
+    #[serde(with = "crate::football::arena::word")]
+    pub arena: u8,
+}
+
+impl Default for FootballOptions {
+    fn default() -> Self {
+        FootballOptions { minutes: 5, goals: 0, arena: 0 }
+    }
+}
+
+impl FootballOptions {
+    fn is_default(&self) -> bool {
+        *self == FootballOptions::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +162,9 @@ impl Options {
         self.coop.help_after = self.coop.help_after.min(100);
         self.collision.bounce = self.collision.bounce.min(100);
         self.collision.spin = self.collision.spin.min(100);
+        self.football.minutes = self.football.minutes.min(60);
+        self.football.goals = self.football.goals.min(50);
+        self.football.arena = self.football.arena.min(2);
         self
     }
 
@@ -176,11 +206,13 @@ mod tests {
             portal: PortalOptions { distance: 60_000, own_only: true },
             coop: CoopOptions { help_after: 255 },
             collision: CollisionOptions { bounce: 200, spin: 101 },
+            football: FootballOptions { minutes: 255, goals: 255, arena: 255 },
         }
         .cleaned();
         assert_eq!((o.items.allowed, o.items.box_seconds, o.items.checkpoints), (None, 1, 1));
         assert_eq!((o.portal.distance, o.portal.own_only, o.coop.help_after), (1000, true, 100));
         assert_eq!((o.collision.bounce, o.collision.spin), (100, 100));
+        assert_eq!((o.football.minutes, o.football.goals, o.football.arena), (60, 50, 2));
         assert!(Options::default().cleaned().is_default());
         let many = RaceModes { modes: vec!["x".into(); 99], ..Default::default() };
         assert_eq!(many.cleaned().modes.len(), MAX_MODES);

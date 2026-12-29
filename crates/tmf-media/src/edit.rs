@@ -6,7 +6,10 @@ use tmf_gbx::mediatracker::{
     ShakeKey, Sound, SoundChunk, SoundKey, StereoKey, TimeKey, Track, Triangles,
 };
 
-use crate::{CameraState, pyr_from_rotation};
+use crate::{CameraState, effect_at, fx_colors, interpolable, linear_keys, lerp, lerp3, pyr_from_rotation, segment, time_curve};
+
+/// Camera of a new game camera block: the one the player drives with.
+pub const DEFAULT_CAMERA: &str = "<Default>";
 
 /// Kinds of block the editor can create.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,17 +283,18 @@ pub fn new_block(kind: BlockKind, start: f32, len: f32) -> Block {
         orientation: if path { [0.0, 0.0, 0.0, 1.0] } else { [0.0; 4] },
         ..Default::default()
     };
-    let params = ColorParams { inverse: 0.0, hue: 0.0, saturation: 1.0, brightness: 0.0, contrast: 0.0, rgb: [1.0; 3], unknown: [0.0; 4] };
+    let params = ColorParams { inverse: 0.0, hue: 0.0, saturation: 0.0, brightness: 0.0, contrast: 0.0, rgb: [1.0; 3], unknown: [1.0, 1.0, 1.0, 0.0] };
     match kind {
         BlockKind::CameraCustom => Block::CameraCustom { keys: vec![cam(start, false), cam(end, false)] },
         BlockKind::CameraPath => Block::CameraPath { keys: vec![cam(start, true), cam(end, true)] },
-        BlockKind::CameraGame => Block::CameraGame { start, end, camera: "Behind".into(), clip_ent_id: -1 },
+        BlockKind::CameraGame => Block::CameraGame { start, end, camera: DEFAULT_CAMERA.into(), clip_ent_id: -1 },
         BlockKind::CameraOrbital => {
             let key = |time| OrbitalKey { time, marker: 0, radius: 10.0, longitude: 0.0, latitude: 0.3, target_position: [0.0; 3], fov: 70.0, min_render_distance: 0.5, max_render_distance: 5000.0, clip_ent_id: 0 };
             Block::CameraOrbital { keys: vec![key(start), key(end)] }
         }
         BlockKind::Fade => Block::Fade { keys: vec![FadeKey { time: start, opacity: 1.0 }, FadeKey { time: end, opacity: 0.0 }], color: [0.0; 3], unknown: 1.0 },
-        BlockKind::Text => Block::Text { text: "Text".into(), effect: effect(start, end), color: [1.0; 3] },
+        // Reference `mediatracker/19`: a new text reads "...".
+        BlockKind::Text => Block::Text { text: "...".into(), effect: effect(start, end), color: [1.0; 3] },
         BlockKind::Image => Block::Image {
             effect: effect(start, end),
             image: FileRef { version: 2, path: String::new(), locator_url: String::new(), checksum: None },
@@ -300,7 +304,8 @@ pub fn new_block(kind: BlockKind, start: f32, len: f32) -> Block {
             keys: vec![MusicKey { time: start, music_volume: 1.0, sound_volume: 1.0 }, MusicKey { time: end, music_volume: 1.0, sound_volume: 1.0 }],
         },
         BlockKind::Colors => {
-            let key = |time| FxColorsKey { time, intensity: 1.0, blend_z: 0.5, distance: 10.0, far_distance: 100.0, near: params, far: params };
+            // analysis of the original executable.
+            let key = |time| FxColorsKey { time, intensity: 1.0, blend_z: 0.0, distance: 100.0, far_distance: 1000.0, near: params, far: params };
             Block::FxColors { keys: vec![key(start), key(end)] }
         }
         BlockKind::Bloom => Block::FxBloom {
@@ -344,51 +349,279 @@ pub fn new_block(kind: BlockKind, start: f32, len: f32) -> Block {
     }
 }
 
-/// Insert for blocks other than cameras: a key at `t` with the values of key `from` (the original copies
-/// the edit values the inspector shows). `None` for blocks without keys of their own and for `t` outside the block.
-pub fn insert_key_copy(b: &mut Block, t: f32, from: usize) -> Option<usize> {
-    fn put<K: Clone>(keys: &mut Vec<K>, time: fn(&mut K) -> &mut f32, t: f32, from: usize) -> Option<usize> {
-        let mut k = keys.get(from).or(keys.last())?.clone();
-        *time(&mut k) = t;
-        let i = keys.iter_mut().position(|x| *time(x) > t).unwrap_or(keys.len());
-        keys.insert(i, k);
-        Some(i)
+/// `b` with one key at `t` holding the values in force there (the blocks' `GetValue`). `None` for blocks without keys.
+pub fn at(b: &Block, t: f32) -> Option<Block> {
+    match b {
+        Block::CameraCustom { keys } => camera_at(keys, t).map(|k| Block::CameraCustom { keys: vec![k] }),
+        Block::CameraPath { keys } => camera_at(keys, t).map(|k| Block::CameraPath { keys: vec![k] }),
+        Block::Fade { keys, color, unknown } => {
+            let opacity = linear_keys(keys, t, |k| k.time, |k| k.opacity)?;
+            Some(Block::Fade { keys: vec![FadeKey { time: t, opacity }], color: *color, unknown: *unknown })
+        }
+        Block::Text { text, effect, color } => {
+            let key = EffectKey { time: t, ..effect_at(effect, t)? };
+            Some(Block::Text { text: text.clone(), effect: Effect { keys: vec![key], ..effect.clone() }, color: *color })
+        }
+        Block::Image { effect, image } => {
+            let key = EffectKey { time: t, ..effect_at(effect, t)? };
+            Some(Block::Image { effect: Effect { keys: vec![key], ..effect.clone() }, image: image.clone() })
+        }
+        Block::Shake { keys } => {
+            let v = |f: fn(&ShakeKey) -> f32| linear_keys(keys, t, |k| k.time, f);
+            Some(Block::Shake { keys: vec![ShakeKey { time: t, intensity: v(|k| k.intensity)?, speed: v(|k| k.speed)? }] })
+        }
+        Block::MusicEffect { keys } => {
+            let v = |f: fn(&MusicKey) -> f32| linear_keys(keys, t, |k| k.time, f);
+            Some(Block::MusicEffect { keys: vec![MusicKey { time: t, music_volume: v(|k| k.music_volume)?, sound_volume: v(|k| k.sound_volume)? }] })
+        }
+        Block::FxColors { keys } => fx_colors(keys, t).map(|k| Block::FxColors { keys: vec![FxColorsKey { time: t, ..k }] }),
+        Block::Time { keys } => time_curve(keys, t).map(|(value, tangent)| Block::Time { keys: vec![TimeKey { time: t, value, tangent }] }),
+        Block::CameraOrbital { keys } => {
+            let (i, s) = segment(keys.iter().map(|k| k.time), t)?;
+            let (a, z) = (&keys[i], keys.get(i + 1).unwrap_or(&keys[i]));
+            let key = OrbitalKey {
+                time: t,
+                radius: lerp(a.radius, z.radius, s),
+                longitude: lerp(a.longitude, z.longitude, s),
+                latitude: lerp(a.latitude, z.latitude, s),
+                target_position: lerp3(a.target_position, z.target_position, s),
+                fov: lerp(a.fov, z.fov, s),
+                ..*a
+            };
+            Some(Block::CameraOrbital { keys: vec![key] })
+        }
+        Block::FxBloom { keys } => {
+            let v = |f: fn(&BloomKey) -> f32| linear_keys(keys, t, |k| k.time, f);
+            Some(Block::FxBloom { keys: vec![BloomKey { time: t, intensity: v(|k| k.intensity)?, sensitivity: v(|k| k.sensitivity)? }] })
+        }
+        Block::FxBlurDepth { keys } => {
+            let (i, s) = segment(keys.iter().map(|k| k.time), t)?;
+            let (a, z) = (&keys[i], keys.get(i + 1).unwrap_or(&keys[i]));
+            let key = BlurDepthKey { time: t, lens_size: lerp(a.lens_size, z.lens_size, s), force_focus: a.force_focus, focus_z: lerp(a.focus_z, z.focus_z, s) };
+            Some(Block::FxBlurDepth { keys: vec![key] })
+        }
+        Block::Stereo3d { keys } => {
+            let v = |f: fn(&StereoKey) -> f32| linear_keys(keys, t, |k| k.time, f);
+            Some(Block::Stereo3d { keys: vec![StereoKey { time: t, up_to_max: v(|k| k.up_to_max)?, screen_distance: v(|k| k.screen_distance)? }] })
+        }
+        Block::Sound(s) => {
+            let keys = s.keys();
+            let v = |f: fn(&SoundKey) -> f32| linear_keys(keys, t, |k| k.time, f);
+            let key = SoundKey { time: t, volume: v(|k| k.volume)?, pan: v(|k| k.pan)? };
+            let mut one = s.clone();
+            for c in &mut one.chunks {
+                if let SoundChunk::File { keys, .. } | SoundChunk::V0 { keys, .. } = c {
+                    *keys = vec![key];
+                }
+            }
+            Some(Block::Sound(one))
+        }
+        Block::Triangles2D(tri) => triangles_at(tri, t).map(Block::Triangles2D),
+        Block::Triangles3D(tri) => triangles_at(tri, t).map(Block::Triangles3D),
+        Block::CameraGame { .. } | Block::Trails { .. } | Block::FxBlurMotion { .. } | Block::Ghost { .. } => None,
     }
+}
+
+fn camera_at(keys: &[CameraKey], t: f32) -> Option<CameraKey> {
+    let (i, position, pitch_yaw_roll, fov, target_position) = crate::camera_key_at(keys, t)?;
+    Some(CameraKey { time: t, position, pitch_yaw_roll, fov, target_position, ..keys[i] })
+}
+
+/// The corners stand where they are at that time (analysis of the original executable).
+fn triangles_at(tri: &Triangles, t: f32) -> Option<Triangles> {
+    let (i, s) = segment(tri.times.iter().copied(), t)?;
+    let n = tri.vertices_per_key;
+    let p = tri.positions.get(i * n..(i + 1) * n)?;
+    let q = tri.positions.get((i + 1) * n..(i + 2) * n).unwrap_or(p);
+    Some(Triangles { times: vec![t], positions: p.iter().zip(q).map(|(p, q)| lerp3(*p, *q, s)).collect(), ..tri.clone() })
+}
+
+/// Insert for blocks other than cameras: a key at `t` with the values the inspector shows there. `None` for blocks
+/// without keys of their own and for `t` outside the block.
+pub fn insert_key(b: &mut Block, t: f32) -> Option<usize> {
     let (a, z) = b.range();
     if t < a || t > z {
         return None;
     }
-    match b {
-        Block::CameraCustom { keys } | Block::CameraPath { keys } => put(keys, |k| &mut k.time, t, from),
-        Block::Fade { keys, .. } => put(keys, |k| &mut k.time, t, from),
-        Block::Text { effect, .. } | Block::Image { effect, .. } => put(&mut effect.keys, |k| &mut k.time, t, from),
-        Block::Shake { keys } => put(keys, |k| &mut k.time, t, from),
-        Block::MusicEffect { keys } => put(keys, |k| &mut k.time, t, from),
-        Block::FxColors { keys } => put(keys, |k| &mut k.time, t, from),
-        Block::Time { keys } => put(keys, |k| &mut k.time, t, from),
-        Block::CameraOrbital { keys } => put(keys, |k| &mut k.time, t, from),
-        Block::FxBloom { keys } => put(keys, |k| &mut k.time, t, from),
-        Block::FxBlurDepth { keys } => put(keys, |k| &mut k.time, t, from),
-        Block::Stereo3d { keys } => put(keys, |k| &mut k.time, t, from),
-        Block::Sound(s) => s.chunks.iter_mut().find_map(|c| match c {
-            SoundChunk::File { keys, .. } | SoundChunk::V0 { keys, .. } => put(keys, |k| &mut k.time, t, from),
+    let key = at(b, t)?;
+    put_key(b, &key)
+}
+
+/// Sorts the only key of `one` into `b`, a block of the same kind.
+fn put_key(b: &mut Block, one: &Block) -> Option<usize> {
+    fn put<K: Clone>(keys: &mut Vec<K>, from: &[K], time: fn(&K) -> f32) -> Option<usize> {
+        let k = from.first()?.clone();
+        let i = keys.iter().position(|x| time(x) > time(&k)).unwrap_or(keys.len());
+        keys.insert(i, k);
+        Some(i)
+    }
+    match (b, one) {
+        (Block::CameraCustom { keys }, Block::CameraCustom { keys: k }) | (Block::CameraPath { keys }, Block::CameraPath { keys: k }) => put(keys, k, |k| k.time),
+        (Block::Fade { keys, .. }, Block::Fade { keys: k, .. }) => put(keys, k, |k| k.time),
+        (Block::Text { effect, .. }, Block::Text { effect: k, .. }) | (Block::Image { effect, .. }, Block::Image { effect: k, .. }) => {
+            put(&mut effect.keys, &k.keys, |k| k.time)
+        }
+        (Block::Shake { keys }, Block::Shake { keys: k }) => put(keys, k, |k| k.time),
+        (Block::MusicEffect { keys }, Block::MusicEffect { keys: k }) => put(keys, k, |k| k.time),
+        (Block::FxColors { keys }, Block::FxColors { keys: k }) => put(keys, k, |k| k.time),
+        (Block::Time { keys }, Block::Time { keys: k }) => put(keys, k, |k| k.time),
+        (Block::CameraOrbital { keys }, Block::CameraOrbital { keys: k }) => put(keys, k, |k| k.time),
+        (Block::FxBloom { keys }, Block::FxBloom { keys: k }) => put(keys, k, |k| k.time),
+        (Block::FxBlurDepth { keys }, Block::FxBlurDepth { keys: k }) => put(keys, k, |k| k.time),
+        (Block::Stereo3d { keys }, Block::Stereo3d { keys: k }) => put(keys, k, |k| k.time),
+        (Block::Sound(s), Block::Sound(k)) => s.chunks.iter_mut().find_map(|c| match c {
+            SoundChunk::File { keys, .. } | SoundChunk::V0 { keys, .. } => put(keys, k.keys(), |k| k.time),
             _ => None,
         }),
-        // The corners stand where they are at that time (analysis of the original executable).
-        Block::Triangles2D(tri) | Block::Triangles3D(tri) => {
-            let i = tri.times.iter().position(|x| *x > t).unwrap_or(tri.times.len());
-            let n = tri.vertices_per_key;
-            let a = i.checked_sub(1)?;
-            let b = i.min(tri.times.len() - 1);
-            let span = tri.times[b] - tri.times[a];
-            let s = if span > 0.0 { (t - tri.times[a]) / span } else { 0.0 };
-            let (p, q) = (tri.positions.get(a * n..(a + 1) * n)?, tri.positions.get(b * n..(b + 1) * n)?);
-            let row: Vec<[f32; 3]> = p.iter().zip(q).map(|(p, q)| [0, 1, 2].map(|k| p[k] + (q[k] - p[k]) * s)).collect();
-            tri.positions.splice(i * n..i * n, row);
-            tri.times.insert(i, t);
+        (Block::Triangles2D(tri), Block::Triangles2D(k)) | (Block::Triangles3D(tri), Block::Triangles3D(k)) => {
+            let i = put(&mut tri.times, &k.times, |t| *t)?;
+            let at = i * tri.vertices_per_key;
+            tri.positions.splice(at..at, k.positions.iter().copied());
             Some(i)
         }
-        Block::CameraGame { .. } | Block::Trails { .. } | Block::FxBlurMotion { .. } | Block::Ghost { .. } => None,
+        _ => None,
+    }
+}
+
+/// `Cut` of a block (analysis of the original executable for the effect blocks): only `[from, to]` stays; a cut end gets a key with the value in
+/// force there. `false`: nothing is left.
+pub fn cut(b: &mut Block, from: f32, to: f32) -> bool {
+    let (a, z) = b.range();
+    if z < from || a > to {
+        return false;
+    }
+    match b {
+        Block::CameraGame { start, end, .. } | Block::Trails { start, end } | Block::FxBlurMotion { start, end } | Block::Ghost { start, end, .. } => {
+            *start = start.max(from);
+            *end = end.min(to);
+            return true;
+        }
+        _ => {}
+    }
+    if let Block::CameraCustom { keys } = b {
+        cut_custom(keys, from, to);
+        return true;
+    }
+    let first = (a < from).then(|| at(b, from)).flatten();
+    let last = (z > to).then(|| at(b, to)).flatten();
+    let inside = |t: f32| (from..=to).contains(&t);
+    match b {
+        Block::CameraCustom { keys } | Block::CameraPath { keys } => keys.retain(|k| inside(k.time)),
+        Block::Fade { keys, .. } => keys.retain(|k| inside(k.time)),
+        Block::Text { effect, .. } | Block::Image { effect, .. } => effect.keys.retain(|k| inside(k.time)),
+        Block::Shake { keys } => keys.retain(|k| inside(k.time)),
+        Block::MusicEffect { keys } => keys.retain(|k| inside(k.time)),
+        Block::FxColors { keys } => keys.retain(|k| inside(k.time)),
+        Block::Time { keys } => keys.retain(|k| inside(k.time)),
+        Block::CameraOrbital { keys } => keys.retain(|k| inside(k.time)),
+        Block::FxBloom { keys } => keys.retain(|k| inside(k.time)),
+        Block::FxBlurDepth { keys } => keys.retain(|k| inside(k.time)),
+        Block::Stereo3d { keys } => keys.retain(|k| inside(k.time)),
+        Block::Sound(s) => {
+            for c in &mut s.chunks {
+                match c {
+                    SoundChunk::File { keys, .. } => keys.retain(|k| inside(k.time)),
+                    SoundChunk::V0 { start, end, keys, .. } => {
+                        *start = start.max(from);
+                        *end = end.min(to);
+                        keys.retain(|k| inside(k.time));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Block::Triangles2D(tri) | Block::Triangles3D(tri) => {
+            let n = tri.vertices_per_key;
+            let keep: Vec<usize> = (0..tri.times.len()).filter(|&i| inside(tri.times[i])).collect();
+            tri.positions = keep.iter().flat_map(|&i| tri.positions[i * n..(i + 1) * n].to_vec()).collect();
+            tri.times = keep.iter().map(|&i| tri.times[i]).collect();
+        }
+        Block::CameraGame { .. } | Block::Trails { .. } | Block::FxBlurMotion { .. } | Block::Ghost { .. } => {}
+    }
+    for k in [first, last].into_iter().flatten() {
+        put_key(b, &k);
+    }
+    true
+}
+
+/// analysis of the original executable: the path stays, with its tangents written down in every key.
+/// A block without a key outside is left alone.
+fn cut_custom(keys: &mut Vec<CameraKey>, from: f32, to: f32) {
+    let inside = |k: &CameraKey| (from..=to).contains(&k.time);
+    if keys.iter().all(inside) {
+        return;
+    }
+    let old = keys.clone();
+    for (i, k) in keys.iter_mut().enumerate() {
+        if i > 0 {
+            k.left_tangent = segment_tangents(&old, i - 1).1;
+        }
+        if i + 1 < old.len() {
+            k.right_tangent = segment_tangents(&old, i).0;
+        }
+        k.interpolation = Interpolation::FixedTangent;
+    }
+    for t in [from, to] {
+        if keys[0].time < t && t < keys[keys.len() - 1].time && keys.iter().all(|k| k.time != t) {
+            insert_custom(keys, t);
+        }
+    }
+    keys.retain(inside);
+}
+
+/// analysis of the original executable: tangents at the two ends of the segment from key `i`, in segment units.
+fn segment_tangents(keys: &[CameraKey], i: usize) -> ([f32; 3], [f32; 3]) {
+    let (a, b) = (&keys[i], &keys[i + 1]);
+    let blends = |a: &CameraKey, b: &CameraKey| a.interpolation != Interpolation::None && b.interpolation != Interpolation::None && interpolable(a, b);
+    if !blends(a, b) {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let slope = |a: &CameraKey, b: &CameraKey, f: f32| std::array::from_fn(|c| (b.position[c] - a.position[c]) * f);
+    let start = match a.interpolation {
+        Interpolation::FixedTangent => a.right_tangent,
+        Interpolation::Hermite if i > 0 && blends(&keys[i - 1], b) => slope(&keys[i - 1], b, 0.5),
+        _ => slope(a, b, 1.0),
+    };
+    let end = match b.interpolation {
+        Interpolation::FixedTangent => b.left_tangent,
+        Interpolation::Hermite if keys.get(i + 2).is_some_and(|n| blends(b, n)) => slope(a, &keys[i + 2], 0.5),
+        _ => slope(a, b, 1.0),
+    };
+    (start, end)
+}
+
+/// analysis of the original executable between two keys of fixed tangents: the new key takes the slope of the path, and the
+/// tangents beside it shrink to the shorter segments.
+fn insert_custom(keys: &mut Vec<CameraKey>, t: f32) {
+    let Some((i, s)) = segment(keys.iter().map(|k| k.time), t) else { return };
+    let (Some(mut new), Some(b)) = (camera_at(keys, t), keys.get(i + 1).copied()) else { return };
+    let a = keys[i];
+    if interpolable(&a, &b) {
+        let slope: [f32; 3] = std::array::from_fn(|c| {
+            6.0 * (s - s * s) * (b.position[c] - a.position[c]) + (3.0 * s * s - 4.0 * s + 1.0) * a.right_tangent[c] + (3.0 * s * s - 2.0 * s) * b.left_tangent[c]
+        });
+        (new.left_tangent, new.right_tangent) = (slope.map(|v| v * s), slope.map(|v| v * (1.0 - s)));
+        keys[i].right_tangent = a.right_tangent.map(|v| v * s);
+        keys[i + 1].left_tangent = b.left_tangent.map(|v| v * (1.0 - s));
+    }
+    keys.insert(i + 1, new);
+}
+
+/// The block's end moves to `to` (analysis of the original executable, the last block of a track that keeps
+/// playing): its last key again at the new end.
+pub fn extend(b: &mut Block, to: f32) {
+    let (_, z) = b.range();
+    if to <= z {
+        return;
+    }
+    match b {
+        Block::CameraGame { end, .. } | Block::Trails { end, .. } | Block::FxBlurMotion { end, .. } | Block::Ghost { end, .. } => *end = to,
+        _ => {
+            if let Some(mut k) = at(b, z) {
+                for_each_time(&mut k, &mut |t| *t = to);
+                put_key(b, &k);
+            }
+        }
     }
 }
 

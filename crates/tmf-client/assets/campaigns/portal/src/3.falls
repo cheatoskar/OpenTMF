@@ -1,0 +1,17 @@
+to 550 180 speed 20 within 6
+to 590 230 speed 20 within 6
+fall
+to 528 130 within 6
+shoot 1 736 28 464
+shoot 2 528 26 352
+through 528 352
+to 580 464
+to 440 464 speed 25
+to 385 464 speed 12
+to 370 510 speed 15 within 6
+fall
+shoot 1 128 28 656
+shoot 2 160 26 464
+through 160 464
+to 400 656
+to 520 656 speed 40

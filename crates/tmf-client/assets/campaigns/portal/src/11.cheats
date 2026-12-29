@@ -1,0 +1,99 @@
+# over the water with the whole run-up
+to 336 295 speed 60
+try
+gas 1
+wait 5
+
+# through the first iris before it is open
+to 336 300 speed 22 within 6
+try
+shoot 1 288 44 304
+shoot 2 336 44 576
+to 345 330 speed 10 within 4
+to 338 304 speed 10 within 4
+to 280 304 for 5
+
+# the pad, and then over the water
+to 336 300 speed 22 within 6
+try
+shoot 1 288 44 304
+to 345 312 speed 10 within 4
+to 420 312 speed 14 within 4
+to 434 310 speed 9 within 3
+to 438 300 speed 8 within 3
+to 425 296 speed 9 within 3
+to 340 300 speed 20
+to 336 330 speed 25
+to 336 500 for 6
+
+# over the water into the lock
+to 336 300 speed 22 within 6
+shoot 1 288 44 304
+to 345 312 speed 10 within 4
+to 420 312 speed 14 within 4
+to 434 310 speed 9 within 3
+to 438 300 speed 8 within 3
+to 425 296 speed 9 within 3
+to 380 304 speed 25 within 4
+to 338 304 speed 25 within 3
+shoot 2 336 44 576
+through 280 304 speed 25
+to 340 562 speed 12
+to 380 560 speed 12
+to 460 560 speed 20
+try
+to 500 560 speed 60
+gas 1
+wait 5
+
+# from the chamber through the second iris
+to 336 300 speed 22 within 6
+shoot 1 288 44 304
+to 345 312 speed 10 within 4
+to 420 312 speed 14 within 4
+to 434 310 speed 9 within 3
+to 438 300 speed 8 within 3
+to 425 296 speed 9 within 3
+to 380 304 speed 25 within 4
+to 338 304 speed 25 within 3
+shoot 2 336 44 576
+through 280 304 speed 25
+to 340 562 speed 12
+to 380 560 speed 12
+to 460 560 speed 20
+try
+shoot 1 496 44 608
+to 470 560 speed 10
+stop
+aim 2 672 44 560
+to 486 566 speed 10 within 3
+to 495 582 speed 10 within 3
+through 496 640 speed 20
+to 622 588 speed 9 within 3
+to 640 592 speed 9 within 3
+to 660 592 speed 60 within 3
+to 900 592 for 14
+
+# the way out from the shore, both irises in one look
+to 336 300 speed 22 within 6
+shoot 1 288 44 304
+to 345 312 speed 10 within 4
+to 420 312 speed 14 within 4
+to 434 310 speed 9 within 3
+to 438 300 speed 8 within 3
+to 425 296 speed 9 within 3
+to 380 304 speed 25 within 4
+to 338 304 speed 25 within 3
+shoot 2 336 44 576
+through 280 304 speed 25
+to 340 562 speed 12
+to 380 560 speed 12
+to 460 560 speed 20
+try
+shoot 1 496 44 608
+to 470 560 speed 10
+stop
+shoot 2 832 44 592
+to 486 566 speed 10 within 3
+to 495 582 speed 10 within 3
+to 496 640 for 6

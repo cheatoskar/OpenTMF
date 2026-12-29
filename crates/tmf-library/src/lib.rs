@@ -13,13 +13,18 @@
 //! }
 //! ```
 
+pub mod autosaves;
+pub mod bests;
 mod cache;
 mod campaign;
+#[cfg(feature = "campaign-folders")]
+pub mod campaign_folders;
 pub mod cups;
 mod extract;
 pub mod gbx;
 mod library;
 mod model;
+pub mod records;
 mod scan;
 pub mod search;
 mod text;
@@ -30,7 +35,7 @@ pub use campaign::{
     default_campaign_cache_path, official_campaigns_dir, parse_campaign,
 };
 pub use cache::{FORMAT_VERSION, default_cache_path};
-pub use extract::{challenge_name, file_stem, is_autosave, read_record, record_from_window};
+pub use extract::{challenge_name, file_stem, is_autosave, is_try, read_record, record_from_window};
 pub use library::{
     Autosaves, Library, MapQuery, MapSort, OpenOptions, ReplayQuery, ReplaySort, default_roots,
 };

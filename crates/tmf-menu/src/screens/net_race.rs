@@ -21,11 +21,15 @@ pub struct NetMenuValues {
     /// The players may call a vote; one is on.
     pub ballots: bool,
     pub ballot: bool,
+    /// The server shows panels at the edge of the screen; `true`: the player wants them.
+    pub panels: Option<bool>,
+    /// Matches of two teams, which one can stay out of; `true`: the player does.
+    pub sits: Option<bool>,
 }
 
 const GREY: [f32; 4] = [0.72, 0.72, 0.72, 1.0];
 
-/// First page. Team is for the team mode only and hidden else; nobody can watch here, so Spectator is greyed. Own
+/// First page. Team is for the team mode only and hidden else; Spectator is greyed where nobody can stay out. Own
 /// rows, copies of its cards: `ButtonInvitation`, `ButtonManage` and `ButtonLobby`.
 pub fn net_race_menu(set: &MenuSet, v: &NetMenuValues) -> Option<Screen> {
     const ROWS: [&str; 9] = [
@@ -54,7 +58,7 @@ pub fn net_race_menu(set: &MenuSet, v: &NetMenuValues) -> Option<Screen> {
         &[
             ("ButtonHelp", "Help"),
             ("ButtonMakeFavourite", favourite),
-            ("ButtonSpectator", "Spectator"),
+            ("ButtonSpectator", if v.sits == Some(true) { "Play again" } else { "Spectator" }),
             ("ButtonAdvanced", "Advanced"),
             ("ButtonResume", "Resume"),
             ("ButtonExit", if v.host { "Stop server" } else { "Leave server" }),
@@ -72,18 +76,24 @@ pub fn net_race_menu(set: &MenuSet, v: &NetMenuValues) -> Option<Screen> {
     if v.favourite.is_none() {
         s.hide(&["ButtonMakeFavourite"]);
     }
-    grey(&mut s, "ButtonSpectator");
+    if v.sits.is_none() {
+        grey(&mut s, "ButtonSpectator");
+    }
     s.pack_rows("GridButtons", false, &ROWS);
     Some(s)
 }
 
-/// "Advanced". Next goes on at once for who runs the server and calls a vote for the others; Vote is hidden with votes
+/// Own row of the second page.
+pub const PANELS_BUTTON: &str = "ButtonServerPanels";
+
+/// "Advanced". Restart and Next work at once for who runs the server; Next calls a vote for the others; Vote is hidden with votes
 /// switched off and greyed without one. What has no function here is greyed.
 pub fn net_race_menu_advanced(set: &MenuSet, v: &NetMenuValues) -> Option<Screen> {
-    const ROWS: [&str; 15] = [
+    const ROWS: [&str; 16] = [
         "ButtonRestart",
         "ButtonNext",
         "ButtonVote",
+        PANELS_BUTTON,
         "LabelSep1",
         "ButtonLadderRankings",
         "ButtonPlayerProfile",
@@ -99,6 +109,13 @@ pub fn net_race_menu_advanced(set: &MenuSet, v: &NetMenuValues) -> Option<Screen
     ];
     let mut s = dialog(set, "FrameDialogInGameMenuAdvanced")?;
     s.runtime.backdrops.insert("FrameDialogInGameMenuAdvanced>QuadBg".into());
+    if let Some(on) = v.panels {
+        let grid = s.root.find_mut("Grid")?;
+        let mut own = grid.children.iter().find(|c| c.id.as_deref() == Some("ButtonInputSettings"))?.clone();
+        own.id = Some(PANELS_BUTTON.into());
+        grid.children.push(own);
+        buttons(&mut s, &[(PANELS_BUTTON, if on { "Hide the server's panels" } else { "Show the server's panels" })]);
+    }
     buttons(
         &mut s,
         &[
@@ -127,8 +144,12 @@ pub fn net_race_menu_advanced(set: &MenuSet, v: &NetMenuValues) -> Option<Screen
     } else if !v.ballot {
         grey(&mut s, "ButtonVote");
     }
-    for id in ["ButtonRestart", "ButtonPlayerProfile", "ButtonReferee", "ButtonSaveChallenge", "ButtonSaveReplay", "ButtonSavePrevReplay"] {
+    for id in ["ButtonPlayerProfile", "ButtonReferee", "ButtonSaveChallenge", "ButtonSaveReplay", "ButtonSavePrevReplay"] {
         grey(&mut s, id);
+    }
+    // The original's dividers are the text "------".
+    for id in ["LabelSep1", "LabelSep2", "LabelSep3"] {
+        s.runtime.set_literal(&format!("/{id}"), "");
     }
     s.pack_rows("Grid", true, &ROWS);
     s.center_x("ButtonCancel", 0.0);
@@ -176,6 +197,7 @@ pub fn texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("Invitation copied", "Einladung kopiert"),
             ("Manage the server", "Server verwalten"),
             ("Back to the lobby", "Zurück in die Lobby"),
+            ("Play again", "Wieder mitspielen"),
             ("Rules of this server", "Regeln dieses Servers"),
             ("Rules of the mode", "Regeln des Spielmodus"),
             ("End the race", "Rennen beenden"),
@@ -205,12 +227,22 @@ pub fn texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("Chat: %1", "Chat: %1"),
             ("Votes in the race: %1", "Abstimmen im Rennen: %1"),
             ("Stop the vote", "Abstimmung abbrechen"),
+            ("Hide the server's panels", "Anzeigen des Servers aus"),
+            ("Show the server's panels", "Anzeigen des Servers ein"),
+            ("Live ranking", "Rangliste"),
+            ("Server records", "Serverrekorde"),
+            ("Track", "Strecke"),
+            ("Next track", "Nächste Strecke"),
+            ("Author time", "Autorenzeit"),
+            ("Vote for the next track", "Nächste Strecke abstimmen"),
             ("$<%1$> asks: %2 ?", "$<%1$> fragt: %2?"),
             ("there is no vote on", "Es läuft keine Abstimmung"),
             ("only one vote in three minutes", "Nur eine Abstimmung in drei Minuten"),
+            ("the last vote has only just ended", "Die letzte Abstimmung ist gerade erst vorbei"),
             ("there is no chat on this server", "Auf diesem Server gibt es keinen Chat"),
             ("too many lines, wait a moment", "Zu viele Zeilen, warte kurz"),
             ("a line has 1 to 120 visible characters", "Eine Zeile hat 1 bis 120 sichtbare Zeichen"),
+            ("A match lasts %1 minutes. After a draw the next goal wins.", "Eine Partie dauert %1 Minuten. Bei Unentschieden gewinnt das nächste Tor."),
             ("Every track lasts %1 minutes.", "Jede Strecke dauert %1 Minuten."),
             ("The track ends at %1 points.", "Die Strecke endet bei %1 Punkten."),
             ("Laps on every track: %1", "Runden auf jeder Strecke: %1"),
@@ -218,9 +250,12 @@ pub fn texts(lang: &str) -> &'static [(&'static str, &'static str)] {
             ("Extensions:", "Erweiterungen:"),
             ("No extensions: the race is as in the original.", "Keine Erweiterungen: Das Rennen läuft wie im Original."),
             ("Boxes on the track give items for and against the others.", "Kisten auf der Strecke geben Items für dich und gegen andere."),
+            ("Push the big ball into the goal of the others.", "Schiebt den großen Ball ins Tor der anderen."),
             ("Cars touch and push each other.", "Die Wagen berühren und schieben sich."),
             ("In at one portal, out at the other at full speed.", "In ein Portal hinein, mit vollem Tempo aus dem anderen."),
             ("Some ways only open when all help.", "Manche Wege öffnen sich nur, wenn alle mithelfen."),
+            ("Moving Parts", "Bewegliche Teile"),
+            ("Gates and platforms of the track move.", "Tore und Plattformen der Strecke bewegen sich."),
         ],
         _ => &[],
     }

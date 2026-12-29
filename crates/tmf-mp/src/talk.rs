@@ -12,6 +12,7 @@ pub const MAX_CHARS: usize = 120;
 
 const CHAT: &str = "chat";
 const BALLOT: &str = "ballot";
+const PANEL: &str = "panel";
 const VERSION: u8 = 1;
 
 /// Refusals of the server ([`crate::admin::Reply::Error`]); the first three are the original's words.
@@ -20,16 +21,27 @@ pub const BALLOT_ON: &str = "Already waiting for a vote";
 pub const NOT_NOW: &str = "Callvote not allowed";
 pub const NO_BALLOT: &str = "there is no vote on";
 pub const TOO_SOON: &str = "only one vote in three minutes";
+pub const JUST_ENDED: &str = "the last vote has only just ended";
 pub const NO_CHAT: &str = "there is no chat on this server";
 pub const TOO_FAST: &str = "too many lines, wait a moment";
 pub const NO_LINE: &str = "a line has 1 to 120 visible characters";
+/// The whole line; in turn out of the matches and in again.
+pub const AFK: &str = "/afk";
+pub const NO_TEAMS: &str = "nobody is drawn into teams here";
+pub const NO_BUTTON: &str = "there is no such button any more";
+pub const TOO_MANY_CLICKS: &str = "too many clicks, wait a moment";
 
 pub fn refuses_line(text: &str) -> bool {
     [NO_CHAT, TOO_FAST, NO_LINE].contains(&text)
 }
 
 pub fn refuses_ballot(text: &str) -> bool {
-    [NO_BALLOTS, BALLOT_ON, NOT_NOW, NO_BALLOT, TOO_SOON].contains(&text)
+    [NO_BALLOTS, BALLOT_ON, NOT_NOW, NO_BALLOT, TOO_SOON, JUST_ENDED].contains(&text)
+}
+
+/// Nothing the player has to read about.
+pub fn refuses_click(text: &str) -> bool {
+    [NO_BUTTON, TOO_MANY_CLICKS].contains(&text)
 }
 
 /// What is switched on, told in [`crate::msg::Welcome::modes`] besides the modes.
@@ -37,20 +49,22 @@ pub fn refuses_ballot(text: &str) -> bool {
 pub struct Switches {
     pub chat: bool,
     pub ballots: bool,
+    /// The server shows something at the edge of the screen ([`crate::panel`]).
+    pub panels: bool,
 }
 
 impl Switches {
     pub fn tags(self) -> impl Iterator<Item = Tag> {
-        [(self.chat, CHAT), (self.ballots, BALLOT)].into_iter().filter(|(on, _)| *on).map(|(_, name)| Tag { name: name.into(), version: VERSION })
+        [(self.chat, CHAT), (self.ballots, BALLOT), (self.panels, PANEL)].into_iter().filter(|(on, _)| *on).map(|(_, name)| Tag { name: name.into(), version: VERSION })
     }
 
     pub fn of(tags: &[Tag]) -> Switches {
         let has = |name: &str| tags.iter().any(|t| t.name == name && t.version == VERSION);
-        Switches { chat: has(CHAT), ballots: has(BALLOT) }
+        Switches { chat: has(CHAT), ballots: has(BALLOT), panels: has(PANEL) }
     }
 
     pub fn any(self) -> bool {
-        self.chat || self.ballots
+        self.chat || self.ballots || self.panels
     }
 }
 
@@ -95,8 +109,8 @@ mod tests {
 
     #[test]
     fn switches_travel_as_tags() {
-        for (chat, ballots) in [(false, false), (true, false), (false, true), (true, true)] {
-            let s = Switches { chat, ballots };
+        for n in 0..8 {
+            let s = Switches { chat: n & 1 != 0, ballots: n & 2 != 0, panels: n & 4 != 0 };
             assert_eq!(Switches::of(&s.tags().collect::<Vec<_>>()), s);
         }
         assert!(!Switches::of(&[Tag { name: CHAT.into(), version: VERSION + 1 }]).any(), "another version is another chat");

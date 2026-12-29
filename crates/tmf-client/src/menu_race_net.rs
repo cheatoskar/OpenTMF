@@ -9,7 +9,7 @@ use tmf_mp::flow::Mode;
 use tmf_mp::game::{Choice, Game, Modes};
 use tmf_mp::invite::Invite;
 use tmf_mp::secure::Id;
-use tmf_mp::{addresses, refusal};
+use tmf_mp::addresses;
 
 use super::{MenuFront, RaceKind, Request};
 use crate::net_play::{NetRequest, session_title};
@@ -40,6 +40,10 @@ pub struct NetRace {
     /// The players may call a vote; the one that is on.
     pub ballots: bool,
     pub asked: Option<Asked>,
+    /// The server shows panels at the edge of the screen; `true`: the player wants them.
+    pub panels: Option<bool>,
+    /// See [`NetMenuValues::sits`].
+    pub sits: Option<bool>,
     pub copied: bool,
     pub server: String,
     /// Address joined; `None` for the own server.
@@ -109,6 +113,10 @@ fn rules(r: &NetRace, tr: &dyn Fn(&str) -> String) -> String {
     let with = |m: &str, v: String| tr(m).replace("%1", &v);
     let mut lines = Vec::new();
     match (r.mode, &r.game) {
+        (Mode::TimeAttack, Some(g)) if r.sits.is_some() => match g.options.football.minutes {
+            0 => {}
+            m => lines.push(with("A match lasts %1 minutes. After a draw the next goal wins.", m.to_string())),
+        },
         (Mode::TimeAttack, Some(g)) => lines.push(with("Every track lasts %1 minutes.", g.time_limit_minutes.to_string())),
         (Mode::Rounds, Some(g)) if g.points_limit > 0 => lines.push(with("The track ends at %1 points.", g.points_limit.to_string())),
         (Mode::Cup | Mode::Coop, _) if r.races.1 > 0 => lines.push(with("Race %1 of %2", r.races.0.min(r.races.1).to_string()).replace("%2", &r.races.1.to_string())),
@@ -125,14 +133,8 @@ fn rules(r: &NetRace, tr: &dyn Fn(&str) -> String) -> String {
         return lines.join("\n");
     }
     lines.push(tr("Extensions:") + &if r.changed { format!(" ({})", tr("changed")) } else { String::new() });
-    for m in r.modes.names() {
-        let (name, about) = match m {
-            "items" => ("Kart Items", "Boxes on the track give items for and against the others."),
-            "collision" => ("Collisions", "Cars touch and push each other."),
-            "portal" => ("Portals", "In at one portal, out at the other at full speed."),
-            _ => ("Co-op", "Some ways only open when all help."),
-        };
-        lines.push(format!("$f00{}$fff\n{}", tr(name), tr(about)));
+    for m in r.modes.names().filter_map(tmf_modes::catalog::info) {
+        lines.push(format!("$f00{}$fff\n{}", tr(m.title), tr(m.about)));
     }
     lines.join("\n")
 }
@@ -173,17 +175,17 @@ impl MenuFront {
             _ => false,
         };
         let gone = matches!(kind, RaceKind::NetPlayer(id) | RaceKind::NetBan(id) if new.players.iter().all(|p| p.0 != id));
-        let vote = (old.ballots, &old.asked) != (new.ballots, &new.asked);
+        let vote = (old.ballots, &old.asked, old.panels) != (new.ballots, &new.asked, new.panels);
         self.net_race = Some(new);
         if let Some(text) = refused {
-            let text = refusal::say(&text, &|m| self.translate(m));
+            let text = self.said(&text);
             self.net_note(&text);
         } else if lost {
             self.net_menu_page(RaceKind::NetMenu);
         } else if gone {
-            self.net_list(RaceKind::NetPlayers);
+            self.net_rows(RaceKind::NetPlayers);
         } else if seen {
-            self.net_list(kind);
+            self.net_rows(kind);
         } else if vote && kind == RaceKind::NetVote {
             self.net_vote();
         } else if vote && kind == RaceKind::NetAdvanced {
@@ -218,7 +220,7 @@ impl MenuFront {
     }
 
     /// The pages of who runs the server.
-    fn net_list(&mut self, kind: RaceKind) {
+    fn net_rows(&mut self, kind: RaceKind) {
         let (Some(race), Some(d)) = (&self.net_race, &self.data) else { return };
         let tr = |m: &str| self.translate(m);
         let (title, rows): (&str, Vec<String>) = match (kind, &race.settings) {
@@ -276,7 +278,7 @@ impl MenuFront {
     fn net_favourite(&self) -> Option<bool> {
         let address = self.net_race.as_ref()?.address.as_ref()?;
         // Automated runs leave the player's list alone.
-        let list = tmf_paths::data_dir().filter(|_| !self.anonymous && !self.scripted).map(|d| favourites::load(&d)).unwrap_or_default();
+        let list = tmf_paths::shared_dir().filter(|_| !self.anonymous && !self.scripted).map(|d| favourites::load(&d)).unwrap_or_default();
         Some(list.iter().any(|f| favourites::same(&f.address, address)))
     }
 
@@ -302,6 +304,8 @@ impl MenuFront {
             invitation: (race.address.is_some() || race.port.is_some()).then_some(race.copied),
             ballots: race.ballots,
             ballot: race.asked.is_some(),
+            panels: race.panels,
+            sits: race.sits,
         };
         let s = if kind == RaceKind::NetAdvanced { screens::net_race_menu_advanced(&d.set, &v) } else { screens::net_race_menu(&d.set, &v) };
         self.show_net(s, kind)
@@ -313,7 +317,7 @@ impl MenuFront {
         if self.net_race.is_some() {
             self.net_menu_page(RaceKind::NetAdvanced);
         } else {
-            self.open_race_menu();
+            self.open_race_menu_again();
         }
     }
 
@@ -328,7 +332,7 @@ impl MenuFront {
 
     /// `false`: it could not be written.
     fn switch_favourite(&mut self) -> bool {
-        let (Some(on), Some(dir)) = (self.net_favourite(), tmf_paths::data_dir().filter(|_| !self.anonymous && !self.scripted)) else { return true };
+        let (Some(on), Some(dir)) = (self.net_favourite(), tmf_paths::shared_dir().filter(|_| !self.anonymous && !self.scripted)) else { return true };
         let Some(NetRace { server, address: Some(address), .. }) = self.net_race.clone() else { return true };
         let done = if on { favourites::remove(&dir, &address) } else { favourites::add(&dir, Favourite { name: server, address }) };
         done.map_err(|e| eprintln!("Network: {e}")).is_ok()
@@ -354,31 +358,38 @@ impl MenuFront {
                     r.state.focus_id("ButtonInvitation");
                 }
             }
-            (RaceKind::NetMenu, "ButtonManage") => self.net_list(RaceKind::NetManage),
+            (RaceKind::NetMenu, "ButtonSpectator") => {
+                let on = !self.net_race.as_ref()?.sits?;
+                return self.net_wish(NetRequest::Sit(on));
+            }
+            (RaceKind::NetMenu, "ButtonManage") => self.net_rows(RaceKind::NetManage),
             (RaceKind::NetAdvanced, "ButtonNext") if self.net_race.as_ref().is_some_and(|r| r.admin) => return self.net_wish(NetRequest::Next),
             (RaceKind::NetAdvanced, "ButtonNext") => self.net_ask("Do you really want to callvote to go to next track?", RaceKind::NetCall),
+            (RaceKind::NetAdvanced, "ButtonRestart") => return self.net_wish(NetRequest::Restart),
             (RaceKind::NetAdvanced, "ButtonVote") => self.net_vote(),
+            // The page stays; its words change with the news of the race.
+            (RaceKind::NetAdvanced, screens::PANELS_BUTTON) => return Some(vec![Request::Net(NetRequest::SwitchPanels)]),
             (RaceKind::NetCall, "ButtonYes") => return self.net_wish(NetRequest::CallNext),
             (RaceKind::NetVote, "ButtonVoteYes" | "ButtonVoteNo") => return self.net_wish(NetRequest::Ballot(id == "ButtonVoteYes")),
             (RaceKind::NetCall, "ButtonNo" | "") | (RaceKind::NetVote, "ButtonCancel" | "") => drop(self.net_menu_page(RaceKind::NetAdvanced)),
             (RaceKind::NetManage, _) if row.is_some() => match row {
                 Some(0) => return self.net_wish(NetRequest::Next),
                 Some(1) => self.net_ask("End the race for all players?", RaceKind::NetEnd),
-                Some(2) => self.net_list(RaceKind::NetPlayers),
+                Some(2) => self.net_rows(RaceKind::NetPlayers),
                 Some(4) => return self.net_wish(NetRequest::CancelBallot),
                 _ => {
-                    self.net_list(RaceKind::NetSettings);
+                    self.net_rows(RaceKind::NetSettings);
                     return Some(vec![Request::Net(NetRequest::AskSettings)]);
                 }
             },
             (RaceKind::NetEnd, "ButtonYes") => return self.net_wish(NetRequest::End),
             (RaceKind::NetPlayers, _) if row.is_some() => {
                 if let Some(id) = row.and_then(|i| self.net_race.as_ref()?.players.get(i)).map(|p| p.0) {
-                    self.net_list(RaceKind::NetPlayer(id));
+                    self.net_rows(RaceKind::NetPlayer(id));
                 }
             }
             (RaceKind::NetPlayer(id), _) if row == Some(0) => {
-                self.net_list(RaceKind::NetPlayers);
+                self.net_rows(RaceKind::NetPlayers);
                 return Some(vec![Request::Net(NetRequest::Kick(id))]);
             }
             (RaceKind::NetPlayer(id), _) if row.is_some() => {
@@ -387,7 +398,7 @@ impl MenuFront {
                 self.net_ask(&text, RaceKind::NetBan(id));
             }
             (RaceKind::NetBan(id), "ButtonYes") => {
-                self.net_list(RaceKind::NetPlayers);
+                self.net_rows(RaceKind::NetPlayers);
                 return Some(vec![Request::Net(NetRequest::Ban(id))]);
             }
             (RaceKind::NetSettings, _) if row.is_some() => {
@@ -395,8 +406,8 @@ impl MenuFront {
                 turn(&mut s, row?);
                 return Some(vec![Request::Net(NetRequest::Settings(Box::new(s)))]);
             }
-            (RaceKind::NetPlayer(_), "ButtonCancel" | "") | (RaceKind::NetBan(_), "ButtonNo" | "") => self.net_list(RaceKind::NetPlayers),
-            (RaceKind::NetPlayers | RaceKind::NetSettings, "ButtonCancel" | "ButtonOk" | "") | (RaceKind::NetEnd, "ButtonNo" | "") => self.net_list(RaceKind::NetManage),
+            (RaceKind::NetPlayer(_), "ButtonCancel" | "") | (RaceKind::NetBan(_), "ButtonNo" | "") => self.net_rows(RaceKind::NetPlayers),
+            (RaceKind::NetPlayers | RaceKind::NetSettings, "ButtonCancel" | "ButtonOk" | "") | (RaceKind::NetEnd, "ButtonNo" | "") => self.net_rows(RaceKind::NetManage),
             (RaceKind::NetMenu, "ButtonResume" | "") => {
                 self.close_race_menu();
                 return Some(vec![Request::Resume]);
@@ -470,6 +481,7 @@ mod tests {
             players: vec![(friend, "Player 2".into())],
             settings: Some(Settings::default()),
             ballots: true,
+            panels: Some(true),
             asked: asked.then(|| Asked { what: "Next challenge".into() }),
             ..Default::default()
         };
@@ -511,6 +523,14 @@ mod tests {
         assert_eq!(kind(&m), Some(NetSettings));
         run(&mut m, "go:ButtonOk");
         assert_eq!(kind(&m), Some(NetManage));
+        assert_ne!(m.said("'football' is not allowed on this server"), "'football' is not allowed on this server");
+        // Who runs the server starts the race again at once.
+        assert!(m.open_net_menu(race(false)));
+        let asked = run(&mut m, "go:ButtonAdvanced,go:ButtonRestart");
+        assert!(asked.iter().any(|r| matches!(r, Request::Net(NetRequest::Restart))) && kind(&m).is_none());
+        assert!(m.open_net_menu(race(false)));
+        assert!(matches!(run(&mut m, "go:ButtonAdvanced,go:ButtonServerPanels")[..], [Request::Net(NetRequest::SwitchPanels)]));
+        assert_eq!(kind(&m), Some(NetAdvanced), "the page stays");
         // Leaving: asked with others on the own server, at once else.
         let leaves = |r: Vec<Request>| r.iter().any(|r| matches!(r, Request::Net(NetRequest::Leave)));
         assert!(m.open_net_menu(race(false)));

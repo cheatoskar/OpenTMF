@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 description = "Track and replay library: incremental header index of GBX files with a binary cache"
 
+[features]
+# Campaigns in folders of their own, whose tracks may be played with game modes.
+campaign-folders = ["dep:tmf-modes"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
@@ -13,6 +17,9 @@ toml = "1"
 rayon = "1"
 lzokay-native = "0.2"
 tmf-paths = { path = "../tmf-paths" }
+tmf-modes = { path = "../tmf-modes", optional = true }
+# Medals and personal bests (src/bests.rs).
+tmf-rules = { path = "../tmf-rules" }
 
 [[bin]]
 name = "library-scan"

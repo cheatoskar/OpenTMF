@@ -90,6 +90,42 @@ pub fn is_drawn_ghost(own: bool, opponent_no: usize, show_own: bool, opponents: 
     if own { show_own } else { is_drawn(opponent_no, show_own, opponents, max) }
 }
 
+/// The ghost whose checkpoint times the splits compare with: the first one, or with `prefer_own` the own best run.
+pub fn split_ghost<G>(ghosts: impl Iterator<Item = G>, prefer_own: bool, own: impl Fn(&G) -> bool) -> Option<G> {
+    let mut first = None;
+    for g in ghosts {
+        if !prefer_own || own(&g) {
+            return Some(g);
+        }
+        first = first.or(Some(g));
+    }
+    first
+}
+
+/// "Hide Too Close" (analysis of the original executable): a car is not drawn while its origin is nearer to that of the
+/// own car than a share of the own car's largest half extent. Once something is hidden the share is larger, so that
+/// nothing flickers at the border.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TooClose {
+    /// `None`: always visible.
+    reach: Option<f32>,
+    hidden: bool,
+}
+
+impl TooClose {
+    /// Before the cars of a picture; `half_extent`: of the own car, m. The original has a second pair of shares, 3 and 4, for a case that has not been read.
+    pub fn begin(&mut self, on: bool, half_extent: f32) {
+        let share = if std::mem::take(&mut self.hidden) { 0.7 } else { 0.5 };
+        self.reach = on.then_some(share * half_extent);
+    }
+
+    pub fn hides(&mut self, distance: f32) -> bool {
+        let hide = self.reach.is_some_and(|r| distance < r);
+        self.hidden |= hide;
+        hide
+    }
+}
+
 /// Which of the four medal ghosts (author, gold, silver, bronze) a campaign replay holds. A file that does not parse or
 /// does not hold exactly four ghosts offers its first ghost as the author's, as the single-ghost reader did.
 pub fn medal_ghosts(replay: &Path) -> [bool; 4] {
@@ -117,6 +153,9 @@ pub struct Ghost {
     track: tmf_replay::GhostTrack,
     #[cfg(feature = "fv")]
     splits: tmf_replay::SplitComparer,
+    /// A run with game modes: its poses and portals.
+    #[cfg(feature = "fv")]
+    past: Option<crate::mod_ghost::Past>,
     pub player: String,
     /// The replay file it comes from (plugin host: `get_ghost`).
     pub source: PathBuf,
@@ -127,12 +166,15 @@ impl Ghost {
     /// From the replay's recorded samples (~1 ms, 100 ms resolution; enough for display and splits).
     #[cfg(feature = "fv")]
     pub fn load(src: &GhostSource) -> Result<Ghost, String> {
-        if tmf_replay::ReplayFile::read_path(&src.path).is_ok_and(|f| tmf_replay::mod_run::is_mod_run(&f)) {
-            return Err("a run with game modes is no opponent".into());
+        let file = tmf_replay::ReplayFile::read_path(&src.path).ok();
+        let modded = file.filter(tmf_replay::mod_run::is_mod_run);
+        let past = modded.map(|f| crate::mod_ghost::load(&f, &src.path, &crate::experiment::asked())).transpose()?;
+        let mut track = tmf_replay::GhostTrack::from_recorded_samples_nth(&src.path, src.nth).map_err(|e| e.to_string())?;
+        if let Some(p) = &past {
+            (track.checkpoint_ms, track.finish_ms) = (p.splits.clone(), p.finish_ms);
         }
-        let track = tmf_replay::GhostTrack::from_recorded_samples_nth(&src.path, src.nth).map_err(|e| e.to_string())?;
         let splits = tmf_replay::SplitComparer::new(&track);
-        Ok(Ghost { medal: src.medal, own: src.own, car_slot: src.medal.filter(|_| !src.own).map(ghost_slot), player: track.player.clone(), source: src.path.clone(), track, splits })
+        Ok(Ghost { medal: src.medal, own: src.own, car_slot: src.medal.filter(|_| !src.own).map(ghost_slot), player: track.player.clone(), source: src.path.clone(), track, splits, past })
     }
 
     /// A run of this session, driven by `player` with the car of `car_slot`.
@@ -141,7 +183,7 @@ impl Ghost {
         let file = tmf_replay::ReplayFile::parse(replay).map_err(|e| e.to_string())?;
         let track = tmf_replay::GhostTrack::from_file_ghost(&file, 0).map_err(|e| e.to_string())?;
         let splits = tmf_replay::SplitComparer::new(&track);
-        Ok(Ghost { medal: None, own: false, car_slot, player: player.to_string(), source: PathBuf::new(), track, splits })
+        Ok(Ghost { medal: None, own: false, car_slot, player: player.to_string(), source: PathBuf::new(), track, splits, past: None })
     }
 
     #[cfg(not(feature = "fv"))]
@@ -158,7 +200,7 @@ impl Ghost {
     #[cfg(feature = "fv")]
     pub fn of_own_run(track: tmf_replay::GhostTrack) -> Ghost {
         let splits = tmf_replay::SplitComparer::new(&track);
-        Ghost { medal: None, own: true, car_slot: None, player: String::new(), source: PathBuf::new(), track, splits }
+        Ghost { medal: None, own: true, car_slot: None, player: String::new(), source: PathBuf::new(), track, splits, past: None }
     }
 
     /// An opponent from a replay file that is no medal ghost: it drives with the skin stored there.
@@ -193,6 +235,9 @@ impl Ghost {
     pub fn pose_at(&self, race_ms: f64) -> Option<(Vec3, Quat)> {
         #[cfg(feature = "fv")]
         {
+            if let Some(p) = &self.past {
+                return p.pose_at(race_ms);
+            }
             if race_ms > f64::from(self.track.duration_ms()) {
                 return None;
             }
@@ -203,6 +248,17 @@ impl Ghost {
         {
             let _ = race_ms;
             None
+        }
+    }
+
+    /// The portals its driver had at a race time, of a run with game modes.
+    pub fn portals_at(&self, race_ms: f64) -> Vec<crate::modes::portal::view::Door> {
+        #[cfg(feature = "fv")]
+        return self.past.as_ref().map(|p| p.doors_at(race_ms)).unwrap_or_default();
+        #[cfg(not(feature = "fv"))]
+        {
+            let _ = race_ms;
+            Vec::new()
         }
     }
 
@@ -238,6 +294,18 @@ mod tests {
     use super::{GhostSource, is_drawn, medal_index, own_ghost_tint};
 
     #[test]
+    fn a_car_in_the_own_one_is_hidden_and_does_not_flicker_at_the_border() {
+        let mut c = super::TooClose::default();
+        let mut seen = |on: bool, far: f32| {
+            c.begin(on, 2.2);
+            !c.hides(far)
+        };
+        assert!(seen(true, 1.2) && !seen(true, 1.0) && !seen(true, 1.4), "once hidden it has to go further");
+        assert!(seen(true, 1.6) && seen(true, 1.4));
+        assert!(seen(false, 0.0), "always visible");
+    }
+
+    #[test]
     fn medal_ghost_index_follows_the_file_order_only_with_four_ghosts() {
         assert_eq!([0, 1, 2, 3].map(|m| medal_index([true; 4], m)), [0, 1, 2, 3]);
         assert_eq!(medal_index([true, false, false, false], 0), 0);
@@ -268,6 +336,13 @@ mod tests {
         assert!(super::is_drawn_ghost(true, 0, true, false, 0), "own run ignores the opponent options");
         assert!(!super::is_drawn_ghost(true, 0, false, true, 3));
         assert!(!super::is_drawn_ghost(false, 1, true, false, 3));
+    }
+
+    #[test]
+    fn splits_follow_the_first_ghost_or_the_own_run() {
+        let pick = |g: &[bool], prefer| super::split_ghost(g.iter().enumerate(), prefer, |(_, own)| **own).map(|(i, _)| i);
+        assert_eq!((pick(&[false, false, true], false), pick(&[false, false, true], true)), (Some(0), Some(2)));
+        assert_eq!((pick(&[false, false], true), pick(&[], true)), (Some(0), None), "without an own run the first one");
     }
 
     #[test]

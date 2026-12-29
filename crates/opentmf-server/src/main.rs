@@ -2,7 +2,10 @@
 
 mod code;
 mod config;
+mod control;
+mod load;
 mod manage;
+mod panels;
 mod stop;
 mod web;
 
@@ -21,7 +24,10 @@ const USAGE: &str = "\
 opentmf-server [server.toml]     run the server (default: server.toml in the current folder)
 opentmf-server --stdio <server.toml>   run it for the launcher: requests on standard input, log on standard error
 opentmf-server --example         print a configuration file with all settings
-opentmf-server --list <folder>   print the UIDs of the tracks in a folder";
+opentmf-server --version
+opentmf-server --list <folder>   print the UIDs of the tracks in a folder
+opentmf-server --tell <folder> <command>   a short command to the running server (Linux, macOS); <folder> is the one of
+                                 server.toml, or /run/opentmf for the service of install.sh. Commands:";
 
 /// UTC, "2026-12-23 18:05:09".
 fn stamp(unix_s: u64) -> String {
@@ -50,7 +56,7 @@ fn describe(e: &ServerEvent, players: usize, addresses: bool) -> Option<String> 
     let line = log_line(e)?;
     Some(match e {
         ServerEvent::Joined { from: a, .. } => format!("{line}{} ({players} players)", from(a)),
-        ServerEvent::Refused { from: a, .. } => format!("{line}{}", from(a)),
+        ServerEvent::Refused { from: a, .. } | ServerEvent::Again { from: Some(a), .. } => format!("{line}{}", from(a)),
         ServerEvent::Left { .. } => format!("{line} ({players} players)"),
         _ => line,
     })
@@ -106,7 +112,15 @@ fn run(path: &Path, stdio: bool) -> Result<(), String> {
     let checks = verifier(&own.packs)?;
     let checked = checks.is_some();
     let count = tracks.len();
-    let mut server = Server::with_store(cfg.server(path)?, tracks, checks, Box::new(config::Files::new(path, &cfg, !stdio)))?;
+    #[cfg_attr(not(feature = "fv"), allow(unused_mut))]
+    let mut machine = cfg.server(path)?;
+    #[cfg(feature = "fv")]
+    if checked {
+        // Times are driven again with the library that is here.
+        machine.physics = tmf_physics::version() as u16;
+    }
+    let players = format!("players need network protocol {} and physics {}", tmf_mp::PROTOCOL, machine.physics);
+    let mut server = Server::with_store(machine, tracks, checks, Box::new(config::Files::new(path, &cfg, !stdio)))?;
     if let Some(s) = scenes(&own.packs) {
         server.read_scenes(s);
     }
@@ -114,6 +128,7 @@ fn run(path: &Path, stdio: bool) -> Result<(), String> {
     stop::listen();
     let times = if checked { "driven again where nothing else moves the cars" } else { "compared with the clock only" };
     log(&format!("{} on UDP port {}, {count} tracks, times are {times}", cfg.settings.name, own.port));
+    log(&players);
     log(&format!("key of the server: {}", server.key().text()));
     let codes = code::CodeFile::new(path);
     let _gone_at_the_end = code::CodeGuard(codes.clone());
@@ -122,7 +137,15 @@ fn run(path: &Path, stdio: bool) -> Result<(), String> {
         codes.show(&server.first_code(), "until it is used", stdio, log);
     }
     let (desk, orders) = udp::desk();
-    manage::open(Some(Arc::new(desk)), &own.web, stdio, &codes, log)?;
+    let desk = Arc::new(desk);
+    manage::open(Some(desk.clone()), &own.web, stdio, &codes, log)?;
+    panels::watch(path, desk.clone(), log);
+    // Without it the server still does its work.
+    #[cfg(unix)]
+    let _control = (!stdio).then(|| control::open(codes.folder(), desk.clone())).transpose().unwrap_or_else(|e| {
+        log(&format!("no short commands: {e}"));
+        None
+    });
     udp::run_server(server, sockets, &stop::STOP, &orders, |s, e| {
         match e {
             ServerEvent::Stop => stop::STOP.store(true, Ordering::Relaxed),
@@ -138,21 +161,28 @@ fn run(path: &Path, stdio: bool) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "fv")]
+    tmf_track3d::pieces::physics::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--example"] => {
             print!("{}", config::EXAMPLE);
             Ok(())
         }
+        ["--version"] => {
+            println!("version {}, protocol {}, physics {}", env!("CARGO_PKG_VERSION"), tmf_mp::PROTOCOL, tmf_mp::PHYSICS);
+            Ok(())
+        }
         ["--list", dir] => config::scan(Path::new(dir)).map(|(tracks, notes)| {
             tracks.iter().for_each(|t| println!("{}  {}", t.uid, t.title));
             notes.iter().for_each(|n| eprintln!("left out: {n}"));
         }),
+        ["--tell", folder, ref words @ ..] => control::send(Path::new(folder), words),
         [] => run(Path::new("server.toml"), false),
         ["--stdio", path] => run(Path::new(path), true),
         [path] if !path.starts_with('-') => run(Path::new(path), false),
         _ => {
-            println!("{USAGE}");
+            println!("{USAGE}\n{}", control::COMMANDS);
             Ok(())
         }
     };

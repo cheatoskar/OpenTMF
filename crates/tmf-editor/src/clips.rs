@@ -72,7 +72,8 @@ pub fn clip_cells(map: &Map, cat: &BlockCatalog, base_y: i32) -> Vec<ClipCell> {
                     sides[s] = clip.as_deref();
                 }
             }
-            taken.entry(pu.cell).or_insert((info.kind == BlockKind::Road, sides));
+            // Of blocks in one cell the last counts (analysis of the original executable replaces the earlier one).
+            taken.insert(pu.cell, (info.kind == BlockKind::Road, sides));
         }
     }
     let size = map.grid.size.map(|v| v as i32);

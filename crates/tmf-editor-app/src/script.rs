@@ -26,6 +26,7 @@
 //! pipette               (select the block under the cursor, like key I)
 //! folder-up             grid [off]
 //! erase-mode on|off    select-mode on|off (held left Ctrl)    test-mode on|off    key <up|down|left|right|rctrl|delete|backquote|comma|num4|num6>   pointer <x> <y> (window event)
+//! objects on|off|<tool>|pick <n>|show <n>|list|at <x> <y> <z>   (objects of the modes: panel, tool, choice, camera, pointer in the world)
 //! action <underground|freelook|zoom-in|zoom-out|validate|test>   panel <objectives|help|pad|off>
 //! medals <gold> <silver> <bronze>
 //! expect-validated [no]  build-mini [flip] (start + finish on a level free spot, any environment)
@@ -34,16 +35,22 @@
 //! ```text
 //! wait-ghost [s]        replay-time <s>      replay-play [on|off]     replay-preview on|off
 //! replay-follow on|off  replay-select <track> <block>    replay-add <kind> [start] [len]
+//! replay-tries <n> (the first n attempts on the track as ghosts)
 //! replay-track          replay-key           replay-intro             replay-clear
 //! replay-delete         replay-move <dt>     replay-undo              replay-redo
 //! replay-save           replay-info          replay-expect-clip <tracks> <blocks>
 //! replay-text <text> (text of the selected text block)
 //! replay-expect-time <s> [tol]   replay-expect-selected <track> <block>
 //! mt-click <ControlId>   (click on a control of the MediaTracker frame; run `frames 3` after it)
+//! replay-film <file.mp4|folder> <from> <to> [w h fps]   (video of these seconds)
+//! wait-film   (until the video started before is done; fails with it)
 //! mt-set <EntryId> <text>   mt-menu <n>   (n-th entry of the open "insert block" menu)
 //! ```
 //! wait-file <path>   (holds the script until the file exists, then deletes it: lets an outside tool send real
 //!                     window messages between two commands)   report   (prints blocks, cursor, plane, dialog, drive)
+//! own-...               (own blocks, see `script_pieces.rs`)
+//! press <name>          hover <name>   expect-button <name> [no]   (buttons of the added panel by their English names, `|Tools|Turn`)
+//! tap [ctrl+][shift+]<KeyA|Escape|PageUp|...>   expect-tab blocks|area|objects|free   expect-objects <n>   expect-pieces <n>
 //! `wait-scene` waits until every block of the map is shown, `wait-cache` until the block mesh
 //! cache holds every catalog block, `latency` prints the edit-to-frame times so far.
 //! A failing command is reported and makes the exit code 1; the script goes on.
@@ -80,6 +87,7 @@ impl Runner {
             .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
             .filter(|l| !l.is_empty())
             .collect();
+        WATCHED.set(true);
         Runner { lines, pos: 0, frames_left: 0, failed: false }
     }
 
@@ -115,7 +123,43 @@ impl Runner {
 }
 
 thread_local! {
+    /// Buttons of the last frame by name: centre in window pixels.
+    static SPOTS: std::cell::RefCell<std::collections::HashMap<String, [f32; 2]>> = std::cell::RefCell::default();
+    static WATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MARK: std::cell::RefCell<Option<tmf_skin::Rgba8>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a script asks for the places of the buttons.
+pub(crate) fn watched() -> bool {
+    WATCHED.get()
+}
+
+pub(crate) fn clear_spots() {
+    SPOTS.with_borrow_mut(|s| s.clear());
+}
+
+pub(crate) fn note_spot(name: &str, r: egui::Rect, ppp: f32) {
+    if r.is_positive() {
+        SPOTS.with_borrow_mut(|s| s.insert(name.into(), [r.center().x * ppp, r.center().y * ppp]));
+    }
+}
+
+fn spot(name: &str) -> Result<[f32; 2], String> {
+    SPOTS.with_borrow(|s| s.get(name).copied()).ok_or_else(|| {
+        let mut all: Vec<String> = SPOTS.with_borrow(|s| s.keys().cloned().collect());
+        all.sort();
+        format!("no button {name}, there are {}", all.join(", "))
+    })
+}
+
+/// A key by the name winit gives it.
+fn key_named(name: &str) -> Option<winit::keyboard::KeyCode> {
+    use winit::keyboard::KeyCode::*;
+    let all = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5,
+        Digit6, Digit7, Digit8, Digit9, Space, Enter, Escape, Tab, Backquote, Delete, PageUp, PageDown, ControlRight, NumpadAdd, NumpadSubtract, F2, F5,
+    ];
+    all.into_iter().find(|k| format!("{k:?}") == name)
 }
 
 enum Flow {
@@ -181,6 +225,10 @@ fn run(app: &mut App, line: &str) -> Result<Option<Flow>, String> {
             // Skin node numbers are bookkeeping of the file the track was read from.
             let mut after = s.map.blocks().to_vec();
             before.iter_mut().chain(after.iter_mut()).filter_map(|b| b.skin.as_mut()).for_each(|k| k.ordinal = 0);
+            // Saving closes open sides with clip blocks, which only the file holds.
+            let clip = |b: &tmf_editor::Block| s.cat.get(&b.name).is_some_and(|i| i.is_clip());
+            before.retain(|b| !clip(b));
+            after.retain(|b| !clip(b));
             let same = after == before;
             app.replace_state(s);
             println!(
@@ -236,6 +284,34 @@ fn run(app: &mut App, line: &str) -> Result<Option<Flow>, String> {
                 app.state.status = e;
             }
         }
+        // Marks a box: both corners; without them the tool only waits.
+        "region" => {
+            use crate::region_run::{Act, Mark};
+            app.region_act(Act::Select);
+            if arg(0).is_some() {
+                let v: Vec<i32> = (0..6).map(|i| num(arg(i), "corner")).collect::<Result<_, _>>()?;
+                app.region.mark = Mark::Done(crate::region::Cells::between([v[0], v[1], v[2]], [v[3], v[4], v[5]]));
+            }
+        }
+        "region-do" => {
+            use crate::region_run::Act;
+            let t = std::time::Instant::now();
+            app.region_act(match arg(0) {
+                Some("fill") => Act::Fill,
+                Some("replace") => Act::Replace,
+                Some("replace-kind") => Act::ReplaceKind(num(arg(1), "n")?),
+                Some("clear") => Act::Clear,
+                Some("copy") => Act::Copy,
+                Some("cut") => Act::Cut,
+                Some("move") => Act::Move,
+                Some("turn") => Act::Turn,
+                Some("mirror") => Act::Mirror,
+                Some("paste") => Act::Paste,
+                _ => return Err("region-do fill|replace|replace-kind|clear|copy|cut|move|turn|mirror|paste".into()),
+            });
+            println!("  region-do {}: {} blocks, {:.0} ms", arg(0).unwrap_or(""), app.state.map.blocks().len(), t.elapsed().as_secs_f64() * 1e3);
+        }
+        "free-build" => app.state.free_build = arg(0) != Some("off"),
         "erase-mode" => app.state.erase = arg(0) != Some("off"),
         "select-mode" => app.select_mode = arg(0) != Some("off"),
         "test-mode" => app.test_mode = arg(0) != Some("off"),
@@ -270,6 +346,38 @@ fn run(app: &mut App, line: &str) -> Result<Option<Flow>, String> {
             }
         }
         "pointer" => app.simulate_pointer(num(arg(0), "x")?, num(arg(1), "y")?),
+        "objects" => {
+            use crate::placing::Act;
+            let act = match arg(0).ok_or("objects on|off|<tool>|pick <n>|at <x> <y> <z>")? {
+                "on" => Act::Open(true),
+                "off" => Act::Open(false),
+                "at" => {
+                    let at = app.on_screen(glam::Vec3::new(num(arg(1), "x")?, num(arg(2), "y")?, num(arg(3), "z")?)).ok_or("not in the picture")?;
+                    app.simulate_pointer(f64::from(at[0]), f64::from(at[1]));
+                    return Ok(None);
+                }
+                "pick" => {
+                    let n = num(arg(1), "n")?;
+                    let p = app.placing.as_mut().filter(|p| n < p.placer.plan.items().len()).ok_or("no such object")?;
+                    p.placer.set_tool(tmf_place::Tool::Select);
+                    p.placer.selected = Some(n);
+                    return Ok(None);
+                }
+                "show" => Act::Show(num(arg(1), "n")?),
+                "list" => {
+                    let p = app.placing.as_ref().ok_or("no objects here")?;
+                    p.placer.plan.items().iter().enumerate().for_each(|(i, o)| println!("  {i}{}: {o:?}", if p.placer.selected == Some(i) { " (selected)" } else { "" }));
+                    return Ok(None);
+                }
+                _ => {
+                    let p = app.placing.as_ref().ok_or("no objects here")?;
+                    let name = rest.join(" ");
+                    let tool = p.tools.list().into_iter().find(|t| format!("{:?}", t).eq_ignore_ascii_case(&name)).ok_or_else(|| format!("unknown tool {name}"))?;
+                    Act::Tool(tool)
+                }
+            };
+            app.handle_action(crate::ui::UiAction::Objects(act));
+        }
         "alt-drag" => {
             let (dx, dy) = (num::<f64>(arg(0), "dx")?, num::<f64>(arg(1), "dy")?);
             let (yaw, pitch) = (app.cam.yaw, app.cam.pitch);
@@ -330,14 +438,61 @@ fn run(app: &mut App, line: &str) -> Result<Option<Flow>, String> {
             let n = app.state.paste()?;
             println!("  pasted {n} blocks");
         }
-        "undo" => {
-            if !app.state.undo() {
-                return Err("nothing to undo".into());
+        "undo" | "redo" => {
+            let before = (app.state.revision, app.placing.as_ref().map(|p| p.can()), app.pieces.as_ref().map(|o| o.can()));
+            app.undo_step(cmd == "undo");
+            if before == (app.state.revision, app.placing.as_ref().map(|p| p.can()), app.pieces.as_ref().map(|o| o.can())) {
+                return Err(format!("nothing to {cmd}"));
             }
         }
-        "redo" => {
-            if !app.state.redo() {
-                return Err("nothing to redo".into());
+        "press" | "hover" => {
+            let [x, y] = spot(&rest.join(" "))?;
+            if cmd == "press" {
+                app.click_px(f64::from(x), f64::from(y));
+            } else {
+                app.simulate_pointer(f64::from(x), f64::from(y));
+            }
+            // The click counts in the next frame, what it changes shows in the one after it.
+            return Ok(Some(Flow::Frames(3)));
+        }
+        "expect-button" => {
+            let no = rest.last() == Some(&"no");
+            let name = rest[..rest.len() - usize::from(no)].join(" ");
+            if spot(&name).is_ok() == no {
+                return Err(if no { format!("there is a button {name}") } else { spot(&name).unwrap_err() });
+            }
+        }
+        "tap" => {
+            use winit::keyboard::ModifiersState as M;
+            let mut mods = M::empty();
+            let mut name = arg(0).ok_or("tap <key>")?;
+            for (word, m) in [("ctrl+", M::CONTROL), ("shift+", M::SHIFT)] {
+                if let Some(n) = name.strip_prefix(word) {
+                    (name, mods) = (n, mods | m);
+                }
+            }
+            let code = key_named(name).ok_or_else(|| format!("unknown key {name}"))?;
+            app.on_window_event(&winit::event::WindowEvent::ModifiersChanged(mods.into()));
+            app.press_key(code);
+            app.on_window_event(&winit::event::WindowEvent::ModifiersChanged(M::empty().into()));
+            return Ok(Some(Flow::Frames(2)));
+        }
+        // A file dropped onto the window.
+        "drop" => {
+            app.on_window_event(&winit::event::WindowEvent::DroppedFile(rest.join(" ").into()));
+            return Ok(Some(Flow::Frames(2)));
+        }
+        "expect-tab" => {
+            let got = format!("{:?}", app.tab());
+            if !arg(0).is_some_and(|w| got.eq_ignore_ascii_case(w)) {
+                return Err(format!("the open group is {got}"));
+            }
+        }
+        "expect-objects" | "expect-pieces" => {
+            let n = if cmd == "expect-objects" { app.placing.as_ref().map(|p| p.placer.plan.items().len()) } else { app.pieces.as_ref().map(|o| o.pieces.list.len()) };
+            let want: usize = num(arg(0), "count")?;
+            if n.unwrap_or(0) != want {
+                return Err(format!("{n:?}, expected {want}"));
             }
         }
         "camera" => {
@@ -853,7 +1008,21 @@ fn run(app: &mut App, line: &str) -> Result<Option<Flow>, String> {
             );
         }
         "quit" => return Ok(Some(Flow::Quit)),
+        "wait-film" if app.filming() => return Ok(Some(Flow::Again)),
+        "wait-film" => {
+            app.take_film_result().ok_or("no video was made")??;
+        }
+        "replay-film" => {
+            let mut p = tmf_video::VideoParams::default();
+            for (id, v) in ["EntryResX", "EntryResY", "EntryFps"].into_iter().zip(rest.iter().skip(3)) {
+                p.set_entry(id, num(Some(*v), "number")?);
+            }
+            let range = (num(arg(1), "from")?, num(arg(2), "to")?);
+            let out = PathBuf::from(arg(0).ok_or("missing path")?);
+            app.shoot_video(p, &tmf_video::VideoPrefs::default(), Some(out), Some(range))?;
+        }
         c if c == "wait-ghost" || c.starts_with("replay-") || c.starts_with("mt-") => replay_command(app, c, &rest)?,
+        c if c.starts_with("own-") => crate::script_pieces::run(app, c, &rest)?,
         other => return Err(format!("unknown command {other}")),
     }
     Ok(None)
@@ -945,6 +1114,7 @@ fn replay_command(app: &mut App, cmd: &str, rest: &[&str]) -> Result<(), String>
     let arg = |i: usize| rest.get(i).copied();
     match cmd {
         "replay-time" => rm.t = num(arg(0), "seconds")?,
+        "replay-tries" => println!("  {} attempts joined", rm.import_tries_now(num(arg(0), "count")?)),
         "replay-play" => rm.playing = on_off(rest.first())?,
         "replay-preview" => rm.preview_camera = on_off(rest.first())?,
         "replay-follow" => rm.follow_car = on_off(rest.first())?,
@@ -986,7 +1156,7 @@ fn replay_command(app: &mut App, cmd: &str, rest: &[&str]) -> Result<(), String>
         // ButInsertKey: into the chosen track's block under the cursor.
         "replay-key" => {
             let tr = rm.track_sel;
-            rm.insert_key(tr, 0).ok_or("no key inserted")?;
+            rm.insert_key(tr).ok_or("no key inserted")?;
         }
         "replay-intro" => rm.use_track_intro(),
         "replay-clear" => rm.clear_clip(),

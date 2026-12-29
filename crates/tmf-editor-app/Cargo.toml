@@ -15,17 +15,21 @@ name = "tmf-editor-app"
 path = "src/main.rs"
 
 [features]
-default = ["fv"]
+default = ["fv", "mods"]
+# Objects of the game modes, own blocks and open ground. Without it a track with them opens as in the game.
+mods = ["tmf-render/mods"]
 # Map preview and test drive through ForeverValidator; without it the editor shows only grid and cursor.
-fv = ["dep:tmf-physics", "dep:tmf-lightmap", "tmf-render/pak", "tmf-render/lightmap", "tmf-replay/physics", "dep:tmf-tmx"]
+fv = ["dep:tmf-physics", "dep:tmf-lightmap", "tmf-render/fv", "tmf-replay/physics", "dep:tmf-tmx", "tmf-track3d/fv"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv", "mods"))'] }
 
 [dependencies]
 tmf-editor = { path = "../tmf-editor" }
 tmf-scene = { path = "../tmf-scene" }
-tmf-render = { path = "../tmf-render" }
+tmf-render = { path = "../tmf-render", features = ["video"] }
+tmf-video = { path = "../tmf-video" }
+tmf-audio = { path = "../tmf-audio" }
 tmf-physics = { path = "../tmf-physics", optional = true }
 tmf-lightmap = { path = "../tmf-lightmap", optional = true }
 tmf-pak = { path = "../tmf-pak" }
@@ -41,6 +45,7 @@ tmf-devwin = { path = "../tmf-devwin" }
 tmf-mood = { path = "../tmf-mood" }
 tmf-modes = { path = "../tmf-modes" }
 tmf-place = { path = "../tmf-place" }
+tmf-track3d = { path = "../tmf-track3d" }
 egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
 wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
 winit = "0.30"
@@ -48,6 +53,9 @@ glam = "0.34"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

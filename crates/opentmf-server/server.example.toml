@@ -22,6 +22,8 @@ log_addresses = false
 # File only: the id of the player who owns the server, shown in the game under Network play. Empty: whoever enters the
 # one-time code the server prints on its first start.
 owner = ""
+# File only: the public list for `public` below, as "name#key". Empty: the usual one of this version.
+list = ""
 
 name = "OpenTMF"
 # Empty: everybody may join. Do not use a password you also use elsewhere.
@@ -29,8 +31,15 @@ password = ""
 # Only players the owner has put on the list.
 friends_only = false
 max_players = 8
-# Listed when somebody in the same network searches for games. Searches from the internet are never answered.
+# Listed when somebody in the same network searches for games.
 visible_in_lan = true
+# Shows the server to everybody in the public list. Your internet address, the name, the comment, the tracks and the
+# number of players are then visible to all. `false`: questions from the internet are not answered.
+public = false
+# One line about the server, seen before joining: at most 200 characters, with colours as in names ("$f00red").
+comment = ""
+# Who sees the names of the players before joining: "nobody", "lan" (computers of the same network) or "everybody".
+player_names = "lan"
 # Sends a track to players who do not have it. Only for tracks you may pass on; 3D models without a named author stay here.
 share_tracks = false
 # Tracks made of a 3D model.
@@ -44,6 +53,14 @@ max_ping_ms = 0
 # With "vote" and "rotation" and both at 0 it starts after 30 seconds.
 start_when_ready = 0
 start_after_seconds = 0
+# The seconds count only while at least so many players are there; 0 = one is enough.
+start_min_players = 0
+# A race of a cup, a round and a match of football end after so many minutes even if nobody has finished or won, so that
+# they do not hold up a server nobody looks after; 0 = never.
+longest_race_minutes = 0
+# Whoever has not touched anything for so many minutes while the others wait for them only watches, and is back with the
+# first touch. Not in time attack, where nobody waits; 0 = never.
+idle_minutes = 0
 # Players write to each other. Nothing of it is stored or logged.
 chat = true
 # Players vote on the next track, and with choice = "vote" on another game, while one is on.
@@ -63,6 +80,15 @@ items = true
 collision = true
 portal = true
 coop = true
+# football = true                # a launcher from before 0.5 cannot manage the server while this is on
+#                                # Teams are drawn for every match, 1 against 1 up to 5 against 5; whoever is left over or
+#                                # comes later waits for the next one. "/afk" in the chat: only watch, and again: play.
+#                                # Length of a match: [game.options.football] minutes = 5 (0 = no end), goals = 0 (no limit)
+#                                # The two arenas that come with the game: arena = "auto" there (small up to 3 against 3,
+#                                # large from 4 against 4), "small" or "large". One of the two tracks in the folder is
+#                                # enough; your own football tracks stay as they are and keep their turn.
+#                                # 5 against 5 needs max_players = 10 or more.
+# machines = true                # moving gates, platforms and jump plates of a track; the same goes for this one
 
 # The game the server starts with.
 [game]
@@ -91,6 +117,23 @@ items = false
 collision = false
 portal = false
 coop = false
+
+# What the server shows at the edge of the players' screens during a race (docs/SERVER-PANELS.md). All off at first; a
+# player can hide it.
+[panels]
+# The players by time or points.
+live = false
+# The best times on the track that this server has driven again itself; needs `packs`. Kept in records.json.
+records = false
+# This track and the next one with the author's times.
+track = false
+# A button that calls a vote for the next track; needs `ballots`.
+vote = false
+# Your own from panels.json next to this file, read again when it changes, and those of a program on this computer.
+own = false
+# A greeting for who has just come: at most 5 lines ("\n" between them), with colours as in names.
+welcome = false
+welcome_text = ""
 
 # File only: a page to manage the server from a browser (docs/SERVER.md). The login is a one-time code the server prints.
 [web]

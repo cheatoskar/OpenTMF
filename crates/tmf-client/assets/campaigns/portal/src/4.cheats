@@ -1,0 +1,27 @@
+# without the run-up
+to 528 386 within 6
+shoot 1 528 40 624
+shoot 2 528 18 608
+to 528 560 speed 12 within 6
+through 528 608 speed 14
+wait 6
+
+# off the end
+to 560 560 within 6
+gas 1
+wait 5
+
+# the second one without the run-up
+to 528 386 within 6
+shoot 1 528 40 624
+shoot 2 528 18 608
+through 528 608
+wait 3.4
+land
+to 528 340 speed 15
+shoot 1 528 88 112
+shoot 2 528 66 128
+try
+to 528 190 speed 12 within 6
+through 528 128 speed 14
+wait 6

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use tmf_modes::football::arena::Size;
 use tmf_mp::msg::TrackOffer;
 use tmf_mp::track::{self, Track};
 use tmf_track3d::library;
@@ -34,7 +35,7 @@ pub struct Finder {
 
 /// Tracks from other players; never mixed with the player's own.
 fn downloads() -> Option<PathBuf> {
-    tmf_paths::data_dir().map(|d| d.join("net_tracks"))
+    tmf_paths::shared_dir().map(|d| d.join("net_tracks"))
 }
 
 fn files(dir: Option<PathBuf>) -> Vec<PathBuf> {
@@ -96,6 +97,11 @@ fn keep(bytes: &[u8], sha256: &[u8; 32]) -> Result<PathBuf, String> {
     Ok(file)
 }
 
+/// An arena is a part of the program. The player may have none of them as a track, or an older one.
+fn arena(sha256: &[u8; 32]) -> Option<&'static [u8]> {
+    Size::ALL.map(Size::file).into_iter().find(|b| tmf_mp::crypto::sha256(b) == *sha256)
+}
+
 impl Finder {
     pub fn missing(&self) -> bool {
         matches!(self.found, Some(Local::Missing | Local::Other))
@@ -139,7 +145,8 @@ impl Finder {
             }
             all.retain(|p| track::is_model(p) == model);
             let here = all.into_iter().find(|p| track::matches(p, &sha256));
-            here.or_else(|| in_campaigns(campaigns, &sha256)).and_then(|p| playable(p, &sha256))
+            let built_in = || keep(arena(&sha256)?, &sha256).inspect_err(|e| eprintln!("Network: the arena cannot be written: {e}")).ok();
+            here.or_else(built_in).or_else(|| in_campaigns(campaigns, &sha256)).and_then(|p| playable(p, &sha256))
         });
     }
 
@@ -162,6 +169,15 @@ impl Finder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_arenas_of_a_server_are_in_the_program() {
+        for size in Size::ALL {
+            let t = tmf_mp::arena::track(size, &[]).unwrap();
+            assert_eq!(arena(&t.sha256), Some(size.file()));
+        }
+        assert_eq!(arena(&[0; 32]), None);
+    }
 
     #[test]
     fn a_campaign_track_of_the_game_is_found() {

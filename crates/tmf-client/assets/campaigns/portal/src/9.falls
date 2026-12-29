@@ -1,0 +1,17 @@
+fall
+to 394 880 speed 14
+stop
+shoot 2 368 44 832
+shoot 1 368 44 928
+to 376 886 speed 9 within 3
+to 369 896 speed 9 within 3
+gas 1
+through 368 1400
+through 368 1400
+through 368 1400
+through 368 1400
+through 368 1400
+wait 0.2
+shoot 2 336 44 928
+through 368 1400
+to 336 100 for 12

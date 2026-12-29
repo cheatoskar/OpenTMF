@@ -42,7 +42,7 @@ const TABLE: &[(u32, &str)] = &[
     (0x0701_7013, "string*3"),
     (0x0701_7014, "bool bool f32 f32 color*3"),
     (0x0701_7015, "bool bool f32 f32 color color vec2 vec2"),
-    (0x0701_7016, "nodref"),
+    (0x0701_7016, "effect=nodref"),
     (0x0701_7017, "bool bool f32 f32 color color vec2 vec2 f32"),
     (0x0701_7018, "color color"),
     (0x0701_7019, "u32 nodref f32 f32 u32 color string ts_old ts_old"),
@@ -125,7 +125,7 @@ const TABLE: &[(u32, &str)] = &[
     // Effects
     (0x0701_c000, "nodref*9"),
     (0x0701_c001, "bool u32"),
-    (0x0701_c002, "nodref*10"),
+    (0x0701_c002, "effect_modes=nodref*10"),
     (0x0701_c003, "nodref"),
     (0x0701_1000, "nodref id nodref f32"),
     (0x0701_1001, "f32*10"),
@@ -429,23 +429,19 @@ fn special(r: &mut Reader, f: &mut F, c: u32) -> Result<bool, String> {
                 run(r, f, c, "u32")?;
             }
             if c == 0x0702_b002 {
-                run(r, f, c, "u32 icon_border=f32 f32")?;
+                run(r, f, c, "u32 icon_border=f32 icon_border_y=f32")?;
             }
         }
         0x0701_0000..=0x0701_0005 => {
             let v = (c & 0xf).min(3);
             let n = r.count()?;
-            for _ in 0..n {
-                r.f32()?;
-                r.floats(5)?;
-                let extra = [0, 1, 2, 6][v as usize];
-                r.floats(extra)?;
-            }
+            let keys = (0..n).map(|_| Ok(Value::Floats(r.floats(6 + [0, 1, 2, 6][v as usize])?))).collect::<Result<_, String>>()?;
+            f.push(("effect_keys", Value::List(keys)));
             let tail = match c & 0xf {
                 0..=2 => "bool",
                 3 => "bool u32",
                 4 => "bool u32 bool",
-                _ => "bool u32 bool bool",
+                _ => "bool u32 effect_loop=bool bool",
             };
             run(r, f, c, tail)?;
         }

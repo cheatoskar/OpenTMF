@@ -5,7 +5,7 @@
 //! each tick an item acts first, then the contact with other cars (which so already knows the new speed), then the
 //! tick is computed, and last a portal takes the car away.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use tmf_mp::modes::rules::News;
 use tmf_mp::state::{CarPose, Stamped};
 use tmf_scene::*;
 
-use crate::modes::Rules;
+use crate::modes::{Buttons, Rules, registry};
 
 /// A session runs: only then simulations are wrapped.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -161,11 +161,21 @@ macro_rules! pass_on {
         fn motion(&self) -> Option<CarMotion> {
             self.inner.motion()
         }
+        fn set_portals(&mut self, portals: &[tmf_scene::PortalHole]) -> bool {
+            self.inner.set_portals(portals)
+        }
+        fn set_lifts(&mut self, lifts: &[tmf_scene::LiftBox]) -> bool {
+            self.inner.set_lifts(lifts)
+        }
+        fn portal_inside(&self) -> Option<usize> {
+            self.inner.portal_inside()
+        }
         fn car_body(&self) -> Option<CarBody> {
             self.inner.car_body()
         }
     };
 }
+#[cfg(feature = "mods")]
 pub(crate) use pass_on;
 
 impl Simulation for TappedSim {
@@ -219,12 +229,24 @@ impl Simulation for TappedSim {
 /// One mode's side of the news: items and co-op are judged apart and each only knows its own part of a car.
 #[derive(Default)]
 struct Told {
-    items: View,
-    coop: View,
+    /// What the server says of each mode, in the order of [`registry::ALL`].
+    views: Vec<View>,
     events: Vec<Event>,
     effects: Vec<Effect>,
     /// When the last shots arrived.
     shots: Option<Instant>,
+}
+
+impl Told {
+    fn view(&self) -> View {
+        let mut v = View::default();
+        for (m, new) in registry::ALL.iter().zip(&self.views) {
+            if let Some(merge) = m.merge {
+                merge(&mut v, new);
+            }
+        }
+        v
+    }
 }
 
 #[derive(Default)]
@@ -246,7 +268,7 @@ const SHOT_S: f32 = 0.033;
 pub struct Online {
     told: Mutex<Told>,
     contacts: Mutex<Contacts>,
-    presses: AtomicU32,
+    buttons: Buttons,
     /// Session time / 10 ms of the first tick of an attempt.
     base: Mutex<Option<(u32, u64)>>,
     racing: AtomicBool,
@@ -254,11 +276,16 @@ pub struct Online {
 
 impl Online {
     pub fn new() -> Arc<Online> {
-        Arc::new(Online { told: Mutex::default(), contacts: Mutex::default(), presses: AtomicU32::new(0), base: Mutex::new(None), racing: AtomicBool::new(false) })
+        Arc::new(Online { told: Mutex::default(), contacts: Mutex::default(), buttons: Buttons::default(), base: Mutex::new(None), racing: AtomicBool::new(false) })
     }
 
     pub fn presses(&self) -> u32 {
-        self.presses.load(Ordering::Acquire)
+        self.buttons.presses()
+    }
+
+    /// Football: ticks of thrust so far.
+    pub fn burned(&self) -> u32 {
+        self.buttons.burned()
     }
 
     pub fn set_base(&self, attempt: u32, tick: u64) {
@@ -269,25 +296,30 @@ impl Online {
         self.racing.store(on, Ordering::Release);
     }
 
-    /// Before the next race on the same track.
-    pub fn clear(&self) {
-        *lock(&self.told) = Told::default();
+    /// Before the next race on the same track. Returns how the match with a ball stood that ended.
+    pub fn clear(&self) -> Option<View> {
+        let told = std::mem::take(&mut *lock(&self.told));
         let mut c = lock(&self.contacts);
         *c = Contacts { body: c.body.take(), ..Contacts::default() };
+        told.views.into_iter().find(|v| v.ball.is_some())
     }
 
-    /// `coop`: from that mode, otherwise from the items.
-    pub fn news(&self, coop: bool, n: News) {
+    /// `mode`: whose message it is.
+    pub fn news(&self, mode: &str, n: News) {
+        let Some(at) = registry::ALL.iter().position(|m| m.name == mode) else { return };
         let mut t = lock(&self.told);
         match n {
             News::Effect(e) if t.effects.len() < MAX_WAITING => t.effects.push(e),
             News::Event(e) if t.events.len() < MAX_WAITING => t.events.push(e),
             News::Effect(_) | News::Event(_) => {}
             n => {
-                if matches!(n, News::Shots { .. }) {
+                if matches!(n, News::Shots { .. } | News::Ball { .. }) {
                     t.shots = Some(Instant::now());
                 }
-                n.apply(if coop { &mut t.coop } else { &mut t.items });
+                if t.views.is_empty() {
+                    t.views.resize_with(registry::ALL.len(), View::default);
+                }
+                n.apply(&mut t.views[at]);
             }
         }
     }
@@ -326,12 +358,8 @@ impl Online {
 }
 
 impl Rules for Online {
-    fn press(&self, _: usize) {
-        self.presses.fetch_add(1, Ordering::AcqRel);
-    }
-
-    fn presses(&self, _: usize) -> u32 {
-        Online::presses(self)
+    fn buttons(&self, _: usize) -> Option<&Buttons> {
+        Some(&self.buttons)
     }
 
     /// The report goes with the car states; what the server decided meanwhile acts on this tick.
@@ -349,17 +377,11 @@ impl Rules for Online {
 
     fn look(&self) -> (View, Vec<Event>) {
         let mut t = lock(&self.told);
-        let mut v = t.items.clone();
-        if v.cars.len() < t.coop.cars.len() {
-            v.cars.resize(t.coop.cars.len(), Default::default());
-        }
-        for (a, b) in v.cars.iter_mut().zip(&t.coop.cars) {
-            (a.closed, a.at_gate, a.waits) = (b.closed, b.at_gate, b.waits);
-        }
-        v.plates.clone_from(&t.coop.plates);
-        v.joins.clone_from(&t.coop.joins);
-        (v.over, v.team_ms) = (t.coop.over, t.coop.team_ms);
-        (v, std::mem::take(&mut t.events))
+        (t.view(), std::mem::take(&mut t.events))
+    }
+
+    fn picture(&self) -> Option<View> {
+        Some(lock(&self.told).view())
     }
 
     fn shot_alpha(&self, _: f32) -> f32 {
@@ -441,8 +463,44 @@ impl Simulation for BumperSim {
 mod tests {
     use super::*;
     use crate::mock::MockSimulation;
-    use tmf_modes::CarView;
-    use tmf_modes::items::Item;
+    #[cfg(feature = "mods")]
+    use tmf_modes::{CarView, items::Item};
+
+    #[test]
+    #[cfg(feature = "fv")]
+    #[ignore = "needs the installed game"]
+    fn the_server_knows_the_car() {
+        let packs = tmf_paths::find_packs(None).expect("the installed game");
+        let arena = tmf_mp::arena::track(tmf_modes::football::arena::Size::Small, &[]).unwrap();
+        assert_eq!(arena.environment, Some(0));
+        let sim = tmf_physics::ForeverSimulation::open(&packs, &arena.path, Mode::Live).unwrap();
+        let o = tmf_collide::outline(&sim).unwrap();
+        assert!(o.is_stadium_car(), "{o:?}");
+    }
+
+    #[test]
+    #[cfg(feature = "mods")]
+    fn the_goals_outlive_the_match() {
+        let online = Online::new();
+        assert!(online.clear().is_none());
+        let ball = tmf_modes::football::BallView { goals: [1, 3], ..Default::default() };
+        online.news("football", News::Ball { at_ms: 0, ball, tanks: vec![] });
+        online.news("football", News::Scores(vec![Default::default(), tmf_modes::football::Score([3, 0, 1, 4])]));
+        let ended = online.clear().unwrap();
+        assert_eq!((ended.ball.unwrap().goals, ended.cars[1].play.score.points()), ([1, 3], 43));
+        assert!(online.clear().is_none(), "only once");
+    }
+
+    /// An own server without rules of the mods; what an older one tells of them changes nothing.
+    #[test]
+    #[cfg(not(feature = "mods"))]
+    fn news_of_the_mods_change_nothing() {
+        let (o, mut out) = (Online::new(), Vec::new());
+        o.news("items", News::Effect(Effect::Respawn));
+        o.news("machines", News::Machines { on: 4, lifts: 2 });
+        o.exchange(0, PlayerTick::default(), &mut out);
+        assert!(out.is_empty() && o.look().0 == Default::default());
+    }
 
     #[test]
     fn the_wrapper_notes_inputs_start_and_restart() {
@@ -468,23 +526,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mods")]
     fn items_and_gates_do_not_overwrite_each_other() {
         let o = Online::new();
-        o.news(false, News::Car(3, CarView { hand: Some(Item::Boost), ..Default::default() }));
-        o.news(true, News::Car(3, CarView { closed: 5, at_gate: true, ..Default::default() }));
-        o.news(false, News::Car(4, CarView { shield: true, ..Default::default() }));
+        o.news("items", News::Car(3, CarView { hand: Some(Item::Boost), ..Default::default() }));
+        o.news("coop", News::Car(3, CarView { closed: 5, at_gate: true, ..Default::default() }));
+        o.news("items", News::Car(4, CarView { shield: true, ..Default::default() }));
         let (v, _) = o.look();
         assert_eq!((v.cars[3].hand, v.cars[3].closed, v.cars[3].at_gate, v.cars[4].shield), (Some(Item::Boost), 5, true, true));
     }
 
     #[test]
+    #[cfg(feature = "mods")]
+    fn machines_are_added_to_the_rest_of_the_picture() {
+        let o = Online::new();
+        o.news("items", News::Car(3, CarView { hand: Some(Item::Boost), ..Default::default() }));
+        o.news("machines", News::Car(3, CarView { closed: 6, ..Default::default() }));
+        o.news("machines", News::Machines { on: 4, lifts: 2 });
+        o.news("machines", News::Switches { plates: vec![true], joins: vec![] });
+        let (v, _) = o.look();
+        assert_eq!((v.cars[3].hand, v.cars[3].closed, v.on, v.lifts, v.plates), (Some(Item::Boost), 6, 4, 2, vec![true]));
+    }
+
+    #[test]
+    #[cfg(feature = "mods")]
     fn an_effect_acts_once_and_not_on_the_next_run() {
         let (o, mut out) = (Online::new(), Vec::new());
-        o.news(false, News::Effect(Effect::Respawn));
+        o.news("items", News::Effect(Effect::Respawn));
         o.exchange(0, PlayerTick::default(), &mut out);
         o.exchange(0, PlayerTick::default(), &mut out);
         assert_eq!(out, [Effect::Respawn]);
-        o.news(false, News::Effect(Effect::Respawn));
+        o.news("items", News::Effect(Effect::Respawn));
         o.restart(0);
         out.clear();
         o.exchange(0, PlayerTick::default(), &mut out);

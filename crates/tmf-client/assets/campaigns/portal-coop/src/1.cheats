@@ -1,0 +1,310 @@
+# the plate, and quickly to the door
+try
+car 1
+to 470 170 speed 14
+to 464 200 speed 14
+to 480 232 speed 20
+to 496 300 for 10
+
+# the window without anybody on the plate
+car 1
+to 480 190 speed 10 within 4
+to 464 208 speed 8 within 3
+stop
+say plate
+await behind for 60
+to 480 232 speed 9 within 4
+to 496 256 speed 12 within 4
+to 490 300 speed 12 within 4
+say through
+to 486 322 speed 9 within 3
+to 496 350 speed 9 within 3
+to 497 410 speed 15
+car 2
+await plate for 60
+to 496 230 speed 14 within 4
+to 500 285 speed 14 within 4
+to 526 302 speed 8 within 3
+stop
+say behind
+await through for 60
+to 510 330 speed 9 within 3
+to 497 352 speed 9 within 3
+to 496 410 speed 14
+try
+car 1
+to 500 440 speed 10
+shoot 1 416 44 432
+shoot 2 496 44 672
+
+# the plate, and quickly to the window
+car 1
+to 480 190 speed 10 within 4
+to 464 208 speed 8 within 3
+stop
+say plate
+await behind for 60
+to 480 232 speed 9 within 4
+to 496 256 speed 12 within 4
+to 490 300 speed 12 within 4
+say through
+to 486 322 speed 9 within 3
+to 496 350 speed 9 within 3
+to 497 410 speed 15
+car 2
+await plate for 60
+to 496 230 speed 14 within 4
+to 500 285 speed 14 within 4
+to 526 302 speed 8 within 3
+stop
+say behind
+await through for 60
+to 510 330 speed 9 within 3
+to 497 352 speed 9 within 3
+to 496 410 speed 14
+try
+car 1
+to 530 440 speed 12 within 4
+shoot 1 416 44 432
+to 560 464 speed 9 within 3
+stop
+to 560 440 speed 9 within 4
+to 505 446 speed 40 within 6
+aim 2 496 44 672 for 5
+
+# from the plate itself
+car 1
+to 480 190 speed 10 within 4
+to 464 208 speed 8 within 3
+stop
+say plate
+await behind for 60
+to 480 232 speed 9 within 4
+to 496 256 speed 12 within 4
+to 490 300 speed 12 within 4
+say through
+to 486 322 speed 9 within 3
+to 496 350 speed 9 within 3
+to 497 410 speed 15
+car 2
+await plate for 60
+to 496 230 speed 14 within 4
+to 500 285 speed 14 within 4
+to 526 302 speed 8 within 3
+stop
+say behind
+await through for 60
+to 510 330 speed 9 within 3
+to 497 352 speed 9 within 3
+to 496 410 speed 14
+try
+car 1
+to 530 440 speed 12 within 4
+shoot 1 416 44 432
+to 560 464 speed 9 within 3
+stop
+aim 2 496 44 672 for 5
+
+# the plate in the hall of the cube, and quickly to the door
+car 1
+to 480 190 speed 10 within 4
+to 464 208 speed 8 within 3
+stop
+say plate
+await behind for 60
+to 480 232 speed 9 within 4
+to 496 256 speed 12 within 4
+to 490 300 speed 12 within 4
+say through
+to 486 322 speed 9 within 3
+to 496 350 speed 9 within 3
+to 497 410 speed 15
+to 530 440 speed 12 within 4
+to 560 464 speed 9 within 3
+stop
+say window
+await shot for 60
+to 540 450 speed 9 within 4
+through 400 432 speed 12
+to 502 640 speed 10 within 3
+to 530 634 speed 10 within 3
+to 560 650 speed 10 within 3
+to 610 658 speed 12
+car 2
+await plate for 60
+to 496 230 speed 14 within 4
+to 500 285 speed 14 within 4
+to 526 302 speed 8 within 3
+stop
+say behind
+await through for 60
+to 510 330 speed 9 within 3
+to 497 352 speed 9 within 3
+to 496 410 speed 14
+to 500 440 speed 10 within 4
+shoot 1 416 44 432
+await window for 60
+stop
+aim 2 496 44 672
+say shot
+to 480 440 speed 9 within 4
+through 400 432 speed 12
+to 502 640 speed 10 within 3
+to 530 634 speed 10 within 3
+to 560 650 speed 10 within 3
+to 610 658 speed 12
+try
+car 1
+to 624 700 speed 12
+to 628 720 speed 14
+to 665 735 speed 25 within 6
+to 700 752 speed 25 within 6
+to 760 752 for 8
+
+# through the shut window at the far wall
+car 1
+to 480 190 speed 10 within 4
+to 464 208 speed 8 within 3
+stop
+say plate
+await behind for 60
+to 480 232 speed 9 within 4
+to 496 256 speed 12 within 4
+to 490 300 speed 12 within 4
+say through
+to 486 322 speed 9 within 3
+to 496 350 speed 9 within 3
+to 497 410 speed 15
+to 530 440 speed 12 within 4
+to 560 464 speed 9 within 3
+stop
+say window
+await shot for 60
+to 540 450 speed 9 within 4
+through 400 432 speed 12
+to 502 640 speed 10 within 3
+to 530 634 speed 10 within 3
+to 560 650 speed 10 within 3
+to 610 658 speed 12
+car 2
+await plate for 60
+to 496 230 speed 14 within 4
+to 500 285 speed 14 within 4
+to 526 302 speed 8 within 3
+stop
+say behind
+await through for 60
+to 510 330 speed 9 within 3
+to 497 352 speed 9 within 3
+to 496 410 speed 14
+to 500 440 speed 10 within 4
+shoot 1 416 44 432
+await window for 60
+stop
+aim 2 496 44 672
+say shot
+to 480 440 speed 9 within 4
+through 400 432 speed 12
+to 502 640 speed 10 within 3
+to 530 634 speed 10 within 3
+to 560 650 speed 10 within 3
+to 610 658 speed 12
+try
+car 1
+to 616 700 speed 10 within 3
+to 640 700 speed 9 within 3
+to 680 660 speed 8 within 3
+aim 2 896 44 656 for 5
+
+# both cars, but no cube
+car 1
+to 480 190 speed 10 within 4
+to 464 208 speed 8 within 3
+stop
+say plate
+await behind for 60
+to 480 232 speed 9 within 4
+to 496 256 speed 12 within 4
+to 490 300 speed 12 within 4
+say through
+to 486 322 speed 9 within 3
+to 496 350 speed 9 within 3
+to 497 410 speed 15
+to 530 440 speed 12 within 4
+to 560 464 speed 9 within 3
+stop
+say window
+await shot for 60
+to 540 450 speed 9 within 4
+through 400 432 speed 12
+to 502 640 speed 10 within 3
+to 530 634 speed 10 within 3
+to 560 650 speed 10 within 3
+to 610 658 speed 12
+to 616 700 speed 10 within 3
+to 624 718 speed 8 within 3
+stop
+say plate2
+await window2 for 60
+to 650 700 speed 9 within 3
+to 680 660 speed 8 within 3
+stop
+car 2
+await plate for 60
+to 496 230 speed 14 within 4
+to 500 285 speed 14 within 4
+to 526 302 speed 8 within 3
+stop
+say behind
+await through for 60
+to 510 330 speed 9 within 3
+to 497 352 speed 9 within 3
+to 496 410 speed 14
+to 500 440 speed 10 within 4
+shoot 1 416 44 432
+await window for 60
+stop
+aim 2 496 44 672
+say shot
+to 480 440 speed 9 within 4
+through 400 432 speed 12
+to 502 640 speed 10 within 3
+to 530 634 speed 10 within 3
+to 560 650 speed 10 within 3
+to 610 658 speed 12
+to 660 690 speed 10
+stop
+await plate2 for 60
+to 688 720 speed 10 within 4
+to 690 745 speed 9 within 3
+to 706 752 speed 9 within 3
+to 785 752 speed 16
+to 808 746 speed 9 within 3
+to 815 730 speed 9 within 3
+to 846 721 speed 8 within 3
+stop
+say window2
+try
+car 1
+aim 2 896 44 656
+shoot 1 646 44 608
+to 676 690 speed 8 within 3
+to 660 708 speed 8 within 3
+to 648 700 speed 7 within 3
+to 646 680 speed 7 within 2
+through 646 590 speed 9
+to 850 662 speed 8
+to 833 662 speed 6 within 2
+stop
+say here
+await gone for 60
+to 860 626 speed 9 within 3
+to 1050 624 for 8
+car 2
+await here for 60
+to 838 690 speed 8 within 3
+to 834 672 speed 6 within 2
+stop
+wait 1
+say gone
+wait 10

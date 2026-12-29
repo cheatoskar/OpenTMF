@@ -100,15 +100,16 @@ pub(crate) fn of_desc(d: &crate::material::MaterialDesc) -> u32 {
 }
 
 /// Fragment entries of the scene shader that tag, and their tag (location 1; `i` is the entry's input).
-pub(crate) const SCENE_TAGS: [(&str, &str); 8] = [
+pub(crate) const SCENE_TAGS: [(&str, &str); 9] = [
     ("fs_opaque", "tmvs_tag_solid(i.mat)"),
     ("fs_alphatest", "tmvs_tag_solid(i.mat)"),
     ("fs_alphatest_a2c", "tmvs_tag_solid(i.mat)"),
+    ("fs_cut_color", "tmvs_tag_solid(i.mat)"),
     ("fs_water", "tmvs_tag_solid(i.mat)"),
     ("fs_blend", "tmvs_tag_pad(i.mat)"),
     ("fs_additive", "vec4<f32>(0.0, 1.0, 0.0, 0.0)"),
     ("fs_sprite_cutout", "vec4<f32>(0.0)"),
-    ("fs_sprite_a2c", "vec4<f32>(0.0)"),
+    ("fs_sprite_color", "vec4<f32>(0.0)"),
 ];
 pub(crate) const PARTICLE_TAGS: [(&str, &str); 2] =
     [("fs_particle_add", "vec4<f32>(0.0, 1.0, 0.0, 0.0)"), ("fs_particle_nofog", "vec4<f32>(0.0, 1.0, 0.0, 0.0)")];
@@ -116,7 +117,7 @@ pub(crate) const PARTICLE_TAGS: [(&str, &str); 2] =
 /// How the scene draws of fragment entry `fs` tag (`SCENE_TAGS`, `PARTICLE_TAGS` for the additive ones).
 pub(crate) fn tag_of(fs: &str) -> Tag {
     match fs {
-        "fs_opaque" | "fs_alphatest" | "fs_alphatest_a2c" | "fs_water" | "fs_sprite_cutout" | "fs_sprite_a2c" => Tag::Solid,
+        "fs_opaque" | "fs_alphatest" | "fs_alphatest_a2c" | "fs_cut_color" | "fs_water" | "fs_sprite_cutout" | "fs_sprite_color" => Tag::Solid,
         "fs_blend" => Tag::Pad,
         "fs_additive" => Tag::Added,
         _ => Tag::None,

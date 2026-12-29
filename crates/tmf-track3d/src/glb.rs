@@ -7,7 +7,8 @@
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use serde_json::Value;
 
-use crate::model::{Alpha, ImageData, Model, ModelMaterial, Part};
+use crate::model::{Alpha, ImageData, MAX_IMAGE_SIDE, Model, ModelMaterial, Part, fitting_side};
+use std::collections::HashMap;
 
 pub const MAX_TRIANGLES: usize = 2_000_000;
 pub const MAX_VERTICES: usize = 6_000_000;
@@ -15,8 +16,8 @@ const MAX_JSON_BYTES: usize = 16 << 20;
 const MAX_NODES: usize = 200_000;
 const MAX_MATERIALS: usize = 4096;
 const MAX_IMAGES: usize = 1024;
-/// Together; several images may point at the same bytes.
-const MAX_IMAGE_BYTES: usize = 512 << 20;
+/// Packed, all together; what several images share counts once.
+const MAX_IMAGE_BYTES: usize = 128 << 20;
 const MAX_WARNINGS: usize = 40;
 
 /// Extensions a file may require: they change nothing here or are read.
@@ -42,7 +43,7 @@ pub fn parse(bytes: &[u8]) -> Result<Model, String> {
             }
         }
     }
-    let mut r = Reader { root: &root, bin, model: Model::default(), vertices: 0, triangles: 0, skipped: 0 };
+    let mut r = Reader { root: &root, bin, model: Model::default(), vertices: 0, triangles: 0, skipped: 0, same: Vec::new() };
     r.images()?;
     r.materials()?;
     r.nodes()?;
@@ -97,6 +98,8 @@ struct Reader<'a> {
     vertices: usize,
     triangles: usize,
     skipped: usize,
+    /// For each image the first one with the same bytes.
+    same: Vec<usize>,
 }
 
 fn index(v: &Value) -> Option<usize> {
@@ -245,10 +248,17 @@ impl<'a> Reader<'a> {
         if list.len() > MAX_IMAGES {
             return Err(format!("more than {MAX_IMAGES} images"));
         }
+        self.same = (0..list.len()).collect();
         let mut left = MAX_IMAGE_BYTES;
+        let mut known: HashMap<(usize, usize), usize> = HashMap::new();
         for (i, img) in list.iter().enumerate() {
             let data = match index(&img["bufferView"]) {
                 Some(v) => self.view(v).and_then(|(d, _)| {
+                    let first = *known.entry((d.as_ptr() as usize, d.len())).or_insert(i);
+                    if first < i {
+                        self.same[i] = first;
+                        return Ok(self.model.images[first].clone());
+                    }
                     left = left.checked_sub(d.len()).ok_or("too much image data")?;
                     Ok(ImageData::Encoded(d.into()))
                 }),
@@ -259,6 +269,12 @@ impl<'a> Reader<'a> {
                 ImageData::Missing(e)
             });
             self.model.images.push(data);
+        }
+        let own = |i: usize| if self.same[i] == i { self.model.images[i].size() } else { None };
+        let sizes: Vec<(u32, u32)> = (0..self.model.images.len()).filter_map(own).collect();
+        self.model.image_side = fitting_side(&sizes);
+        if self.model.image_side < MAX_IMAGE_SIDE {
+            self.warn(format!("very large images: shown with at most {0} x {0} pixels", self.model.image_side));
         }
         Ok(())
     }
@@ -276,7 +292,7 @@ impl<'a> Reader<'a> {
             }
             let image = index(&pbr["baseColorTexture"]["index"])
                 .and_then(|t| index(&self.list("textures").get(t)?["source"]))
-                .filter(|&s| s < self.model.images.len());
+                .and_then(|s| self.same.get(s).copied());
             let color = floats::<4>(&pbr["baseColorFactor"]).unwrap_or([1.0; 4]).map(|c| c.clamp(0.0, 1.0) as f32);
             self.model.materials.push(ModelMaterial {
                 name,

@@ -73,12 +73,18 @@ struct Rehearsal {
 impl SceneRenderer {
     /// [`Self::set_shader_packs`] in the background: the picture stays as it is until [`Self::look_frame`] changes it.
     pub fn request_shader_packs(&mut self, list: Vec<ActivePack>) {
+        if !crate::MODS {
+            return;
+        }
         self.warm.packs = Some(list);
         self.warm.since.get_or_insert_with(Instant::now);
     }
 
     /// [`Self::set_improved`] in the background. Asked for in the same frame as other packs, both change at once.
     pub fn request_improved(&mut self, effects: u32) {
+        if !crate::MODS {
+            return;
+        }
         self.warm.improved = Some(effects & crate::improved::IMPROVED_ALL);
         self.warm.since.get_or_insert_with(Instant::now);
     }
@@ -322,10 +328,10 @@ fn triangle() -> RenderScene {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::renderer) mod tests {
     use super::*;
 
-    fn renderer() -> Option<(wgpu::Device, wgpu::Queue, SceneRenderer)> {
+    pub(in crate::renderer) fn renderer() -> Option<(wgpu::Device, wgpu::Queue, SceneRenderer)> {
         let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -341,7 +347,7 @@ mod tests {
     }
 
     /// A pack in the hdr slot that drives the TMVS chain; `body` ends its shader.
-    fn pack(name: &str, body: &str) -> ActivePack {
+    pub(in crate::renderer) fn pack(name: &str, body: &str) -> ActivePack {
         let keys = ["ShadowStrength", "LongShadows", "VolumetricLight", "GlobalIllumination", "Rain", "Wetness", "NeonTrail", "TAA", "GameHdr", "GameMaterials"];
         pack_with(name, body, &keys)
     }

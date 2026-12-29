@@ -1,0 +1,161 @@
+# one round, then out over the water
+to 345 304 speed 14
+to 368 325 speed 10
+shoot 1 368 100 384
+stop
+shoot 2 368 100 256
+gas 1
+through 368 900
+wait 0.3
+shoot 2 320 121 432
+through 368 900
+wait 5
+
+# three rounds from the middle of the hall, out of the lower row
+to 345 304 speed 14
+to 368 325 speed 10
+shoot 1 368 100 384
+stop
+shoot 2 368 100 256
+gas 1
+through 368 900
+through 368 900
+through 368 900
+wait 0.3
+shoot 2 320 121 432
+through 368 900
+wait 5
+
+# straight out of the wall up there, without any round
+to 345 304 speed 14
+to 368 325 speed 10
+shoot 1 368 100 384
+stop
+shoot 2 320 121 432
+through 368 900
+wait 5
+
+# across the hall and over its corner
+to 345 304 speed 14
+to 350 270 speed 8
+to 385 325 speed 15
+to 416 384
+gas 1
+wait 5
+
+# the walls of the second hall are too far away from the first
+to 345 304 speed 14
+to 390 360 speed 10
+to 395 370 speed 5 within 2
+stop
+shoot 1 752 60 512
+
+# from the landing over the edge towards the finish
+to 345 304 speed 14
+to 368 325 speed 10
+shoot 1 368 100 384
+stop
+shoot 2 368 100 256
+gas 1
+through 368 900
+through 368 900
+through 368 900
+through 368 900
+wait 0.3
+shoot 2 320 121 432
+through 368 900
+brake 1
+wait 0.15
+brake 0
+land
+to 620 432 speed 25 within 8
+try
+to 660 480 speed 20 within 6
+gas 1
+wait 5
+
+# two rounds in the second hall are not enough
+to 345 304 speed 14
+to 368 325 speed 10
+shoot 1 368 100 384
+stop
+shoot 2 368 100 256
+gas 1
+through 368 900
+through 368 900
+through 368 900
+through 368 900
+wait 0.3
+shoot 2 320 121 432
+through 368 900
+brake 1
+wait 0.15
+brake 0
+land
+to 620 432 speed 25 within 8
+to 690 432 speed 20
+try
+to 735 420 speed 14
+to 750 435 speed 10 within 3
+to 752 460 speed 8 within 3
+shoot 1 752 60 512
+stop
+shoot 2 752 60 384
+gas 1
+through 752 1200
+through 752 1200
+wait 0.3
+shoot 2 800 137 560
+through 752 1200
+wait 5
+
+# two rounds with the longest run-up and out of the upper row
+to 345 304 speed 14
+to 352 280 speed 8
+to 360 262 speed 7
+to 372 262 speed 6
+to 369 285 speed 6
+shoot 1 368 100 384
+stop
+shoot 2 368 100 256
+gas 1
+through 368 900
+through 368 900
+wait 0.1
+shoot 2 320 125 432
+through 368 900
+wait 5
+
+# one round in the second hall with the longest run-up and out of the upper row
+to 345 304 speed 14
+to 368 325 speed 10
+shoot 1 368 100 384
+stop
+shoot 2 368 100 256
+gas 1
+through 368 900
+through 368 900
+through 368 900
+through 368 900
+wait 0.3
+shoot 2 320 121 432
+through 368 900
+brake 1
+wait 0.15
+brake 0
+land
+to 620 432 speed 25 within 8
+to 690 432 speed 20
+try
+to 728 410 speed 10 within 3
+to 742 396 speed 7 within 3
+to 752 412 speed 6 within 3
+shoot 1 752 60 512
+stop
+shoot 2 752 60 384
+gas 1
+through 752 1200
+wait 0.1
+shoot 2 800 141 560
+through 752 1200
+wait 5

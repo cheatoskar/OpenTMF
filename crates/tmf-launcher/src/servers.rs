@@ -31,6 +31,7 @@ use tmf_mp::secure::{Id, Identity};
 use tmf_mp::udp::RemoteAdmin;
 
 use crate::cups::{Cups, Open, set_game};
+use crate::edition::{Edition, Half};
 use crate::router::{Firewall, Gateway, Reach, Router, firewall};
 use crate::thumbs::Thumbs;
 use crate::tracks::Tracks;
@@ -164,6 +165,8 @@ pub struct Form {
     pub points: String,
     pub password: String,
     pub needs_password: bool,
+    /// Only what the original game can play.
+    pub plain: bool,
 }
 
 impl Default for Form {
@@ -177,7 +180,7 @@ impl Default for Form {
 impl Form {
     pub fn of(settings: Settings) -> Form {
         let points = settings.game.points.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
-        Form { points, password: String::new(), needs_password: settings.has_password, settings }
+        Form { points, password: String::new(), needs_password: settings.has_password, plain: false, settings }
     }
 
     /// Loads a template: its add-ons and all settings; the tracks stay.
@@ -256,11 +259,23 @@ struct Kept {
     needs_password: bool,
     start_with_launcher: bool,
     last_joined: String,
+    /// What the server of the original half plays; `settings` has the one with mods.
+    original: Game,
+}
+
+/// The first card of the original half.
+fn plain_game() -> Game {
+    presets().into_iter().map(|p| p.game).find(is_plain).unwrap_or_default()
+}
+
+/// Rules the original game knows.
+pub fn is_plain(g: &Game) -> bool {
+    matches!(g.session, Mode::TimeAttack | Mode::Rounds) && g.modes == Modes::default()
 }
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { settings: Form::default().settings, tracks: Vec::new(), port: DEFAULT_PORT, address: String::new(), needs_password: false, start_with_launcher: false, last_joined: String::new() }
+        Kept { settings: Form::default().settings, tracks: Vec::new(), port: DEFAULT_PORT, address: String::new(), needs_password: false, start_with_launcher: false, last_joined: String::new(), original: plain_game() }
     }
 }
 
@@ -587,11 +602,13 @@ pub struct ServersState {
     key_id: Option<String>,
     dir: Option<PathBuf>,
     kept: Kept,
+    /// Game and allowed add-ons of the other half of the launcher.
+    other: (Game, Modes),
 }
 
 impl ServersState {
     pub fn new(shot: bool) -> ServersState {
-        let dir = if shot { None } else { tmf_paths::data_dir().map(|d| d.join("server")) };
+        let dir = if shot { None } else { tmf_paths::shared_dir().map(|d| d.join("server")) };
         let kept: Kept = dir
             .as_ref()
             .and_then(|d| std::fs::read(d.join("launcher.json")).ok())
@@ -636,8 +653,23 @@ impl ServersState {
             key_file: String::new(),
             key_id: None,
             dir,
+            other: (kept.original.clone(), Modes::default()),
             kept,
         }
+    }
+
+    /// Each half has a game of its own; everything else about the server is the same.
+    pub fn set_edition(&mut self, e: Edition) {
+        if self.form.plain != e.has_mods() {
+            return;
+        }
+        let s = &mut self.form.settings;
+        s.game.points = form::parse_points(&self.form.points).unwrap_or_default();
+        std::mem::swap(&mut s.game, &mut self.other.0);
+        std::mem::swap(&mut s.modes, &mut self.other.1);
+        self.form.points = s.game.points.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        self.form.plain = !e.has_mods();
+        self.tracks.filter = crate::tracks::Filter { plain: self.form.plain, ..Default::default() };
     }
 
     pub fn exe() -> PathBuf {
@@ -704,7 +736,7 @@ impl ServersState {
 
     /// Fills an empty list: with the first cup that is all here, else by lot.
     fn choose_tracks(&mut self) {
-        match self.cups.list.iter().position(|l| l.missing() == 0 && !l.cup.tracks.is_empty()) {
+        match self.cups.list.iter().position(|l| l.missing() == 0 && !l.cup.tracks.is_empty()).filter(|_| !self.form.plain) {
             Some(i) if self.form.settings.game.session == Mode::Cup => self.load_cup(i),
             Some(i) => self.chosen = Cups::read(&self.cups.list[i]).0,
             None => {}
@@ -740,7 +772,10 @@ impl ServersState {
         // The server's folder holds exactly the chosen tracks in their order.
         let g = &mut self.form.settings.game;
         (g.pick, g.tracks) = (Pick::InTurn, Vec::new());
-        let started = self.form.finish().and_then(|s| {
+        let started = self.form.finish().and_then(|mut s| {
+            if self.form.plain {
+                (s.modes, s.track3d) = (Modes::default(), false);
+            }
             let dir = self.dir.as_ref().ok_or("There is no folder for the server's data.")?;
             if self.chosen.is_empty() {
                 return Err("Choose at least one track.".to_string());
@@ -907,7 +942,7 @@ impl ServersState {
     /// Says whom to expect at this address; `None`: not the one known there, or no address, and the player is told.
     pub fn check(&mut self, address: &str, password: &str) -> Option<Invite> {
         let mut to = Invite::parse(address).map_err(|e| self.message = Some((false, e))).ok()?;
-        match tmf_paths::data_dir().map_or(Ok(None), |d| Known::load(&d).expected(&to)) {
+        match tmf_paths::shared_dir().map_or(Ok(None), |d| Known::load(&d).expected(&to)) {
             Ok(server) => {
                 to.server = server;
                 Some(to)
@@ -922,7 +957,7 @@ impl ServersState {
     /// The player trusts the new key; `Some`: joins with this address and password.
     pub fn trust_stranger(&mut self) -> Option<(String, String)> {
         let asked = self.stranger.take()?;
-        if let Err(e) = tmf_paths::data_dir().ok_or("no data folder".to_string()).and_then(|d| Known::load(&d).forget(&asked.who.address)) {
+        if let Err(e) = tmf_paths::shared_dir().ok_or("no data folder".to_string()).and_then(|d| Known::load(&d).forget(&asked.who.address)) {
             self.message = Some((false, e));
             return None;
         }
@@ -945,7 +980,7 @@ impl ServersState {
     pub fn export_key(&mut self) {
         let phrase = std::mem::take(&mut self.key_passphrase);
         let export = || {
-            let file = tmf_paths::data_dir().ok_or("no data folder")?.join("player-key-backup.txt");
+            let file = tmf_paths::shared_dir().ok_or("no data folder")?.join("player-key-backup.txt");
             write(&file, &tmf_mp::identity::export(&own_key()?, &phrase)?)?;
             Ok::<_, String>(file.display().to_string())
         };
@@ -964,7 +999,7 @@ impl ServersState {
                 return Err("this is no key backup".to_string());
             }
             let new = tmf_mp::identity::import(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?, &phrase)?;
-            let own = tmf_paths::data_dir().ok_or("no data folder")?.join(tmf_mp::identity::FILE);
+            let own = tmf_paths::shared_dir().ok_or("no data folder")?.join(tmf_mp::identity::FILE);
             let old = own_key()?;
             if old.id() != new.id() {
                 tmf_mp::identity::store(&own.with_extension(format!("before-{}.key", new.id().short())), &old)?;
@@ -1001,7 +1036,12 @@ impl ServersState {
         let mut settings = self.form.settings.clone();
         (settings.password, settings.has_password) = (None, false);
         settings.game.points = form::parse_points(&self.form.points).unwrap_or_default();
-        let now = Kept { settings, tracks: self.chosen.iter().map(|c| c.path.clone()).collect(), port: self.port, address: self.address.clone(), needs_password: self.form.needs_password, start_with_launcher: self.start_with_launcher, last_joined: self.last_joined.clone() };
+        let mut original = self.other.0.clone();
+        if self.form.plain {
+            original = std::mem::replace(&mut settings.game, self.other.0.clone());
+            settings.modes = self.other.1;
+        }
+        let now = Kept { settings, tracks: self.chosen.iter().map(|c| c.path.clone()).collect(), port: self.port, address: self.address.clone(), needs_password: self.form.needs_password, start_with_launcher: self.start_with_launcher, last_joined: self.last_joined.clone(), original };
         if now == self.kept {
             return;
         }
@@ -1039,7 +1079,7 @@ impl Asked {
 
 /// The player's key, the same file the game uses.
 fn own_key() -> Result<Identity, String> {
-    tmf_mp::identity::load_or_create(&tmf_paths::data_dir().ok_or("no data folder")?.join(tmf_mp::identity::FILE))
+    tmf_mp::identity::load_or_create(&tmf_paths::shared_dir().ok_or("no data folder")?.join(tmf_mp::identity::FILE))
 }
 
 /// A server elsewhere, over the encrypted connection of the game; the player's key is the one the game uses.
@@ -1054,9 +1094,10 @@ impl Remote {
             me: own_key()?,
             server: to.server,
             desk: true,
+            ..Default::default()
         };
         let admin = RemoteAdmin::connect(&to.address(), cfg, Some(code.trim()).filter(|c| !c.is_empty()))?;
-        if let Some(d) = tmf_paths::data_dir()
+        if let Some(d) = tmf_paths::shared_dir()
             && let Err(e) = Known::load(&d).learn(to, admin.server)
         {
             eprintln!("{e}");
@@ -1102,6 +1143,22 @@ mod tests {
         }
         assert_ne!(by_lot(&t, &kart, 3), by_lot(&t, &kart, 99));
         assert!(!by_lot(&t, &Game::default(), 3)[..circuits].iter().all(laps), "a time attack takes any");
+    }
+
+    #[test]
+    fn each_half_keeps_its_own_game() {
+        let mut s = ServersState::new(true);
+        let with_mods = s.form.settings.game.clone();
+        assert!(!is_plain(&with_mods));
+        s.set_edition(Edition::Mods);
+        assert_eq!(s.form.settings.game, with_mods);
+        s.set_edition(Edition::Original);
+        assert!(is_plain(&s.form.settings.game) && s.form.settings.modes == Modes::default() && s.form.plain);
+        (s.form.settings.name, s.form.settings.game.session) = ("Evening".into(), Mode::Rounds);
+        s.set_edition(Edition::Mods);
+        assert_eq!((&s.form.settings.game, s.form.settings.name.as_str()), (&with_mods, "Evening"));
+        s.set_edition(Edition::Original);
+        assert_eq!(s.form.settings.game.session, Mode::Rounds);
     }
 
     #[test]
@@ -1267,7 +1324,7 @@ mod tests {
 
     impl Driver {
         fn new(name: &str, port: u16, times: [Option<u32>; 4]) -> Driver {
-            let cfg = ClientConfig { name: name.into(), password: None, me: Identity::new(), server: None, desk: false };
+            let cfg = ClientConfig { name: name.into(), password: None, me: Identity::new(), ..Default::default() };
             let link = tmf_mp::udp::ClientHandle::connect(&format!("127.0.0.1:{port}"), cfg).unwrap();
             Driver { link, times, finish: None, me: None, starts: Vec::new(), results: Vec::new(), over: false }
         }
@@ -1307,7 +1364,7 @@ mod tests {
     fn a_real_server_plays_a_whole_cup() {
         let name = format!("{SERVER_EXE}{}", std::env::consts::EXE_SUFFIX);
         let exe = std::env::current_exe().unwrap().ancestors().map(|d| d.join(&name)).find(|p| p.is_file()).expect("opentmf-server is not built");
-        let dir = tmf_paths::data_dir().unwrap().join("server-test");
+        let dir = tmf_paths::shared_dir().unwrap().join("server-test");
         std::fs::create_dir_all(&dir).unwrap();
         let mut cups = Cups::new(None, Folders { game: tmf_paths::campaigns_dir(), ..Default::default() });
         cups.refresh(&Tracks::default());
@@ -1315,7 +1372,8 @@ mod tests {
         let (first, second) = (read(0).0, read(1).0);
         assert_eq!((first.len(), second.len()), (4, 4));
         let mut form = Form::default();
-        set_game(&mut form.settings.game, first.len(), None);
+        // The tracks have up to 60 laps.
+        set_game(&mut form.settings.game, first.len(), Some(1));
         let mut h = Home::start(&dir, &exe, &form.finish().unwrap(), 23697, &first).unwrap();
         let wait = |h: &mut Home, done: &dyn Fn(&Connection) -> bool| {
             let start = Instant::now();
@@ -1333,10 +1391,10 @@ mod tests {
         assert_eq!(titles, second.iter().map(|t| t.title.as_str()).collect::<Vec<_>>());
         assert_eq!(tracks.len(), 8);
 
-        // Two players drive all four races of it, with items.
+        // Two players drive all four races of it, with items. The server takes no time below half of the author's.
         assert!(played.modes.items && played.points.is_empty());
-        let mut all = [Driver::new("Ada", 23697, [Some(1500), Some(1800), None, Some(1500)]), Driver::new("Bob", 23697, [Some(1800), Some(1500), Some(1500), Some(1800)])];
-        let end = Instant::now() + Duration::from_secs(240);
+        let mut all = [Driver::new("Ada", 23697, [Some(60_000), Some(60_300), None, Some(60_000)]), Driver::new("Bob", 23697, [Some(60_300), Some(60_000), Some(60_000), Some(60_300)])];
+        let end = Instant::now() + Duration::from_secs(600);
         let mut started = false;
         while !all.iter().all(|d| d.over) {
             assert!(!h.poll() && h.connection.error.is_none() && Instant::now() < end, "{:?} {:?}", h.connection.error, h.lines);

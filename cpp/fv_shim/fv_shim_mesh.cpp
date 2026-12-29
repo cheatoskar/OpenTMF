@@ -1,5 +1,5 @@
 // Collision mesh of the caller in place of the loaded map's (experiment `track3d`), through the hook of
-// cpp/fv_patches/track3d-static-models.patch.
+// cpp/fv_patches/track3d-static-models.patch, and own blocks beside the map's (zworld-own-blocks.patch).
 #include "fv_shim_internal.h"
 
 #include "engine/physics/geometry/gm_surface.h"
@@ -99,7 +99,7 @@ CMwNodRef<CPlugSolid> BuildChunk(const FvStaticMesh &source, std::size_t begin, 
     return solid;
 }
 
-int32_t CheckMesh(const FvStaticMesh &m) {
+int32_t CheckMesh(const FvStaticMesh &m, bool added) {
     if (m.positions == nullptr || m.indices == nullptr || m.surfaces == nullptr || m.chunk_ends == nullptr ||
         m.vertex_count == 0u || m.triangle_count == 0u || m.chunk_count == 0u) {
         return Fail(FV_ERR_INVALID_ARGUMENT, "static mesh: empty or NULL array");
@@ -129,6 +129,7 @@ int32_t CheckMesh(const FvStaticMesh &m) {
             }
         }
     }
+    if (added) return FV_OK;
     if (!ValidVector(m.spawn_basis_x, 1.001f) || !ValidVector(m.spawn_basis_y, 1.001f) ||
         !ValidVector(m.spawn_basis_z, 1.001f) || !ValidVector(m.spawn_translation, kMaxCoordinate)) {
         return Fail(FV_ERR_OUT_OF_RANGE, "static mesh: start pose not usable");
@@ -136,17 +137,13 @@ int32_t CheckMesh(const FvStaticMesh &m) {
     return FV_OK;
 }
 
-}  // namespace
-
-extern "C" {
-
-FV_API int32_t fv_set_static_mesh(const FvStaticMesh *mesh) {
-    FV_GUARD_BEGIN
+int32_t SetMesh(const FvStaticMesh *mesh, bool added) {
     ClearOverride();
     if (mesh == nullptr) return FV_OK;
-    if (const int32_t code = CheckMesh(*mesh); code != FV_OK) return code;
+    if (const int32_t code = CheckMesh(*mesh, added); code != FV_OK) return code;
 
     auto pending = std::make_unique<StaticSceneOverride>();
+    pending->added = added;
     GmIso4 identity;
     identity.SetIdentity();
     if (!pending->models.Reserve(mesh->chunk_count)) return Fail(FV_ERR_ALLOCATION, "out of memory");
@@ -161,15 +158,32 @@ FV_API int32_t fv_set_static_mesh(const FvStaticMesh *mesh) {
         }
         begin = end;
     }
-    // GmMat3::basisX/Y/Z are the world directions of the local axes (GmIso4::GetDir returns basisZ).
-    const auto vec = [](const float *v) { return GmVec3{v[0], v[1], v[2]}; };
-    pending->spawn.rotation.basisX = vec(mesh->spawn_basis_x);
-    pending->spawn.rotation.basisY = vec(mesh->spawn_basis_y);
-    pending->spawn.rotation.basisZ = vec(mesh->spawn_basis_z);
-    pending->spawn.translation = vec(mesh->spawn_translation);
+    if (!added) {
+        // GmMat3::basisX/Y/Z are the world directions of the local axes (GmIso4::GetDir returns basisZ).
+        const auto vec = [](const float *v) { return GmVec3{v[0], v[1], v[2]}; };
+        pending->spawn.rotation.basisX = vec(mesh->spawn_basis_x);
+        pending->spawn.rotation.basisY = vec(mesh->spawn_basis_y);
+        pending->spawn.rotation.basisZ = vec(mesh->spawn_basis_z);
+        pending->spawn.translation = vec(mesh->spawn_translation);
+    }
     PendingOverride() = std::move(pending);
     t_staticSceneOverride = PendingOverride().get();
     return FV_OK;
+}
+
+}  // namespace
+
+extern "C" {
+
+FV_API int32_t fv_set_static_mesh(const FvStaticMesh *mesh) {
+    FV_GUARD_BEGIN
+    return SetMesh(mesh, false);
+    FV_GUARD_END
+}
+
+FV_API int32_t fv_add_static_mesh(const FvStaticMesh *mesh) {
+    FV_GUARD_BEGIN
+    return SetMesh(mesh, true);
     FV_GUARD_END
 }
 

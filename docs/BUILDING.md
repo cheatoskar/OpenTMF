@@ -19,7 +19,7 @@ decompressor with the MIT-licensed [lzokay](https://github.com/AxioDL/lzokay); n
 ### Linux / macOS
 
 ```sh
-# Debian/Ubuntu: sudo apt install cmake ninja-build pkg-config libssl-dev zlib1g-dev g++
+# Debian/Ubuntu: sudo apt install cmake ninja-build pkg-config libssl-dev zlib1g-dev g++ clang   (g++ below 16 fails)
 # macOS:         brew install cmake ninja pkg-config openssl@3
 export TMF_FV_DIST="$PWD/target/fv-dist"
 bash scripts/build-fv.sh --fetch
@@ -49,11 +49,12 @@ Output in `target\fv-build\dist` (override with `-BuildDir` or `TMF_FV_BUILD_DIR
 
 ```sh
 export TMF_FV_DIST=<folder from step 1>          # PowerShell: $env:TMF_FV_DIST = "..."
-cargo build --release -p tmf-client --features fv
+cargo build --release -p tmf-client --features fv        # Original
+cargo build --release -p tmf-client-mods --features fv   # with mods, in a call of its own
 ```
 
 The build script of `tmf-physics-sys` copies the physics library next to the binaries
-(`target/release/`). Without `--features fv` the client builds with a mock simulation instead of the real physics and
+(`target/release/`). It stops if the library was built from another version of the shim: then repeat step 1. Without `--features fv` the client builds with a mock simulation instead of the real physics and
 without game textures (development only).
 
 Linux needs the usual windowing and audio development packages:
@@ -61,6 +62,10 @@ Linux needs the usual windowing and audio development packages:
 
 Other binaries: `tmf-editor-app` (track editor), `tmf-launcher` (settings launcher), `replay-check`,
 `corpus-check` (physics verification), `render-bench` in `tmf-render` (benchmark, `--features fv`).
+
+Packages: `bash scripts/release/make_unix.sh <folder>` (Linux x86_64, macOS arm64) and `scripts/release/make_zip.ps1`
+(Windows). `OPENTMF_LIST="name#key"` in the environment builds in a list of public servers, see
+[PUBLIC-SERVER.md](PUBLIC-SERVER.md); the scripts warn when it is missing.
 
 ## 3. Tests
 

@@ -1,0 +1,15 @@
+diff --git a/src/engine/game/replay_challenge_map_input.cpp b/src/engine/game/replay_challenge_map_input.cpp
+--- a/src/engine/game/replay_challenge_map_input.cpp
++++ b/src/engine/game/replay_challenge_map_input.cpp
+@@ -176,6 +176,11 @@ bool ReplayDecorationSizeMatchesMap(
+         const CGameCtnReplayMapInput &mapInput,
+         const GmNat3 &decorationSize) {
+     const GmNat3 &serializedSize = mapInput.Size();
++    // Every cell gets a block, and block coordinates are bytes.
++    constexpr auto MostCells = 256u;
++    if (serializedSize.x > MostCells || serializedSize.z > MostCells) {
++        return false;
++    }
+     return (serializedSize.x == decorationSize.x &&
+             serializedSize.y == decorationSize.y &&
+             serializedSize.z == decorationSize.z) ||

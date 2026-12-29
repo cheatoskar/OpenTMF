@@ -308,6 +308,8 @@ fn reads_every_vehicle_struct() {
         let stand_in = EmitterTable::stand_in(v);
         eprintln!("{v:?}: {} emitters, lights {:?}", t.emitters.len(), t.lights);
         assert_eq!(t.emitters.len(), stand_in.emitters.len(), "{v:?}");
+        let sliding = |t: &EmitterTable| t.emitters.iter().map(|e| e.needs_sliding).collect::<Vec<_>>();
+        assert_eq!(sliding(&t), sliding(&stand_in), "{v:?}");
         for (a, b) in t.emitters.iter().zip(&stand_in.emitters) {
             assert_eq!(a.kind, b.kind);
             assert_eq!(a.wheel, b.wheel);

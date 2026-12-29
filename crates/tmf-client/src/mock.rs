@@ -135,6 +135,7 @@ impl MockSimulation {
                 gear: 1,
                 rpm: 3000.0 + self.speed.abs() * 60.0,
                 wheel_contact: [true; 4],
+                burnout: false,
             },
             car_ellipsoids: ellipsoids,
             checkpoints_collected: self.checkpoints,

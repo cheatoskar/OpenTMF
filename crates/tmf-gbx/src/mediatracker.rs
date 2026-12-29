@@ -121,9 +121,34 @@ pub fn media_inventory(bytes: &[u8]) -> Result<MediaInventory, Error> {
     Ok(inv)
 }
 
-/// Old (TMO-era) ids `0x24xxx000` map onto the engine 0x03 ids.
-fn normalize(class: u32) -> u32 {
-    if class >> 20 == 0x240 { (class & 0x000F_FFFF) | 0x0300_0000 } else { class }
+/// Old class ids of the media nodes (tracks up to game version 0.1.9) and the current ones, from the class id table of
+/// the exe. A chunk keeps its number: 0x24061001 is chunk 0x03078001.
+const OLD_CLASSES: &[(u32, u32)] = &[
+    (0x2400_3000, 0x0304_3000),
+    (0x2403_F000, 0x0309_3000),
+    (0x2407_E000, 0x0309_3000),
+    (0x2406_1000, TRACK),
+    (0x2406_6000, 0x0308_5000),
+    (0x2406_7000, 0x030A_2000),
+    (0x2406_8000, 0x030A_8000),
+    (0x2406_B000, 0x0308_2000),
+    (0x2406_D000, 0x0308_4000),
+    (0x2406_F000, 0x030A_7000),
+    (0x2407_5000, 0x030A_9000),
+    (0x2407_6000, CLIP),
+    (0x2407_7000, CLIP_GROUP),
+    (0x2408_1000, 0x030A_5000),
+    (0x2408_8000, 0x030A_4000),
+];
+
+fn normalize(id: u32) -> u32 {
+    if id >> 20 != 0x240 {
+        return id;
+    }
+    match OLD_CLASSES.iter().find(|(old, _)| *old == id & 0xFFFF_F000) {
+        Some((_, new)) => new | (id & 0xFFF),
+        None => (id & 0x000F_FFFF) | 0x0300_0000,
+    }
 }
 
 fn embedded_gbx_offsets(body: &[u8]) -> Vec<usize> {
@@ -924,15 +949,22 @@ fn lookback_strings(body: &[u8]) -> Vec<(usize, String)> {
     out
 }
 
+/// The older chunks here and below: `Chunk` of the clip analysis of the original executable, game camera
+/// analysis of the original executable and custom analysis of the original executable in the exe.
 fn read_group_body(r: &mut Reader<'_>, _class: u32) -> Result<ClipGroup, Error> {
     let mut g = ClipGroup::default();
     r.chunks(CLIP_GROUP, |r, id| {
-        if id != 0x0307_A003 {
+        if !matches!(id, 0x0307_A002 | 0x0307_A003) {
             return Ok(false);
         }
         r.expect(10)?;
         g.clips = r.list(4, |r| Ok(r.node(&[CLIP], read_clip_body)?.unwrap_or_default()))?;
-        g.triggers = r.list(28, |r| {
+        g.triggers = r.list(20, |r| {
+            if id == 0x0307_A002 {
+                let coords = r.list(12, |r| Ok([r.i32()?, r.i32()?, r.i32()?]))?;
+                let unknown = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+                return Ok(ClipTrigger { coords, unknown, ..Default::default() });
+            }
             let unknown = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
             let condition = r.u32()?;
             let condition_value = r.f32()?;
@@ -951,7 +983,7 @@ fn read_clip_body(r: &mut Reader<'_>, _class: u32) -> Result<Clip, Error> {
             0x0307_9004 => {
                 r.u32()?;
             }
-            0x0307_9005 => {
+            0x0307_9003 | 0x0307_9005 => {
                 r.expect(10)?;
                 clip.tracks = r.list(4, |r| Ok(r.node(&[TRACK], read_track_body)?.unwrap_or_default()))?;
                 clip.name = r.string()?;
@@ -975,6 +1007,11 @@ fn read_track_body(r: &mut Reader<'_>, _class: u32) -> Result<Track, Error> {
                 // Unused word; uninitialised memory (0xCCCCCCCC) in GameData.
                 t.extra[0] = r.u32()?;
             }
+            0x0307_8002 => {
+                // A track with a music effect block plays on, whatever the file says.
+                t.keep_playing = r.bool()? || t.blocks.iter().any(|b| matches!(b, Block::MusicEffect { .. }));
+            }
+            0x0307_8003 => t.extra[1] = r.u32()?,
             0x0307_8004 => {
                 t.keep_playing = r.bool()?;
                 t.extra[1] = r.u32()?;
@@ -1076,16 +1113,31 @@ fn skip_inline_ghost(r: &mut Reader<'_>) -> Result<Vec<u8>, Error> {
     Err(Error::Truncated(r.c.pos))
 }
 
+/// Older blocks hold the camera's place in the car's list instead of its name; the exe puts the name in once the car is
+/// there and takes the first camera for a place the list does not have. The lists of StadiumCar and CoastCar.
+fn numbered_camera(place: i32) -> &'static str {
+    match place {
+        -1 => "<Default>",
+        1 => "Close",
+        2 => "Internal",
+        _ => "Behind",
+    }
+}
+
 fn read_block_body(r: &mut Reader<'_>, class: u32) -> Result<Block, Error> {
     let mut block = None;
     let mut text_color = [1.0; 3];
     let mut sound = Sound::default();
     r.chunks(class, |r, id| {
         let b = match (class, id) {
-            (0x030A_2000, 0x030A_2005) => Block::CameraCustom { keys: r.list(96, |r| read_camera_key(r, false))? },
+            (0x030A_2000, 0x030A_2002 | 0x030A_2005) => Block::CameraCustom { keys: r.list(96, |r| read_camera_key(r, false))? },
             (0x030A_1000, 0x030A_1002) => Block::CameraPath { keys: r.list(80, |r| read_camera_key(r, true))? },
             (0x0308_4000, 0x0308_4003) => {
                 Block::CameraGame { start: r.f32()?, end: r.f32()?, camera: r.id()?, clip_ent_id: r.i32()? }
+            }
+            (0x0308_4000, 0x0308_4001) => {
+                let (start, end) = (r.f32()?, r.f32()?);
+                Block::CameraGame { start, end, camera: numbered_camera(r.i32()?).into(), clip_ent_id: r.i32()? }
             }
             (0x030A_B000, 0x030A_B000) => Block::Fade {
                 keys: r.list(8, |r| Ok(FadeKey { time: r.f32()?, opacity: r.f32()? }))?,
@@ -1287,6 +1339,37 @@ mod tests {
     }
 
     #[test]
+    fn decodes_a_clip_group_of_an_old_track() {
+        let mut b = Vec::new();
+        // As in IslandC1: no intro, a group of one clip with one camera track, no clip at the end.
+        for x in [0x2400_3021, u32::MAX, 3, 0x2407_7000, 0x2407_7002, 10, 1, 4, 0x2407_6000, 0x2407_6003, 10, 1, 5, 0x2406_1000, 0x2406_1001, 1] {
+            w(&mut b, x);
+        }
+        b.push(b'T');
+        for x in [10, 1, 6, 0x2406_D000, 0x2406_D001, 0, 3f32.to_bits(), 2, 7, crate::gbx::FACADE, 0x2406_9000] {
+            w(&mut b, x);
+        }
+        for x in [0x2406_1002, 1, 0x2406_1003, 2, crate::gbx::FACADE, 4] {
+            w(&mut b, x);
+        }
+        b.extend_from_slice(b"Clip");
+        for x in [0x2407_6004, u32::MAX, crate::gbx::FACADE] {
+            w(&mut b, x);
+        }
+        for x in [1, 2, 10, 5, 11, 10, 5, 12, 9, 9, 9, 0, crate::gbx::FACADE, u32::MAX] {
+            w(&mut b, x);
+        }
+        let m = challenge_clips(&b).unwrap().unwrap();
+        assert!(m.intro.is_none() && m.end_race.is_none());
+        let g = m.in_game.unwrap();
+        assert_eq!(g.triggers, [ClipTrigger { coords: vec![[10, 5, 11], [10, 5, 12]], unknown: [9, 9, 9, 0], ..Default::default() }]);
+        let t = &g.clips[0].tracks[0];
+        assert_eq!((g.clips[0].name.as_str(), t.name.as_str(), t.keep_playing, t.extra[1]), ("Clip", "T", true, 2));
+        assert_eq!(t.blocks, [Block::CameraGame { start: 0.0, end: 3.0, camera: "Internal".into(), clip_ent_id: 7 }]);
+        assert_eq!([-1, 0, 1, 2, 3].map(numbered_camera), ["<Default>", "Behind", "Close", "Internal", "Behind"]);
+    }
+
+    #[test]
     fn clip_file_root_has_no_inline_header() {
         let mut b = Vec::new();
         for x in [CLIP | 0x0D, 0, 10, 1, 1, TRACK, TRACK | 1, crate::gbx::FACADE] {
@@ -1431,7 +1514,10 @@ mod real_data {
         let mut per_class: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
         let (mut clips_ok, mut clips_bad, mut files_ok, mut files_bad, mut with_media) = (0, 0, 0, 0, 0);
         let (mut groups, mut triggers, mut first_error, mut tree_clips, mut tree_blocks) = (0, 0, None, 0, 0);
+        let mut old = 0;
+        let mut unread = std::collections::BTreeSet::new();
         for f in &files {
+            let file = f.file_name().unwrap_or_default().to_string_lossy();
             let Ok(bytes) = std::fs::read(f) else { continue };
             match media_clips(&bytes) {
                 Ok(m) => {
@@ -1458,7 +1544,9 @@ mod real_data {
             if let (Ok(m), Ok(inv)) = (media_clips(&bytes), media_inventory(&bytes)) {
                 let n = [&m.intro, &m.podium, &m.root, &m.replay].into_iter().flatten().count()
                     + [&m.in_game, &m.end_race].into_iter().flatten().map(|g| g.clips.len()).sum::<usize>();
-                assert_eq!(n, inv.clips.len());
+                if n != inv.clips.len() {
+                    unread.insert(file.to_string());
+                }
             }
             let mut bodies = vec![(gbx.body.clone(), gbx.header.num_nodes, normalize(gbx.header.class_id))];
             for at in embedded_gbx_offsets(&gbx.body) {
@@ -1466,6 +1554,7 @@ mod real_data {
                     bodies.push((inner.body.clone(), inner.header.num_nodes, normalize(inner.header.class_id)));
                 }
             }
+            old += usize::from(bodies.iter().any(|(b, ..)| b.windows(4).any(|w| w == 0x2407_7002u32.to_le_bytes())));
             for (body, nodes, root) in bodies {
                 let inv = scan_body(&body, nodes, root);
                 for c in &inv.clips {
@@ -1476,6 +1565,7 @@ mod real_data {
                         Ok(_) => clips_ok += 1,
                         Err(e) => {
                             clips_bad += 1;
+                            unread.insert(file.to_string());
                             first_error.get_or_insert(e.to_string());
                         }
                     }
@@ -1486,12 +1576,15 @@ mod real_data {
                         Ok(_) => e.0 += 1,
                         Err(err) => {
                             e.1 += 1;
+                            unread.insert(file.to_string());
                             first_error.get_or_insert(err.to_string());
                         }
                     }
                 }
             }
         }
+        println!("tracks and replays with clips in old chunks: {old}");
+        assert!(old >= 34, "{old}");
         println!("files: {files_ok} decoded, {files_bad} failed, {with_media} with media; groups {groups}, triggers {triggers}, clips {tree_clips}, blocks {tree_blocks}");
         println!("clips (standalone): {clips_ok} ok, {clips_bad} failed");
         for (class, (ok, bad)) in &per_class {
@@ -1500,7 +1593,7 @@ mod real_data {
         if let Some(e) = first_error {
             println!("first error: {e}");
         }
-        assert_eq!(files_bad + clips_bad, 0);
-        assert!(per_class.values().all(|(_, bad)| *bad == 0));
+        // Its own clip lies in the chunk of its game version (`tmf_replay::clip::read_old_clip`).
+        assert_eq!((files_bad, unread.iter().map(String::as_str).collect::<Vec<_>>()), (0, vec!["Bench.Replay.Gbx"]));
     }
 }

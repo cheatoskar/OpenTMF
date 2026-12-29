@@ -22,7 +22,7 @@ pub use glam;
 pub use history::History;
 pub use items::{Bar, Item, Plan, forward_of, heading_of, left_of, named_modes};
 pub use road::{edges, grid_behind};
-pub use shapes::{Boxes, Look, shape};
+pub use shapes::{Boxes, Look, link, no_room, shape};
 pub use text::Text;
 pub use tool::{Placer, Sizes, Tool};
 pub use view::View;

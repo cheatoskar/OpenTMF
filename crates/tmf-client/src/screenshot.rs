@@ -15,19 +15,11 @@ pub fn default_dir() -> PathBuf {
     Path::new("story").join("shots")
 }
 
+pub use tmf_editor_app::shot::next_bmp_path;
+
 /// Folder of the screenshot key: `<data>/screenshots`.
 pub fn key_dir() -> PathBuf {
-    tmf_paths::data_dir().map_or_else(default_dir, |d| d.join("screenshots"))
-}
-
-/// The game numbers its files `ScreenShot01.bmp`, `ScreenShot02.bmp`, ...
-pub fn bmp_name(n: u32) -> String {
-    format!("ScreenShot{n:02}.bmp")
-}
-
-/// First free `ScreenShotNN.bmp` in `dir`.
-pub fn next_bmp_path(dir: &Path) -> PathBuf {
-    (1..).map(|n| dir.join(bmp_name(n))).find(|p| !p.exists()).unwrap_or_else(|| dir.join(bmp_name(1)))
+    tmf_editor_app::shot::dir().unwrap_or_else(default_dir)
 }
 
 pub fn key_path() -> PathBuf {
@@ -38,34 +30,8 @@ pub fn timestamped_name(t: [u32; 6]) -> String {
     format!("shot-{:04}{:02}{:02}-{:02}{:02}{:02}.png", t[0], t[1], t[2], t[3], t[4], t[5])
 }
 
-/// BMP as the game writes it: BITMAPINFOHEADER, 32 bpp BI_RGB, positive height (bottom-up), 2834 px/m.
 pub fn encode_bmp(shot: &Screenshot) -> Vec<u8> {
-    let (w, h) = (shot.width as usize, shot.height as usize);
-    let pixels = w * h * 4;
-    let mut out = Vec::with_capacity(54 + pixels);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&((54 + pixels + 2) as u32).to_le_bytes());
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&54u32.to_le_bytes());
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&shot.width.to_le_bytes());
-    out.extend_from_slice(&shot.height.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    // The game leaves compression and image size at 0.
-    out.extend_from_slice(&[0; 8]);
-    out.extend_from_slice(&2834u32.to_le_bytes());
-    out.extend_from_slice(&2834u32.to_le_bytes());
-    out.extend_from_slice(&[0; 8]);
-    debug_assert_eq!(h * w * 4, pixels);
-    for row in shot.rgba.chunks_exact(w * 4).rev() {
-        for px in row.as_chunks::<4>().0 {
-            out.extend_from_slice(&[px[2], px[1], px[0], 255]);
-        }
-    }
-    // The game's files end with two zero bytes (rows of 4-byte pixels, file padded to 4 + 2).
-    out.extend_from_slice(&[0, 0]);
-    out
+    tmf_editor_app::shot::encode_bmp(shot.width, shot.height, &shot.rgba)
 }
 
 pub fn unique_path(dir: &Path, name: &str) -> PathBuf {

@@ -18,8 +18,9 @@ use tmf_scene::{
 use crate::interp::{self, InterpolatedCar};
 use crate::mod_tape::{Pedals, motion_of, unpack};
 use crate::modes::{Modes, Shown};
-use crate::portal::Rigid;
-use crate::portal_sim::{Jumps, Shared, lock, moved_frame};
+use crate::modes::portal::Rigid;
+use crate::modes::portal::sim::{Jumps, Shared, lock, moved_frame};
+use crate::modes::portal::view::{Cuts, draw_halves};
 use crate::sim_thread::{Frame, cam_index};
 
 /// A record that is watched.
@@ -56,11 +57,16 @@ pub fn current(file: Option<&Path>) -> Option<Arc<Show>> {
 
 #[cfg(feature = "fv")]
 fn read(file: &Path) -> Option<Result<Run, String>> {
-    let f = tmf_replay::ReplayFile::read_path(file).ok()?;
-    let record = tmf_replay::mod_run::record(&f)?;
+    record(&tmf_replay::ReplayFile::read_path(file).ok()?)
+}
+
+/// The record in a replay; `None`: an ordinary one.
+#[cfg(feature = "fv")]
+pub fn record(f: &tmf_replay::ReplayFile) -> Option<Result<Run, String>> {
+    let record = tmf_replay::mod_run::record(f)?;
     Some(record.map_err(|e| e.to_string()).and_then(|b| Run::from_bytes(&b)).and_then(|r| {
         // Later versions may append words, never leave some out.
-        if r.words < crate::mod_tape::WORDS { Err("the record of the race is damaged".into()) } else { Ok(r) }
+        if r.words < crate::mod_tape::MIN_WORDS { Err("the record of the race is damaged".into()) } else { Ok(r) }
     }))
 }
 
@@ -72,6 +78,11 @@ fn read(_: &Path) -> Option<Result<Run, String>> {
 impl Show {
     pub fn of(run: Run) -> Show {
         Show { file: PathBuf::new(), run, modes: RaceModes::default(), follow: AtomicUsize::new(0), jumps: Jumps::default() }
+    }
+
+    /// Players the race had for its modes, also if only one was recorded.
+    pub fn raced(&self) -> usize {
+        crate::mod_tape::players_of(&self.run)
     }
 
     pub fn follow(&self) -> usize {
@@ -275,16 +286,20 @@ impl Played {
     }
 
     /// The cars that are not followed, with their players. `cars`: model of each player.
-    pub fn draw_cars<'a>(&'a self, model: impl Fn(usize) -> Option<&'a CarHandle>, tilt: bool, out: &mut Vec<DynamicObject>) -> impl Iterator<Item = (usize, Vec3)> + 'a {
+    pub fn draw_cars<'a>(&'a self, model: impl Fn(usize) -> Option<&'a CarHandle>, tilt: bool, out: &mut Vec<DynamicObject>, cuts: &mut Cuts) -> impl Iterator<Item = (usize, Vec3)> + 'a {
         let follow = self.show.follow();
         for (k, car) in self.cars.iter().enumerate().filter(|(k, _)| *k != follow) {
+            let first = out.len();
             crate::split::push_car(model(k), car, tilt, out);
+            if car.in_portal {
+                draw_halves(&self.portals, &car.car, first, out, cuts);
+            }
         }
         self.cars.iter().enumerate().filter(move |(k, _)| *k != follow).map(|(k, c)| (k, Vec3::from_array(c.car.position)))
     }
 
     /// Fire, smoke and sparks of the last [`Played::draw_modes`].
-    pub fn puffs(&self) -> Option<&crate::item_fx::Puffs> {
+    pub fn puffs(&self) -> Option<&crate::modes::items::fx::Puffs> {
         self.modes.as_ref()?.0.puffs()
     }
 
@@ -292,6 +307,7 @@ impl Played {
     pub fn draw_modes(&mut self, now: Instant, alpha: f32, out: &mut Vec<DynamicObject>) {
         if let Some((m, _)) = &mut self.modes {
             m.follow(self.show.follow());
+            m.set_slot(&self.show.run, self.at);
             let cars: Vec<_> = self.cars.iter().map(|c| &c.car).collect();
             m.frame(now, alpha, &cars, std::slice::from_mut(out));
         }

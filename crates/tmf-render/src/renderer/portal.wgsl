@@ -8,7 +8,7 @@ struct QIn {
     @location(0) center: vec4<f32>,
     @location(1) right: vec4<f32>,
     @location(2) up: vec4<f32>,
-    // w: 0 ring, 1 closed, 2 view
+    // w: 0 ring, 1 closed, 2 view, 3 faint (glow only)
     @location(3) color: vec4<f32>,
     // x: rim (0 plain, 1 the pair's other end, 2 dashed), y: number of marks
     @location(4) rim: vec4<f32>,
@@ -25,10 +25,15 @@ struct QOut {
 // The glow reaches this far beyond the opening.
 const GLOW: f32 = 1.45;
 
-fn corner(vi: u32, q: QIn, size: f32) -> QOut {
+// Everything here lies in the plane of a surface: a ring over a portal and the glow over both are a little nearer (depth is
+// about near / distance, so the factor moves nothing on the screen).
+const NEARER: f32 = 1e-4;
+
+fn corner(vi: u32, q: QIn, size: f32, over: f32) -> QOut {
     let at = (vec2<f32>(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0) * size;
     var o: QOut;
     o.clip = g.view_proj * vec4<f32>(q.center.xyz + q.right.xyz * at.x + q.up.xyz * at.y, 1.0);
+    o.clip.z *= 1.0 + NEARER * (over + select(0.0, 2.0, q.color.w == 0.0));
     o.at = at;
     o.color = q.color;
     o.rim = q.rim;
@@ -38,12 +43,12 @@ fn corner(vi: u32, q: QIn, size: f32) -> QOut {
 
 @vertex
 fn vs_portal(@builtin(vertex_index) vi: u32, q: QIn) -> QOut {
-    return corner(vi, q, 1.0);
+    return corner(vi, q, 1.0, 0.0);
 }
 
 @vertex
 fn vs_glow(@builtin(vertex_index) vi: u32, q: QIn) -> QOut {
-    return corner(vi, q, GLOW);
+    return corner(vi, q, GLOW, 1.0);
 }
 
 fn hash(p: vec2<f32>) -> f32 {
@@ -152,6 +157,10 @@ fn fs_glow(i: QOut) -> QFrag {
     var k = into * (0.42 * out * out * (0.5 + heat) + 0.5 * tight);
     if (i.color.w == 0.0) {
         k *= 0.4;
+    }
+    if (i.color.w == 3.0) {
+        let inner = 0.955 - 0.085 * heat;
+        k = 0.3 * k + 0.45 * smoothstep(inner - 0.03, inner + 0.01, r) * smoothstep(1.01, 0.99, r);
     }
     if (k < 0.004) {
         discard;

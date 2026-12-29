@@ -40,6 +40,8 @@ pub struct RaceHud {
     /// attempt some ticks later.
     pub splits: u32,
     pub split_ms: u32,
+    /// Time of the newest split since the last lap line, from the second lap on.
+    pub split_lap_ms: Option<u32>,
 }
 
 impl RaceHud {
@@ -110,7 +112,7 @@ impl RaceTracker {
         self.last_tick = Some(s.tick);
         self.last_time_ms = time;
         self.checkpoints_total = s.checkpoints_total;
-        self.stunts_score = s.stunts_score.map(|p| self.stunts_points(p, time));
+        self.stunts_score = s.stunts_score;
         if self.result.is_some() {
             return events;
         }
@@ -144,7 +146,7 @@ impl RaceTracker {
                 mode: self.rules.mode,
                 finish_time_ms: Some(f),
                 respawns: self.respawns,
-                stunts_score: s.stunts_score.map(|p| self.stunts_points(p, f)),
+                stunts_score: s.stunts_score,
                 laps: self.lap_times.clone(),
                 splits: self.splits.clone(),
             };
@@ -152,16 +154,6 @@ impl RaceTracker {
             events.push(RaceEvent::Finished(result));
         }
         events
-    }
-
-    /// Stunts loses one point per full 100 ms past the time limit; FV reports the raw score. Measured on the 21
-    /// United Stunts author replays: the five finishing 310–4120 ms late have exactly `(finish - limit) / 100`
-    /// points less in the ghost than FV's score, the 15 in time the same (NOTIZEN.md).
-    fn stunts_points(&self, raw: u32, time_ms: u32) -> u32 {
-        match self.rules.time_limit_ms {
-            Some(limit) if self.rules.mode == GameMode::Stunts => raw.saturating_sub(time_ms.saturating_sub(limit) / 100),
-            _ => raw,
-        }
     }
 
     fn reset(&mut self) {
@@ -225,6 +217,7 @@ impl RaceTracker {
             finished,
             splits: self.splits.len() as u32,
             split_ms: self.splits.last().map_or(0, |s| s.race_time_ms),
+            split_lap_ms: self.splits.last().filter(|s| s.lap > 0).map(|s| s.lap_time_ms),
         }
     }
 }
@@ -327,33 +320,21 @@ mod tests {
         s.stunts_score = Some(42);
         t.observe(&s);
         let hud = t.hud();
-        assert_eq!((hud.stunts_score, hud.stunts_time_left_ms), (Some(32), Some(-1000)), "1 s late: 10 points off");
+        assert_eq!((hud.stunts_score, hud.stunts_time_left_ms), (Some(42), Some(-1000)));
     }
 
-    /// StuntB5: limit 50 s, finish 54.12 s, FV 528 points, ghost 487.
+    /// StuntB5 as the simulation reports it: the points past the time limit are off already.
     #[test]
-    fn stunts_lose_a_point_per_100_ms_over_the_time_limit() {
+    fn stunts_points_are_taken_as_they_come() {
         let xml = r#"<header><desc type="Stunts" nblaps="0"/><times bronze="300" silver="400" gold="450" authortime="54120" authorscore="487"/></header>"#;
         let mut rules = ChallengeRules::from_header_xml(xml).unwrap();
         rules.time_limit_ms = Some(50_000);
         let mut t = RaceTracker::new(rules.clone());
-        let stunts = |tick: u64, pts: u32, finish: Option<u32>| SimSnapshot { stunts_score: Some(pts), ..snap(tick, 0, u32::from(finish.is_some()), finish) };
-        t.observe(&stunts(4990, 500, None));
-        assert_eq!(t.hud().stunts_score, Some(500), "no penalty in time");
-        t.observe(&stunts(5099, 510, None));
-        assert_eq!(t.hud().stunts_score, Some(501), "50.99 s: 9 points off");
-        let mut r = None;
-        for e in t.observe(&stunts(5412, 528, Some(54_120))) {
-            if let RaceEvent::Finished(x) = e {
-                r = Some(x);
-            }
-        }
-        let r = r.unwrap();
-        assert_eq!(r.stunts_score, Some(487));
+        let mut s = snap(5412, 0, 1, Some(54_120));
+        s.stunts_score = Some(487);
+        let r = t.observe(&s).into_iter().find_map(|e| if let RaceEvent::Finished(x) = e { Some(x) } else { None }).unwrap();
+        assert_eq!((r.stunts_score, t.hud().stunts_score), (Some(487), Some(487)));
         assert_eq!(r.medal(&rules), Medal::Author);
-        let mut t = RaceTracker::new(rules);
-        t.observe(&stunts(9000, 10, None));
-        assert_eq!(t.hud().stunts_score, Some(0), "never below zero");
     }
 
     const LAPS3: &str = r#"<header><desc type="Race" nblaps="3"/><times bronze="95920" silver="77130" gold="68380" authortime="64480" authorscore="6"/></header>"#;
@@ -369,6 +350,7 @@ mod tests {
         let rules = ChallengeRules::from_header_xml(LAPS3).unwrap();
         let mut t = RaceTracker::new(rules.clone());
         let mut laps = Vec::new();
+        let mut lap_ms = Vec::new();
         let mut result = None;
         for s in [
             lap_snap(0, 0, 0, None),
@@ -392,8 +374,10 @@ mod tests {
                 assert_eq!((hud.lap, hud.laps_total, hud.show_laps), (3, 3, true));
                 assert_eq!((hud.checkpoints_in_lap, hud.checkpoints_per_lap, hud.current_lap_time_ms), (0, 1, 3280));
             }
+            lap_ms.push(t.hud().split_lap_ms);
         }
         assert_eq!(laps, [(1, 26230), (2, 20490), (3, 18970)]);
+        assert_eq!(lap_ms, [None, None, None, Some(12_580), Some(20_490), Some(20_490), Some(11_300), Some(18_970)]);
         let r = result.unwrap();
         let times: Vec<u32> = r.splits.iter().map(|x| x.race_time_ms).collect();
         assert_eq!(times, [17310, 26230, 38810, 46720, 58020, 65690]);

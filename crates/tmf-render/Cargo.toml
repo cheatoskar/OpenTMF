@@ -8,6 +8,8 @@ description = "Material renderer: textures, material classes, transparency, sky,
 
 [features]
 default = []
+# Shader packs and the improved look. Without it a request for them changes nothing.
+mods = []
 # TextureSource backed by the game packs.
 pak = ["dep:tmf-pak", "dep:tmf-gbx", "tmf-mood/read"]
 # render-bench loads the real track through ForeverValidator.
@@ -15,10 +17,10 @@ fv = ["pak", "lightmap", "dep:tmf-physics", "tmf-skin/body", "tmf-bink/map"]
 # Original lightmaps from the TM cache.
 lightmap = ["dep:tmf-lightmap"]
 # tmf_video::FrameSource for the video export (tmf-video stays GPU-free).
-video = ["dep:tmf-video", "dep:tmf-audio", "dep:tmf-replay"]
+video = ["dep:tmf-video", "dep:tmf-audio", "dep:tmf-replay", "dep:tmf-gbx", "dep:tmf-pak"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fv", "pak", "lightmap", "video"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("mods", "fv", "pak", "lightmap", "video"))'] }
 
 [[bin]]
 name = "render-bench"
@@ -39,7 +41,7 @@ tmf-physics = { path = "../tmf-physics", optional = true }
 tmf-lightmap = { path = "../tmf-lightmap", optional = true }
 tmf-video = { path = "../tmf-video", optional = true }
 tmf-audio = { path = "../tmf-audio", optional = true }
-tmf-replay = { path = "../tmf-replay", optional = true }
+tmf-replay = { path = "../tmf-replay", optional = true, default-features = false }
 wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "metal", "wgsl"] }
 winit = "0.30"
 glam = "0.34"

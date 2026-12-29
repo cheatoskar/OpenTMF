@@ -108,6 +108,7 @@ fn state_at(run: &GhostTrack, start: &FvStateView, time: u32) -> Option<(FvState
         s.car.wheel_surface[w] = if contact { u16::from(a.surface(w)) } else { u16::MAX };
         s.car.wheel_sliding[w] = u8::from(a.sliding(w));
     }
+    s.car.burning = u8::from(a.burnout());
     s.accelerate = a.gas();
     s.brake = a.brake();
     s.steering = a.steer();

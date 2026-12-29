@@ -48,49 +48,19 @@
       "picture": "addons/coop.jpg"
     },
     {
-      "id": "firstperson",
+      "id": "football",
       "name": {
-        "en": "First Person",
-        "de": "First Person"
+        "en": "Car Football",
+        "de": "Autofußball"
       },
       "text": {
-        "en": "Replaces camera 3 with the view from the driver's seat. Look around with the right stick or the mouse.",
-        "de": "Ersetzt Kamera 3 durch die Sicht vom Fahrersitz. Umsehen mit dem rechten Stick oder der Maus."
+        "en": "Two teams, one big ball, two goals. On tracks with a pitch, alone for practice, in split screen and online.",
+        "de": "Zwei Mannschaften, ein großer Ball, zwei Tore. Auf Strecken mit Spielfeld, allein zum Üben, im Splitscreen und online."
       },
       "modes": [
-        "firstperson"
+        "football"
       ],
-      "picture": "addons/firstperson.jpg"
-    },
-    {
-      "id": "track3d",
-      "name": {
-        "en": "3D Tracks",
-        "de": "3D-Strecken"
-      },
-      "text": {
-        "en": "Drive on your own 3D models (.glb) instead of tracks made of blocks.",
-        "de": "Fahr auf eigenen 3D-Modellen (.glb) statt auf Strecken aus Blöcken."
-      },
-      "modes": [
-        "track3d"
-      ],
-      "picture": "addons/track3d.jpg"
-    },
-    {
-      "id": "collision",
-      "name": {
-        "en": "Collisions",
-        "de": "Kollisionen"
-      },
-      "text": {
-        "en": "Cars in split screen touch and push each other. They only start to collide once they have driven apart.",
-        "de": "Die Wagen berühren und schieben sich im Splitscreen. Das beginnt erst, wenn sie einmal auseinandergefahren sind."
-      },
-      "modes": [
-        "collision"
-      ],
-      "picture": "addons/collision.jpg"
+      "picture": "addons/football.jpg"
     }
   ]
 }

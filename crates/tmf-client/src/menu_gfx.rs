@@ -51,23 +51,17 @@ fn encode_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3<f32>(0.0031308));
 }
 
-// BackgroundLayerBlur (Bgs1): `mask` is the blurred scene (BackBlur) read at the screen position.
-// The original copies it into the window shape with an alpha test (rgb = BackBlur * colour, a =
-// control alpha), then blends the control over it. A pixel that passes the test becomes opaque
-// (draft: the reference is not in the data; 0.5 lets the window cells pass, centre alpha 129/255,
-// and keeps the soft inner glow of focus cells such as BgsChallengeMedals cell 6 and the Bgs1 button halos
-// from turning into opaque rectangles over the card picture).
+// First pass of BackgroundLayerBlur (`Blend::Blur`): `mask` is the blurred scene (BackBlur) read at the screen
+// position, copied to where the control passes the alpha test of BackgroundLayerBlurPC2_1.Shader: greater than 0
+// (its apply field 0x03000001: comparison 3 + 2 = D3DCMP_GREATER, reference 0).
 @fragment
 fn fs_blur(i: VsOut) -> @location(0) vec4<f32> {
-    let t = textureSample(tex, samp, i.uv) * i.color;
-    if t.a >= 0.5 {
-        var back = textureSample(mask, samp, i.pos.xy / screen.xy).rgb;
-        // screen.z: the blurred scene holds linear values, the menus blend gamma-encoded ones.
-        if screen.z > 0.5 { back = encode_srgb(back); }
-        back *= i.color.rgb;
-        return vec4<f32>(t.rgb * t.a + back * (1.0 - t.a), 1.0);
-    }
-    return t;
+    let a = textureSample(tex, samp, i.uv).a * i.color.a;
+    var back = textureSample(mask, samp, i.pos.xy / screen.xy).rgb;
+    if a < 0.5 / 255.0 { discard; }
+    // screen.z: the blurred scene holds linear values, the menus blend gamma-encoded ones.
+    if screen.z > 0.5 { back = encode_srgb(back); }
+    return vec4<f32>(back * i.color.rgb, 1.0);
 }
 "#;
 
@@ -569,12 +563,15 @@ impl MenuPainter {
             if bw == 0 || bh == 0 {
                 continue;
             }
+            let blur = b.blend == Blend::Blur;
+            if blur && self.backdrop.is_none() {
+                continue;
+            }
             pass.set_scissor_rect(x, y, bw, bh);
-            let blur = b.blend == Blend::Blur && self.backdrop.is_some();
             pass.set_pipeline(&self.pipelines[match b.blend {
+                Blend::Alpha => 0,
                 Blend::Add => 1,
-                Blend::Blur if blur => 2,
-                _ => 0,
+                Blend::Blur => 2,
             }]);
             let bind = if blur { &self.blur_binds[&b.bind.0] } else { &self.binds[&b.bind] };
             pass.set_bind_group(1, bind, &[]);
@@ -615,6 +612,13 @@ mod tests {
 
     /// Centre pixel of a `Bgs1` window (cell centre 58/57/58, alpha 129) over a backdrop of the plain colour `back`.
     fn window_over(back: Option<[u8; 4]>, format: wgpu::TextureFormat, linear: bool) -> [u8; 3] {
+        let quad = Quad::new([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4], Some(0));
+        let img = Rgba { width: 1, height: 1, pixels: vec![58, 57, 58, 129] };
+        painted(back, format, linear, vec![Quad { blend: Blend::Blur, ..quad }, quad], &[img])
+    }
+
+    /// Middle pixel of `quads` (64x64) over a blurred scene of the colour `back`.
+    fn painted(back: Option<[u8; 4]>, format: wgpu::TextureFormat, linear: bool, quads: Vec<Quad>, images: &[Rgba]) -> [u8; 3] {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
@@ -644,11 +648,8 @@ mod tests {
             painter.set_backdrop(Some(&tex.create_view(&Default::default())));
         }
         painter.set_backdrop_linear(linear);
-        let img = Rgba { width: 1, height: 1, pixels: vec![58, 57, 58, 129] };
-        let mut quad = Quad::new([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4], Some(0));
-        quad.blend = Blend::Blur;
-        let list = DrawList { width: 64, height: 64, clear: [0.0, 0.0, 0.0, 1.0], textures: Vec::new(), quads: vec![quad] };
-        painter.set_list(&list, &[img]);
+        let list = DrawList { width: 64, height: 64, clear: [0.0, 0.0, 0.0, 1.0], textures: Vec::new(), quads };
+        painter.set_list(&list, images);
         let out = texture(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, 64);
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -687,5 +688,18 @@ mod tests {
         assert!(near(race, want), "{race:?}");
         // Without a backdrop (split screen) the switch changes nothing.
         assert_eq!(window_over(None, gamma, false), window_over(None, gamma, true));
+    }
+
+    /// The blue edge of a focused card over its picture: the picture shows through, not the blurred scene.
+    #[test]
+    #[ignore = "needs a graphics adapter"]
+    fn a_soft_edge_tints_the_picture_under_it() {
+        let img = |p: [u8; 4]| Rgba { width: 1, height: 1, pixels: p.to_vec() };
+        let quad = |t: usize| Quad::new([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4], Some(t));
+        let images = [img([20, 100, 250, 153]), img([200, 150, 50, 255])];
+        let quads = vec![Quad { blend: Blend::Blur, ..quad(0) }, quad(1), quad(0)];
+        let got = painted(Some([0, 0, 0, 255]), wgpu::TextureFormat::Rgba8Unorm, false, quads, &images);
+        // 0.6 of the edge, 0.4 of the picture.
+        assert!(got.iter().zip([92u8, 120, 170]).all(|(a, b)| a.abs_diff(b) <= 1), "{got:?}");
     }
 }

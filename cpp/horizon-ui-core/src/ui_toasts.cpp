@@ -1,5 +1,5 @@
 // Toasts in the TM Horizon look: a stack of cards in the top-right corner, below where the bar
-// appears. Drawn on the foreground draw list, no window, no input (click-through for the game).
+// appears, or upwards from the bottom-right one. Drawn on the foreground draw list, no window, no input (click-through for the game).
 #include "horizon_ui/ui_common.h"
 
 #include "horizon_imgui.h"
@@ -52,7 +52,7 @@ std::string utf8Of(unsigned cp) {
 
 } // namespace
 
-void drawToasts(const std::vector<ToastView>& toasts) {
+void drawToasts(const std::vector<ToastView>& toasts, bool atBottom) {
     if (toasts.empty()) return;
     const float s = scale();
     const Fonts& f = fonts();
@@ -60,7 +60,7 @@ void drawToasts(const std::vector<ToastView>& toasts) {
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const float width = 340.0f * s, pad = 14.0f * s, gap = 10.0f * s;
-    float y = 64.0f * s; // below the bar
+    float y = atBottom ? display.y - 18.0f * s : 64.0f * s; // the top: below the bar
     const bool exchange = exchangeShapes(t.theme);
     const bool classic = t.theme == kThemeClassic; // the toast of 0.3: a dark rounded card, the title as written
     for (const ToastView& v : toasts) {
@@ -93,7 +93,7 @@ void drawToasts(const std::vector<ToastView>& toasts) {
         if (!text.empty()) h += 3.0f * s + textFont->FontSize;
         if (!owner.empty()) h += 3.0f * s + textFont->FontSize;
         const float slide = (1.0f - a) * 24.0f * s;
-        const ImVec2 p0(display.x - width - 18.0f * s + slide, y);
+        const ImVec2 p0(display.x - width - 18.0f * s + slide, atBottom ? y - h : y);
         const ImVec2 p1(p0.x + width, p0.y + h);
         const float r = (classic ? t.radius : t.radiusWidget) * s;
         // the same for every kind (no coloured edge, no badge); a little more opaque than a widget, it is read at once
@@ -121,7 +121,7 @@ void drawToasts(const std::vector<ToastView>& toasts) {
             ty += textFont->FontSize + 3.0f * s;
         }
         if (!owner.empty()) drawText(dl, textFont, ImVec2(x, ty), U(t.muted, a), owner);
-        y += (h + gap) * (0.4f + 0.6f * a);
+        y += (atBottom ? -(h + gap) : h + gap) * (0.4f + 0.6f * a);
     }
 }
 

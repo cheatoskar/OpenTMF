@@ -1,12 +1,13 @@
 //! Track and replay index for the menus (tmf-library), read-only on the user's files.
 //! The cached index is shown at once; a background scan replaces it when done.
 
+use crate::mod_ghost;
 use crate::records::RecordStore;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use tmf_library::{Library, MapEntry, MapQuery, MapType};
-use tmf_rules::{GameMode, Medal, MedalTargets, Score};
+use tmf_library::bests::{Bests, Limits, is_own_replay, own_times};
+use tmf_library::{Library, MapEntry, MapQuery};
+use tmf_rules::{Medal, MedalTargets};
 use tmf_ui::{Environment, ReplayEntry, TrackEntry};
 
 /// Our own replays (`tmf_replay::ReplayStore::default_root`), so autosaves show up as ghosts.
@@ -19,18 +20,76 @@ fn roots(packs: Option<&Path>) -> Vec<PathBuf> {
     let mut r = tmf_paths::tracks_dirs_for(packs);
     r.extend(own_replays_root());
     r.extend(editor_tracks_dir());
+    // With the mods: the tracks of [`give_tracks`], and what was driven in the original, to race against.
+    if let (Some(own), Some(shared)) = (tmf_paths::data_dir(), tmf_paths::shared_dir())
+        && own != shared
+    {
+        r.extend([own.join("editor").join("Tracks"), shared.join("replays")]);
+    }
     r.extend(downloads_tracks_dir());
     r
 }
 
 /// Track downloads of the TMX client (`tmf-tmx`): `<data dir>/downloads/Tracks`, laid out like the game's `Tracks`.
 pub fn downloads_tracks_dir() -> Option<PathBuf> {
-    tmf_paths::data_dir().map(|d| d.join("downloads").join("Tracks"))
+    tmf_paths::downloads_dir().map(|d| d.join("Tracks"))
 }
 
-/// Where `tmf-editor-app` saves (its contract: `<data dir>/editor/Tracks`).
+/// Where `tmf-editor-app` saves.
 pub fn editor_tracks_dir() -> Option<PathBuf> {
-    tmf_paths::data_dir().map(|d| d.join("editor").join("Tracks"))
+    tmf_paths::editor_tracks_dir()
+}
+
+/// The tracks that come with add-ons, for want of others: the mode, mark of the track, name of the file, content.
+#[cfg(feature = "mods")]
+fn given() -> [(&'static str, &'static str, &'static str, &'static [u8]); 3] {
+    use tmf_modes::football::arena::Size;
+    let [small, large] = Size::ALL.map(|s| (s.title(), s.file()));
+    [
+        ("football", "arena-small", small.0, small.1),
+        ("football", "arena-large", large.0, large.1),
+        ("machines", "machines", "OpenTMF Moving Parts", include_bytes!("../assets/OpenTMF-Moving-Parts.Challenge.Gbx")),
+    ]
+}
+
+/// UIDs of [`given`]. Up to 0.4 they were put into the folder both programs read, and they are nothing without
+/// their modes.
+#[cfg(any(test, not(feature = "mods")))]
+const GIVEN: [&str; 3] = ["rUoCY8a3Eooaq-oLun047PlwFpM", "jIOIl5MZmiWLB10_jhqty81OxbU", "qrZ0e2GjcXfWx-l9hkM0C8tZ0_N"];
+
+/// The library as this program shows it.
+fn shown(lib: Library) -> Library {
+    #[cfg(not(feature = "mods"))]
+    let lib = {
+        let mut lib = lib;
+        lib.leave_out(&GIVEN);
+        lib
+    };
+    lib
+}
+
+/// Whether a try is that of another player at this computer or in the network.
+fn is_a_guests(_replay: &Path) -> bool {
+    #[cfg(feature = "fv")]
+    return tmf_replay::tries::of_a_guest(_replay);
+    #[cfg(not(feature = "fv"))]
+    false
+}
+
+/// Puts them beside the player's own ones. Not again once the player has deleted or changed one.
+#[cfg(feature = "mods")]
+pub fn give_tracks(addons: &tmf_ui::addons::Addons, data: Option<&Path>) -> bool {
+    let Some(dir) = data.map(|d| d.join("editor").join("Tracks")) else { return false };
+    // Where 0.4 put them, which the player sees as well.
+    let before = editor_tracks_dir().filter(|d| tmf_paths::edition() == tmf_paths::Edition::Mods && *d != dir);
+    let mut new = false;
+    for (_, mark, name, track) in given().iter().filter(|t| addons.unlocks(t.0)) {
+        let given = dir.join(format!(".{mark}"));
+        if !given.exists() && !before.as_ref().is_some_and(|d| d.join(format!(".{mark}")).exists()) && std::fs::create_dir_all(&dir).is_ok() {
+            new |= std::fs::write(dir.join(format!("{name}.Challenge.Gbx")), track).is_ok() && std::fs::write(given, b"").is_ok();
+        }
+    }
+    new
 }
 
 pub fn ui_env(e: tmf_library::Environment) -> Option<Environment> {
@@ -47,64 +106,19 @@ pub fn ui_env(e: tmf_library::Environment) -> Option<Environment> {
     })
 }
 
-fn game_mode(t: MapType) -> GameMode {
-    match t {
-        MapType::Platform => GameMode::Platform,
-        MapType::Stunts => GameMode::Stunts,
-        MapType::Puzzle => GameMode::Puzzle,
-        MapType::Race | MapType::Other => GameMode::Race,
-    }
-}
-
-/// Medal targets in the unit of the mode; the index keeps zero thresholds (Platform gold) and the author score.
-fn medal_targets(m: &MapEntry, mode: GameMode) -> MedalTargets {
-    MedalTargets::from_header(mode, [m.bronze_ms, m.silver_ms, m.gold_ms], m.author_ms, m.author_score)
-}
-
 /// Medal targets read from a challenge file that is not in the index (campaign tracks of the game folder).
 pub fn header_medals(path: &Path) -> Option<MedalTargets> {
     let md = std::fs::metadata(path).ok()?;
     let meta = tmf_library::FileMeta { path: path.to_string_lossy().into_owned(), size: md.len(), mtime_ns: 0 };
     match tmf_library::read_record(meta) {
-        tmf_library::Record::Map(m) => Some(medal_targets(&m, game_mode(m.map_type))),
+        tmf_library::Record::Map(m) => Some(Limits::from(&m).medals),
         _ => None,
     }
-}
-
-/// Medal of the best own result: our record, else on Race/Puzzle the fastest indexed replay (as the
-/// track list's `TrackEntry::best`).
-fn medal_of(m: &MapEntry, record: Option<Score>, replay_ms: Option<u32>) -> Medal {
-    let mode = game_mode(m.map_type);
-    let from_time = matches!(mode, GameMode::Race | GameMode::Puzzle).then_some(replay_ms).flatten().map(|time_ms| Score::Time { time_ms });
-    let best = match (record, from_time) {
-        (Some(a), Some(b)) => Some(if b.is_better_than(&a) { b } else { a }),
-        (a, b) => a.or(b),
-    };
-    best.map_or(Medal::None, |s| medal_targets(m, mode).medal(&s))
 }
 
 fn date(mtime_ns: i64) -> String {
     let d = crate::platform::utc_from_unix((mtime_ns.max(0) / 1_000_000_000) as u64);
     format!("{:02}.{:02}.{:04}", d[2], d[1], d[0])
-}
-
-fn is_own(path: &Path, own_root: Option<&Path>) -> bool {
-    own_root.is_some_and(|r| path.starts_with(r))
-}
-
-fn own_best_of(replays: &[tmf_library::ReplayEntry], own_root: Option<&Path>) -> HashMap<String, u32> {
-    let mut best: HashMap<String, u32> = HashMap::new();
-    for r in replays {
-        let Some(t) = r.time_ms else { continue };
-        if is_own_replay(r.autosave, r.file.path(), own_root) {
-            best.entry(r.map_uid.clone()).and_modify(|b| *b = (*b).min(t)).or_insert(t);
-        }
-    }
-    best
-}
-
-fn is_own_replay(autosave: bool, path: &Path, own_root: Option<&Path>) -> bool {
-    autosave || is_own(path, own_root)
 }
 
 /// `A01-Race.Replay.gbx` next to `A01-Race.Challenge.Gbx`, when it belongs to the track.
@@ -131,27 +145,23 @@ pub struct Catalog {
     scan: Option<Receiver<Library>>,
     packs: Option<PathBuf>,
     records: RecordStore,
-    /// Best times by UID from the original's score table of the active profile (read only).
-    original_best: HashMap<String, u32>,
-    /// Read once per [`Self::rebuild`] (a finish saves and then refreshes): the campaign medal sums ask for every
-    /// track of every campaign, which opened one `.rec` file per track and walked all replays per group.
-    own_best: HashMap<String, u32>,
-    stored: HashMap<String, tmf_rules::PersonalBest>,
+    /// Replays and records are read once per [`Self::rebuild`] (a finish saves and then refreshes): the campaign medal
+    /// sums ask for every track of every campaign, which opened one `.rec` file per track and walked all replays per
+    /// group. The original's score table (read only) is that of the active profile.
+    bests: Bests,
 }
 
 impl Catalog {
     pub fn start(packs: Option<PathBuf>, records: RecordStore) -> Catalog {
         let cache = tmf_library::default_cache_path();
         let mut c = Catalog {
-            lib: Library::load_cached(&cache),
+            lib: shown(Library::load_cached(&cache)),
             tracks: Vec::new(),
             version: 0,
             scan: None,
             packs,
             records,
-            original_best: HashMap::new(),
-            own_best: HashMap::new(),
-            stored: HashMap::new(),
+            bests: Bests::default(),
         };
         c.rebuild();
         c.rescan();
@@ -168,9 +178,7 @@ impl Catalog {
             scan: None,
             packs: None,
             records: RecordStore::disabled(),
-            original_best: HashMap::new(),
-            own_best: HashMap::new(),
-            stored: HashMap::new(),
+            bests: Bests::default(),
         }
     }
 
@@ -198,7 +206,7 @@ impl Catalog {
         let Some(rx) = &self.scan else { return false };
         match rx.try_recv() {
             Ok(lib) => {
-                self.lib = lib;
+                self.lib = shown(lib);
                 self.scan = None;
                 self.rebuild();
                 true
@@ -224,9 +232,7 @@ impl Catalog {
     /// The original's score table of the active profile: its best times give medals like the original's solo grid
     /// (Race and Puzzle; the original keeps personal bests in `Scores\<profile>.Scores.Gbx`, not in replays).
     pub fn set_original_scores(&mut self, scores: Option<&tmf_account::scores::PlayerScores>) {
-        self.original_best = scores
-            .map(|s| s.scores.iter().filter_map(|c| Some((c.uid.clone(), c.best_time_ms?))).collect())
-            .unwrap_or_default();
+        self.bests.original = scores.map(tmf_account::scores::PlayerScores::best_times).unwrap_or_default();
         self.rebuild();
     }
 
@@ -235,44 +241,27 @@ impl Catalog {
         self.rebuild();
     }
 
-    /// Fastest time per track UID over the player's own runs only (autosaves and our replay folder). Replays of
-    /// other drivers (campaign downloads, TMX, the player's Replays folder) never count: the original keeps
-    /// personal bests and medals in the profile's scores, not in replay files.
-    fn own_best_times(&self) -> HashMap<String, u32> {
-        own_best_of(self.lib.replays(), own_replays_root().as_deref())
-    }
-
-    /// [`Self::own_best_times`] of a map with the original's best time joined in for the time modes.
-    fn best_of(&self, m: &MapEntry) -> Option<u32> {
-        let own = self.own_best.get(m.uid.as_str()).copied();
-        let original = matches!(game_mode(m.map_type), GameMode::Race | GameMode::Puzzle).then(|| self.original_best.get(&m.uid).copied()).flatten();
-        match (own, original) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-
     fn rebuild(&mut self) {
-        self.own_best = self.own_best_times();
-        self.stored = self.records.scan();
+        self.bests.replays = own_times(self.lib.replays(), own_replays_root().as_deref());
+        self.bests.records = self.records.scan();
         let q = MapQuery { unique_uid: true, ..Default::default() };
         self.tracks = self
             .lib
             .query_maps(&q)
             .into_iter()
             .filter_map(|m| {
-                let mode = game_mode(m.map_type);
+                let limits = Limits::from(m);
                 Some(TrackEntry {
                     name: m.name_raw.clone(),
                     environment: ui_env(m.environment)?,
                     author: m.author.clone(),
                     author_time_ms: m.author_ms.unwrap_or(0),
-                    best_time_ms: self.best_of(m),
+                    best_time_ms: self.bests.time(&m.uid, &limits),
                     path: m.file.path().to_path_buf(),
-                    mode,
+                    mode: limits.medals.mode,
                     laps: m.laps,
-                    medals: medal_targets(m, mode),
-                    best_score: self.stored.get(m.uid.as_str()).and_then(|pb| pb.score()),
+                    medals: limits.medals,
+                    best_score: self.bests.records.get(m.uid.as_str()).and_then(|pb| pb.score()),
                 })
             })
             .collect();
@@ -308,7 +297,8 @@ impl Catalog {
         self.lib.maps_by_uid(uid).first().map(|m| PathBuf::from(&m.file.path))
     }
 
-    fn uid_of(&self, track: &Path) -> Option<String> {
+    /// Of a track, or of the one a replay was driven on.
+    pub fn uid_of(&self, track: &Path) -> Option<String> {
         if let Some(m) = self.map_for(track) {
             return Some(m.uid.clone());
         }
@@ -316,13 +306,27 @@ impl Catalog {
         let meta = tmf_library::FileMeta { path: track.to_string_lossy().into_owned(), size: md.len(), mtime_ns: 0 };
         match tmf_library::read_record(meta) {
             tmf_library::Record::Map(m) => Some(m.uid),
+            tmf_library::Record::Replay(r) => Some(r.map_uid),
+            _ => None,
+        }
+    }
+
+    /// UID of the track and time of a replay, wherever it lies; none for a run with game modes its track does not ask for.
+    pub fn replay_info(&self, path: &Path) -> Option<(String, Option<u32>)> {
+        let meta = tmf_library::FileMeta { path: path.to_string_lossy().into_owned(), size: 0, mtime_ns: 0 };
+        match tmf_library::read_record(meta) {
+            tmf_library::Record::Replay(r) => match &r.mods {
+                None => Some((r.map_uid, r.time_ms)),
+                Some(m) if mod_ghost::fits(m.modes.split(' '), &crate::course::asked(path)) => Some((r.map_uid, m.time_ms)),
+                Some(_) => None,
+            },
             _ => None,
         }
     }
 
     pub fn replays_for(&self, track: &Path) -> Vec<ReplayEntry> {
         let Some(uid) = self.uid_of(track) else { return Vec::new() };
-        let own_root = own_replays_root();
+        let (own_root, asked) = (own_replays_root(), crate::course::asked(track));
         let mut out: Vec<ReplayEntry> = self
             .lib
             .replays_for_map(&uid)
@@ -330,10 +334,10 @@ impl Catalog {
             .filter_map(|r| {
                 Some(ReplayEntry {
                     player: r.player_raw.clone(),
-                    time_ms: r.time_ms?,
+                    time_ms: mod_ghost::time(r, &asked)?,
                     date: date(r.file.mtime_ns),
                     path: r.file.path().to_path_buf(),
-                    own: r.autosave || is_own(r.file.path(), own_root.as_deref()),
+                    own: is_own_replay(r.autosave, r.file.path(), own_root.as_deref()) && !is_a_guests(r.file.path()),
                 })
             })
             .collect();
@@ -349,20 +353,41 @@ impl Catalog {
     /// The player's own fastest run of a track (the autosave), which drives along as the best-run ghost.
     pub fn own_best_for(&self, track: &Path) -> Option<PathBuf> {
         let uid = self.uid_of(track)?;
-        let own_root = own_replays_root();
+        let (own_root, asked) = (own_replays_root(), crate::course::asked(track));
         self.lib
             .replays_for_map(&uid)
             .into_iter()
-            .filter(|r| r.time_ms.is_some() && is_own_replay(r.autosave, r.file.path(), own_root.as_deref()))
-            .min_by_key(|r| r.time_ms)
-            .map(|r| r.file.path().to_path_buf())
+            .filter(|r| is_own_replay(r.autosave, r.file.path(), own_root.as_deref()) && !is_a_guests(r.file.path()))
+            .filter_map(|r| Some((mod_ghost::time(r, &asked)?, r)))
+            .min_by_key(|(time, _)| *time)
+            .map(|(_, r)| r.file.path().to_path_buf())
     }
 
     /// Medals of maps that need not be in the index (campaign tracks under GameData), by UID.
     pub fn medals(&self, maps: &[&MapEntry]) -> Vec<Medal> {
+        maps.iter().map(|m| self.bests.medal(&m.uid, &Limits::from(*m))).collect()
+    }
+
+    /// The player's best time on each of `maps`, like [`Self::medals`] or, with a campaign, [`Self::medals_in`].
+    pub fn best_times(&self, campaign: Option<&str>, maps: &[&MapEntry]) -> Vec<Option<u32>> {
+        let Some(id) = campaign else {
+            return maps.iter().map(|m| self.bests.time(&m.uid, &Limits::from(*m))).collect();
+        };
+        let store = crate::campaigns::records(&self.records, id);
         maps.iter()
-            .map(|m| medal_of(m, self.stored.get(m.uid.as_str()).and_then(|pb| pb.score()), self.best_of(m)))
+            .map(|m| {
+                store.load(&m.uid).score().map(|s| match s {
+                    tmf_rules::Score::Time { time_ms } | tmf_rules::Score::Platform { time_ms, .. } | tmf_rules::Score::Stunts { time_ms, .. } => time_ms,
+                })
+            })
             .collect()
+    }
+
+    /// Medals won in a campaign ([`crate::campaigns`]): only its own times count there.
+    pub fn medals_in(&self, campaign: &str, maps: &[&MapEntry]) -> Vec<Medal> {
+        let store = crate::campaigns::records(&self.records, campaign);
+        let rate = |m: &&MapEntry| store.load(&m.uid).score().map_or(Medal::None, |s| Limits::from(*m).medals.medal(&s));
+        maps.iter().map(rate).collect()
     }
 
     /// Medal limits and author time of the track a race runs on.
@@ -383,96 +408,42 @@ mod tests {
     }
 
     #[test]
-    fn campaign_medals_from_records_and_replays() {
-        let m = MapEntry {
-            file: tmf_library::FileMeta { path: "A01.Challenge.Gbx".into(), size: 0, mtime_ns: 0 },
-            uid: "U".into(),
-            name_raw: "A01".into(),
-            name_clean: "A01".into(),
-            environment: tmf_library::Environment::Stadium,
-            author: String::new(),
-            map_type: MapType::Race,
-            laps: 0,
-            bronze_ms: Some(30_000),
-            silver_ms: Some(25_000),
-            gold_ms: Some(20_000),
-            author_ms: Some(18_000),
-            author_score: None,
-            thumbnail: None,
-        };
-        assert_eq!(medal_of(&m, None, None), Medal::None);
-        assert_eq!(medal_of(&m, Some(Score::Time { time_ms: 24_000 }), None), Medal::Silver);
-        assert_eq!(medal_of(&m, Some(Score::Time { time_ms: 24_000 }), Some(19_000)), Medal::Gold);
-        assert_eq!(medal_of(&m, None, Some(17_500)), Medal::Author);
-        let p = MapEntry { map_type: MapType::Platform, bronze_ms: Some(10), silver_ms: Some(3), gold_ms: Some(0), ..m };
-        assert_eq!(medal_of(&p, None, Some(1)), Medal::None, "a replay time says nothing about respawns");
-        assert_eq!(medal_of(&p, Some(Score::Platform { respawns: 0, time_ms: 9_000 }), None), Medal::Gold);
-    }
-
-    #[test]
-    fn foreign_replays_give_no_best_time_or_medal() {
-        let rep = |path: &str, uid: &str, ms: u32, autosave: bool| tmf_library::ReplayEntry {
-            file: tmf_library::FileMeta { path: path.into(), size: 0, mtime_ns: 0 },
-            map_uid: uid.into(),
-            time_ms: Some(ms),
-            player_raw: String::new(),
-            player_clean: String::new(),
-            login: String::new(),
-            environment: tmf_library::Environment::Stadium,
-            map_author: String::new(),
-            autosave,
-            mods: None,
-        };
-        let own = Path::new("C:/x/tmnf-rust/replays");
-        let replays = vec![
-            rep("C:/Docs/TrackMania/Tracks/Replays/Campaign/other-driver.Replay.Gbx", "U", 17_000, false),
-            rep("C:/x/tmnf-rust/replays/Autosaves/mine.Replay.Gbx", "U", 24_000, false),
-            rep("C:/Docs/TrackMania/Tracks/Replays/Autosaves/old.Replay.Gbx", "V", 30_000, true),
-            rep("C:/Docs/TrackMania/Tracks/Replays/Campaign/only-foreign.Replay.Gbx", "W", 1_000, false),
-        ];
-        let best = own_best_of(&replays, Some(own));
-        assert_eq!(best.get("U"), Some(&24_000), "the faster foreign replay must not win");
-        assert_eq!(best.get("V"), Some(&30_000));
-        assert_eq!(best.get("W"), None);
-        let m = MapEntry {
-            file: tmf_library::FileMeta { path: "A01.Challenge.Gbx".into(), size: 0, mtime_ns: 0 },
-            uid: "W".into(),
-            name_raw: "A01".into(),
-            name_clean: "A01".into(),
-            environment: tmf_library::Environment::Stadium,
-            author: String::new(),
-            map_type: MapType::Race,
-            laps: 0,
-            bronze_ms: Some(30_000),
-            silver_ms: Some(25_000),
-            gold_ms: Some(20_000),
-            author_ms: Some(18_000),
-            author_score: None,
-            thumbnail: None,
-        };
-        assert_eq!(medal_of(&m, None, best.get("W").copied()), Medal::None);
-    }
-
-    #[test]
-    fn modes_map_from_the_library_types() {
-        assert_eq!(game_mode(MapType::Platform), GameMode::Platform);
-        assert_eq!(game_mode(MapType::Stunts), GameMode::Stunts);
-        assert_eq!(game_mode(MapType::Other), GameMode::Race);
-    }
-
-    #[test]
     fn header_targets_keep_platform_zero_gold_and_the_stunts_author_score() {
         let xml = r#"<header type="challenge"><desc type="Platform" nblaps="0"/><times bronze="10" silver="3" gold="0" authortime="23330" authorscore="0"/></header>"#;
         let t = tmf_rules::ChallengeRules::from_header_xml(xml).unwrap().medals;
         assert_eq!((t.bronze, t.silver, t.gold), (Some(10), Some(3), Some(0)));
     }
 
+    #[cfg(feature = "mods")]
     #[test]
-    fn own_runs_are_recognised_by_folder() {
-        let root = PathBuf::from(r"C:\x\tmnf-rust\replays");
-        assert!(is_own(&root.join("Autosaves").join("a.Replay.Gbx"), Some(&root)));
-        assert!(!is_own(Path::new(r"C:\Docs\TrackMania\a.Replay.Gbx"), Some(&root)));
-        assert!(!is_own(&root, None));
+    fn the_original_knows_the_tracks_of_the_addons() {
+        for ((.., bytes), uid) in given().iter().zip(GIVEN) {
+            assert!(bytes.windows(uid.len()).any(|w| w == uid.as_bytes()), "{uid}");
+        }
+    }
+
+    #[cfg(feature = "mods")]
+    #[test]
+    fn the_track_of_an_addon_is_given_once() {
+        let data = std::env::temp_dir().join(format!("tmf-give-{}", std::process::id()));
+        let mut a = tmf_ui::addons::Addons::default();
+        a.set("coop", true);
+        for id in ["machines", "football"] {
+            // Moving parts are always there.
+            a.set("football", id == "football");
+            assert!(!give_tracks(&a, None));
+            assert!(give_tracks(&a, Some(&data)));
+            for (_, _, name, _) in given().iter().filter(|t| t.0 == id) {
+                let file = data.join(format!("editor/Tracks/{name}.Challenge.Gbx"));
+                let text = tmf_editor::mode_chunk::read(&std::fs::read(&file).unwrap()).unwrap().expect("what the add-on is about");
+                assert_eq!(tmf_modes::objects::Course::parse(&text).unwrap().modes().collect::<Vec<_>>(), [id]);
+                std::fs::remove_file(&file).unwrap();
+                assert!(!give_tracks(&a, Some(&data)) && !file.exists(), "deleted stays deleted");
+            }
+            let pitches = data.join("editor/Tracks/.arena-small").exists();
+            assert_eq!(pitches, id == "football", "nothing without the add-on");
+        }
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

@@ -1,0 +1,57 @@
+name = "Portals"
+names = { de = "Portale" }
+
+[play]
+modes = ["portal"]
+
+[[track]]
+file = "1.Challenge.Gbx"
+difficulty = "white"
+
+[[track]]
+file = "2.Challenge.Gbx"
+difficulty = "white"
+
+[[track]]
+file = "3.Challenge.Gbx"
+difficulty = "white"
+
+[[track]]
+file = "4.Challenge.Gbx"
+difficulty = "white"
+
+[[track]]
+file = "5.Challenge.Gbx"
+difficulty = "white"
+
+[[track]]
+file = "6.Challenge.Gbx"
+difficulty = "white"
+
+[[track]]
+file = "7.Challenge.Gbx"
+difficulty = "white"
+
+[[track]]
+file = "8.Challenge.Gbx"
+difficulty = "white"
+
+[[track]]
+file = "9.Challenge.Gbx"
+difficulty = "white"
+
+[[track]]
+file = "10.Challenge.Gbx"
+difficulty = "green"
+
+[[track]]
+file = "11.Challenge.Gbx"
+difficulty = "green"
+
+[[track]]
+file = "12.Challenge.Gbx"
+difficulty = "blue"
+
+[[track]]
+file = "13.Challenge.Gbx"
+difficulty = "blue"

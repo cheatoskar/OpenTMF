@@ -2,6 +2,7 @@
 # Local copies of tracks and replays for tests: never commit game or user data.
 /testdata/
 *.Gbx
+!crates/*/assets/**/*.Gbx
 *.pak
 *.log
 __pycache__/

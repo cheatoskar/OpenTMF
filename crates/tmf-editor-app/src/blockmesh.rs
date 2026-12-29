@@ -136,11 +136,16 @@ pub struct BlockMeshes {
 impl BlockMeshes {
     /// Starts the probe worker. Without packs (or the `fv` feature) every block stays pending.
     pub fn start(cat: Arc<BlockCatalog>, environment: &str, packs: Option<PathBuf>) -> BlockMeshes {
+        Self::start_on(cat, environment, packs, false)
+    }
+
+    /// `open`: the decoration is that of a track on open ground (`Challenge::open_ground`). The blocks are the same.
+    pub fn start_on(cat: Arc<BlockCatalog>, environment: &str, packs: Option<PathBuf>, open: bool) -> BlockMeshes {
         let (tx, req_rx) = mpsc::channel::<Vec<Key>>();
         let (res_tx, rx) = mpsc::channel::<Msg>();
         let env = environment.to_string();
         let _ = std::thread::Builder::new().name("editor-blockmeshes".into()).spawn(move || {
-            worker(cat, &env, packs, req_rx, res_tx);
+            worker(cat, &env, open, packs, req_rx, res_tx);
         });
         let cache_file = tmf_paths::cache_dir().map(|d| d.join("editor").join(format!("blockmeshes-{environment}.bin")));
         let mut s = BlockMeshes {
@@ -331,7 +336,7 @@ fn slot_rows(grid: &Grid) -> i32 {
     grid.size[2] as i32 - 3
 }
 
-fn worker(cat: Arc<BlockCatalog>, env: &str, packs: Option<PathBuf>, rx: Receiver<Vec<Key>>, tx: Sender<Msg>) {
+fn worker(cat: Arc<BlockCatalog>, env: &str, open: bool, packs: Option<PathBuf>, rx: Receiver<Vec<Key>>, tx: Sender<Msg>) {
     let Some(packs) = packs else {
         while let Ok(keys) = rx.recv() {
             let _ = tx.send(Msg::Failed(keys, "game packs not found".into()));
@@ -340,7 +345,7 @@ fn worker(cat: Arc<BlockCatalog>, env: &str, packs: Option<PathBuf>, rx: Receive
     };
     let start = start_block(&cat);
     let t0 = std::time::Instant::now();
-    let (baseline, mut base_extras) = match (&start, probe_scene(&packs, env, &[], start.as_ref())) {
+    let (baseline, mut base_extras) = match (&start, probe_scene(&packs, env, open, &[], start.as_ref())) {
         (Some(_), Ok(s)) => s,
         (None, _) => {
             fail_all(&rx, &tx, "catalog has no start block");
@@ -380,7 +385,7 @@ fn worker(cat: Arc<BlockCatalog>, env: &str, packs: Option<PathBuf>, rx: Receive
         while let Some(batch) = batches.pop() {
             let has_start = batch.iter().any(|(k, _)| cat.get(&k.name).is_some_and(|i| is_start_like(&i.waypoint)));
             let t0 = std::time::Instant::now();
-            match probe_batch(&packs, env, &cat, &grid, &batch, if has_start { None } else { start.as_ref() }, &base) {
+            match probe_batch(&packs, env, open, &cat, &grid, &batch, if has_start { None } else { start.as_ref() }, &base) {
                 Ok(models) => {
                     let _ = tx.send(Msg::Log(format!("probed {} blocks in {:.0} ms", models.len(), t0.elapsed().as_secs_f64() * 1e3)));
                     let _ = tx.send(Msg::Models(models));
@@ -478,8 +483,11 @@ fn pack_batches(cat: &BlockCatalog, grid: &Grid, ground_y: i32, keys: Vec<Key>, 
     batches
 }
 
-fn probe_map(env: &str, blocks: &[Block], start: Option<&Key>) -> Map {
+fn probe_map(env: &str, open: bool, blocks: &[Block], start: Option<&Key>) -> Map {
     let mut m = Map::new(env, "Day", "EditorProbe", "tmnf-rust");
+    if open {
+        m.set_open_ground(m.grid.size[0], Default::default());
+    }
     if let Some(s) = start {
         m.challenge.blocks.push(s.block(start_cell(&m.grid, crate::state::default_ground_y(env))));
     }
@@ -488,21 +496,23 @@ fn probe_map(env: &str, blocks: &[Block], start: Option<&Key>) -> Map {
 }
 
 #[cfg(feature = "fv")]
-pub(crate) fn probe_scene(packs: &Path, env: &str, blocks: &[Block], start: Option<&Key>) -> Result<(RenderScene, Option<RenderSceneExtras>), String> {
+pub(crate) fn probe_scene(packs: &Path, env: &str, open: bool, blocks: &[Block], start: Option<&Key>) -> Result<(RenderScene, Option<RenderSceneExtras>), String> {
     use tmf_scene::Simulation;
-    let m = probe_map(env, blocks, start);
+    let m = probe_map(env, open, blocks, start);
     let bytes = m.to_bytes().map_err(|e| e.to_string())?;
     let dir = crate::preview::work_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let p = dir.join("Probe.Challenge.Gbx");
+    let p = crate::preview::own_file(&dir, "Probe");
     std::fs::write(&p, bytes).map_err(|e| e.to_string())?;
-    let sim = tmf_physics::ForeverSimulation::open(packs, &p, tmf_scene::Mode::Live).map_err(|e| e.to_string())?;
+    let sim = tmf_physics::ForeverSimulation::open(packs, &p, tmf_scene::Mode::Live);
+    let _ = std::fs::remove_file(&p);
+    let sim = sim.map_err(|e| e.to_string())?;
     let scene = sim.render_scene().map_err(|e| e.to_string())?;
     Ok((scene, sim.render_scene_extras().ok().flatten()))
 }
 
 #[cfg(not(feature = "fv"))]
-pub(crate) fn probe_scene(_packs: &Path, _env: &str, _blocks: &[Block], _start: Option<&Key>) -> Result<(RenderScene, Option<RenderSceneExtras>), String> {
+pub(crate) fn probe_scene(_packs: &Path, _env: &str, _open: bool, _blocks: &[Block], _start: Option<&Key>) -> Result<(RenderScene, Option<RenderSceneExtras>), String> {
     let _ = probe_map;
     Err("built without the `fv` feature".into())
 }
@@ -536,6 +546,7 @@ fn mesh_center(m: &Mesh, t: &Mat4) -> Option<Vec3> {
 fn probe_batch(
     packs: &Path,
     env: &str,
+    open: bool,
     cat: &BlockCatalog,
     grid: &Grid,
     batch: &[(Key, [u8; 3])],
@@ -543,7 +554,7 @@ fn probe_batch(
     base: &Baseline,
 ) -> Result<Vec<(Key, BlockModel)>, String> {
     let blocks: Vec<Block> = batch.iter().map(|(k, p)| k.block(*p)).collect();
-    let (scene, _) = probe_scene(packs, env, &blocks, start)?;
+    let (scene, _) = probe_scene(packs, env, open, &blocks, start)?;
     let meshes: Vec<Arc<Mesh>> = scene.meshes.iter().cloned().map(Arc::new).collect();
     let materials: Vec<Arc<Material>> = scene.materials.iter().cloned().map(Arc::new).collect();
     // Footprint boxes (x, z in metres) per slot.
@@ -821,7 +832,9 @@ pub fn terrain_keys(cat: &BlockCatalog) -> Vec<Key> {
         let models = info.ground_models.clone();
         models.into_iter().enumerate().flat_map(|(v, n)| (0..n.min(64) as u32).map(move |m| v as u32 | m << 6)).collect::<Vec<_>>()
     };
-    let terrain = cat.blocks.values().filter(|i| i.is_terrain() && i.has_ground());
+    // Island also has the border block `IslandHills`, which no zone of the collection uses: it cannot be painted, no track
+    // of the game holds it, and ForeverValidator refuses it.
+    let terrain = cat.blocks.values().filter(|i| i.is_terrain() && i.has_ground() && cat.zones.iter().any(|z| z.block == i.name));
     terrain.flat_map(|i| forms(i).into_iter().map(|variant| Key { name: i.name.clone(), variant, ground: true })).collect()
 }
 
@@ -915,6 +928,33 @@ mod tests {
         let _ = std::fs::remove_file(&f);
     }
 
+    #[cfg(feature = "fv")]
+    #[test]
+    #[ignore = "needs the game packs and the ForeverValidator DLL"]
+    fn every_block_of_the_editor_has_its_model() {
+        let packs = tmf_paths::find_packs(None).expect("packs");
+        let set = tmf_pak::PackSet::open(&packs).unwrap();
+        let mut bad = Vec::new();
+        for env in ["Stadium", "Island", "Coast", "Bay", "Rally", "Alpine", "Speed"] {
+            let cat = Arc::new(BlockCatalog::load(&set, Some(env)).unwrap());
+            let t0 = std::time::Instant::now();
+            let mut meshes = BlockMeshes::start_uncached(cat.clone(), env, Some(packs.clone()));
+            let terrain = terrain_keys(&cat);
+            assert!(!terrain.is_empty(), "{env}");
+            meshes.request(terrain);
+            meshes.request(all_keys(&cat));
+            while meshes.pending() > 0 {
+                meshes.pump();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let no_zone: Vec<&str> = cat.blocks.values().filter(|i| i.is_terrain() && !cat.zones.iter().any(|z| z.block == i.name)).map(|i| i.name.as_str()).collect();
+            let empty: Vec<String> = meshes.models.iter().filter(|(_, m)| m.parts.is_empty()).map(|(k, _)| format!("{} {} {}", k.name, k.variant, k.ground)).collect();
+            println!("{env}: {} models, {} refused, without parts {empty:?}, terrain blocks without a zone {no_zone:?}, {:.0} s", meshes.len(), meshes.failed.len(), t0.elapsed().as_secs_f32());
+            bad.extend(meshes.failed.iter().map(|k| format!("{env} {k:?}")));
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
     /// Composes blocks from probed models and compares with FV loading the same map.
     /// Materials of the empty maps' terrain per environment and how the renderer classifies them.
     #[cfg(feature = "fv")]
@@ -927,7 +967,7 @@ mod tests {
         for env in ["Island", "Coast", "Rally", "Stadium"] {
             let set = tmf_pak::PackSet::open(&packs).unwrap();
             let cat = BlockCatalog::load(&set, Some(env)).unwrap();
-            let (s, extras) = probe_scene(&packs, env, &[], start_block(&cat).as_ref()).unwrap();
+            let (s, extras) = probe_scene(&packs, env, false, &[], start_block(&cat).as_ref()).unwrap();
             let mut count: HashMap<u32, (usize, usize)> = HashMap::new();
             for i in &s.instances {
                 let e = count.entry(i.material).or_default();
@@ -959,7 +999,7 @@ mod tests {
         let cat = BlockCatalog::load(&set, Some("Stadium")).unwrap();
         let g = grid();
         let start = start_block(&cat);
-        let (base, _) = probe_scene(&packs, "Stadium", &[], start.as_ref()).unwrap();
+        let (base, _) = probe_scene(&packs, "Stadium", false, &[], start.as_ref()).unwrap();
         let baseline = Baseline::of(&base);
         let base_keys = &baseline.keys;
         let keys = [
@@ -973,7 +1013,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let models: HashMap<Key, BlockModel> = batches
             .iter()
-            .flat_map(|b| probe_batch(&packs, "Stadium", &cat, &g, b, start.as_ref(), &baseline).unwrap())
+            .flat_map(|b| probe_batch(&packs, "Stadium", false, &cat, &g, b, start.as_ref(), &baseline).unwrap())
             .collect();
         eprintln!("probed {} models in {:.0} ms", models.len(), t0.elapsed().as_secs_f64() * 1e3);
         for k in &keys {
@@ -984,7 +1024,7 @@ mod tests {
             for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
                 let key = &keys[k];
                 let b = Block::new(&key.name, pos, dir, key.variant | if key.ground { flags::GROUND } else { 0 });
-                let (s, _) = probe_scene(&packs, "Stadium", std::slice::from_ref(&b), start.as_ref()).unwrap();
+                let (s, _) = probe_scene(&packs, "Stadium", false, std::slice::from_ref(&b), start.as_ref()).unwrap();
                 let mut fv: Vec<(usize, [i32; 3])> = s
                     .instances
                     .iter()

@@ -54,6 +54,155 @@ fn style_sheet_atlases_have_textures() {
     }
 }
 
+/// The effects of the text styles, as decoded from the files by hand.
+#[test]
+#[ignore]
+fn text_styles_carry_their_effects() {
+    let packs = packs();
+    let mut lib = Library::new(&packs, archive::Options::default());
+    let mut tex = tmf_menu::texture::Textures::new(&packs);
+    let sheet = tmf_menu::style::StyleSheet::load(&mut lib, &mut tex);
+    let effect = |n: &str| sheet.get(n).unwrap_or_else(|| panic!("{n}")).effect.clone();
+    let rgb = |c: [f32; 3]| c.map(|v| (v * 255.0).round() as i32);
+    let nav = effect("TextButtonNav").unwrap();
+    let (on, gain, loss) = (nav.focused.as_ref().unwrap(), nav.gain.as_ref().unwrap(), nav.loss.as_ref().unwrap());
+    assert!(on.looped && on.length() == 1.0 && !gain.looped && !loss.looped);
+    assert_eq!((on.keys[0].scale, rgb(on.keys[0].color), rgb(on.keys[1].color)), ([1.06; 2], [21, 168, 255], [48, 125, 254]));
+    assert!((gain.length() - 0.05).abs() < 1e-6 && (loss.length() - 0.3).abs() < 1e-6);
+    let button = effect("TextButtonMedium").unwrap();
+    assert_eq!(button.focused.as_ref().unwrap().keys[0].scale, [1.02; 2]);
+    let value = effect("TextValueSmall").unwrap();
+    assert!(!value.focused.as_ref().unwrap().looped);
+    let blink = effect("TextTitle2Blink").unwrap();
+    assert!(blink.focused.is_none() && blink.rest.as_ref().unwrap().keys.iter().map(|k| k.alpha).eq([1.0, 0.0, 1.0]));
+    // The digits stand 0.4 s and are gone after 0.5 s, at one size (reference `abgleich/orig/10-intro`: no digit at -0:01.00).
+    let game = tmf_paths::find_packs(None).unwrap().parent().unwrap().to_path_buf();
+    let set = tmf_menu::set::MenuSet::load(&packs, &game, "en").unwrap();
+    let go = set.assets.inline_styles.values().find(|s| s.name.eq_ignore_ascii_case("321Go")).expect("321Go").effect.clone().unwrap();
+    let at = |t: f32| go.shown.as_ref().unwrap().sample(t).map(|k| (k.scale, (k.alpha * 100.0).round())).unwrap();
+    assert!(go.rest.is_none() && !go.shown.as_ref().unwrap().looped);
+    assert_eq!([at(0.0), at(0.4), at(0.45), at(0.8)], [100.0, 100.0, 50.0, 0.0].map(|a| ([1.0; 2], a)));
+    assert!(effect("TextTitle1").is_none());
+}
+
+/// The text of a focused card of the main menu grows and changes from frame to frame; without focus nothing runs.
+#[test]
+#[ignore]
+fn a_focused_card_pulses() {
+    use tmf_menu::effect::FocusClock;
+    use tmf_menu::interact::MenuState;
+    use tmf_menu::{scene, screens};
+    let packs = packs();
+    let game = tmf_paths::find_packs(None).unwrap().parent().unwrap().to_path_buf();
+    let mut set = tmf_menu::set::MenuSet::load(&packs, &game, "de").unwrap();
+    let main = screens::by_name(&mut set, &packs, &game, "main").unwrap();
+    let mut state = MenuState::with_runtime(&main.root, &main.runtime);
+    let mut clock = FocusClock::default();
+    let mut draw = |state: &MenuState, now: f32| {
+        let visuals = state.visuals();
+        clock.tick(main.root.id.as_deref(), &visuals, now);
+        let view = scene::View { visuals: &visuals, clock: &clock, over: false, wanted: &[], shifts: &[] };
+        let d = scene::draw_view(&main.root, &set.assets, &main.runtime, 1280, 720, &view);
+        (d.running, d.list.quads.iter().map(|q| (q.rect, q.color)).collect::<Vec<_>>())
+    };
+    let plain = draw(&state, 0.0);
+    assert!(!plain.0);
+    assert!(state.focus_id("CardSolo"));
+    draw(&state, 1.0);
+    let (a, b) = (draw(&state, 2.0), draw(&state, 2.4));
+    assert!(a.0 && b.0 && a.1 != b.1 && a.1 != plain.1);
+    state.focus = None;
+    assert!(draw(&state, 3.0).0, "the focus fades");
+    assert_eq!(draw(&state, 3.5), plain);
+}
+
+/// Track card under the pointer and clicked card (`abgleich/orig/32-umgebung-waehlen`, focused "Desert", and
+/// `07-streckenkarte`): the picture keeps its size, the blue edge blends over it, only the clicked card has the play
+/// symbol, which is part of its atlas cell, and the name is blue.
+#[test]
+#[ignore]
+fn a_focused_and_a_chosen_track_card() {
+    use tmf_menu::draw::{Blend, Quad};
+    use tmf_menu::interact::{MenuState, targets};
+    use tmf_menu::{scene, screens};
+    let packs = packs();
+    let game = tmf_paths::find_packs(None).unwrap().parent().unwrap().to_path_buf();
+    let mut set = tmf_menu::set::MenuSet::load(&packs, &game, "en").unwrap();
+    let atlas = set.assets.styles.get("BgsChallengeMedals").unwrap().atlas.clone().unwrap();
+    for n in ["BgNotPlayed", "BgBronze", "BgSilver", "BgGold", "BgNadeo"] {
+        assert_eq!(atlas.icons[n].cells[1..], [6, u32::MAX, 7, 7, u32::MAX], "{n}");
+    }
+    let mut solo = screens::by_name(&mut set, &packs, &game, "solo").unwrap();
+    // As the client's solo page.
+    solo.runtime.hide("FrameNone>EntryName");
+    let card = targets(&solo.root, &solo.runtime).into_iter().find(|t| t.id.starts_with("GridChallenges#")).unwrap().id;
+    // One card with a medal, one without.
+    for medal in [true, false] {
+        if !medal {
+            for f in ["FrameAuthor", "FrameGold", "FrameSilver", "FrameBronze"] {
+                solo.runtime.hide(&format!("{card}/{f}"));
+            }
+            solo.runtime.hidden.remove(&format!("{card}/FrameNone"));
+        }
+        let picture = solo.runtime.images[&format!("{card}/LabelThumbnail")];
+        let draw = |focus: bool, chosen: bool| -> Vec<Quad> {
+            let mut runtime = solo.runtime.clone();
+            if chosen {
+                runtime.selected.insert(card.clone());
+            }
+            let mut st = MenuState::with_runtime(&solo.root, &runtime);
+            if focus {
+                assert!(st.focus_id(&card));
+            }
+            scene::draw_with(&solo.root, &set.assets, &runtime, 1280, 720, &st.visuals()).quads
+        };
+        let rect = |q: &[Quad]| q.iter().find(|q| q.texture == Some(picture)).unwrap().rect;
+        let plain = rect(&draw(false, false));
+        for (focus, chosen, cell) in [(true, false, 6), (false, true, 7), (true, true, 7)] {
+            let q = draw(focus, chosen);
+            let name = format!("medal {medal} focus {focus} chosen {chosen}");
+            assert_eq!(rect(&q), plain, "{name}");
+            // The last copy of the blurred scene, the picture, the blended edge.
+            let copy = q.iter().rposition(|q| q.blend == Blend::Blur).unwrap();
+            let thumb = q.iter().position(|q| q.texture == Some(picture)).unwrap();
+            let frame = q.iter().position(|q| q.texture == atlas.texture && q.uv == atlas.cell_uv_inset(cell) && q.blend == Blend::Alpha);
+            assert!(copy < thumb && thumb < frame.unwrap(), "{name}: {copy} {thumb} {frame:?}");
+            let other = atlas.cell_uv_inset(13 - cell);
+            assert!(q.iter().all(|q| q.texture != atlas.texture || q.uv != other), "{name}");
+            // The name lies on the white strip below the picture.
+            let pages = &set.assets.font.as_ref().unwrap().pages;
+            let f = q[frame.unwrap()].rect;
+            let text: Vec<_> = q[frame.unwrap() + 1..]
+                .iter()
+                .filter(|q| pages.contains(&q.texture) && q.rect[0] >= f[0] && q.rect[2] <= f[2] && q.rect[1] >= plain[3] - 2.0 && q.rect[3] <= f[3] + 2.0)
+                .map(|q| q.color)
+                .collect();
+            println!("{name}: {:?}", text.first());
+            assert!(!text.is_empty() && text.iter().all(|c| c[2] > 0.8 && c[0] < 0.4), "{name}: {text:?}");
+        }
+    }
+}
+
+/// The chosen rows of the display settings are dark with a blue frame, the others white (`abgleich/orig/28-optionen-monitor`).
+#[test]
+#[ignore]
+fn chosen_rows_of_the_display_settings() {
+    let packs = packs();
+    let game = tmf_paths::find_packs(None).unwrap().parent().unwrap().to_path_buf();
+    let mut set = tmf_menu::set::MenuSet::load(&packs, &game, "en").unwrap();
+    let s = tmf_menu::screens::by_name(&mut set, &packs, &game, "graphics").unwrap();
+    let atlas = set.assets.styles.get("Bgs1").unwrap().atlas.clone().unwrap();
+    let icon = &atlas.icons["BgCardSystem"];
+    let list = tmf_menu::scene::draw(&s.root, &set.assets, &s.runtime, 1280, 720);
+    // A row is a 9-slice whose middle part stretches the middle of its cell.
+    let rows = |cell: u32| {
+        let c = atlas.cell_uv_inset(cell);
+        let (u, v) = ((c[0] + c[2]) * 0.5, (c[1] + c[3]) * 0.5);
+        list.quads.iter().filter(|q| q.texture == atlas.texture && q.blend == tmf_menu::draw::Blend::Alpha && q.uv == [u, v, u, v]).count()
+    };
+    assert_eq!((rows(icon.cells[3]), rows(icon.cells[0])), (2, 23));
+}
+
 /// `Bgs1` blurs the scene behind it, `Bgs1InRace` is the plain blend (menu data: `Bg1` / `Bg1InRace`
 /// materials); the key list rows use the `BgCard` icon.
 #[test]
@@ -229,6 +378,24 @@ fn screens_fill_and_react() {
     assert_eq!(ids(&solo).iter().filter(|i| i.starts_with("GridChallenges#")).count(), 15);
     let list = scene::draw(&solo.root, &set.assets, &solo.runtime, 1280, 720);
     assert!(list.quads.len() > 500, "{} quads", list.quads.len());
+    let mut chosen = solo.clone();
+    screens::solo_chosen(&mut chosen, &set.assets, "StadiumA1", None);
+    assert_eq!(chosen.runtime.texts["/LabelTitle"], "Official time rankings for StadiumA1");
+    assert_eq!(["EntryPlayerRecord", "EntryPlayerOfficialRecord"].map(|e| chosen.runtime.texts[&format!("CardPlayerRecord/{e}")].clone()), ["No record"; 2]);
+    let shown = |s: &screens::Screen, id: &str| {
+        let d = scene::draw_over_scene_extents(&s.root, &set.assets, &s.runtime, 1280, 720, &Default::default(), &[id]);
+        d.1.first().copied()
+    };
+    assert!(shown(&solo, "FrameScores").is_some() && shown(&solo, "FrameRankings").is_none());
+    assert!(shown(&chosen, "FrameScores").is_none());
+    let window = shown(&chosen, "FrameRankings").unwrap();
+    assert!(window[1] < 20.0 && window[3] < 200.0, "over the tracks: {window:?}");
+
+    let credits = screens::by_name(&mut set, &packs, &game, "credits").unwrap();
+    let logo = set.credits_logo.expect("the picture of the label");
+    let quads = scene::draw(&credits.root, &set.assets, &credits.runtime, 1280, 720).quads;
+    let logo: Vec<_> = quads.iter().filter(|q| q.texture == Some(logo)).map(|q| [q.rect[2] - q.rect[0], q.rect[3] - q.rect[1]]).collect();
+    assert!(matches!(logo.as_slice(), [[w, h]] if (w - 370.0).abs() < 1.0 && (h - 60.0).abs() < 1.0), "{logo:?}");
 
     let vehicles = screens::by_name(&mut set, &packs, &game, "vehicles").unwrap();
     let v = ids(&vehicles);
@@ -246,7 +413,7 @@ fn screens_fill_and_react() {
     assert_eq!(e.len(), 8);
     let card = env.root.find("GridCollection#0").unwrap();
     let z = |id: &str| card.find(id).unwrap().pos[2];
-    assert!(z("ButtonIcon") < z("QuadBg") - 0.0005 && z("ButtonIcon") > z("EntryName"), "picture between frame and name");
+    assert!(z("ButtonIcon") > z("QuadBg") && z("QuadBg") > z("EntryName"), "the frame of the card lies over its picture");
     let mut st = MenuState::with_runtime(&env.root, &env.runtime);
     st.focus_id("GridCollection#0");
     let vp = Viewport::new(1280, 720);
@@ -314,10 +481,20 @@ fn screens_fill_and_react() {
     assert!(filled.quads.iter().all(inside), "{:?}", filled.quads.iter().find(|q| !inside(q)).map(|q| q.rect));
     hud.set_race_hud(&screens::RaceHudValues { countdown: Some(3), laps: Some((1, 3)), ..Default::default() });
     assert!(draw_hud(&hud).quads.len() > empty + 2, "countdown digit and lap box");
+    let alpha = |hud: &mut screens::Screen, countdown_age| {
+        hud.set_race_hud(&screens::RaceHudValues { countdown: Some(1), countdown_age, ..Default::default() });
+        draw_hud(hud).quads.iter().map(|q| q.color[3]).fold(1.0, f32::min)
+    };
+    assert!(alpha(&mut hud, 0.6) == 0.0 && alpha(&mut hud, 0.2) > 0.0, "the digit is gone before the next one");
     let ghost = screens::PositionCard { name: "Ghost".into(), score: screens::race_clock(48_690), active: false, medal: None, icon: None };
     hud.set_race_hud(&screens::RaceHudValues { positions: vec![ghost], ..Default::default() });
     assert_eq!(hud.root.find("GridPositions").map(|g| g.children.len()), Some(1));
     assert!(draw_hud(&hud).quads.len() > empty + 10, "ghost card with name and time");
+    let bare = |hud: &screens::Screen| hud.runtime.hidden.contains("GridPositions#0/EntryStrInt2");
+    assert!(!bare(&hud));
+    let note = screens::PositionCard { name: "Portals".into(), score: String::new(), active: false, medal: None, icon: None };
+    hud.set_race_hud(&screens::RaceHudValues { positions: vec![note], ..Default::default() });
+    assert!(bare(&hud));
 
     // On a server: the card behind the own rank ends at the left edge of the picture and is round on the right (the original
     // on a server, 14.11.2026), no rank before the first time, bars of the ranking only with an entry.
@@ -434,10 +611,12 @@ fn screens_fill_and_react() {
     };
     assert_eq!(sorted(screens::net_race_menu(&set, &guest)), ["ButtonAdvanced", "ButtonExit", "ButtonHelp", "ButtonInvitation", "ButtonLobby", "ButtonMakeFavourite", "ButtonResume"]);
     assert_eq!(sorted(screens::net_race_menu(&set, &host)), ["ButtonAdvanced", "ButtonExit", "ButtonHelp", "ButtonManage", "ButtonResume"]);
-    assert_eq!(sorted(screens::net_race_menu_advanced(&set, &host)), ["ButtonCancel", "ButtonInputSettings", "ButtonNext", "ButtonStereoscopySettings"]);
+    assert_eq!(sorted(screens::net_race_menu_advanced(&set, &host)), ["ButtonCancel", "ButtonInputSettings", "ButtonNext", "ButtonRestart", "ButtonStereoscopySettings"]);
     assert_eq!(sorted(screens::net_race_menu_advanced(&set, &guest)), ["ButtonCancel", "ButtonInputSettings", "ButtonStereoscopySettings"]);
     let voter = screens::NetMenuValues { ballots: true, ballot: true, ..guest.clone() };
     assert_eq!(sorted(screens::net_race_menu_advanced(&set, &voter)), ["ButtonCancel", "ButtonInputSettings", "ButtonNext", "ButtonStereoscopySettings", "ButtonVote"]);
+    let watcher = screens::NetMenuValues { panels: Some(true), ..guest.clone() };
+    assert_eq!(sorted(screens::net_race_menu_advanced(&set, &watcher)), ["ButtonCancel", "ButtonInputSettings", screens::PANELS_BUTTON, "ButtonStereoscopySettings"]);
     assert_eq!(sorted(screens::net_race_vote(&set, "Next challenge")), ["ButtonCancel", "ButtonVoteNo", "ButtonVoteYes"]);
     let y = |s: &screens::Screen, id| s.root.find(id).and_then(tmf_menu::scene::geometry).unwrap().0[1];
     let s = screens::net_race_menu(&set, &guest).unwrap();
@@ -650,10 +829,10 @@ fn network_pages() {
     assert!(lan.runtime.disabled.contains("GridServers#1"), "another version cannot be joined");
     let server = screens::OnlineRow { name: "$f00A$fffB".into(), players: Some(3), mode: Some("RT_Cup"), light: Some(screens::Light::Green), ..Default::default() };
     let online = |tab, rows: usize, page| {
-        let v = screens::OnlineValues { tab, rows: vec![server.clone(); rows], total: rows, page, notes: vec!["You have no favourites yet."], filter: "All", search: "x".into() };
+        let v = screens::OnlineValues { tab, rows: vec![server.clone(); rows], total: rows, page, notes: vec!["You have no favourites yet."], filter: "All", search: "x".into(), without_list: false };
         screens::network_online(&set, &v).unwrap()
     };
-    let nav = ["CardSuggested", "CardFavorites", "CardAll", screens::ADDRESS_CARD, "CardCreate", "CardBack"];
+    let nav = ["CardSuggested", "CardFavorites", "CardAll", screens::KEY_CARD, screens::ADDRESS_CARD, "CardCreate", "CardBack"];
     let full = online(screens::OnlineTab::All, screens::ONLINE_PAGE, (2, 3));
     ids(&full, &nav);
     ids(&full, &["CardsGrid#0", "CardsGrid#7", "ButtonRefresh", "ButtonSearch", "ButtonFilterGameMode", "ButtonUp", "ButtonPrevPage", "ButtonNextPage"]);
@@ -675,13 +854,31 @@ fn network_pages() {
         assert!(line[0][0] >= line[1][2] - 1e-3 && line[1][0] >= line[2][2], "{line:?}");
         assert!(line[2][2] > part(0, "EnumLevel")[2] + 0.4, "room for the name: {line:?}");
     }
-    for (favourite, ping_ms) in [(Some(true), None), (Some(false), Some(5))] {
-        let d = screens::network_join(full.clone(), &set, &screens::JoinValues { name: "B".into(), ping_ms, favourite, ..Default::default() }).unwrap();
-        ids(&d, &["ButtonJoin", "ButtonSpectator", "ButtonCancel"]);
+    for (favourite, said, ping_ms) in [(Some(true), false, None), (Some(true), true, None), (Some(false), true, Some(5))] {
+        let d = screens::network_join(full.clone(), &set, &screens::JoinValues { name: "B".into(), said, ping_ms, favourite, ..Default::default() }).unwrap();
+        ids(&d, &["ButtonJoin", screens::FAVOURITE_BUTTON, "ButtonCancel"]);
+        assert!(d.runtime.disabled.contains("ButtonSpectator"));
     }
-    let create = screens::network_create(&set, &screens::CreateValues { name: "Wohnzimmer".into(), limit: screens::Limit::Time("5:00".into()), players: "8".into(), port: "23600".into(), ..Default::default() }).unwrap();
+    let v = screens::JoinValues {
+        names: Some((vec!["Ada".into(); screens::JOIN_PLAYERS], (2, 5))),
+        tracks: vec![screens::JoinTrack::default(); screens::JOIN_TRACKS],
+        tracks_total: Some((40, (4, 4))),
+        said: true,
+        ..Default::default()
+    };
+    let d = screens::network_join(full.clone(), &set, &v).unwrap();
+    ids(&d, &["ButtonJoin", "ButtonCancel", "ButtonPrevPagePlayers", "ButtonNextPagePlayers", "ButtonPrevPageChallenges"]);
+    assert!(d.runtime.disabled.contains("ButtonNextPageChallenges"), "the last page");
+    assert!(d.root.find(&format!("GridPlayers#{}", screens::JOIN_PLAYERS - 1)).is_some() && d.root.find(&format!("GridChallenges#{}", screens::JOIN_TRACKS - 1)).is_some());
+    ids(&screens::network_key(full.clone(), &set).unwrap(), &["ButtonYes", "ButtonNo"]);
+    ids(&screens::network_other_key(full.clone(), &set, 7, true).unwrap(), &["ButtonOk", "ButtonCancel"]);
+    let create = screens::network_create(&set, &screens::CreateValues { name: "Wohnzimmer".into(), limit: screens::Limit::Time("5:00".into()), players: "8".into(), port: "23600".into(), models: Some("none".into()), ..Default::default() }).unwrap();
     ids(&create, &["EntryServerName", "EnumGameMode", "EntryTimeAttackLimit", "EntryMaxPlayers", "EntryPassword", "EntryNetPort", "EntryNetModels", "CardOk", "CardBack"]);
     assert!(create.root.find("EntryRoundPoints").is_none(), "the point limit belongs to rounds");
+    assert!(create.root.find("EntryNetPublic").is_none(), "there is no list to put it on");
+    let create = screens::network_create(&set, &screens::CreateValues { limit: screens::Limit::Time("5:00".into()), public: Some("No".into()), ..Default::default() }).unwrap();
+    ids(&create, &["EntryNetPublic", "CardOk"]);
+    assert!(create.root.find("EntryNetModels").is_none(), "without mods there are no 3D tracks to host");
     let join = screens::network_join(lan.clone(), &set, &screens::JoinValues { name: "Wohnzimmer".into(), players: (3, 8), ..Default::default() }).unwrap();
     ids(&join, &["ButtonJoin", "ButtonCancel"]);
     ids(&screens::network_password(lan.clone(), &set, 3, true).unwrap(), &["ButtonOk", "ButtonCancel"]);
@@ -803,8 +1000,8 @@ fn split_screen_card_and_setup_page() {
     assert!((y("CardHotSeat") - y(screens::SPLIT_CARD) - pitch).abs() < 1e-4);
     assert!((y(screens::SPLIT_CARD) - y("CardLan") - pitch).abs() < 1e-4);
     let seats = [
-        Some(screens::SplitSeat { name: "A", avatar: None, device: Some("Tastatur") }),
-        Some(screens::SplitSeat { name: "B", avatar: None, device: None }),
+        Some(screens::SplitSeat { name: "A", avatar: None, device: Some("Tastatur"), keys: true }),
+        Some(screens::SplitSeat { name: "B", avatar: None, device: None, keys: false }),
         None,
     ];
     let v = screens::SplitSettings { mode: "Time Attack", time_limit: Some("5:00"), count: None, layout: "Four views", layout_fixed: true, extra: None, note: None };
@@ -824,7 +1021,7 @@ fn split_screen_card_and_setup_page() {
         let apart = a[2] <= b[0] + 1e-3 || b[2] <= a[0] + 1e-3 || a[3] <= b[1] + 1e-3 || b[3] <= a[1] + 1e-3;
         assert!(apart, "{a:?} lies over {b:?}");
     }
-    let four = [0; 4].map(|_| Some(screens::SplitSeat { name: "A", avatar: None, device: None }));
+    let four = [0; 4].map(|_| Some(screens::SplitSeat { name: "A", avatar: None, device: None, keys: false }));
     let noted = screens::split_create(&set, &four, &screens::SplitSettings { note: Some("a\nb"), ..v }).unwrap();
     let note = noted.root.find("LabelSplitNote").and_then(|i| i.extent()).expect("note");
     let start = noted.root.find("CardOk").and_then(|i| i.extent()).unwrap();
@@ -846,6 +1043,9 @@ fn split_screen_card_and_setup_page() {
         assert!(c[0] <= centre[0] && centre[0] <= c[2] && c[1] <= centre[1] && centre[1] <= c[3], "card {c:?} line {l:?}");
         let top = t.iter().rposition(|t| t.rect[0] <= centre[0] && centre[0] <= t.rect[2] && t.rect[1] <= centre[1] && centre[1] <= t.rect[3]);
         assert_eq!(top, Some(line), "the device line wins over the card");
+        let keys = t.iter().find(|t| t.id == format!("GridPlayerProfiles#{k}/EntryKeys")).map(|t| t.rect);
+        assert_eq!(keys.is_some(), k == 0);
+        assert!(keys.is_none_or(|r| r[0] >= l[2] - 1e-4 && r[2] <= c[2]), "beside the device {l:?}: {keys:?}");
     }
     assert!(!ids.contains(&"GridPlayerProfiles#2/EntryLogin"), "an empty seat has no device line");
 }
@@ -881,10 +1081,82 @@ fn wait_message_stays_in_its_window() {
 fn own_editor_stays_in_the_window() {
     let dir = tmf_paths::find_packs(None).expect("Packs folder");
     let set = tmf_menu::set::MenuSet::load(&packs(), &tmf_paths::game_dir_of(&dir), "de").unwrap();
-    let s = tmf_menu::screens::choose_editor(None, &set, true, true).unwrap();
+    let s = tmf_menu::screens::choose_editor(None, &set, true, true, true).unwrap();
     let grown = s.runtime.grow["FrameDialogChooseEditor>QuadBg"];
     let window = s.root.children.iter().find(|c| c.id.as_deref() == Some("QuadBg")).and_then(|w| w.extent()).unwrap();
     let [simple, advanced, own] = ["ButtonSimple", "ButtonAdvanced", "ButtonOpenTmf"].map(|id| s.root.find(id).and_then(|i| i.extent()).unwrap());
     println!("{simple:?} {advanced:?} {own:?} in {window:?} grown by {grown}");
     assert!(own[3] < simple[1].min(advanced[1]) && own[1] > window[1] - grown && own[0] > window[0] && own[2] < window[2]);
+}
+
+/// The states of the MediaTracker's icons share one texture and differ in the colour of their shader.
+#[test]
+#[ignore]
+fn tracker_icons_take_the_colour_of_their_shader() {
+    let packs = packs();
+    let mut lib = Library::new(&packs, archive::Options::default());
+    let mut tex = tmf_menu::texture::Textures::new(&packs);
+    let a = lib.load(r"Interface\Func\FuncEnum\TrackerIcons.FuncEnum.Gbx").unwrap();
+    let a = tmf_menu::style::load_atlas(&mut lib, &mut tex, &NodeRef { archive: a, index: 0 }).unwrap();
+    println!("{:?} {:?}", a.states, a.tints);
+    // No atlas of the menus changes by it.
+    let sheet = tmf_menu::style::StyleSheet::load(&mut lib, &mut tex);
+    for (name, st) in &sheet.styles {
+        let tinted = st.atlas.as_ref().is_some_and(|a| a.name != "TrackerIcons" && a.tints.iter().any(|t| *t != [1.0; 3]));
+        assert!(!tinted, "{name}: {:?}", st.atlas.as_ref().map(|a| (&a.name, &a.tints)));
+    }
+    let grey = |state: usize| (a.tint_for(state)[0] * 255.0).round();
+    assert_eq!([grey(0), grey(2), grey(4)], [191.0, 150.0, 102.0]);
+}
+
+/// Every letter is drawn as wide as its picture: a "J", which reaches left of the pen, was squeezed.
+#[test]
+#[ignore]
+fn letters_are_as_wide_as_their_pictures() {
+    let packs = packs();
+    let mut lib = Library::new(&packs, archive::Options::default());
+    let mut tex = tmf_menu::texture::Textures::new(&packs);
+    let font = tmf_menu::scene::Font::load(&mut lib, &mut tex, r"Menu\Media\Font\United.Font.Gbx").expect("font");
+    let scale = |c: char| {
+        let g = &font.glyphs[&(c as u32)];
+        (g.uv[2] - g.uv[0]).abs() / g.width
+    };
+    for c in ('A'..='Z').chain('a'..='z').chain('0'..='9').chain("ÄÖÜäöüßîï".chars()) {
+        assert!((scale(c) / scale('H') - 1.0).abs() < 0.01, "{c}: {}", scale(c) / scale('H'));
+    }
+}
+
+/// Lines that break at the width of the window count too: the buttons stay below the text in every language.
+#[test]
+#[ignore]
+fn the_buttons_of_a_question_stay_below_its_text() {
+    use tmf_menu::{scene, screens, set::MenuSet};
+
+    let dir = tmf_paths::find_packs(None).expect("Packs folder");
+    let packs = tmf_pak::PackSet::open(&dir).expect("packs");
+    for lang in ["en", "de", "fr", "ru"] {
+        let set = MenuSet::load(&packs, &tmf_paths::game_dir_of(&dir), lang).expect("menu set");
+        let long = "A question of many words that is written in one line and has to break at the width of the window, once more and again.";
+        for (w, h) in [(1920, 1080), (2560, 1440), (1280, 1024)] {
+            let page = screens::Screen::new(&set, "FrameNetworkLan").unwrap();
+            let key = screens::network_key(page, &set).unwrap();
+            for (name, s) in [("key", key), ("long", screens::ask_yes_no(&set, long).unwrap()), ("short", screens::ask_yes_no(&set, "Quit?").unwrap())] {
+                let quads = |hidden: &[&str]| {
+                    let mut r = s.runtime.clone();
+                    hidden.iter().for_each(|i| r.hide(i));
+                    scene::draw(&s.root, &set.assets, &r, w, h).quads.iter().map(|q| (format!("{q:?}"), q.rect)).collect::<Vec<_>>()
+                };
+                let only = |all: &[(String, [f32; 4])], less: &[(String, [f32; 4])]| -> Vec<[f32; 4]> {
+                    all.iter().filter(|q| !less.iter().any(|o| o.0 == q.0)).map(|q| q.1).collect()
+                };
+                let (all, no_text) = (quads(&[]), quads(&["LabelMessage"]));
+                let text = only(&all, &no_text);
+                let buttons = only(&no_text, &quads(&["LabelMessage", "ButtonYes", "ButtonNo"]));
+                assert!(!text.is_empty() && !buttons.is_empty(), "{lang} {name}");
+                let bottom = text.iter().map(|r| r[3]).fold(f32::MIN, f32::max);
+                let top = buttons.iter().map(|r| r[1]).fold(f32::MAX, f32::min);
+                assert!(bottom <= top, "{lang} {name} {w}x{h}: text to {bottom}, buttons from {top}");
+            }
+        }
+    }
 }

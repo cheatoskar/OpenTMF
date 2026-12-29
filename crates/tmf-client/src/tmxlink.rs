@@ -214,10 +214,11 @@ impl App {
             packs: self.packs.clone(),
             mock: self.args.mock,
             autopilot: false,
-            record: false,
+            record: !self.args.mock && !self.args.automated(),
             match_run: false,
         };
-        self.start_load(req, None, false);
+        let ghosts = self.with_own_run(&req, None);
+        self.load_with_ghosts(req, ghosts, false);
     }
 
     /// Ctrl+V in the menu: the clipboard text as a link.

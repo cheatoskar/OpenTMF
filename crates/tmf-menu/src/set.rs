@@ -44,6 +44,9 @@ pub struct MenuSet {
     pub assets: Assets,
     /// Textures the draw lists index ([`crate::draw::Quad::texture`]).
     pub textures: Vec<Rgba>,
+    /// Picture that `LabelLogoNadeo` of the credits names; the original draws it over the label's box instead of the
+    /// text "Music".
+    pub credits_logo: Option<usize>,
     /// Bytes of the menu file read (the last cipher block of the file does not decode yet).
     pub read: (usize, usize),
     pub warnings: Vec<String>,
@@ -111,6 +114,8 @@ impl MenuSet {
             scene::collect_inline_styles(&t, &mut lib, &mut tex, &mut inline_styles);
         }
         let background = tex.get_image(BACKGROUND);
+        let logo = frames.iter().find(|f| f.id.as_deref() == Some("FrameCredits1")).and_then(|f| f.find("LabelLogoNadeo"));
+        let credits_logo = logo.and_then(|l| crate::style::bitmap(&mut lib, &mut tex, &l.node.archive, l.field("label_node")?.as_node()?));
         let mut fonts = HashMap::new();
         let style_fonts: Vec<String> =
             styles.styles.values().chain(inline_styles.values()).filter_map(|s| s.font.clone()).collect();
@@ -121,8 +126,7 @@ impl MenuSet {
                 continue;
             }
             match Font::load(&mut lib, &mut tex, &p) {
-                Some(mut f) => {
-                    f.stretched = true;
+                Some(f) => {
                     fonts.insert(key, f);
                 }
                 None => warnings.push(format!("font {p} not loaded")),
@@ -135,6 +139,7 @@ impl MenuSet {
         catalog.add_missing(crate::screens::own_texts(lang));
         catalog.add_missing(crate::screens::network::texts(lang));
         catalog.add_missing(crate::screens::cup::texts(lang));
+        catalog.add_missing(crate::screens::keys::texts(lang));
         catalog.add_missing(crate::screens::net_race_texts(lang));
         warnings.extend(tex.errors.iter().cloned());
         let read = (menu.parsed, menu.size);
@@ -142,6 +147,7 @@ impl MenuSet {
             frames,
             assets: Assets { font, fonts, styles, inline_styles, background, background_tint: BACKGROUND_TINT, catalog },
             textures: std::mem::take(&mut tex.images),
+            credits_logo,
             read,
             warnings,
         })

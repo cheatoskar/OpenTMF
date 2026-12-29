@@ -171,6 +171,9 @@ std::shared_ptr<const MaterialOverlay> BuildMaterialOverlay(
         const std::string &packsDir, const std::vector<std::uint8_t> &scenario, bool canonical,
         const forevervalidator::experimental::PhysicsSandboxRenderScene &fvScene);
 
+struct PortalState;
+struct LiftState;
+
 }  // namespace fv_shim
 
 struct FvSandbox {
@@ -189,6 +192,10 @@ struct FvSandbox {
     bool canonical = false;
     mutable std::mutex overlayMutex;
     mutable std::shared_ptr<const fv_shim::MaterialOverlay> overlay;
+    // Empty without portals (fv_shim_portal.cpp).
+    std::shared_ptr<fv_shim::PortalState> portals;
+    // Empty without lifts (fv_shim_lift.cpp).
+    std::shared_ptr<fv_shim::LiftState> lifts;
 };
 
 namespace fv_shim {

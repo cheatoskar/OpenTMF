@@ -4,7 +4,7 @@
 use winit::keyboard::KeyCode;
 
 use crate::App;
-use crate::view::{CameraDrag, DIST_MAX, DIST_MIN};
+use crate::view::{CameraDrag, DIST_MIN};
 
 /// Draws over the finished editor frame: device, queue, target format, encoder, target, size in pixels.
 pub type PostDraw = fn(&wgpu::Device, &wgpu::Queue, wgpu::TextureFormat, &mut wgpu::CommandEncoder, &wgpu::TextureView, [u32; 2]);
@@ -65,7 +65,7 @@ impl App {
     /// Camera distance times `factor`, within the game's 50 to 1500 m.
     pub fn touch_zoom(&mut self, factor: f32) {
         if factor.is_finite() && factor > 0.0 {
-            self.cam.distance = (self.cam.distance * factor).clamp(DIST_MIN, DIST_MAX);
+            self.cam.distance = (self.cam.distance * factor).clamp(DIST_MIN, self.cam.dist_max);
         }
     }
 

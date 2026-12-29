@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tmf_scene::{CarMotion, TICK_MS};
 
 use crate::blocks::Blocks;
-use crate::solver::{Car, Shape, Tuning, apart, solve_with_blocks};
+use crate::solver::{Block, Car, Shape, Tuning, apart, solve_with_blocks};
 
 /// Longest a tick is held up for another player. The threads wake for the same tick, so normally it is a fraction of a
 /// millisecond.
@@ -23,12 +23,14 @@ const YIELD_FOR: Duration = Duration::from_micros(500);
 /// Ticks kept for players who catch up.
 const KEPT_TICKS: usize = 64;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Entry {
     pub motion: CarMotion,
     pub grounded: bool,
     /// Blocks that stop this car, as bits of [`Blocks::list`].
     pub solid: u64,
+    /// The same for blocks that move.
+    pub moving: Vec<Block>,
 }
 
 struct Tick {
@@ -123,7 +125,7 @@ impl Arena {
         }
         let seats: Vec<usize> = (0..entries.len()).filter(|k| entries[*k].is_some()).collect();
         let cars: Vec<Car> =
-            seats.iter().filter_map(|k| entries[*k].map(|e| Car { shape: &self.shapes[*k], motion: e.motion, grounded: e.grounded })).collect();
+            seats.iter().filter_map(|k| entries[*k].as_ref().map(|e| Car { shape: &self.shapes[*k], motion: e.motion, grounded: e.grounded })).collect();
         let mut pairs = Vec::new();
         for b in 1..cars.len() {
             for a in 0..b {
@@ -134,9 +136,13 @@ impl Arena {
                 }
             }
         }
-        let solid = seats.iter().enumerate().flat_map(|(i, k)| self.blocks.bits(entries[*k].map_or(0, |e| e.solid)).map(move |b| (i, b)));
-        let walls: Vec<_> = solid.collect();
-        let moved = solve_with_blocks(&cars, &pairs, self.blocks.list(), &walls, TICK_MS as f32 / 1000.0, &self.tuning);
+        let (mut list, mut walls) = (self.blocks.list().to_vec(), Vec::new());
+        for (i, e) in seats.iter().enumerate().filter_map(|(i, k)| Some((i, entries[*k].as_ref()?))) {
+            walls.extend(self.blocks.bits(e.solid).map(|b| (i, b)));
+            walls.extend((list.len()..list.len() + e.moving.len()).map(|b| (i, b)));
+            list.extend_from_slice(&e.moving);
+        }
+        let moved = solve_with_blocks(&cars, &pairs, &list, &walls, TICK_MS as f32 / 1000.0, &self.tuning);
         let mut out = vec![None; entries.len()];
         for (k, m) in seats.iter().zip(moved) {
             out[*k] = Some(m);

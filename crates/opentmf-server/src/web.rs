@@ -14,14 +14,15 @@ use serde::{Deserialize, Serialize};
 use session::Sessions;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tmf_admin::form;
 use tmf_mp::admin::{Admin, MAX_JSON, MAX_UPLOAD, Refusal, Reply, Request, Role, Settings};
 use tmf_mp::game::{Modes, presets};
-use tmf_mp::limit::Source;
+use tmf_mp::limit::{NET_BITS, Source};
+use tmf_mp::wait::Timed;
 
 pub const DEFAULT_PORT: u16 = 23680;
 /// Lower case, as [`Head`] keeps the names.
@@ -68,43 +69,13 @@ impl WebConfig {
     }
 }
 
-/// A connection whose reads and writes all end at a set time, however slowly the other side sends.
-pub struct Timed {
-    tcp: TcpStream,
-    until: Instant,
-}
-
-impl Timed {
-    fn left(&self) -> std::io::Result<Duration> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        if left.is_zero() { Err(std::io::ErrorKind::TimedOut.into()) } else { Ok(left.min(IDLE)) }
-    }
-}
-
-impl Read for Timed {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.tcp.set_read_timeout(Some(self.left()?))?;
-        self.tcp.read(buf)
-    }
-}
-
-impl Write for Timed {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.tcp.set_write_timeout(Some(self.left()?))?;
-        self.tcp.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.tcp.flush()
-    }
-}
-
 trait Conn: Read + Write {
     fn until(&mut self, t: Instant);
 }
 
 impl Conn for Timed {
     fn until(&mut self, t: Instant) {
-        self.until = t;
+        self.set_until(t);
     }
 }
 
@@ -140,6 +111,8 @@ struct Knob {
     hint: Option<&'static str>,
     /// `None`: on or off.
     range: Option<(u32, u32)>,
+    /// A name for each value, which is what the settings hold.
+    words: &'static [&'static str],
     value: u32,
 }
 
@@ -182,11 +155,11 @@ fn judge(d: Draft, admin: &dyn Admin) -> Verdict {
     };
     let o = s.game.race_options();
     let knobs = |mode: &str| {
-        let own = form::KNOBS.iter().filter(|k| k.mode == mode);
-        own.map(|k| Knob { key: k.key, label: k.label, hint: k.hint, range: k.range, value: k.get(&o) }).collect()
+        let own = form::knobs().filter(|k| k.mode == mode);
+        own.map(|k| Knob { key: k.key, label: k.label, hint: k.hint, range: k.range, words: k.unit.words(), value: k.get(&o) }).collect()
     };
     Verdict {
-        addons: Modes::NAMES.map(|m| Addon { id: m, on: s.game.modes.has(m), knobs: knobs(m) }).into(),
+        addons: Modes::CHOICES.map(|m| Addon { id: m, on: s.game.modes.has(m), knobs: knobs(m) }).into(),
         items: form::item_list(&s.game),
         cards,
         modes: Modes::NAMES.map(|m| (m, form::mode_name(m).to_string())).to_vec(),
@@ -250,6 +223,12 @@ impl Site {
             (Method::Get, "/page.js") => Ok(Answer::new("text/javascript; charset=utf-8", SCRIPT)),
             (Method::Get, "/page.css") => Ok(Answer::new("text/css; charset=utf-8", STYLE)),
             (Method::Get, "/session") => Ok(Answer::json(serde_json::json!({ "token": self.session(h) }).to_string())),
+            // Loaded by an image, which cannot send the token; it only shows something.
+            (Method::Get, "/picture") => {
+                self.session(h).ok_or((401, "Unauthorized"))?;
+                let track = h.query("track").filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())).ok_or((400, "Bad Request"))?;
+                self.admin.picture(&track).map(|p| Answer::new("image/jpeg", p)).ok_or((404, "Not Found"))
+            }
             (Method::Post, "/login") => {
                 let code = h.body(&mut conn, 256)?;
                 if !self.sessions.may_try(from, self.started.elapsed().as_micros() as u64) {
@@ -275,6 +254,7 @@ impl Site {
                 };
                 Ok(Answer::json(reply.to_json()))
             }
+            (Method::Post, "/load") => Ok(Answer::json(serde_json::to_vec(&crate::load::now()).unwrap_or_default())),
             (Method::Post, "/check") => {
                 let draft: Draft = serde_json::from_slice(&h.body(&mut conn, MAX_JSON)?).map_err(|_| (400, "Bad Request"))?;
                 Ok(Answer::json(serde_json::to_vec(&judge(draft, &*self.admin)).unwrap_or_default()))
@@ -311,7 +291,7 @@ struct Inside(Arc<Doors>, Source);
 
 impl Doors {
     fn enter(self: &Arc<Self>, from: SocketAddr) -> Option<Inside> {
-        let source = Source::of(from);
+        let source = Source::of(from).net(NET_BITS);
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if all.values().sum::<usize>() >= MAX_CONNECTIONS || all.get(&source).is_some_and(|n| *n >= PER_ADDRESS) {
             return None;
@@ -372,7 +352,7 @@ fn listen(listener: &TcpListener, site: &Arc<Site>, certificate: Option<&Arc<Cer
         let (site, certificate) = (site.clone(), certificate.cloned());
         let _ = std::thread::Builder::new().name("web-request".into()).stack_size(512 << 10).spawn(move || {
             let _inside = inside;
-            let mut conn = Timed { tcp, until: Instant::now() + REQUEST };
+            let Ok(mut conn) = Timed::new(tcp, Instant::now() + REQUEST, IDLE) else { return };
             match certificate {
                 None => site.serve(&mut conn, from),
                 Some(c) => over_tls(&c, conn, &site, from),
@@ -397,6 +377,7 @@ fn over_tls(c: &Certificate, _: Timed, _: &Site, _: SocketAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tmf_mp::admin::TrackRow;
 
@@ -424,6 +405,9 @@ mod tests {
         }
         fn check_code(&self, code: &str) -> bool {
             code == CODE && !self.used.swap(true, Ordering::Relaxed)
+        }
+        fn picture(&self, sha256: &str) -> Option<Vec<u8>> {
+            sha256.starts_with('a').then(|| vec![0xFF, 0xD8, 0xFF])
         }
     }
 
@@ -476,7 +460,7 @@ mod tests {
     #[test]
     fn nothing_works_without_the_login() {
         let (s, fake) = site(false);
-        for path in ["/api", "/check", "/upload?name=a", "/logout"] {
+        for path in ["/api", "/check", "/upload?name=a", "/load", "/logout"] {
             assert_eq!(post(&s, path, LOCAL, "{\"do\":\"stop\"}").0, 401, "{path}");
         }
         assert_eq!(post(&s, "/login", LOCAL, "wrong").0, 401);
@@ -503,6 +487,27 @@ mod tests {
         assert_eq!(post(&s, "/api", &rebound, "{\"do\":\"stop\"}").0, 403);
         assert_eq!(ask(&s, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n".into()).0, 403);
         assert!(fake.got.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pictures_are_for_who_is_logged_in() {
+        let (s, _) = site(false);
+        let headers = login(&s);
+        let cookie = headers.lines().find(|l| l.starts_with("Cookie: ")).unwrap().to_string();
+        let get = |path: &str, more: &str| {
+            let mut w = Wire(std::io::Cursor::new(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{more}\r\n\r\n").into_bytes()), Vec::new());
+            s.serve(&mut w, "127.0.0.1:9".parse().unwrap());
+            (String::from_utf8_lossy(&w.1[9..12]).parse::<u16>().unwrap(), w.1)
+        };
+        let path = format!("/picture?track={}", "a".repeat(64));
+        assert_eq!(get(&path, "X: 1").0, 401);
+        let (status, all) = get(&path, &cookie);
+        assert!(status == 200 && all.ends_with(&[0xFF, 0xD8, 0xFF]) && String::from_utf8_lossy(&all).contains("Content-Type: image/jpeg"));
+        assert_eq!(get(&format!("/picture?track={}", "b".repeat(64)), &cookie).0, 404);
+        for bad in ["/picture", "/picture?track=..%2f..%2fserver.toml", "/picture?track=a"] {
+            assert_eq!(get(bad, &cookie).0, 400, "{bad}");
+        }
+        assert_eq!(post(&s, "/load", &headers, "").0, 200);
     }
 
     #[test]
@@ -549,10 +554,13 @@ mod tests {
         let (_, v) = check(r#"{"session":"cup","modes":{"collision":true},"items":"boost oil","options":{"collision":{"bounce":60}}}"#);
         assert!(v["problem"].is_null(), "{v}");
         let all = v["addons"].as_array().unwrap();
-        assert_eq!(all.iter().map(|a| a["knobs"].as_array().unwrap().len()).sum::<usize>(), form::KNOBS.len());
+        assert_eq!(all.iter().map(|a| a["knobs"].as_array().unwrap().len()).sum::<usize>(), form::knobs().count());
         let hits = all.iter().find(|a| a["id"] == "collision").unwrap();
         assert!(hits["on"] == true && hits["knobs"][0]["value"] == 60 && hits["knobs"][0]["range"][1] == 100);
         assert_eq!(v["items"].as_array().unwrap().iter().filter(|i| i[2] == true).count(), 2);
+        let (_, v) = check(r#"{"options":{"football":{"arena":"large"}}}"#);
+        let arena = v["addons"].as_array().unwrap().iter().flat_map(|a| a["knobs"].as_array().unwrap()).find(|k| k["key"] == "arena").unwrap();
+        assert_eq!((arena["value"].as_u64(), arena["words"][2].as_str()), (Some(2), Some("large")));
         // Whatever a browser sends: the server looks at it again.
         for bad in [r#"{"options":{"collision":{"bounce":101}}}"#, r#"{"options":{"portal":{"distance":5000}}}"#, r#"{"items":"anvil"}"#] {
             assert!(check(bad).1["problem"].is_string(), "{bad}");
@@ -600,6 +608,8 @@ mod tests {
         assert_eq!(one.len() + many.len(), MAX_CONNECTIONS);
         drop((one, many));
         assert!(d.0.lock().unwrap().is_empty() && d.enter(at(1)).is_some());
+        let nets: Vec<_> = (0..50).filter_map(|i| d.enter((std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, i, 0, 0, 0, 1), 1).into())).collect();
+        assert_eq!(nets.len(), PER_ADDRESS);
     }
 
     #[test]

@@ -1,9 +1,8 @@
 //! Fonts of the system for the characters the built-in ones lack: names of players and tracks use all of Unicode.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
-use egui::{FontData, FontDefinitions, FontFamily};
+use egui::{FontData, FontFamily};
 use skrifa::{FontRef, MetadataProvider};
 
 /// Tried in this order until every character has a font; the large ones for East Asia last.
@@ -43,7 +42,7 @@ impl Extra {
 
     fn pick(names: &mut [&mut String], read: impl Fn(&str) -> Option<FontData>) -> Extra {
         let mut missing: BTreeSet<char> = names.iter().flat_map(|n| n.chars()).filter(|c| !c.is_ascii() || c.is_control()).collect();
-        for f in FontDefinitions::default().font_data.values() {
+        for f in crate::theme::fonts().font_data.values() {
             covered(f, &missing).iter().for_each(|c| _ = missing.remove(c));
         }
         let mut hopeless: BTreeSet<char> = missing.iter().copied().filter(|c| has_no_meaning(*c)).collect();
@@ -72,21 +71,12 @@ impl Extra {
         self.fonts.len()
     }
 
-    /// Behind the built-in fonts, so that all other text stays as it is.
-    fn definitions(self) -> FontDefinitions {
-        let mut d = FontDefinitions::default();
-        for (name, font) in self.fonts {
-            d.font_data.insert(name.into(), Arc::new(font));
-            for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                d.families.entry(family).or_default().push(name.into());
-            }
-        }
-        d
-    }
-
+    /// Behind the built-in fonts, so that all other text stays as it is, and beside those of earlier calls.
     pub fn install(self, ctx: &egui::Context) {
-        if !self.fonts.is_empty() {
-            ctx.set_fonts(self.definitions());
+        use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+        for (name, font) in self.fonts {
+            let families = [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name(crate::theme::SEMI.into())].map(|family| InsertFontFamily { family, priority: FontPriority::Lowest });
+            ctx.add_font(FontInsert::new(name, font, families.to_vec()));
         }
     }
 }
@@ -116,7 +106,7 @@ mod tests {
         let was = a.clone();
         let e = Extra::for_names(&mut [&mut a]);
         assert_eq!(a, was);
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::context();
         e.install(&ctx);
         let mut full = ctx.run_ui(egui::RawInput::default(), |_| {});
         full.textures_delta.clear();

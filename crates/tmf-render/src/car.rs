@@ -1,8 +1,8 @@
 //! `tmf_scene::CarModel` as dynamic meshes. Transforms follow tmf-scene:
 //! body `world = car * part`, wheel
 //! `world = car * T(pivot + [0, suspension, 0]) * R_y(steer) * R_x(spin) * part`.
-//! Two additions copy the game's per-frame visual update: the body tilts by the feedback
-//! springs about its node origin, and the suspension arms are re-aimed from the hub to the (tilted) body.
+//! Additions copy the game's per-frame visual update: the feedback springs tilt the driver's
+//! head, a running turbo pitches the body, and the suspension arms are re-aimed from the hub to the moved body.
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 use tmf_scene::{BodyTilt, CarModel, CarState, WheelState};
@@ -37,11 +37,47 @@ struct PartRef {
     transform: Mat4,
 }
 
-/// Registered car model (visible parts of LOD 0 only).
+/// Registered car model: the visible parts of one level of detail.
 pub struct CarHandle {
     parts: Vec<PartRef>,
     pivots: [Vec3; 4],
     body_pivot: Vec3,
+    /// Origin of the head's node in car space.
+    head_pivot: Vec3,
+    /// Largest half side of the box around the car at rest, in car space.
+    half_extent: f32,
+}
+
+/// Full pitch of the body during a turbo (radians, constant @00b9f200) and the random part of every frame (@00b9f1f8).
+const TURBO_PITCH: f32 = 0.049_087_387;
+const TURBO_SHAKE: f32 = 0.005;
+
+/// Upward pitch of the body at the elapsed share `p` of a turbo, as analysis of the original executable @007c1a40
+/// has it: up within the first 0.3, held, back within the last 0.3.
+fn turbo_pitch(p: f32) -> f32 {
+    let quarter = std::f32::consts::FRAC_PI_2;
+    TURBO_PITCH
+        * match p {
+            p if p <= 0.0 || p >= 1.0 => 0.0,
+            p if p < 0.3 => (p * quarter / 0.3).sin(),
+            p if p <= 0.7 => 1.0,
+            p => 1.0 - ((p - 0.7) * quarter / 0.3).sin(),
+        }
+}
+
+/// The game draws a random number per frame; taken from the progress instead, a frame drawn twice stays the same.
+fn turbo_shake(p: f32) -> f32 {
+    if p <= 0.0 || p >= 1.0 {
+        return 0.0;
+    }
+    let mut h = p.to_bits().wrapping_mul(0x9e37_79b1);
+    h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca77);
+    h ^= h >> 13;
+    TURBO_SHAKE * (h as f32 / u32::MAX as f32 * 2.0 - 1.0)
+}
+
+fn turn_about(pivot: Vec3, r: Mat3) -> Mat4 {
+    Mat4::from_translation(pivot) * Mat4::from_mat3(r) * Mat4::from_translation(-pivot)
 }
 
 /// Orientation matrix from the direction of view and up = +Y, as in the game: columns left (`up x dir`), up-ish, direction of view.
@@ -65,14 +101,25 @@ fn link_kind(name: &str) -> Option<(usize, bool)> {
 impl SceneRenderer {
     /// Textures come from the texture source of the current scene, so call after `load_scene`.
     pub fn add_car_model(&mut self, model: &CarModel) -> CarHandle {
+        self.add_car_level(model, 0)
+    }
+
+    /// The coarser levels of a car for [`SceneRenderer::pick_crowd`], the finest of them first; empty for a car without.
+    pub fn add_coarse_car(&mut self, model: &CarModel) -> Vec<CarHandle> {
+        let last = model.parts.iter().filter(|p| p.visible).map(|p| p.lod_level).max().unwrap_or(0);
+        (1..=last).map(|level| self.add_car_level(model, level)).filter(|c| c.part_count() > 0).collect()
+    }
+
+    fn add_car_level(&mut self, model: &CarModel, level: u32) -> CarHandle {
         if self.car_wheels.is_none() {
             self.car_wheels = tyre_layout(&model.wheels);
         }
         let mut parts = Vec::new();
+        let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
         let mut cache: std::collections::HashMap<(u32, u32), Option<DynamicMeshId>> =
             std::collections::HashMap::new();
         for p in &model.parts {
-            if !p.visible || p.lod_level != 0 {
+            if !p.visible || p.lod_level != level {
                 continue;
             }
             let Some(mesh) = model.meshes.get(p.mesh as usize) else {
@@ -127,6 +174,11 @@ impl SceneRenderer {
             };
             let Some(id) = id else { continue };
             let transform = Mat4::from_cols_array_2d(&p.transform);
+            let pivot = p.wheel.and_then(|w| model.wheels.get(usize::from(w))).map_or(Vec3::ZERO, |w| Vec3::from_array(w.pivot));
+            for v in &mesh.vertices {
+                let at = pivot + transform.transform_point3(Vec3::from_array(v.position));
+                (low, high) = (low.min(at), high.max(at));
+            }
             let link = match (p.wheel, link_kind(&p.name)) {
                 (None, Some((wheel, stretch))) => {
                     let (rot, hub_rest) = (Mat3::from_mat4(transform), transform.w_axis.truncate());
@@ -144,10 +196,13 @@ impl SceneRenderer {
             };
             parts.push(PartRef { mesh: id, wheel: p.wheel, spins: p.spins, body: p.body, link, head: p.name.ends_with("Head"), transform });
         }
+        let head_pivot = parts.iter().find(|p| p.head).map_or(Vec3::ZERO, |p| p.transform.w_axis.truncate());
         CarHandle {
             parts,
             pivots: model.wheels.map(|w| Vec3::from_array(w.pivot)),
             body_pivot: Vec3::from_array(model.body_pivot),
+            head_pivot,
+            half_extent: (high - low).max_element().max(0.0) * 0.5,
         }
     }
 }
@@ -159,6 +214,10 @@ impl CarHandle {
             Quat::from_array(car.rotation).normalize(),
             Vec3::from_array(car.position),
         )
+    }
+
+    pub fn half_extent(&self) -> f32 {
+        self.half_extent
     }
 
     pub fn part_count(&self) -> usize {
@@ -192,14 +251,19 @@ impl CarHandle {
         self.push_parts(car, wheels, tilt, [1.0; 4], true, out);
     }
 
-    /// Motion of the body in car space by the feedback springs.
+    /// Motion of the body in car space for a camera in it: without the shaking of a turbo.
     pub fn body_matrix(&self, tilt: Option<BodyTilt>) -> Mat4 {
-        self.tilt_matrix(tilt).unwrap_or(Mat4::IDENTITY)
+        self.pitched(tilt.map_or(0.0, |t| turbo_pitch(t.turbo))).unwrap_or(Mat4::IDENTITY)
     }
 
-    fn tilt_matrix(&self, tilt: Option<BodyTilt>) -> Option<Mat4> {
-        let r = tilt.map(|t| Mat3::from_rotation_x(t.forward) * Mat3::from_rotation_z(t.side))?;
-        Some(Mat4::from_translation(self.body_pivot) * Mat4::from_mat3(r) * Mat4::from_translation(-self.body_pivot))
+    /// `None` at rest, so that nothing moves by a rounding error.
+    fn pitched(&self, up: f32) -> Option<Mat4> {
+        (up != 0.0).then(|| turn_about(self.body_pivot, Mat3::from_rotation_x(-up)))
+    }
+
+    fn head_matrix(&self, t: BodyTilt) -> Option<Mat4> {
+        (t.forward != 0.0 || t.side != 0.0)
+            .then(|| turn_about(self.head_pivot, Mat3::from_rotation_x(t.forward) * Mat3::from_rotation_z(t.side)))
     }
 
     fn push_parts(
@@ -216,10 +280,12 @@ impl CarHandle {
             Vec3::from_array(car.position),
         );
         let wheels = wheels.unwrap_or_default();
-        let tilt_body = self.tilt_matrix(tilt);
+        let tilt_body = tilt.and_then(|t| self.pitched(turbo_pitch(t.turbo) + turbo_shake(t.turbo)));
+        let tilt_head = tilt.and_then(|t| self.head_matrix(t));
         for p in self.parts.iter().filter(|p| !(inside && p.head)) {
             let world = match p.wheel {
                 None if p.link.is_some() => auto * self.link_pose(p, &wheels, tilt_body),
+                None if p.head => auto * tilt_head.unwrap_or(Mat4::IDENTITY) * p.transform,
                 None if p.body => auto * tilt_body.unwrap_or(Mat4::IDENTITY) * p.transform,
                 None => auto * p.transform,
                 Some(i) => {
@@ -295,6 +361,7 @@ mod tests {
                 Vec3::ZERO,
             ],
             body_pivot: Vec3::ZERO,
+            head_pivot: Vec3::ZERO, half_extent: 0.0,
         };
         let car = CarState {
             position: [10.0, 0.0, 0.0],
@@ -318,15 +385,15 @@ mod tests {
     fn the_seat_view_leaves_out_the_head_only() {
         let mut head = part(false, None, Mat4::IDENTITY);
         head.head = true;
-        let h = CarHandle { parts: vec![part(true, None, Mat4::IDENTITY), head], pivots: [Vec3::ZERO; 4], body_pivot: Vec3::Y };
+        let h = CarHandle { parts: vec![part(true, None, Mat4::IDENTITY), head], pivots: [Vec3::ZERO; 4], body_pivot: Vec3::Y, head_pivot: Vec3::Y, half_extent: 0.0 };
         let car = CarState { rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
-        let tilt = Some(BodyTilt { side: 0.3, forward: 0.1 });
+        let tilt = Some(BodyTilt { side: 0.3, forward: 0.1, turbo: 0.5 });
         let (mut all, mut seat) = (Vec::new(), Vec::new());
         h.objects_tilted(&car, None, tilt, [1.0; 4], &mut all);
         h.objects_inside(&car, None, tilt, &mut seat);
         assert_eq!((all.len(), seat.len()), (2, 1));
         assert_eq!(seat[0].transform, all[0].transform);
-        assert_eq!(seat[0].transform, h.body_matrix(tilt));
+        assert!(seat[0].transform.abs_diff_eq(h.body_matrix(tilt), 2.0 * TURBO_SHAKE), "the camera sits still in the shaking body");
         assert_eq!(h.body_matrix(None), Mat4::IDENTITY);
     }
 
@@ -346,6 +413,7 @@ mod tests {
             parts: vec![part(false, Some(link), transform)],
             pivots: [hub_rest, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO],
             body_pivot: Vec3::new(0.0, 0.6, 0.16),
+            head_pivot: Vec3::ZERO, half_extent: 0.0,
         };
         let car = CarState { rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
         let mut out = Vec::new();
@@ -355,27 +423,58 @@ mod tests {
         let mut ws = [WheelState::default(); 4];
         ws[0].suspension = 0.1;
         out.clear();
-        h.objects_tilted(&car, Some(ws), Some(BodyTilt { side: 0.2, forward: -0.1 }), [1.0; 4], &mut out);
+        h.objects_tilted(&car, Some(ws), Some(BodyTilt { side: 0.2, forward: -0.1, turbo: 0.5 }), [1.0; 4], &mut out);
         let t = &out[0].transform;
         assert!((t.transform_point3(Vec3::ZERO) - (hub_rest + Vec3::new(0.0, 0.1, 0.0))).length() < 1e-5);
         let tilted = Mat4::from_translation(h.body_pivot)
-            * Mat4::from_mat3(Mat3::from_rotation_x(-0.1) * Mat3::from_rotation_z(0.2))
+            * Mat4::from_rotation_x(-turbo_pitch(0.5) - turbo_shake(0.5))
             * Mat4::from_translation(-h.body_pivot);
         let end = t.transform_point3(Vec3::new(0.0, 0.0, 0.6));
         let want = tilted.transform_point3(body_rest);
-        assert!((end - want).length() < 1e-4, "stretched link must end on the tilted body anchor: {end} vs {want}");
+        assert!((end - want).length() < 1e-4, "stretched link must end on the pitched body anchor: {end} vs {want}");
+    }
+
+    /// Body, head and another part.
+    fn driven(tilt: BodyTilt) -> [Mat4; 3] {
+        let mut head = part(false, None, Mat4::from_translation(HEAD));
+        head.head = true;
+        let h = CarHandle { parts: vec![part(true, None, Mat4::IDENTITY), head, part(false, None, Mat4::IDENTITY)], pivots: [Vec3::ZERO; 4], body_pivot: BODY, head_pivot: HEAD, half_extent: 0.0 };
+        let car = CarState { rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
+        let mut out = Vec::new();
+        h.objects_tilted(&car, None, Some(tilt), [1.0; 4], &mut out);
+        std::array::from_fn(|i| out[i].transform)
+    }
+
+    const BODY: Vec3 = Vec3::new(0.0, 0.608, 0.161);
+    const HEAD: Vec3 = Vec3::new(0.0, 0.7, -0.25);
+
+    /// At a wall both springs reach their limit of 1 rad. In the game the driver's head takes that, not the body.
+    #[test]
+    fn the_springs_move_the_head_and_leave_the_body() {
+        let [body, head, rest] = driven(BodyTilt { side: 1.0, forward: 0.2, turbo: 0.0 });
+        assert_eq!((body, rest), (Mat4::IDENTITY, Mat4::IDENTITY));
+        assert!((head.transform_point3(Vec3::ZERO) - HEAD).length() < 1e-6, "it turns about its own node");
+        let up = Mat3::from_rotation_x(0.2) * Mat3::from_rotation_z(1.0) * Vec3::Y;
+        assert!((head.transform_vector3(Vec3::Y) - up).length() < 1e-6);
+        assert!(up.x < 0.0, "a force to the left throws the head to the right");
     }
 
     #[test]
-    fn body_tilt_pivots_about_node_origin() {
-        let pivot = Vec3::new(0.0, 0.608, 0.161);
-        let h = CarHandle { parts: vec![part(true, None, Mat4::IDENTITY), part(false, None, Mat4::IDENTITY)], pivots: [Vec3::ZERO; 4], body_pivot: pivot };
-        let car = CarState { rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() };
-        let mut out = Vec::new();
-        h.objects_tilted(&car, None, Some(BodyTilt { side: 0.3, forward: 0.2 }), [1.0; 4], &mut out);
-        assert!((out[0].transform.transform_point3(pivot) - pivot).length() < 1e-6);
-        assert!(out[0].transform.transform_point3(pivot + Vec3::Y).distance(pivot + Vec3::Y) > 0.1);
-        assert!(out[1].transform.abs_diff_eq(Mat4::IDENTITY, 1e-6), "parts outside the body node stay put");
+    fn a_turbo_lifts_the_nose_and_shakes_the_body() {
+        let at = |turbo: f32| driven(BodyTilt { turbo, ..Default::default() });
+        for (p, degrees) in [(0.1, 1.41), (0.3, 2.81), (0.5, 2.81), (0.7, 2.81), (0.9, 0.38)] {
+            let [body, head, rest] = at(p);
+            let nose = body.transform_vector3(Vec3::Z).y.asin();
+            assert!((nose - f32::to_radians(degrees)).abs() < TURBO_SHAKE + 1e-4, "{p}: {}", nose.to_degrees());
+            assert!((body.transform_point3(BODY) - BODY).length() < 1e-6);
+            assert_eq!((head, rest), (Mat4::from_translation(HEAD), Mat4::IDENTITY));
+        }
+        assert_ne!(at(0.5)[0], at(0.501)[0], "it shakes while held");
+    }
+
+    #[test]
+    fn a_car_at_rest_keeps_every_bit_of_its_pose() {
+        assert_eq!(driven(BodyTilt::default()), [Mat4::IDENTITY, Mat4::from_translation(HEAD), Mat4::IDENTITY]);
     }
 }
 

@@ -5,6 +5,7 @@
 //! - [`splits`]: split differences to a reference run for the HUD.
 //! - [`writer`]: `.Replay.Gbx` from a live run's inputs; [`recorder`]: [`RunRecorder`] + autosave.
 //! - [`records`]: local best times per track ([`RecordStore`]).
+//! - [`imported`]: ghosts of other replays inside a clip
 //! - [`clip`]: a replay's own MediaTracker clip (read, write back)
 //! - [`file`], [`gbx`], [`samples`]: replay format (read/write); [`conformance`]: shape and
 //!   consistency checks against the game's files.
@@ -18,6 +19,7 @@ pub mod extract;
 pub mod file;
 pub mod gbx;
 pub mod ghost;
+pub mod imported;
 pub mod legacy;
 pub mod mod_run;
 #[cfg(feature = "physics")]
@@ -29,6 +31,8 @@ pub mod records;
 pub mod roundtrip;
 pub mod samples;
 pub mod splits;
+#[cfg(feature = "physics")]
+pub mod tries;
 #[cfg(feature = "physics")]
 pub mod writer;
 

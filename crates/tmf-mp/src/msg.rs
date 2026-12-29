@@ -6,6 +6,7 @@ use crate::MAX_PLAYERS;
 use crate::admin::Role;
 use crate::crypto::{self, Hash};
 use crate::cup::Placed;
+use crate::details::{self, Details, ENVIRONMENTS, Limit, Page, TrackLine};
 use crate::flow::{Mode, Phase, RaceResult};
 use crate::modes::{self, MAX_MODES, Tag};
 use crate::name::MAX_NAME_BYTES;
@@ -13,6 +14,7 @@ use crate::secure::{Id, OPEN_BYTES, SEAL_BYTES};
 use crate::state::{STAMPED_BYTES, Stamped};
 use crate::wire::{Reader, Wire, WireError, Writer};
 use crate::{MAX_PACKET, PROTOCOL};
+use std::cmp::Ordering;
 use tmf_modes::items::{Item, ItemSet};
 use tmf_modes::options::{CollisionOptions, CoopOptions, ItemOptions, Options, PortalOptions};
 
@@ -25,6 +27,8 @@ pub const MAX_BODY: usize = MAX_PACKET - 9 - SEAL_BYTES;
 const MAX_HANDSHAKE: usize = 512;
 pub const MAX_UID_BYTES: usize = 64;
 pub const MAX_TITLE_BYTES: usize = 120;
+/// A server's comment; with eight names it has to fit into one packet.
+pub const MAX_COMMENT_BYTES: usize = 360;
 /// Reliable message, header not included.
 pub const MAX_MESSAGE: usize = 1024;
 /// Input bytes per [`ToServer::Proof`] message.
@@ -32,7 +36,8 @@ pub const PROOF_CHUNK: usize = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    Version,
+    /// The program that joins is older than the server.
+    Older,
     Password,
     Full,
     Blocked,
@@ -52,18 +57,30 @@ pub enum Reason {
     ServerKey,
     /// The round trip is longer than the owner allows.
     Delay,
+    /// The server is older than the program that joins.
+    Newer,
 }
 
 impl Reason {
     fn from_code(c: u8) -> Wire<Reason> {
         use Reason::*;
-        let all = [Version, Password, Full, Blocked, Closed, Timeout, Protocol, Banned, NotInvited, Replaced, Kicked, ServerKey, Delay];
+        let all = [Older, Password, Full, Blocked, Closed, Timeout, Protocol, Banned, NotInvited, Replaced, Kicked, ServerKey, Delay, Newer];
         all.into_iter().find(|r| *r as u8 == c).ok_or(WireError::Range)
+    }
+
+    /// How a program fits a server; each is (protocol, physics).
+    pub(crate) fn of_versions(program: (u16, u16), server: (u16, u16)) -> Option<Reason> {
+        match program.cmp(&server) {
+            Ordering::Less => Some(Reason::Older),
+            Ordering::Equal => None,
+            Ordering::Greater => Some(Reason::Newer),
+        }
     }
 
     pub fn text(self) -> &'static str {
         match self {
-            Reason::Version => "other OpenTMF version (network protocol)",
+            Reason::Older => "OpenTMF of the player is older than the server",
+            Reason::Newer => "the server is older than OpenTMF of the player",
             Reason::Password => "wrong or missing password",
             Reason::Full => "server full",
             Reason::Blocked => "too many attempts, wait a minute",
@@ -83,7 +100,8 @@ impl Reason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Packet<'a> {
     Hello { version: u16, nonce: u64 },
-    Challenge { version: u16, nonce: u64, stamp: u64, token: [u8; 16], salt: [u8; 16], password: bool },
+    /// `physics` only between programs of the same protocol: up to 3 the packet must end before it to be understood.
+    Challenge { version: u16, nonce: u64, stamp: u64, token: [u8; 16], salt: [u8; 16], password: bool, physics: Option<u16> },
     /// First message of the encryption.
     Open { nonce: u64, stamp: u64, token: [u8; 16], first: [u8; OPEN_BYTES] },
     /// The second one: the server proves its key.
@@ -99,6 +117,9 @@ pub enum Packet<'a> {
     Query { version: u16, nonce: u64 },
     /// Answer to a query; `id` tells the games of a network apart.
     Game { version: u16, nonce: u64, id: u64, server: Id, info: GameInfo },
+    /// "What is it like there?", to one server; as long as the longest answer.
+    Look { version: u16, nonce: u64, page: Page },
+    Details { version: u16, nonce: u64, server: Id, details: Details },
 }
 
 /// What a game tells about itself before anybody has joined.
@@ -110,6 +131,15 @@ pub struct GameInfo {
     pub password: bool,
     pub server: String,
     pub title: String,
+    /// [`crate::PHYSICS`] of the server.
+    pub physics: u16,
+}
+
+impl GameInfo {
+    /// Whether a program with this physics can join.
+    pub fn fits(&self, physics: u16) -> bool {
+        self.physics == physics
+    }
 }
 
 impl Packet<'_> {
@@ -131,7 +161,16 @@ impl Packet<'_> {
                 r.rest();
                 if kind == 1 { Packet::Hello { version, nonce } } else { Packet::Query { version, nonce } }
             }
-            2 => Packet::Challenge { version: r.u16()?, nonce: r.u64()?, stamp: r.u64()?, token: r.array()?, salt: r.array()?, password: r.flag()? },
+            2 => {
+                let (version, nonce, stamp, token, salt, password) = (r.u16()?, r.u64()?, r.u64()?, r.array()?, r.array()?, r.flag()?);
+                let physics = if version == PROTOCOL {
+                    Some(r.u16()?)
+                } else {
+                    r.rest();
+                    None
+                };
+                Packet::Challenge { version, nonce, stamp, token, salt, password, physics }
+            }
             3 => Packet::Open { nonce: r.u64()?, stamp: r.u64()?, token: r.array()?, first: r.array()? },
             4 => Packet::Answer { nonce: r.u64()?, second: handshake(&mut r)? },
             5 => Packet::Refuse { nonce: r.u64()?, reason: Reason::from_code(r.u8()?)? },
@@ -153,9 +192,19 @@ impl Packet<'_> {
                     password: r.flag()?,
                     server: r.text(MAX_NAME_BYTES)?,
                     title: r.text(MAX_TITLE_BYTES)?,
+                    physics: r.u16()?,
                 };
                 Packet::Game { version, nonce, id, server, info }
             }
+            11 => {
+                if buf.len() != MAX_PACKET {
+                    return Err(WireError::Range);
+                }
+                let (version, nonce, tracks, from) = (r.u16()?, r.u64()?, r.flag()?, r.u16()?);
+                r.rest();
+                Packet::Look { version, nonce, page: if tracks { Page::Tracks(from) } else { Page::Players(from) } }
+            }
+            12 => Packet::Details { version: r.u16()?, nonce: r.u64()?, server: Id(r.array()?), details: get_details(&mut r)? },
             _ => return Err(WireError::Kind),
         };
         r.end()?;
@@ -169,8 +218,11 @@ impl Packet<'_> {
                 w.u8(1).bytes(&MAGIC).u16(*version).u64(*nonce);
                 w.buf.resize(HELLO_BYTES, 0);
             }
-            Packet::Challenge { version, nonce, stamp, token, salt, password } => {
+            Packet::Challenge { version, nonce, stamp, token, salt, password, physics } => {
                 w.u8(2).bytes(&MAGIC).u16(*version).u64(*nonce).u64(*stamp).bytes(token).bytes(salt).flag(*password);
+                if let Some(p) = physics {
+                    w.u16(*p);
+                }
             }
             Packet::Open { nonce, stamp, token, first } => {
                 w.u8(3).bytes(&MAGIC).u64(*nonce).u64(*stamp).bytes(token).bytes(first);
@@ -196,7 +248,19 @@ impl Packet<'_> {
             }
             Packet::Game { version, nonce, id, server, info: g } => {
                 w.u8(9).bytes(&MAGIC).u16(*version).u64(*nonce).u64(*id).bytes(&server.0);
-                w.u8(g.players).u8(g.max_players).u8(g.mode as u8).flag(g.password).text(&g.server, MAX_NAME_BYTES).text(&g.title, MAX_TITLE_BYTES);
+                w.u8(g.players).u8(g.max_players).u8(g.mode as u8).flag(g.password).text(&g.server, MAX_NAME_BYTES).text(&g.title, MAX_TITLE_BYTES).u16(g.physics);
+            }
+            Packet::Look { version, nonce, page } => {
+                let (tracks, from) = match page {
+                    Page::Players(n) => (false, n),
+                    Page::Tracks(n) => (true, n),
+                };
+                w.u8(11).bytes(&MAGIC).u16(*version).u64(*nonce).flag(tracks).u16(*from);
+                w.buf.resize(MAX_PACKET, 0);
+            }
+            Packet::Details { version, nonce, server, details } => {
+                w.u8(12).bytes(&MAGIC).u16(*version).u64(*nonce).bytes(&server.0);
+                put_details(&mut w, details);
             }
         }
         w.buf
@@ -204,6 +268,60 @@ impl Packet<'_> {
 
     pub fn hello(nonce: u64) -> Vec<u8> {
         Packet::Hello { version: PROTOCOL, nonce }.write()
+    }
+}
+
+/// At most `max` lines, each read by `one`.
+fn lines<T>(r: &mut Reader, max: usize, one: impl Fn(&mut Reader) -> Wire<T>) -> Wire<Vec<T>> {
+    let n = Some(usize::from(r.u8()?)).filter(|n| *n <= max).ok_or(WireError::Range)?;
+    (0..n).map(|_| one(r)).collect()
+}
+
+fn get_details(r: &mut Reader) -> Wire<Details> {
+    if r.flag()? {
+        let total = r.u16()?;
+        let tracks = lines(r, details::TRACKS, |r| {
+            let title = r.text(details::TITLE_BYTES)?;
+            let (gold_ms, environment) = (r.opt_u32()?, r.u8()?);
+            // A newer version may know more of them.
+            Ok(TrackLine { title, gold_ms, environment: (usize::from(environment) < ENVIRONMENTS.len()).then_some(environment) })
+        })?;
+        return Ok(Details::Tracks { total, tracks });
+    }
+    let n = Some(usize::from(r.u16()?)).filter(|n| *n <= MAX_COMMENT_BYTES).ok_or(WireError::Text)?;
+    let comment = std::str::from_utf8(r.bytes(n)?).map_err(|_| WireError::Text)?.to_string();
+    let limit = match (r.u8()?, r.u32()?) {
+        (0, 0) => Limit::None,
+        (1, m) => Limit::Minutes(u16::try_from(m).map_err(|_| WireError::Range)?),
+        (2, p) => Limit::Points(p),
+        _ => return Err(WireError::Range),
+    };
+    let named = Some(r.u8()?).filter(|n| usize::from(*n) <= MAX_PLAYERS).ok_or(WireError::Range)?;
+    Ok(Details::Players { comment, limit, named, names: lines(r, details::PLAYERS, |r| r.text(MAX_NAME_BYTES))? })
+}
+
+fn put_details(w: &mut Writer, d: &Details) {
+    match d {
+        Details::Tracks { total, tracks } => {
+            let tracks = &tracks[..tracks.len().min(details::TRACKS)];
+            w.flag(true).u16(*total).u8(tracks.len() as u8);
+            for t in tracks {
+                w.text(&t.title, details::TITLE_BYTES).opt_u32(t.gold_ms).u8(t.environment.unwrap_or(u8::MAX));
+            }
+        }
+        Details::Players { comment, limit, named, names } => {
+            let end = (0..=comment.len().min(MAX_COMMENT_BYTES)).rev().find(|i| comment.is_char_boundary(*i)).unwrap_or(0);
+            let (kind, value) = match *limit {
+                Limit::None => (0, 0),
+                Limit::Minutes(m) => (1, u32::from(m)),
+                Limit::Points(p) => (2, p),
+            };
+            let names = &names[..names.len().min(details::PLAYERS)];
+            w.flag(false).u16(end as u16).bytes(&comment.as_bytes()[..end]).u8(kind).u32(value).u8(*named).u8(names.len() as u8);
+            names.iter().for_each(|n| {
+                w.text(n, MAX_NAME_BYTES);
+            });
+        }
     }
 }
 
@@ -220,18 +338,20 @@ pub struct Login {
     pub resume: u64,
     /// Only administers the server: takes no place among the players.
     pub desk: bool,
+    /// [`crate::client::ClientConfig::physics`].
+    pub physics: u16,
 }
 
 impl Login {
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u64(self.resume).flag(self.desk).text(&self.name, MAX_NAME_BYTES);
+        w.u64(self.resume).flag(self.desk).u16(self.physics).text(&self.name, MAX_NAME_BYTES);
         w.buf
     }
 
     pub fn read(buf: &[u8]) -> Wire<Login> {
         let mut r = Reader::new(buf);
-        let l = Login { resume: r.u64()?, desk: r.flag()?, name: r.text(MAX_NAME_BYTES)? };
+        let l = Login { resume: r.u64()?, desk: r.flag()?, physics: r.u16()?, name: r.text(MAX_NAME_BYTES)? };
         r.end()?;
         Ok(l)
     }
@@ -511,7 +631,8 @@ impl TrackOffer {
 }
 
 fn put_options(w: &mut Writer, o: &Options, sent: bool) {
-    let Options { items: i, portal: p, coop: c, collision: k } = o;
+    // What football is set to stays with the server, whose picture of the match says all a client needs.
+    let Options { items: i, portal: p, coop: c, collision: k, football: _ } = o;
     // Up to 0.4.1 there is no bomb, a list with an unknown word is no list at all, and in the checksum of the race all items are
     // written as no list. So the word is left out; in what is sent a space before the first word says that it belongs there.
     let bomb = ItemSet::NONE.with(Item::Bomb);
@@ -532,7 +653,7 @@ fn get_options(r: &mut Reader) -> Wire<Options> {
     let items = ItemOptions { allowed: some.then_some(words), box_seconds: r.u8()?, checkpoints: r.u8()? };
     let portal = PortalOptions { distance: r.u16()?, own_only: r.flag()? };
     let (coop, collision) = (CoopOptions { help_after: r.u8()? }, CollisionOptions { bounce: r.u8()?, spin: r.u8()? });
-    Ok(Options { items, portal, coop, collision }.cleaned())
+    Ok(Options { items, portal, coop, collision, ..Options::default() }.cleaned())
 }
 
 /// Names what is about to be played: file, laps, modes, their options and their numbers. A client computes it from what it has really
@@ -612,6 +733,7 @@ pub enum ToServer {
     /// Ready, or not any more, in the lobby.
     Mark { ready: bool },
     Mode { round_of: u16, index: u8, data: Vec<u8> },
+    /// The low byte of `run` is [`crate::state::Stamped::run`].
     RunStart { run: u16, start_ms: u64 },
     Finish { run: u16, time_ms: u32 },
     GiveUp { round: u16 },
@@ -780,7 +902,7 @@ mod tests {
     fn packets() -> Vec<Packet<'static>> {
         vec![
             Packet::Hello { version: 1, nonce: 5 },
-            Packet::Challenge { version: 1, nonce: 5, stamp: 9, token: [3; 16], salt: [4; 16], password: true },
+            Packet::Challenge { version: PROTOCOL, nonce: 5, stamp: 9, token: [3; 16], salt: [4; 16], password: true, physics: Some(18) },
             Packet::Open { nonce: 5, stamp: 9, token: [3; 16], first: [8; OPEN_BYTES] },
             Packet::Answer { nonce: 5, second: &[7; 96] },
             Packet::Finish { nonce: 5, last: &[6; 80] },
@@ -793,7 +915,7 @@ mod tests {
                 nonce: 5,
                 id: 6,
                 server: Id([4; 32]),
-                info: GameInfo { players: 2, max_players: 32, mode: Mode::Rounds, password: true, server: "s".repeat(MAX_NAME_BYTES), title: "t".repeat(MAX_TITLE_BYTES) },
+                info: GameInfo { players: 2, max_players: 32, mode: Mode::Rounds, password: true, server: "s".repeat(MAX_NAME_BYTES), title: "t".repeat(MAX_TITLE_BYTES), physics: crate::PHYSICS },
             },
         ]
     }
@@ -815,6 +937,7 @@ mod tests {
                 portal: PortalOptions { distance: 100, own_only: true },
                 coop: CoopOptions { help_after: 0 },
                 collision: CollisionOptions { bounce: 60, spin: 70 },
+                ..Options::default()
             },
         }
     }
@@ -897,6 +1020,34 @@ mod tests {
     }
 
     #[test]
+    fn a_challenge_for_another_version_ends_where_it_did_in_the_first_one() {
+        let c = |version, physics| Packet::Challenge { version, nonce: 5, stamp: 9, token: [3; 16], salt: [4; 16], password: true, physics };
+        // Up to 0.4.2: magic, version, number, time, token, salt, password, and not a byte more.
+        let b = c(PROTOCOL, None).write();
+        assert_eq!((b.len(), u16::from_le_bytes([b[5], b[6]])), (1 + 4 + 2 + 8 + 8 + 16 + 16 + 1, PROTOCOL));
+        assert_eq!(Packet::read(&b), Err(WireError::Truncated), "of the own version it has to be there");
+        assert_eq!(Packet::read(&c(3, None).write()), Ok(c(3, None)));
+        assert_eq!(Packet::read(&c(PROTOCOL + 1, Some(7)).write()), Ok(c(PROTOCOL + 1, None)), "whatever a newer one adds");
+    }
+
+    #[test]
+    fn who_is_older_is_said_by_the_protocol_first() {
+        assert_eq!(Reason::of_versions((4, 18), (4, 18)), None);
+        for (program, server, why) in [((4, 17), (4, 18), Reason::Older), ((4, 19), (4, 18), Reason::Newer), ((4, 17), (5, 16), Reason::Older), ((4, 18), (3, 18), Reason::Newer)] {
+            assert_eq!(Reason::of_versions(program, server), Some(why));
+        }
+    }
+
+    /// Servers without a physics library only know the number in `lib.rs`; it must go along with the library.
+    #[test]
+    fn the_physics_asked_for_is_the_one_that_is_built() {
+        let header = concat!(env!("CARGO_MANIFEST_DIR"), "/../../cpp/fv_shim/fv_shim.h");
+        let text = std::fs::read_to_string(header).unwrap();
+        let built = text.lines().find_map(|l| l.strip_prefix("#define FV_SHIM_ABI_VERSION ")).unwrap().trim().trim_end_matches('u').parse::<u16>().unwrap();
+        assert!(built == crate::PHYSICS, "the library has version {built}: set PHYSICS in crates/tmf-mp/src/lib.rs to it");
+    }
+
+    #[test]
     fn a_full_server_fits_one_packet() {
         let states: Vec<_> = (0..MAX_PLAYERS as u8 - 1).map(|i| (i, Stamped { at_ms: 1000, run: 1, pose: CarPose::default(), ..Default::default() })).collect();
         let mut w = DataWriter::new(3);
@@ -929,7 +1080,7 @@ mod tests {
 
     #[test]
     fn login_and_welcome_round_trip_and_fit() {
-        let l = Login { name: "n".repeat(MAX_NAME_BYTES), resume: 5, desk: true };
+        let l = Login { name: "n".repeat(MAX_NAME_BYTES), resume: 5, desk: true, physics: 18 };
         assert_eq!(Login::read(&l.write()), Ok(l.clone()));
         let long = "s".repeat(MAX_NAME_BYTES);
         let w = Welcome { conn: 1, player: 2, resume: 3, resumed: true, state_hz: 30, role: Role::Admin, server: long.clone(), name: long, modes: offer().modes };

@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+use tmf_paths::Edition;
 use tmf_update::net::Client;
 use tmf_update::release::{self, SUMS_ASSET, ZIP_ASSET};
 use tmf_update::{Release, Source, Version};
+
 
 pub const USER_AGENT: &str = "OpenTMF-Launcher";
 const WANTED: [&str; 2] = [ZIP_ASSET, SUMS_ASSET];
@@ -64,11 +66,13 @@ pub struct Prefs {
     pub skipped: Option<String>,
     /// Mods page: update installed plugins and shader packs at start (`mods/auto.rs`).
     pub mods_auto_update: bool,
+    /// The program to start (`crate::edition`); `None`: not chosen yet.
+    pub edition: Option<Edition>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { check_on_start: true, skipped: None, mods_auto_update: true }
+        Self { check_on_start: true, skipped: None, mods_auto_update: true, edition: None }
     }
 }
 
@@ -79,20 +83,28 @@ impl Prefs {
             check_on_start: cfg.get("check_updates_on_start").is_none_or(|v| v != "false"),
             skipped: cfg.get("skipped_version").and_then(Version::parse).map(|v| v.to_string()),
             mods_auto_update: cfg.get("mods_auto_update").is_none_or(|v| v != "false"),
+            edition: cfg.get("edition").and_then(crate::edition::from_word),
         }
+    }
+
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path).map(|t| Prefs::parse(&t)).unwrap_or_default()
     }
 
     pub fn to_text(&self) -> String {
         let mut out = String::from("# OpenTMF launcher\n");
         out.push_str(&format!("check_updates_on_start = {}\n", self.check_on_start));
         out.push_str(&format!("mods_auto_update = {}\n", self.mods_auto_update));
+        if let Some(e) = self.edition {
+            out.push_str(&format!("edition = \"{}\"\n", crate::edition::word(e)));
+        }
         if let Some(v) = &self.skipped {
             out.push_str(&format!("skipped_version = \"{v}\"\n"));
         }
         out
     }
 
-    fn save(&self, path: &Path) -> Result<(), String> {
+    pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
@@ -103,7 +115,7 @@ impl Prefs {
 }
 
 pub fn prefs_file() -> Option<PathBuf> {
-    tmf_paths::data_dir().map(|d| d.join("launcher.toml"))
+    tmf_paths::shared_dir().map(|d| d.join("launcher.toml"))
 }
 
 /// The folder a direct update may replace: the launcher must run as `OpenTMF.exe` next to `tmf-client.exe`
@@ -119,10 +131,22 @@ pub fn install_dir() -> Result<PathBuf, String> {
     if !name.eq_ignore_ascii_case(install::LAUNCHER_EXE) || !dir.join("tmf-client.exe").is_file() {
         return Err(not_release());
     }
-    if tmf_paths::data_dir().is_some_and(|d| dir.starts_with(d)) {
+    if tmf_paths::shared_dir().is_some_and(|d| dir.starts_with(d)) {
         return Err(not_release());
     }
     Ok(dir)
+}
+
+/// Shows a text file that came with OpenTMF.
+pub fn open_text(file: &Path) -> Result<(), String> {
+    // Markdown has no program of its own on most Windows systems.
+    #[cfg(windows)]
+    let program = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join(r"System32\notepad.exe");
+    #[cfg(target_os = "macos")]
+    let program = "/usr/bin/open";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program).arg(file).spawn().map(drop).map_err(|e| e.to_string())
 }
 
 /// Opens a release page of the repository in the default browser; other URLs are refused.
@@ -173,11 +197,7 @@ impl Updater {
     /// `offline` (screenshot and automated runs): no file access, no network.
     pub fn new(offline: bool) -> Self {
         let prefs_path = if offline { None } else { prefs_file() };
-        let prefs = prefs_path
-            .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|t| Prefs::parse(&t))
-            .unwrap_or_default();
+        let prefs = prefs_path.as_deref().map(Prefs::load).unwrap_or_default();
         let managed = !offline
             && tmf_paths::install_file().and_then(|f| crate::mods::auto::updates_value(&f)).as_deref() == Some("tm-horizon");
         let direct = if offline {
@@ -323,6 +343,11 @@ impl Updater {
         self.save_prefs();
     }
 
+    pub fn set_edition(&mut self, e: Edition) {
+        self.prefs.edition = Some(e);
+        self.save_prefs();
+    }
+
     fn save_prefs(&mut self) {
         if let Some(p) = &self.prefs_path {
             self.prefs_err = self.prefs.save(p).err();
@@ -399,8 +424,9 @@ mod tests {
         assert_eq!(Prefs::parse(""), Prefs::default());
         assert!(Prefs::default().check_on_start);
         assert!(Prefs::default().mods_auto_update, "mods update by themselves unless turned off");
-        let p = Prefs { check_on_start: false, skipped: Some("0.3.1".into()), mods_auto_update: false };
+        let p = Prefs { check_on_start: false, skipped: Some("0.3.1".into()), mods_auto_update: false, edition: Some(Edition::Mods) };
         assert_eq!(Prefs::parse(&p.to_text()), p);
+        assert_eq!(Prefs::parse("edition = \"something else\"\n").edition, None);
         assert!(!Prefs::parse("mods_auto_update = false\n").mods_auto_update, "a switch turned off stays off");
         assert_eq!(Prefs::parse("skipped_version = \"not a version\"\n").skipped, None);
         assert!(current_version() >= Version::parse("0.0.1").unwrap());

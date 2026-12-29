@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use glam::{EulerRot, Quat, Vec3};
 use tmf_scene::{Instance, Material, Mesh, RenderLayer, Vertex};
 
-use crate::model::{Alpha, ImageData, Model, ModelMaterial};
+use crate::model::{Alpha, ImageData, MAX_IMAGE_SIDE, Model, ModelMaterial};
 use crate::settings::Settings;
 use crate::surface::{Sides, Surface, Treatment, guess};
 
@@ -41,7 +41,7 @@ pub struct Collision {
     pub lowest: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Visual {
     pub meshes: Vec<Mesh>,
     /// `source_path` = [`MATERIAL_PREFIX`] + index into `model_materials`.
@@ -49,9 +49,22 @@ pub struct Visual {
     pub instances: Vec<Instance>,
     pub model_materials: Vec<ModelMaterial>,
     pub images: Vec<ImageData>,
+    /// [`Model::image_side`].
+    pub image_side: u32,
+}
+
+impl Default for Visual {
+    fn default() -> Self {
+        Visual { meshes: Vec::new(), materials: Vec::new(), instances: Vec::new(), model_materials: Vec::new(), images: Vec::new(), image_side: MAX_IMAGE_SIDE }
+    }
 }
 
 impl Visual {
+    /// Of all textures as they are shown, unpacked.
+    pub fn image_bytes(&self) -> u64 {
+        self.images.iter().map(|i| i.shown_bytes(self.image_side)).sum()
+    }
+
     pub fn material(&self, source_path: &str) -> Option<&ModelMaterial> {
         self.model_materials.get(source_path.strip_prefix(MATERIAL_PREFIX)?.parse::<usize>().ok()?)
     }
@@ -63,7 +76,7 @@ impl Visual {
             return Some(Ok((4, 4, vec![255; 64])));
         }
         let image = name.parse::<usize>().ok().and_then(|i| self.images.get(i));
-        Some(image.map_or_else(|| Err("no such image".into()), ImageData::decode))
+        Some(image.map_or_else(|| Err("no such image".into()), |i| i.decode_within(self.image_side)))
     }
 }
 
@@ -249,11 +262,16 @@ fn cell_size(placed: &[Vec<Vec3>]) -> f32 {
         hi = hi.max(*p);
     }
     let size = (hi - lo).max_element();
-    if size.is_finite() { (size / MAX_CELLS_PER_SIDE).max(CELL_M) } else { CELL_M }
+    match size {
+        // In one piece, wherever its origin is: everything is in cell 0.
+        s if s <= CELL_M => f32::INFINITY,
+        s if s.is_finite() => (s / MAX_CELLS_PER_SIDE).max(CELL_M),
+        _ => CELL_M,
+    }
 }
 
 /// Sorts the triangles into compact groups: halves the longest side of the bounds until a group is small enough.
-fn chunk(c: &mut Collision) {
+pub(crate) fn chunk(c: &mut Collision) {
     let centre: Vec<Vec3> =
         c.triangles.iter().map(|t| t.iter().map(|&v| Vec3::from_array(c.positions[v as usize])).sum::<Vec3>() / 3.0).collect();
     let mut order: Vec<u32> = (0..c.triangles.len() as u32).collect();
@@ -376,7 +394,7 @@ fn visual(draw: HashMap<(usize, [i32; 3]), Drawn>, model: &Model, plain: bool) -
     if plain {
         v.model_materials.iter_mut().for_each(|m| m.alpha = Alpha::Opaque);
     }
-    v.images = model.images.clone();
+    (v.images, v.image_side) = (model.images.clone(), model.image_side);
     v
 }
 

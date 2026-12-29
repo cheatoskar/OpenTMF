@@ -253,7 +253,7 @@ fn tick_angle_q(a: Quat, b: Quat) -> f32 {
     (a.inverse() * b).normalize().to_axis_angle().1
 }
 
-/// Feedback springs that tilt the body in the game (`Simulation::body_tilt`) over the C15 replay: range, and how they
+/// Feedback springs that tilt the driver's head (`Simulation::body_tilt`) over the C15 replay: range, and how they
 /// relate to the car-local acceleration (which axis each spring answers to).
 #[test]
 #[ignore = "needs testdata/C15-Speed_4869.Replay.Gbx and the patched shim (ABI 7)"]
@@ -315,5 +315,44 @@ fn body_tilt_c15() {
     summary("airborne (no wheel contact)", &mut air);
     for (i, r) in rows.iter().enumerate().step_by(50) {
         println!("{i}\tside {:+.4}\tfwd {:+.4}\ta.x {:+7.2}\ta.z {:+7.2}", r.0, r.1, r.2, r.3);
+    }
+}
+
+/// The springs (which used to turn the whole body, now the head), the pitch of the body during turbos and the lean of the
+/// car on its own wheels, over the author replays of every environment.
+#[test]
+#[ignore = "needs the installed game"]
+fn tilt_in_every_environment() {
+    let root = packs().parent().unwrap().join("GameData/Tracks/Campaigns/StarTrack");
+    let quantiles = |v: &mut Vec<f32>| {
+        v.sort_by(f32::total_cmp);
+        let at = |q: f32| v[((v.len() - 1) as f32 * q) as usize].to_degrees();
+        format!("{:5.1} {:5.1} {:5.1}", at(0.5), at(0.95), at(1.0))
+    };
+    println!("degrees: median, p95, max");
+    for env in ["Stadium", "Rally", "Snow", "Desert", "Island", "Bay", "Coast"] {
+        let (mut roll, mut pitch, mut turbo, mut lean, mut names) = (vec![], vec![], vec![], vec![], String::new());
+        for track in ["White/Star{}A1", "Green/Star{}B1", "Blue/Star{}C1", "Red/Star{}D1"] {
+            let replay = root.join(env).join(track.replace("{}", env) + ".Replay.gbx");
+            let mut sim = ForeverSimulation::open(&packs(), &replay, Mode::Replay).unwrap();
+            let model = sim.car_model().unwrap().unwrap();
+            let fine = || model.parts.iter().filter(|p| p.visible && p.lod_level == 0 && p.wheel.is_none());
+            let head = fine().find(|p| p.name.ends_with("Head")).map(|p| p.transform[3]);
+            let others: Vec<_> = fine().filter(|p| !p.body).map(|p| p.name.as_str()).collect();
+            names = format!("{} parts of the body about {:?}, head {head:?}, others {others:?}", fine().filter(|p| p.body).count(), model.body_pivot);
+            let width = (model.wheels[0].pivot[0] - model.wheels[1].pivot[0]).abs();
+            let mut snap = sim.snapshot().unwrap();
+            while !snap.race_completed && snap.tick < 9000 {
+                snap = sim.step(1).unwrap();
+                let (b, w) = (sim.body_tilt().unwrap(), sim.wheel_states().unwrap());
+                roll.push(b.side.abs());
+                pitch.push(b.forward.abs());
+                turbo.push(b.turbo);
+                lean.push(((w[0].suspension + w[3].suspension - w[1].suspension - w[2].suspension) * 0.5 / width).atan().abs());
+            }
+        }
+        let running = turbo.iter().filter(|t| **t > 0.0).count();
+        println!("{env:8} head roll {}  head pitch {}  lean on the wheels {}  ticks with turbo {running} of {}", quantiles(&mut roll), quantiles(&mut pitch), quantiles(&mut lean), turbo.len());
+        println!("         {names}");
     }
 }

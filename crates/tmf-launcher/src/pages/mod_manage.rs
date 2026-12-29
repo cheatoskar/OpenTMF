@@ -7,7 +7,7 @@ use super::mods::{Action, button_hint};
 use crate::mods::{Confirm, ModsState};
 use crate::strings::mods as S;
 use crate::theme::{CARD_GAP, TEXT, TEXT_DIM, WARN, ty};
-use crate::widgets::{BtnSize, back_button, button, ellipsize_middle, row, section_card, setting_row, text, text_field, toggle};
+use crate::widgets::{BtnSize, back_button, button, ellipsize_middle, heading, row, section_card, setting_row, text, text_field, toggle};
 
 pub(super) fn show(ui: &mut Ui, m: &mut ModsState, shot_scroll: Option<f32>, act: &mut Vec<Action>) {
     ui.horizontal(|ui| {
@@ -15,19 +15,20 @@ pub(super) fn show(ui: &mut Ui, m: &mut ModsState, shot_scroll: Option<f32>, act
         if back_button(ui, S::BACK_HINT()) {
             act.push(Action::Back);
         }
-        text(ui, S::BTN_MANAGE(), ty::NAV, TEXT);
+        heading(ui, S::BTN_MANAGE());
     });
     ui.add_space(CARD_GAP);
     let mut scroll = egui::ScrollArea::vertical().id_salt("mods-manage").auto_shrink([false, false]);
     if let Some(y) = shot_scroll {
         scroll = scroll.vertical_scroll_offset(y);
     }
-    scroll.show(ui, |ui| {
+    let out = scroll.show(ui, |ui| {
         ui.set_width(ui.available_width() - 10.0);
         sources_card(ui, m, act);
         #[cfg(not(target_os = "android"))]
         zip_card(ui, m, act);
     });
+    crate::turning::note(ui, &out);
 }
 
 fn sources_card(ui: &mut Ui, m: &mut ModsState, act: &mut Vec<Action>) {
@@ -87,7 +88,7 @@ fn zip_card(ui: &mut Ui, m: &mut ModsState, act: &mut Vec<Action>) {
         ui.add_space(2.0);
         text(ui, S::ZIP_HINT(), ty::SMALL, TEXT_DIM);
         ui.add_space(6.0);
-        let can = m.can_change_files() && !m.zip_path.trim().is_empty();
+        let can = m.can_install() && !m.zip_path.trim().is_empty();
         ui.horizontal(|ui| {
             let hint = (!m.can_change_files()).then(S::ONLY_GAME_CLOSED);
             if button_hint(ui, S::BTN_ZIP(), false, can, hint) {

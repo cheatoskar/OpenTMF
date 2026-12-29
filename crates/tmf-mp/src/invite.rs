@@ -1,5 +1,5 @@
 //! An invitation: address and the server's key in one line of text, so that the first contact already knows whom to
-//! expect. Like every other way in, it goes from player to player: there is no list of servers anywhere.
+//! expect. It goes from player to player; only a server whose owner wants it is in the public list ([`crate::listing`]).
 
 use crate::DEFAULT_PORT;
 use crate::secure::Id;

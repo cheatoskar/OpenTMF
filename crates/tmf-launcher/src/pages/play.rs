@@ -1,44 +1,50 @@
-//! Play page: the start button, what is missing, the mods as symbols, tracks with their pictures, servers, replays and
-//! the news.
+//! Play page: a large picture of the chosen half with the start button on it, below it the tracks driven last and the
+//! latest replays in one row, and with mods a column with them and the servers. Without a found game its folder is asked for.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::epaint::RectShape;
-use egui::{Align, Align2, Color32, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, UiBuilder, pos2, vec2};
+use egui::{Align, Align2, Color32, Id, Layout, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, UiBuilder, pos2, vec2};
 
-use super::mods::{self, Action, End, Entry, paint_face};
-use super::news_box::{self, Carousel, Go, cut};
+use super::mods::{self, Action, End};
+use super::news_box::{self, Go, Item, cut};
 use tmf_mp::favourites;
 use tmf_mp::invite::Invite;
 
-use crate::app::{LauncherState, Page, RecentTab, SCROLL_GUTTER, fmt_time};
-use crate::branding::APP_NAME;
+use crate::edition::Half;
+use crate::app::{Key, LauncherState, Page, RecentTab, fmt_time, hints, margin, notice_line};
+use crate::hero;
+use crate::medals::Medals;
 use crate::servers::Tab;
 use crate::strings::{app as SA, mods as SM, play as S};
 use crate::theme::{
-    ACCENT, ACCENT_LIGHT, BAD, BORDER, CARD_GAP, GOOD, H_LARGE, H_SMALL, R_CARD, R_ROW, SURFACE_CARD, SURFACE_HOVER, SURFACE_ROW, TEXT,
-    TEXT_DIM, TEXT_MUTED, WARN, ty,
+    ACCENT, ACCENT_LIGHT, BORDER, H_REGULAR, R_ROW, SURFACE_ROW, TEXT, TEXT_DIM, TEXT_MUTED, WARN, ty,
 };
-use crate::thumbs::Thumbs;
 use crate::widgets::{
-    self, BtnSize, Icon, activated, alpha, banner, button, button_width, card, draw_focus_ring, elided, font, icon, play_button, r, tab, text,
+    BtnSize, Icon, TAB_GAP, activated, alpha, button, button_in, button_width, draw_focus_ring, elided, elided_in, field, font, icon, link, link_at,
+    paint_toggle, r, semi, tab, text,
 };
 
-const GAP: f32 = 10.0;
-/// Narrowest track, height below its picture, and the picture's shape (as `thumbs.rs` cuts it).
-const TRACK_W: f32 = 176.0;
-const TRACK_TEXT: f32 = 46.0;
-const SHAPE: f32 = 1.5;
-/// More than one row of tracks only where this much is left for the boxes below.
-const BOXES: f32 = 330.0;
-const LEAST_BOXES: f32 = 236.0;
-const SYMBOL: f32 = 32.0;
+pub const GAP: f32 = 18.0;
+/// Height below the picture of a track, and the picture's shape (as `thumbs.rs` cuts it).
+pub const TRACK_TEXT: f32 = 46.0;
+pub const SHAPE: f32 = 1.5;
+const MEDAL: f32 = 20.0;
+pub const BUTTON: f32 = 64.0;
+const R_BIG: u8 = 12;
+const PLAY_LIGHT: Color32 = Color32::from_rgb(206, 192, 255);
 
 #[derive(Default)]
 pub struct PlayView {
+    carousel: super::carousel::Carousel,
     /// Of the list of tracks.
     page: usize,
-    carousel: Carousel,
+    pub news_open: bool,
+    /// Typed while no game is found; `None`: nothing yet.
+    folder: Option<String>,
+    folder_wrong: bool,
+    /// A plugin was installed from here: what went wrong is said here too.
+    installs: bool,
 }
 
 enum Do {
@@ -48,43 +54,107 @@ enum Do {
     Join(String),
     Mod(Action),
     News(Go),
+    CloseStatus,
+    Folder(PathBuf),
+}
+
+/// Places of the parts in a window without its header.
+struct Plan {
+    small: bool,
+    side: f32,
+    picture: Rect,
+    strip: Rect,
+    /// Mods and servers.
+    column: Option<Rect>,
+    /// Height of the picture of a track.
+    track: f32,
+}
+
+impl Plan {
+    fn of(full: Rect, with_mods: bool) -> Plan {
+        let small = full.width() < 1040.0 || full.height() < 628.0;
+        let column_w = if !with_mods || full.width() < 760.0 { 0.0 } else if small { 300.0 } else { 348.0 };
+        let main = Rect::from_min_max(full.min, pos2(full.right() - column_w, full.bottom()));
+        let track = ((full.height() + crate::app::HEADER) * 0.118).clamp(76.0, 150.0).round();
+        let y = main.bottom() - track - if small { 154.0 } else { 162.0 };
+        Plan {
+            small,
+            side: margin(full.width()),
+            picture: Rect::from_min_max(main.min, pos2(main.right(), y)),
+            strip: Rect::from_min_max(pos2(main.left(), y), main.max),
+            column: (column_w > 0.0).then(|| Rect::from_min_max(pos2(main.right(), full.top()), full.max)),
+            track,
+        }
+    }
+
+    /// How many tracks stand side by side, and the width of one.
+    fn columns(&self) -> (usize, f32) {
+        let w = self.strip.width() - 2.0 * self.side;
+        let least = (self.track * 1.75).max(if self.small { 160.0 } else { 180.0 });
+        let n = (((w + GAP) / (least + GAP)) as usize).max(1);
+        (n, (w - GAP * (n - 1) as f32) / n as f32)
+    }
 }
 
 pub fn show(ui: &mut Ui, st: &mut LauncherState) {
     let mut act = Vec::new();
-    let running = st.child.is_some();
-    st.mods.tick(running);
-    st.mods.load_icons(ui.ctx());
+    let with_mods = st.edition.has_mods();
     st.servers.thumbs.begin(ui.ctx());
-    st.servers.look_at_favourites();
-
-    let body = ui.available_rect_before_wrap();
-    let outer = Rect::from_min_max(body.min, body.max + vec2(SCROLL_GUTTER, 0.0));
-    ui.scope_builder(UiBuilder::new().max_rect(outer), |ui| {
-        let mut scroll = egui::ScrollArea::vertical().id_salt("play").auto_shrink([false, false]);
-        if let Some(y) = st.shot_scroll {
-            scroll = scroll.vertical_scroll_offset(y);
+    let news = news_box::items(env!("CARGO_PKG_VERSION"), &st.mods, crate::mods::hub::now_secs(), with_mods);
+    if with_mods {
+        st.mods.tick(st.child.is_some());
+        st.servers.look_at_favourites();
+        if st.play.news_open {
+            st.mods.load_offer_pictures(ui.ctx(), news_box::first_mod(&news));
         }
-        scroll.show(ui, |ui| {
-            ui.set_width(body.width());
-            let top = ui.cursor().top();
-            hero(ui, st, &mut act);
-            trouble(ui, st, &mut act);
-            if let Some((ok, msg)) = &st.launch_status {
-                banner(ui, if *ok { GOOD } else { BAD }, if *ok { TEXT } else { WARN }, msg);
-            }
-            ui.spacing_mut().item_spacing.y = 0.0;
-            mods_line(ui, st, &mut act);
-            let left = |ui: &Ui| body.height() - (ui.cursor().top() - top);
-            let room = left(ui);
-            tracks(ui, st, room, &mut act);
-            let room = left(ui) - 2.0;
-            boxes(ui, st, room.max(LEAST_BOXES), &mut act);
-        });
+    }
+
+    let full = ui.max_rect();
+    let plan = Plan::of(full, with_mods);
+    let ready = st.packs.is_some();
+    // The picture runs out below the line where the row of tracks begins.
+    let ground = plan.picture.with_max_y(plan.picture.bottom() + if plan.small { 34.0 } else { 52.0 });
+    let below = Rect::from_min_max(plan.picture.left_top() + vec2(plan.side, 0.0), plan.picture.max - vec2(plan.side, if plan.small { 12.0 } else { 16.0 }));
+    if with_mods && ready {
+        let animate = !st.shot && crate::system::animations_on();
+        act.extend(st.play.carousel.show(ui, ground, below, plan.small, animate).map(|key| Do::Mod(Action::Open(key))));
+    } else {
+        hero::large(ui.painter(), st.edition, ground, !ready);
+    }
+
+    let top = Rect::from_min_max(plan.picture.min + vec2(plan.side, 16.0), pos2((plan.picture.right() - plan.side).min(plan.picture.left() + plan.side + 820.0), plan.picture.bottom()));
+    ui.scope_builder(UiBuilder::new().id_salt("play-notices").max_rect(top), |ui| {
+        st.notices(ui);
+        trouble(ui, st, &mut act);
     });
+    if ready && !with_mods {
+        names(ui, below, st, plan.small);
+    }
+    if ready {
+        start(ui, below, st, plan.small, &mut act);
+    } else {
+        ui.scope_builder(UiBuilder::new().id_salt("play-folder").max_rect(below).layout(Layout::bottom_up(Align::LEFT)), |ui| find_game(ui, st, &mut act));
+    }
+    strip(ui, &plan, st, &news, &mut act);
+    if let Some(rect) = plan.column {
+        column(ui, rect, plan.small, st, &mut act);
+    }
+
     let mut asked = Vec::new();
-    super::mod_details::confirm(ui, &st.mods, &mut asked);
+    if with_mods {
+        super::mod_details::confirm(ui, &st.mods, &mut asked);
+    }
     act.extend(asked.into_iter().map(Do::Mod));
+    if st.play.news_open {
+        let (go, stays) = news_box::show(ui, &news, &st.mods);
+        st.play.news_open = stays;
+        act.extend(go.map(Do::News));
+    }
+    // Enter starts the game as long as nothing else was chosen. Last, so that the key that led here does not count.
+    let free = st.intro.is_none() && !st.play.news_open && st.mods.confirm.is_none();
+    if ready && free && ui.memory(|m| m.focused().is_none()) {
+        ui.memory_mut(|m| m.request_focus(start_id()));
+    }
     for a in act {
         carry_out(st, a);
     }
@@ -92,30 +162,35 @@ pub fn show(ui: &mut Ui, st: &mut LauncherState) {
 
 fn carry_out(st: &mut LauncherState, a: Do) {
     match a {
-        Do::Page(p) => st.page = p,
+        Do::Page(p) => st.go(p),
         Do::Servers(t) => {
+            st.go(Page::Servers);
             st.servers.tab = t;
-            st.page = Page::Servers;
         }
         Do::Launch(file) => st.launch(file.as_deref()),
         Do::Join(address) => {
             st.join_server(&address, "");
             // What stands in the way is said there.
             if st.child.is_none() {
+                st.go(Page::Servers);
                 st.servers.tab = Tab::Join;
-                st.page = Page::Servers;
             }
         }
         Do::Mod(a) => {
             if let Action::Open(key) = a {
-                st.page = Page::Mods;
+                st.go(Page::Mods);
                 st.mods_view.jump(key);
             } else {
+                st.play.installs = match a {
+                    Action::Install(_) => true,
+                    Action::CloseMessage => false,
+                    _ => st.play.installs,
+                };
                 mods::apply(st, a);
             }
         }
         Do::News(Go::Mod(key)) => {
-            st.page = Page::Mods;
+            st.go(Page::Mods);
             st.mods_view.jump(key);
         }
         Do::News(Go::Notes) => {
@@ -124,425 +199,475 @@ fn carry_out(st: &mut LauncherState, a: Do) {
                 st.launch_status = Some((false, e));
             }
         }
+        Do::CloseStatus => st.launch_status = None,
+        Do::Folder(given) => match packs_in(&given) {
+            Some(p) => {
+                st.paths_draft.packs = p.display().to_string();
+                st.save_paths();
+                st.play.folder = None;
+            }
+            None => st.play.folder_wrong = true,
+        },
     }
 }
 
-fn hero(ui: &mut Ui, st: &LauncherState, act: &mut Vec<Do>) {
-    card(ui, |ui, hero_w| {
-        let g = &st.settings.graphics;
-        let mode = if g.fullscreen { S::SUMMARY_FULLSCREEN() } else { S::SUMMARY_WINDOWED() };
-        let fps = if g.vsync {
-            S::SUMMARY_VSYNC().to_string()
-        } else if g.fps_limit == 0 {
-            S::SUMMARY_UNLIMITED().to_string()
-        } else {
-            format!("{} FPS", g.fps_limit)
-        };
-        let preset = crate::presets::detect(g).label();
-        let summary = format!("{}×{} · {} · {} · {}", g.resolution[0], g.resolution[1], mode, preset, fps);
-        let running = st.child.is_some();
-        let title_block = |ui: &mut Ui, w: f32| {
-            ui.allocate_ui_with_layout(vec2(w, 66.0), Layout::top_down(Align::LEFT), |ui| {
-                ui.set_width(w);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(egui::RichText::new(APP_NAME).font(font(ty::HERO)).color(Color32::WHITE).strong());
-                text(ui, SA::TAGLINE(), ty::CONTROL, TEXT_DIM);
-                text(ui, &summary, ty::SMALL, ACCENT_LIGHT);
-            });
-        };
-        let mut actions = |ui: &mut Ui| {
-            if play_button(ui, if running { S::BTN_RUNNING() } else { S::BTN_PLAY() }, !running) {
-                act.push(Do::Launch(None));
+/// The `Packs` folder in a folder of the game, or the folder itself.
+fn packs_in(given: &Path) -> Option<PathBuf> {
+    if tmf_paths::is_packs_dir(given) {
+        return Some(given.to_path_buf());
+    }
+    tmf_paths::resolve_ci(given, "Packs").filter(|p| tmf_paths::is_packs_dir(p))
+}
+
+/// Everything besides the game's files that keeps it from starting, and how the last start went wrong.
+fn trouble(ui: &mut Ui, st: &LauncherState, act: &mut Vec<Do>) {
+    if !st.shim.is_ok() && !st.shot && notice_line(ui, WARN, S::PHYSICS_MISSING_HINT(), &[(S::BTN_PATHS(), false)], None).is_some() {
+        act.push(Do::Page(Page::Paths));
+    }
+    if !st.client_exists && !st.shot {
+        let exe = LauncherState::client_path(st.edition);
+        let dir = exe.parent().map_or_else(|| ".".into(), |d| st.shown_path(d));
+        notice_line(ui, WARN, &format!("{}. {} {dir}", st.client_missing(), S::CLIENT_ABSENT_DIR_PREFIX()), &[], None);
+    }
+    if let Some((false, msg)) = &st.launch_status
+        && notice_line(ui, WARN, msg, &[(S::CLOSE(), false)], None).is_some()
+    {
+        act.push(Do::CloseStatus);
+    }
+    if st.play.installs
+        && let Some((false, msg)) = &st.mods.message
+        && notice_line(ui, WARN, msg, &[(S::CLOSE(), false)], None).is_some()
+    {
+        act.push(Do::Mod(Action::CloseMessage));
+    }
+}
+
+fn start_id() -> Id {
+    Id::unique("play-start")
+}
+
+/// The name of the original game above the start button, and small in the other corner whose engine it is.
+fn names(ui: &Ui, area: Rect, st: &LauncherState, small: bool) {
+    let p = ui.painter();
+    let bottom = area.bottom() - BUTTON - if small { 22.0 } else { 30.0 };
+    let own = |size: f32, right: Option<f32>, bottom: f32, color: Color32| {
+        let word = p.layout_no_wrap(crate::branding::APP_NAME.into(), semi(size), color);
+        let w = size * 1.35 + word.size().x;
+        let left = right.map_or(area.left(), |r| r - w);
+        let mid = bottom - word.size().y / 2.0;
+        crate::widgets::logo(p, pos2(left + size * 0.45, mid), size * 0.95);
+        p.galley(pos2(left + size * 1.35, bottom - word.size().y), word, color);
+    };
+    let w = (area.width() * 0.42).min((area.height() - BUTTON) * 1.5).clamp(200.0, 720.0);
+    match st.logo.sized(w) {
+        Some((tex, size)) => {
+            p.image(tex.id(), Rect::from_min_size(pos2(area.left(), bottom - size.y), size), crate::logo::WHOLE, Color32::WHITE);
+            own(if small { 17.0 } else { 20.0 }, Some(area.right()), area.bottom() - 6.0, Color32::from_white_alpha(220));
+        }
+        None => own(if small { 44.0 } else { 58.0 }, None, bottom, Color32::WHITE),
+    }
+}
+
+/// The start button in the lower left corner of `area`, and beside it how the game will look.
+fn start(ui: &mut Ui, area: Rect, st: &LauncherState, small: bool, act: &mut Vec<Do>) {
+    let running = st.child.is_some();
+    let ink = if running { TEXT_DIM } else { Color32::WHITE };
+    let label = if running { S::BTN_RUNNING() } else { S::BTN_PLAY() };
+    let word = ui.painter().layout_no_wrap(label.into(), semi(ty::PLAY + 2.0), ink);
+    let w = (word.size().x + 34.0 + 72.0).max(if small { 176.0 } else { 204.0 });
+    let rect = Rect::from_min_size(pos2(area.left(), area.bottom() - BUTTON), vec2(w, BUTTON));
+    let resp = ui.interact(rect, start_id(), if running { Sense::hover() } else { Sense::click() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !running, S::BTN_PLAY()));
+    let resp = if running { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
+    let p = ui.painter();
+    let down = resp.is_pointer_button_down_on();
+    // It starts with the focus; so that alone glows less than the pointer.
+    let glow = if running { 0.0 } else if resp.hovered() { 1.0 } else if resp.has_focus() { 0.5 } else { 0.0 };
+    for i in 1..=7 {
+        let far = i as f32 * 2.2;
+        p.rect_stroke(rect.expand(far), r(R_BIG + far as u8), Stroke::new(2.4, alpha(ACCENT, (glow * 62.0 * (1.0 - i as f32 / 8.0)) as u8)), StrokeKind::Middle);
+    }
+    p.rect_filled(rect, r(R_BIG), Color32::from_rgba_unmultiplied(16, 14, 26, 205));
+    if glow > 0.0 {
+        p.rect_filled(rect, r(R_BIG), alpha(ACCENT, if down { 110 } else { (glow * 70.0) as u8 }));
+    }
+    let edge = if running { BORDER } else if glow > 0.0 { ACCENT_LIGHT } else { ACCENT };
+    p.rect_stroke(rect, r(R_BIG), Stroke::new(2.0, edge), StrokeKind::Inside);
+    let x = rect.center().x - (word.size().x + 34.0) / 2.0;
+    icon(p, Icon::Play, pos2(x + 9.0, rect.center().y), 12.0, if running { TEXT_DIM } else { PLAY_LIGHT });
+    p.galley(pos2(x + 34.0, rect.center().y - word.size().y / 2.0), word, ink);
+    if !running && activated(ui, &resp) {
+        act.push(Do::Launch(None));
+    }
+
+    let g = &st.settings.graphics;
+    let line = format!("{} × {}  ·  {}", g.resolution[0], g.resolution[1], crate::presets::detect(g).label());
+    let line = ui.painter().layout_no_wrap(line, font(ty::BODY), TEXT);
+    // The other corner belongs to the name of the engine or to the steps of the pictures.
+    if line.size().x > area.right() - rect.right() - 22.0 - if st.edition.has_mods() { 230.0 } else { 150.0 } {
+        return;
+    }
+    let words = Rect::from_min_size(pos2(rect.right() + 22.0, rect.center().y - line.size().y / 2.0), line.size());
+    let resp = ui.interact(words.expand(6.0), Id::unique("play-summary"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.painter().galley(words.min, line, TEXT);
+    draw_focus_ring(ui.painter(), words.expand(5.0), R_ROW, resp.has_focus());
+    if activated(ui, &resp) {
+        act.push(Do::Page(Page::Graphics));
+    }
+}
+
+/// In place of the start button while the files of the game are missing. Laid out from the bottom up.
+fn find_game(ui: &mut Ui, st: &mut LauncherState, act: &mut Vec<Do>) {
+    let w = ui.available_width().min(640.0);
+    let v = &mut st.play;
+    let known = tmf_paths::find_packs(None).filter(|_| !st.shot);
+    if v.folder_wrong {
+        text(ui, S::FIND_WRONG(), ty::CONTROL, WARN);
+        ui.add_space(4.0);
+    }
+    if let Some(p) = known {
+        ui.horizontal(|ui| {
+            text(ui, S::FIND_SEEN(), ty::CONTROL, TEXT_DIM);
+            let shown = crate::system::mask_user_path(&p, st.shot);
+            if link(ui, &shown) {
+                act.push(Do::Folder(p));
             }
-            ui.add_space(8.0);
-            if button(ui, S::BTN_GRAPHICS(), BtnSize::Large, false, true) {
-                act.push(Do::Page(Page::Graphics));
-            }
-        };
-        if hero_w >= 720.0 {
-            ui.allocate_ui_with_layout(vec2(hero_w, 66.0), Layout::left_to_right(Align::Center), |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(62.0, 62.0), Sense::hover());
-                widgets::logo(ui.painter(), rect);
-                ui.add_space(12.0);
-                title_block(ui, (hero_w - 62.0 - 12.0 - 420.0).max(160.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(ui));
-            });
-        } else {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-                widgets::logo(ui.painter(), rect);
-                ui.add_space(10.0);
-                title_block(ui, (hero_w - 74.0).max(160.0));
-            });
-            ui.add_space(10.0);
-            ui.allocate_ui_with_layout(vec2(hero_w, H_LARGE), Layout::right_to_left(Align::Center), |ui| actions(ui));
+        });
+        ui.add_space(4.0);
+    }
+    let typed = v.folder.get_or_insert_with(|| st.paths_draft.packs.clone());
+    ui.allocate_ui_with_layout(vec2(w, H_REGULAR), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let room = w - button_width(ui, S::FIND_USE(), BtnSize::Regular) - 10.0;
+        let resp = field(ui, typed, "play-folder", S::FIND_HINT(), room.max(120.0), H_REGULAR);
+        if resp.changed() {
+            v.folder_wrong = false;
+        }
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let some = !typed.trim().is_empty();
+        if button(ui, S::FIND_USE(), BtnSize::Regular, true, some) || enter && some {
+            act.push(Do::Folder(PathBuf::from(typed.trim().trim_matches('"'))));
         }
     });
+    ui.add_space(10.0);
+    let words = ui.painter().layout(S::FIND_TEXT().into(), font(ty::BODY), TEXT, w);
+    let (rect, _) = ui.allocate_exact_size(words.size(), Sense::hover());
+    ui.painter().galley(rect.min, words, TEXT);
+    ui.add_space(2.0);
+    let title = ui.painter().layout(S::FIND_TITLE().into(), semi(ty::TITLE), Color32::WHITE, w);
+    let (rect, _) = ui.allocate_exact_size(title.size(), Sense::hover());
+    ui.painter().galley(rect.min, title, TEXT);
 }
 
-/// What the game needs: name, whether it is there, where it is or what to do about it.
-pub fn needs(st: &LauncherState) -> [(&'static str, bool, String); 3] {
-    let place = |p: Option<&std::path::Path>, hint: &str| p.map_or_else(|| hint.to_string(), |p| st.shown_path(p));
-    let exe = LauncherState::client_path();
-    let client = if st.client_exists {
-        st.shown_path(&exe)
-    } else {
-        let dir = exe.parent().map_or_else(|| ".".into(), |d| st.shown_path(d));
-        format!("{}. {} {dir}", S::CLIENT_MISSING_TITLE(), S::CLIENT_ABSENT_DIR_PREFIX())
-    };
-    [
-        (S::STATUS_PACKS(), st.packs.is_some(), place(st.packs.as_deref(), S::PACKS_MISSING_HINT())),
-        (S::STATUS_PHYSICS(), st.shim.is_ok(), place(st.shim.found_dir.as_deref().filter(|_| st.shim.is_ok()), S::PHYSICS_MISSING_HINT())),
-        (S::STATUS_BUILD(), st.client_exists, client),
-    ]
-}
+// ---------------------------------------------------------------------------------------- tracks and replays
 
-/// A line for everything that keeps the game from starting; the rest is a dot in the footer.
-fn trouble(ui: &mut Ui, st: &LauncherState, act: &mut Vec<Do>) {
-    for (i, (name, ok, hint)) in needs(st).into_iter().enumerate() {
-        if ok {
-            continue;
-        }
-        super::mod_details::panel(ui, WARN, |ui| {
-            let w = (ui.available_width() - button_width(ui, S::BTN_PATHS(), BtnSize::Small) - 12.0).max(120.0);
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(vec2(w, H_SMALL), Layout::top_down(Align::LEFT), |ui| {
-                    ui.set_width(w);
-                    text(ui, format!("{name}: {}", S::MISSING()), ty::BODY, TEXT);
-                    text(ui, hint, ty::SMALL, TEXT_DIM);
-                });
-                // The game program has no path to set.
-                if i < 2 && button(ui, S::BTN_PATHS(), BtnSize::Small, false, true) {
-                    act.push(Do::Page(Page::Paths));
-                }
-            });
-        });
-        ui.add_space(CARD_GAP - 8.0);
-    }
-}
+fn strip(ui: &mut Ui, plan: &Plan, st: &mut LauncherState, news: &[Item], act: &mut Vec<Do>) {
+    let rect = Rect::from_min_max(plan.strip.min + vec2(plan.side, 14.0), plan.strip.max - vec2(plan.side, 0.0));
+    let (columns, one) = plan.columns();
+    let n = st.recent.as_ref().map_or(0, |rc| if st.recent_tab == RecentTab::Driven { rc.driven.len() } else { rc.replays.len() });
+    let last = n.saturating_sub(1) / columns;
+    st.play.page = st.play.page.min(last);
 
-/// All mods as symbols that switch, in the three groups of the Mods page.
-fn mods_line(ui: &mut Ui, st: &LauncherState, act: &mut Vec<Do>) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
-    ui.add_space(CARD_GAP);
-    ui.painter().rect(rect, r(R_CARD), SURFACE_CARD, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-    let y = rect.center().y;
-    let end = link(ui, pos2(rect.right() - 16.0, y), S::ALL_MODS(), "all-mods", || act.push(Do::Page(Page::Mods))) - 16.0;
-    let held = st.mods.profile.safe_mode();
-    let groups = mods::installed(st);
-    let word = |ui: &Ui, x: f32, s: &str, size: f32, color: Color32| ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, s, font(size), color).right();
-    let mut x = rect.left() + 16.0;
-    for (i, name) in [SM::SEC_OWN(), SM::SEC_HORIZON(), SM::SEC_EXTERNAL()].into_iter().enumerate() {
-        let list = &groups[i];
-        if i == 2 && list.is_empty() {
-            break;
-        }
-        if i > 0 {
-            ui.painter().vline(x + 6.0, y - 13.0..=y + 13.0, Stroke::new(1.0, BORDER));
-            x += 22.0;
-        }
-        x = word(ui, x, name, ty::CONTROL, TEXT) + 8.0;
-        let note = [(SM::PREVIEW(), ACCENT_LIGHT), (SM::ALL_OFF(), WARN), (SM::ALL_OFF(), WARN)][i];
-        if i == 0 || held {
-            x = word(ui, x, note.0, ty::SMALL, note.1) + 8.0;
-        }
-        if list.is_empty() {
-            x = word(ui, x, S::NO_MODS(), ty::CONTROL, TEXT_DIM) + 8.0;
-        }
-        // Later groups keep room for their name and one symbol.
-        let later = groups[i + 1..].iter().filter(|g| !g.is_empty()).count() as f32 * 130.0;
-        for (k, e) in list.iter().enumerate() {
-            if x + SYMBOL + 30.0 > end - later {
-                x = word(ui, x, &format!("+{}", list.len() - k), ty::CONTROL, TEXT_DIM) + 8.0;
-                break;
-            }
-            symbol(ui, Rect::from_min_size(pos2(x, y - SYMBOL / 2.0), vec2(SYMBOL, SYMBOL)), e, act);
-            x += SYMBOL + 7.0;
-        }
-    }
-}
-
-fn symbol(ui: &mut Ui, rect: Rect, e: &Entry, act: &mut Vec<Do>) {
-    let on = e.on();
-    let resp = ui.interact(rect, Id::unique(("play-mod", &e.key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, on, &e.name));
-    let dim = match (on && !e.held, resp.hovered()) {
-        (true, _) => 1.0,
-        (false, true) => 0.6,
-        (false, false) => 0.4,
-    };
-    paint_face(ui, rect, &e.face, &e.name, dim);
-    if on && !e.held {
-        ui.painter().rect_stroke(rect.expand(1.0), r(8), Stroke::new(2.0, GOOD), StrokeKind::Outside);
-    }
-    if let Some((_, tint)) = e.note {
-        // A sign and no dot, which would read as "on".
-        let at = rect.right_top() + vec2(-2.0, 2.0);
-        ui.painter().circle(at, 7.5, crate::theme::BG_BOTTOM, Stroke::new(1.0, tint));
-        if tint == ACCENT_LIGHT {
-            let stem = Stroke::new(1.5, tint);
-            ui.painter().line_segment([at + vec2(0.0, 3.5), at - vec2(0.0, 3.5)], stem);
-            ui.painter().line_segment([at + vec2(-3.0, -0.5), at - vec2(0.0, 3.5)], stem);
-            ui.painter().line_segment([at + vec2(3.0, -0.5), at - vec2(0.0, 3.5)], stem);
-        } else {
-            ui.painter().text(at, Align2::CENTER_CENTER, "!", font(ty::SMALL), tint);
-        }
-    }
-    draw_focus_ring(ui.painter(), rect, 7, resp.has_focus());
-    if activated(ui, &resp) {
-        act.push(Do::Mod(if matches!(e.end, End::Switch(_)) { mods::switch(&e.key, !on) } else { Action::Open(e.key.clone()) }));
-    }
-    let state = match (&e.end, on) {
-        (End::Switch(_), true) => S::CLICK_OFF(),
-        (End::Switch(_), false) => S::CLICK_ON(),
-        _ => S::CLICK_DETAILS(),
-    };
-    let held = e.held.then(SM::ALL_OFF_HINT);
-    resp.on_hover_text([Some(e.name.as_str()), e.note.map(|n| n.0), Some(state), held].into_iter().flatten().collect::<Vec<_>>().join("\n"));
-}
-
-/// A word that leads to another page, ending at `right`; its left end.
-fn link(ui: &mut Ui, right: egui::Pos2, label: &str, id: &str, go: impl FnOnce()) -> f32 {
-    let word = ui.painter().layout_no_wrap(label.to_string(), font(ty::CONTROL), ACCENT_LIGHT);
-    let rect = Rect::from_min_size(pos2(right.x - word.size().x, right.y - word.size().y / 2.0), word.size());
-    let resp = ui.interact(rect.expand(5.0), Id::unique(("play-link", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.painter().galley(rect.min, word, ACCENT_LIGHT);
-    if resp.hovered() {
-        ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, ACCENT_LIGHT));
-    }
-    draw_focus_ring(ui.painter(), rect.expand(3.0), 4, resp.has_focus());
-    if activated(ui, &resp) {
-        go();
-    }
-    rect.left()
-}
-
-// ---------------------------------------------------------------------------------------- tracks
-
-/// Columns and rows of the tracks in `w` × `room`, and the size of one.
-fn layout(w: f32, room: f32) -> (usize, usize, egui::Vec2) {
-    let columns = (((w + GAP) / (TRACK_W + GAP)) as usize).clamp(3, 10);
-    let one = (w - GAP * (columns - 1) as f32) / columns as f32;
-    let size = vec2(one, (one / SHAPE).round() + TRACK_TEXT);
-    let rows = ((room - widgets::H_TAB - 8.0 - BOXES) / (size.y + GAP)) as usize;
-    (columns, rows.clamp(1, 3), size)
-}
-
-fn tracks(ui: &mut Ui, st: &mut LauncherState, room: f32, act: &mut Vec<Do>) {
-    let w = ui.available_width();
-    let (columns, rows, size) = layout(w, room);
-    let driven = st.recent_tab == RecentTab::Driven;
-    let list: Vec<_> = match &st.recent {
-        None => Vec::new(),
-        Some(rc) if driven => rc.driven.iter().map(|d| (&d.name, &d.path, &d.picture, d.best_ms.map(fmt_time).unwrap_or_default(), d.medal, d.name.clone())).collect(),
-        Some(rc) => {
-            let time = |t: Option<u32>| t.map_or_else(String::new, |t| format!("{} {}", S::AUTHOR_TIME(), fmt_time(t)));
-            rc.maps.iter().map(|m| (&m.name, &m.path, &m.picture, time(m.author_ms), 0, format!("{}  ·  {}  ·  {}", m.name, m.env, m.author))).collect()
-        }
-    };
-    let shown = columns * rows;
-    let last = list.len().saturating_sub(1) / shown;
-    let v = &mut st.play;
-    v.page = v.page.min(last);
-
-    let (head, _) = ui.allocate_exact_size(vec2(w, widgets::H_TAB), Sense::hover());
+    let head = Rect::from_min_size(rect.min, vec2(rect.width(), crate::widgets::H_TAB));
     let mut chosen = None;
     ui.scope_builder(UiBuilder::new().id_salt("play-tabs").max_rect(head).layout(Layout::left_to_right(Align::Center)), |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for (which, name) in [(RecentTab::Driven, S::TAB_DRIVEN()), (RecentTab::Maps, S::TAB_MAPS())] {
+        ui.spacing_mut().item_spacing.x = TAB_GAP;
+        for (which, name) in [(RecentTab::Driven, S::TAB_DRIVEN()), (RecentTab::Replays, S::TAB_REPLAYS())] {
             if tab(ui, name, st.recent_tab == which) {
                 chosen = Some(which);
             }
         }
     });
+    let y = head.center().y - 2.0;
+    let (left, all) = link_at(ui, pos2(rect.right(), y), S::ALL_TRACKS(), ty::CONTROL, "all-tracks", true);
+    if all {
+        act.push(Do::Page(Page::Tracks));
+    }
     if last > 0 {
-        for (i, (kind, to)) in [(Icon::Back, v.page.checked_sub(1)), (Icon::Forward, (v.page < last).then_some(v.page + 1))].into_iter().enumerate() {
-            let at = Rect::from_center_size(pos2(head.right() - 14.0 - 32.0 * (1 - i) as f32, head.center().y), vec2(28.0, 28.0));
+        let page = st.play.page;
+        for (i, (kind, to)) in [(Icon::Back, page.checked_sub(1)), (Icon::Forward, (page < last).then_some(page + 1))].into_iter().enumerate() {
+            let at = Rect::from_center_size(pos2(left - 24.0 - 26.0 * (1 - i) as f32, y), vec2(24.0, 26.0));
             let resp = ui.interact(at, Id::unique(("play-page", i)), if to.is_some() { Sense::click() } else { Sense::hover() });
             let color = if to.is_none() { TEXT_MUTED.gamma_multiply(0.5) } else if resp.hovered() { TEXT } else { TEXT_DIM };
-            icon(ui.painter(), kind, at.center(), 7.0, color);
-            draw_focus_ring(ui.painter(), at, 6, resp.has_focus());
+            icon(ui.painter(), kind, at.center(), 6.0, color);
+            draw_focus_ring(ui.painter(), at, R_ROW, resp.has_focus());
             if let Some(to) = to
                 && activated(ui, &resp)
             {
-                v.page = to;
+                st.play.page = to;
             }
         }
     }
 
-    ui.add_space(8.0);
-    let place = |min: egui::Pos2, i: usize| {
-        Rect::from_min_size(min + vec2((i % columns) as f32 * (size.x + GAP), (i / columns) as f32 * (size.y + GAP)), size)
-    };
-    if list.is_empty() {
-        let (area, _) = ui.allocate_exact_size(vec2(w, size.y), Sense::hover());
-        for i in 0..columns {
-            let at = place(area.min, i);
-            ui.painter().rect(at, r(R_ROW), alpha(SURFACE_CARD, 90), Stroke::new(1.0, BORDER), StrokeKind::Inside);
-            icon(ui.painter(), Icon::Track, at.center(), 15.0, TEXT_MUTED.gamma_multiply(0.6));
-        }
+    let min = pos2(rect.left(), head.bottom() + 10.0);
+    let can = st.child.is_none() && (st.shot || st.client_exists) && st.packs.is_some();
+    let (shot, driven) = (st.shot, st.recent_tab == RecentTab::Driven);
+    let (thumbs, medals, from) = (&mut st.servers.thumbs, &st.medals, st.play.page * columns);
+    if n == 0 {
         let line = match &st.recent {
             None => S::LIB_LOADING(),
-            Some(rc) if driven && !rc.maps.is_empty() => S::NOTHING_DRIVEN(),
-            Some(rc) if rc.replays.is_empty() && !driven => S::LIB_EMPTY(),
-            Some(_) => S::NOTHING_DRIVEN(),
+            Some(_) if driven => S::NOTHING_DRIVEN(),
+            Some(_) => S::NO_REPLAYS(),
         };
-        let line = elided(ui, line, ty::CONTROL, TEXT, w - 60.0);
-        let at = Rect::from_center_size(area.center(), line.size() + vec2(36.0, 22.0));
-        ui.painter().rect(at, r(R_ROW), crate::theme::BG_BOTTOM, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-        ui.painter().galley(at.min + vec2(18.0, 11.0), line, TEXT);
-    } else {
-        let part = &list[v.page * shown..(v.page * shown + shown).min(list.len())];
-        let lines = if last > 0 { rows } else { part.len().div_ceil(columns) };
-        let (area, _) = ui.allocate_exact_size(vec2(w, lines as f32 * (size.y + GAP) - GAP), Sense::hover());
-        let can = st.child.is_none() && (st.shot || st.client_exists);
-        for (i, (name, path, source, sub, medal, about)) in part.iter().enumerate() {
-            let tex = source.as_ref().and_then(|s| st.servers.thumbs.get(ui, s));
-            if track(ui, place(area.min, i), i, (name, sub, *medal, about), tex, can && (st.shot || !path.as_os_str().is_empty())) {
-                act.push(Do::Launch(Some(path.to_path_buf())));
+        let line = ui.painter().layout(line.into(), font(ty::BODY), TEXT_DIM, rect.width().min(560.0));
+        ui.painter().galley(min + vec2(0.0, 10.0), line, TEXT_DIM);
+    } else if let Some(rc) = &st.recent {
+        for i in 0..columns.min(n - from) {
+            let at = Rect::from_min_size(min + vec2(i as f32 * (one + GAP), 0.0), vec2(one, plan.track + TRACK_TEXT));
+            let k = from + i;
+            let (tile, picture, path) = if driven {
+                let d = &rc.driven[k];
+                let time = d.best_ms.map(fmt_time).unwrap_or_default();
+                (Tile { name: &d.name, sub: time, medal: d.medal, end: None, about: d.name.clone() }, &d.picture, &d.path)
+            } else {
+                let e = &rc.replays[k];
+                let time = e.time_ms.map_or_else(|| "–".into(), fmt_time);
+                let about = format!("{}\n{}  ·  {time}", e.map, e.player);
+                (Tile { name: &e.map, sub: format!("{time}  {}", e.player), medal: 0, end: Some((S::ACTION_WATCH().into(), ACCENT_LIGHT)), about }, &e.picture, &e.path)
+            };
+            let tex = picture.as_ref().and_then(|s| thumbs.get(ui, s));
+            if track(ui, at, ("play", i), &tile, tex, medals, can && (shot || !path.as_os_str().is_empty())) {
+                act.push(Do::Launch(Some(path.clone())));
             }
         }
     }
-    ui.add_space(CARD_GAP);
     if let Some(t) = chosen {
         (st.recent_tab, st.play.page) = (t, 0);
     }
+    foot(ui, plan, st, news);
 }
 
-/// One track; a click starts it.
-fn track(ui: &mut Ui, rect: Rect, i: usize, (name, sub, medal, about): (&str, &str, u8, &str), tex: Option<TextureId>, can: bool) -> bool {
-    let resp = ui.interact(rect, Id::unique(("play-track", i)), if can { Sense::click() } else { Sense::hover() });
-    let hot = can && resp.hovered();
-    let pic = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - TRACK_TEXT));
-    let p = ui.painter();
-    p.rect_filled(rect, r(R_ROW), SURFACE_ROW);
-    if hot {
-        p.rect_filled(rect, r(R_ROW), SURFACE_HOVER);
+/// The keys on the left, what is new on the right.
+fn foot(ui: &mut Ui, plan: &Plan, st: &mut LauncherState, news: &[Item]) {
+    let y = plan.strip.bottom() - 26.0;
+    let pages = SA::KEY_PAGES().replace("{n}", &crate::app::Menu::of(st.edition).len().to_string());
+    let mut keys = Vec::new();
+    if st.packs.is_some() {
+        keys.push((Key::Word(SA::KEY_ENTER()), SA::DO_PLAY()));
     }
-    paint_track(ui, pic, CornerRadius { nw: R_ROW, ne: R_ROW, sw: 0, se: 0 }, tex);
-    p.rect_stroke(rect, r(R_ROW), Stroke::new(1.0, if hot { ACCENT_LIGHT } else { BORDER }), StrokeKind::Inside);
-    if hot {
-        p.circle_filled(pic.center(), 19.0, ACCENT);
-        icon(p, Icon::Play, pic.center(), 8.0, Color32::WHITE);
+    if !plan.small && plan.column.is_none() {
+        keys.push((Key::Word(SA::KEY_TAB()), SA::DO_NEXT()));
     }
-    draw_focus_ring(p, rect, R_ROW, resp.has_focus());
-    let title = elided(ui, name, ty::CONTROL, TEXT, rect.width() - 20.0);
-    p.galley(pos2(rect.left() + 10.0, pic.bottom() + 5.0), title, TEXT);
-    let (mut x, y) = (rect.left() + 10.0, rect.bottom() - 13.0);
-    if let Some(c) = medal_color(medal) {
-        p.circle_filled(pos2(x + 5.0, y), 5.0, c);
-        x += 16.0;
-    }
-    p.text(pos2(x, y), Align2::LEFT_CENTER, sub, font(ty::SMALL), TEXT_DIM);
-    let resp = if can { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-    let clicked = can && activated(ui, &resp);
-    resp.on_hover_text(about);
-    clicked
-}
-
-/// Bronze, silver, gold, author.
-fn medal_color(medal: u8) -> Option<Color32> {
-    let [r, g, b] = [[196, 118, 62], [190, 198, 210], [240, 180, 41], [52, 199, 105]].get(usize::from(medal).checked_sub(1)?).copied()?;
-    Some(Color32::from_rgb(r, g, b))
-}
-
-fn paint_track(ui: &Ui, rect: Rect, corners: CornerRadius, tex: Option<TextureId>) {
-    let p = ui.painter();
-    if let Some(id) = tex {
-        p.add(RectShape::filled(rect, corners, Color32::WHITE).with_texture(id, cut(SHAPE, rect.size())));
-    } else {
-        p.rect_filled(rect, corners, alpha(ACCENT, 34));
-        icon(p, Icon::Track, rect.center(), (rect.height() * 0.24).min(20.0), alpha(ACCENT_LIGHT, 130));
-    }
-}
-
-// ---------------------------------------------------------------------------------------- boxes
-
-fn boxes(ui: &mut Ui, st: &mut LauncherState, h: f32, act: &mut Vec<Do>) {
-    let w = ui.available_width();
-    let news = news_box::items(env!("CARGO_PKG_VERSION"), &st.mods, crate::mods::hub::now_secs());
-    st.mods.load_offer_pictures(ui.ctx(), st.play.carousel.shown_mod(&news));
-    // Three side by side; in a narrow window the news go below.
-    let beside = !news.is_empty() && w >= 860.0;
-    let n = if beside { 3.0 } else { 2.0 };
-    let one = (w - CARD_GAP * (n - 1.0)) / n;
-    let (area, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    let place = |i: f32| Rect::from_min_size(area.min + vec2(i * (one + CARD_GAP), 0.0), vec2(one, h));
-    // Before anything is drawn: a scope puts the cursor back to its own end.
-    let at = if beside || news.is_empty() {
-        place(2.0)
-    } else {
-        ui.add_space(CARD_GAP);
-        ui.allocate_exact_size(vec2(w, 200.0), Sense::hover()).0
-    };
-    servers(ui, place(0.0), st, act);
-    replays(ui, place(1.0), st, act);
+    keys.push((Key::Word(&pages), SA::DO_PAGES()));
+    let end = hints(ui, pos2(plan.strip.left() + plan.side, y), &keys) + 24.0;
     if news.is_empty() {
         return;
     }
-    let animate = !st.shot && crate::system::animations_on();
-    act.extend(st.play.carousel.show(ui, at, &news, &st.mods, animate).map(Do::News));
+    let (left, open) = link_at(ui, pos2(plan.strip.right() - plan.side, y), S::WHATS_NEW(), ty::SMALL, "whats-new", true);
+    if open {
+        st.play.news_open = true;
+    }
+    // As much as there is room for: the version, then one or two of the points.
+    let version = ui.painter().layout_no_wrap(S::NEW_IN().replace("{version}", crate::news::NEWS_OF), semi(ty::SMALL), TEXT);
+    let mut room = left - 8.0 - end - version.size().x;
+    if room < 0.0 {
+        return;
+    }
+    let titles = (1..=2.min(news.len())).rev().map(|n| news_box::in_a_row(&news[..n]));
+    let mut fitting = titles.map(|t| ui.painter().layout_no_wrap(t, font(ty::SMALL), TEXT_DIM)).filter(|g| g.size().x + 8.0 <= room);
+    let mut x = left - 8.0;
+    if let Some(g) = fitting.next() {
+        x -= g.size().x;
+        room -= g.size().x;
+        debug_assert!(room >= 0.0);
+        ui.painter().galley(pos2(x, y - g.size().y / 2.0), g, TEXT_DIM);
+        x -= 8.0;
+    }
+    ui.painter().galley(pos2(x - version.size().x, y - version.size().y / 2.0), version, TEXT);
 }
 
-/// Frame and heading of a box; what is left inside.
-fn frame(ui: &Ui, rect: Rect, title: &str) -> Rect {
-    ui.painter().rect(rect, r(R_CARD), SURFACE_CARD, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-    ui.painter().text(rect.min + vec2(16.0, 21.0), Align2::LEFT_CENTER, title, font(ty::CONTROL), ACCENT_LIGHT);
-    Rect::from_min_max(rect.min + vec2(16.0, 38.0), rect.max - vec2(16.0, 12.0))
+pub struct Tile<'a> {
+    pub name: &'a str,
+    pub sub: String,
+    /// 0 none, 1 bronze to 4 author.
+    pub medal: u8,
+    /// At the right end of the second line, if it fits.
+    pub end: Option<(String, Color32)>,
+    pub about: String,
 }
 
-fn servers(ui: &mut Ui, rect: Rect, st: &LauncherState, act: &mut Vec<Do>) {
+pub fn track_id(id: (&str, usize)) -> Id {
+    Id::unique(("track", id))
+}
+
+/// One track: its picture, below it the name and the result. A click or Enter starts it.
+pub fn track(ui: &mut Ui, rect: Rect, id: (&str, usize), t: &Tile, tex: Option<TextureId>, medals: &Medals, can: bool) -> bool {
+    let resp = ui.interact(rect, track_id(id), if can { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, t.name));
+    let pic = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - TRACK_TEXT));
+    let p = ui.painter();
+    if let Some(id) = tex {
+        p.add(RectShape::filled(pic, r(R_ROW), Color32::WHITE).with_texture(id, cut(SHAPE, pic.size())));
+    } else {
+        p.rect_filled(pic, r(R_ROW), SURFACE_ROW);
+        icon(p, Icon::Track, pic.center(), (pic.height() * 0.2).min(20.0), TEXT_MUTED);
+    }
+    if can && (resp.hovered() || resp.has_focus()) {
+        p.rect_stroke(pic, r(R_ROW), Stroke::new(3.0, ACCENT_LIGHT), StrokeKind::Outside);
+    }
+    let name = elided_in(ui, t.name, semi(ty::CONTROL), TEXT, rect.width());
+    p.galley(pos2(rect.left(), pic.bottom() + 5.0), name, TEXT);
+    let (mut x, y) = (rect.left(), rect.bottom() - 11.0);
+    let mut sub = t.sub.clone();
+    if t.medal > 0 {
+        if medals.paint(ui, t.medal, Rect::from_min_size(pos2(x, y - MEDAL / 2.0), vec2(MEDAL, MEDAL))) {
+            x += MEDAL + 7.0;
+        } else {
+            sub = format!("{}  {sub}", super::library::medal_word(t.medal));
+        }
+    }
+    let end = t.end.as_ref().map(|(s, color)| (p.layout_no_wrap(s.clone(), font(ty::SMALL), *color), *color));
+    let mut room = rect.right() - x;
+    let whole = p.layout_no_wrap(sub.clone(), font(ty::SMALL), TEXT_DIM).size().x;
+    // The word that says what a click does stays; other additions give way to the result.
+    if let Some((g, color)) = end.filter(|(g, color)| *color == ACCENT_LIGHT || whole + g.size().x + 10.0 <= room) {
+        room -= g.size().x + 10.0;
+        p.galley(pos2(rect.right() - g.size().x, y - g.size().y / 2.0), g, color);
+    }
+    let sub = elided(ui, &sub, ty::SMALL, TEXT_DIM, room.max(20.0));
+    p.galley(pos2(x, y - sub.size().y / 2.0), sub, TEXT_DIM);
+    let resp = if can { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let clicked = can && activated(ui, &resp);
+    resp.on_hover_text(&t.about);
+    clicked
+}
+
+// ---------------------------------------------------------------------------------------- mods and servers
+
+fn column(ui: &mut Ui, rect: Rect, small: bool, st: &LauncherState, act: &mut Vec<Do>) {
+    ui.painter().vline(rect.left(), rect.y_range(), Stroke::new(1.0, BORDER));
+    let (x, y) = if small { (24.0, 18.0) } else { (32.0, 26.0) };
+    let area = Rect::from_min_max(rect.min + vec2(x, y), rect.max - vec2(x, if small { 20.0 } else { 32.0 }));
+    // From the bottom: two buttons, then the servers get what the mods leave.
+    let labels = [(S::BTN_HOST(), Tab::Host), (S::BTN_JOIN(), Tab::Join)];
+    let foot = area.bottom() - 2.0 * H_REGULAR - 8.0;
+
+    let y = mods_list(ui, area, small, st, act) + if small { 24.0 } else { 36.0 };
+    servers(ui, Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), foot - 12.0)), small, st, act);
+    for (i, (label, tab)) in labels.into_iter().enumerate() {
+        let at = Rect::from_min_size(pos2(area.left(), foot + i as f32 * (H_REGULAR + 8.0)), vec2(area.width(), H_REGULAR));
+        if button_in(ui, at, label, ("play-server", i)) {
+            act.push(Do::Servers(tab));
+        }
+    }
+}
+
+/// Heading with a word that leads on; the y where the rows begin.
+fn head(ui: &mut Ui, area: Rect, title: &str, more: Option<(&str, &str)>) -> (f32, bool) {
+    let y = area.top() + 14.0;
+    ui.painter().text(pos2(area.left(), y), Align2::LEFT_CENTER, title, semi(ty::SECTION), TEXT);
+    let clicked = more.is_some_and(|(word, id)| link_at(ui, pos2(area.right(), y), word, ty::CONTROL, id, true).1);
+    (area.top() + 40.0, clicked)
+}
+
+/// Plugins, then game modes, with their switches or "Install" ([`mods::plugins_first`]); the y of its end.
+fn mods_list(ui: &mut Ui, area: Rect, small: bool, st: &LauncherState, act: &mut Vec<Do>) -> f32 {
+    let (mut y, all) = head(ui, area, S::MODS(), Some((S::ALL_MODS(), "all-mods")));
+    if all {
+        act.push(Do::Page(Page::Mods));
+    }
+    if st.mods.profile.safe_mode() {
+        let g = ui.painter().layout(S::OFF_FOR_NOW().into(), font(ty::SMALL), WARN, area.width());
+        y += g.size().y + 6.0;
+        ui.painter().galley(pos2(area.left(), y - g.size().y - 6.0), g, WARN);
+    }
+    let list = mods::plugins_first(st);
+    let (line, most) = if small { (40.0, 3) } else { (45.0, 5) };
+    for e in list.iter().take(most) {
+        let rect = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), line));
+        y += line;
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, BORDER));
+        let resp = ui.interact(rect, Id::unique(("play-mod", &e.key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let switches = matches!(e.end, End::Switch(_));
+        resp.widget_info(|| match switches {
+            true => egui::WidgetInfo::selected(egui::Role::Switch, true, e.on(), &e.name),
+            false => egui::WidgetInfo::labeled(egui::Role::Button, true, &e.name),
+        });
+        let place = Rect::from_center_size(pos2(rect.right() - crate::widgets::TOGGLE.x / 2.0, rect.center().y), crate::widgets::TOGGLE);
+        let mut end = rect.right();
+        if switches {
+            paint_toggle(ui.painter(), place, e.on() && !e.held, resp.hovered(), false);
+            end = place.left() - 10.0;
+        }
+        let mut note = e.note;
+        if let End::Install(Ok(offer)) = &e.end {
+            let can = st.mods.can_install() && !st.mods.busy();
+            let (left, install) = link_at(ui, rect.right_center(), SM::BTN_INSTALL(), ty::CONTROL, ("play-install", &e.key), can);
+            if install {
+                act.push(Do::Mod(Action::Install(offer.clone())));
+            }
+            end = left - 10.0;
+            if st.mods.job.as_ref() == Some(&e.name) {
+                note = Some((S::INSTALLING(), ACCENT_LIGHT));
+            }
+        }
+        let room = (end - rect.left()).max(30.0);
+        let color = if e.held { TEXT_DIM } else { TEXT };
+        let name = elided(ui, &e.name, if note.is_some() { ty::CONTROL } else { ty::BODY }, color, room);
+        let note = note.map(|(s, tint)| (elided(ui, s, ty::MICRO, tint, room), tint));
+        let mut top = rect.center().y - (name.size().y + note.as_ref().map_or(0.0, |(g, _)| g.size().y)) / 2.0;
+        let h = name.size().y;
+        ui.painter().galley(pos2(rect.left(), top), name, color);
+        top += h;
+        if let Some((g, tint)) = note {
+            ui.painter().galley(pos2(rect.left(), top), g, tint);
+        }
+        draw_focus_ring(ui.painter(), rect.shrink2(vec2(-4.0, 3.0)), R_ROW, resp.has_focus());
+        if activated(ui, &resp) {
+            act.push(Do::Mod(if switches { mods::switch(&e.key, !e.on()) } else { Action::Open(e.key.clone()) }));
+        }
+    }
+    ui.painter().hline(area.x_range(), y, Stroke::new(1.0, BORDER));
+    if list.len() > most {
+        let more = S::MORE().replace("{n}", &(list.len() - most).to_string());
+        let w = ui.painter().layout_no_wrap(more.clone(), font(ty::SMALL), TEXT).size().x;
+        if link_at(ui, pos2(area.left() + w, y + 15.0), &more, ty::SMALL, "more-mods", true).1 {
+            act.push(Do::Page(Page::Mods));
+        }
+        y += 22.0;
+    }
+    y
+}
+
+/// The own one, the last one and the favourites, as many as there is room for.
+fn servers(ui: &mut Ui, area: Rect, small: bool, st: &LauncherState, act: &mut Vec<Do>) {
+    if area.height() < 70.0 {
+        return;
+    }
     let s = &st.servers;
-    let inside = frame(ui, rect, S::BOX_SERVERS());
-    let mut to = None;
-    // The own one, the last one and the favourites.
     let mut list = Vec::new();
     if s.home.is_some() || !s.chosen.is_empty() {
-        let sub = if s.home.is_some() { S::SERVER_RUNS().to_string() } else { format!("{} · {} {}", S::YOUR_SERVER(), s.chosen.len(), S::TRACKS()) };
+        let sub = if s.home.is_some() { S::SERVER_RUNS().to_string() } else { format!("{}, {} {}", S::YOUR_SERVER(), s.chosen.len(), S::TRACKS()) };
         list.push((s.form.settings.name.clone(), sub, None));
     }
-    if !s.last_joined.is_empty() && !s.favourites.iter().any(|f| favourites::same(&f.address, &s.last_joined)) {
-        list.push((S::LAST_JOINED().to_string(), place_of(&s.last_joined), Some(&s.last_joined)));
-    }
     list.extend(s.favourites.iter().map(|f| (f.name.clone(), place_of(&f.address), Some(&f.address))));
-    if !list.is_empty() {
-        let tab = if s.home.is_some() { Tab::Host } else { Tab::Join };
-        link(ui, pos2(rect.right() - 16.0, rect.top() + 21.0), S::OPEN(), "servers", || to = Some(tab));
+    if !s.last_joined.is_empty() && !s.favourites.iter().any(|f| favourites::same(&f.address, &s.last_joined)) {
+        let at = list.len().min(2);
+        list.insert(at, (S::LAST_JOINED().to_string(), place_of(&s.last_joined), Some(&s.last_joined)));
     }
-    let labels = [(S::BTN_HOST(), Tab::Host), (S::BTN_JOIN(), Tab::Join)];
-    let widths = labels.map(|(l, _)| button_width(ui, l, BtnSize::Small));
-    let lines = if widths[0] + widths[1] + 8.0 <= inside.width() { 1.0 } else { 2.0 };
-    let foot = lines * H_SMALL + (lines - 1.0) * 8.0;
-    let (above, below) = inside.split_top_bottom_at_y(inside.bottom() - foot);
-    ui.scope_builder(UiBuilder::new().id_salt("play-servers-foot").max_rect(below).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)), |ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        for (label, tab) in labels {
-            if button(ui, label, BtnSize::Small, false, true) {
-                to = Some(tab);
-            }
+    let (mut y, _) = head(ui, area, S::BOX_SERVERS(), None);
+    if list.is_empty() {
+        let g = ui.painter().layout(S::NO_SERVERS().into(), font(ty::CONTROL), TEXT_DIM, area.width());
+        ui.painter().galley(pos2(area.left(), y), g, TEXT_DIM);
+        return;
+    }
+    let line = if small { 48.0 } else { 54.0 };
+    let fits = ((area.bottom() - y) / line).max(1.0) as usize;
+    for (i, (name, sub, join)) in list.iter().take(fits).enumerate() {
+        let rect = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), line));
+        y += line;
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, BORDER));
+        let (label, can) = if join.is_some() { (S::BTN_JOIN_ONE(), st.child.is_none() && st.packs.is_some()) } else { (S::OPEN(), true) };
+        let (left, clicked) = link_at(ui, rect.right_center(), label, ty::CONTROL, ("play-join", i), can);
+        if clicked {
+            act.push(join.map_or(Do::Servers(Tab::Host), |a| Do::Join(a.clone())));
         }
-    });
-    let above = Rect::from_min_max(above.min, above.max - vec2(0.0, 8.0));
-    ui.scope_builder(UiBuilder::new().id_salt("play-servers").max_rect(above), |ui| {
-        if list.is_empty() {
-            let at = Rect::from_min_size(ui.cursor().min, vec2(44.0, 44.0));
-            if above.height() > 110.0 {
-                ui.allocate_exact_size(vec2(44.0, 54.0), Sense::hover());
-                ui.painter().rect_filled(at, r(R_ROW), alpha(ACCENT, 50));
-                icon(ui.painter(), Icon::Servers, at.center(), 11.0, ACCENT_LIGHT);
-            }
-            text(ui, S::NO_SERVERS(), ty::CONTROL, TEXT);
-            return;
-        }
-        rows(ui, "play-favourites", list.len(), |ui, line, i| {
-            let (name, sub, join) = &list[i];
-            let (label, can) = if join.is_some() { (S::BTN_JOIN_ONE(), st.child.is_none()) } else { (S::OPEN(), true) };
-            if entry(ui, line, line.left(), (name, sub), label, can) {
-                act.push(join.map_or(Do::Servers(Tab::Host), |a| Do::Join(a.clone())));
-            }
-        });
-    });
-    act.extend(to.map(Do::Servers));
+        let room = (left - 12.0 - rect.left()).max(30.0);
+        let (name, sub) = (elided(ui, name, ty::CONTROL, TEXT, room), elided(ui, sub, ty::MICRO, TEXT_DIM, room));
+        let top = rect.center().y - (name.size().y + sub.size().y) / 2.0;
+        ui.painter().galley(pos2(rect.left(), top + name.size().y), sub, TEXT_DIM);
+        ui.painter().galley(pos2(rect.left(), top), name, TEXT);
+    }
 }
 
 /// Host and port of an invitation, without its key.
@@ -550,119 +675,116 @@ fn place_of(address: &str) -> String {
     Invite::parse(address).map_or_else(|_| address.to_string(), |i| format!("{}:{}", i.host, i.port))
 }
 
-fn replays(ui: &mut Ui, rect: Rect, st: &mut LauncherState, act: &mut Vec<Do>) {
-    let inside = frame(ui, rect, S::BOX_REPLAYS());
-    let can = st.child.is_none() && (st.shot || st.client_exists);
-    let (shot, thumbs): (bool, &mut Thumbs) = (st.shot, &mut st.servers.thumbs);
-    ui.scope_builder(UiBuilder::new().id_salt("play-replays").max_rect(inside), |ui| {
-        let list = match &st.recent {
-            None => {
-                text(ui, S::LIB_LOADING(), ty::CONTROL, TEXT_DIM);
-                return;
-            }
-            Some(rc) if rc.replays.is_empty() => {
-                text(ui, S::NO_REPLAYS(), ty::CONTROL, TEXT_DIM);
-                return;
-            }
-            Some(rc) => &rc.replays,
-        };
-        rows(ui, "play-replays", list.len(), |ui, line, i| {
-            let e = &list[i];
-            let mut x = line.left();
-            if line.width() > 220.0 {
-                let pic = Rect::from_min_size(pos2(x, line.center().y - 16.0), vec2(48.0, 32.0));
-                let tex = e.picture.as_ref().and_then(|s| thumbs.get(ui, s));
-                paint_track(ui, pic, r(5), tex);
-                x = pic.right() + 10.0;
-            }
-            let sub = format!("{} · {}", e.time_ms.map_or_else(|| "–".into(), fmt_time), e.player);
-            if entry(ui, line, x, (&e.map, &sub), S::ACTION_WATCH(), can && (shot || !e.path.as_os_str().is_empty())) {
-                act.push(Do::Launch(Some(e.path.clone())));
-            }
-        });
-    });
-}
-
-const LINE: f32 = 46.0;
-
-/// A list that scrolls; draws only what is in sight.
-fn rows(ui: &mut Ui, id: &str, n: usize, mut draw: impl FnMut(&mut Ui, Rect, usize)) {
-    egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let w = ui.available_width() - 8.0;
-        for i in 0..n {
-            let (line, _) = ui.allocate_exact_size(vec2(w, LINE), Sense::hover());
-            if !ui.is_rect_visible(line) {
-                continue;
-            }
-            if i > 0 {
-                ui.painter().hline(line.x_range(), line.top(), Stroke::new(1.0, BORDER));
-            }
-            ui.push_id(i, |ui| draw(ui, line, i));
-        }
-    });
-}
-
-/// Two lines of text from `x` and a button at the right end.
-fn entry(ui: &mut Ui, line: Rect, x: f32, (title, sub): (&str, &str), label: &str, can: bool) -> bool {
-    let w = button_width(ui, label, BtnSize::Small);
-    let at = Rect::from_min_size(pos2(line.right() - w, line.center().y - H_SMALL / 2.0), vec2(w, H_SMALL));
-    let room = (at.left() - 10.0 - x).max(20.0);
-    let title = elided(ui, title, ty::CONTROL, TEXT, room);
-    let sub = elided(ui, sub, ty::SMALL, TEXT_DIM, room);
-    ui.painter().galley(pos2(x, line.center().y - title.size().y - 0.5), title, TEXT);
-    ui.painter().galley(pos2(x, line.center().y + 1.5), sub, TEXT_DIM);
-    ui.scope_builder(UiBuilder::new().id_salt("go").max_rect(at), |ui| button(ui, label, BtnSize::Small, false, can)).inner
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edition::Edition;
 
     #[test]
-    fn tracks_fill_the_width_and_leave_room_for_the_boxes() {
-        for (w, room) in [(622.0, 260.0), (942.0, 475.0), (1600.0, 800.0), (2240.0, 1060.0)] {
-            let (columns, rows, size) = layout(w, room);
-            assert!((columns as f32 * (size.x + GAP) - GAP - w).abs() < 0.01, "{w}");
-            let used = widgets::H_TAB + 8.0 + rows as f32 * (size.y + GAP);
-            assert!(rows == 1 || room - used >= BOXES - 1.0, "{w}: {rows} rows");
+    fn the_row_of_tracks_fills_its_width_under_a_large_picture() {
+        for (w, h, with_mods, columns) in [(1240.0, 708.0, false, 5), (1240.0, 708.0, true, 4), (900.0, 548.0, false, 4), (900.0, 548.0, true, 3)] {
+            let plan = Plan::of(Rect::from_min_size(pos2(0.0, 72.0), vec2(w, h)), with_mods);
+            let (n, one) = plan.columns();
+            assert_eq!(n, columns, "{w} {with_mods}");
+            assert!((n as f32 * (one + GAP) - GAP - (plan.strip.width() - 2.0 * plan.side)).abs() < 0.01);
+            assert!(plan.picture.height() > h * 0.55 && plan.column.is_some() == with_mods);
         }
-        assert_eq!(layout(942.0, 475.0).0, 5);
-        assert!(layout(2240.0, 1060.0).1 > 1);
     }
 
-    fn frame_of(ctx: &egui::Context, st: &mut LauncherState, size: egui::Vec2, events: Vec<egui::Event>) {
+    fn frame_of(ctx: &egui::Context, st: &mut LauncherState, size: egui::Vec2, events: Vec<egui::Event>) -> Vec<String> {
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| show(ui, st));
         out.textures_delta.clear();
+        fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut words = Vec::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut words));
+        words
+    }
+
+    fn half(e: Edition) -> (egui::Context, LauncherState) {
+        let mut st = LauncherState::new(true);
+        st.packs.get_or_insert_with(|| PathBuf::from("Packs"));
+        st.set_edition(e);
+        (crate::theme::context(), st)
     }
 
     #[test]
     fn every_state_draws_in_every_size() {
-        for size in [vec2(600.0, 420.0), vec2(954.0, 640.0), vec2(2254.0, 1230.0)] {
-            for state in 0..4 {
-                let (ctx, mut st) = (egui::Context::default(), LauncherState::new(true));
+        for size in [vec2(640.0, 408.0), vec2(900.0, 548.0), vec2(1240.0, 708.0), vec2(2560.0, 1368.0)] {
+            for (e, state) in crate::edition::BOTH.into_iter().flat_map(|e| (0..5).map(move |s| (e, s))) {
+                let (ctx, mut st) = half(e);
                 match state {
                     0 => {}
                     1 => mods::sample(&mut st.mods),
                     2 => st.recent = None,
+                    3 => st.packs = None,
                     _ => st.recent = Some(Default::default()),
                 }
-                for tab in [RecentTab::Driven, RecentTab::Maps] {
+                for tab in [RecentTab::Driven, RecentTab::Replays] {
                     st.recent_tab = tab;
-                    (0..3).for_each(|_| frame_of(&ctx, &mut st, size, Vec::new()));
+                    st.play.news_open = tab == RecentTab::Replays;
+                    (0..3).for_each(|_| _ = frame_of(&ctx, &mut st, size, Vec::new()));
                 }
             }
         }
     }
 
     #[test]
-    fn a_symbol_switches_its_mod_and_a_foreign_one_shows_its_rights_first() {
-        let (ctx, mut st) = (egui::Context::default(), LauncherState::new(true));
+    fn the_original_shows_nothing_of_mods() {
+        let (ctx, mut st) = half(Edition::Original);
         mods::sample(&mut st.mods);
+        st.settings.addons.set("kart", true);
+        (0..2).for_each(|_| _ = frame_of(&ctx, &mut st, vec2(1300.0, 800.0), Vec::new()));
+        let words = frame_of(&ctx, &mut st, vec2(1300.0, 800.0), Vec::new());
+        assert!(words.iter().any(|w| w == S::BTN_PLAY()) && words.iter().any(|w| w == S::ALL_TRACKS()));
+        assert!(!words.iter().any(|w| w.to_lowercase().contains("mod") || w == "Kart Items"), "{words:?}");
+    }
+
+    #[test]
+    fn without_the_game_its_folder_is_asked_for() {
+        let (ctx, mut st) = half(Edition::Original);
+        st.packs = None;
+        frame_of(&ctx, &mut st, vec2(900.0, 548.0), Vec::new());
+        let words = frame_of(&ctx, &mut st, vec2(900.0, 548.0), Vec::new());
+        assert!(words.iter().any(|w| w == S::FIND_USE()) && !words.iter().any(|w| w == S::BTN_PLAY()));
+        let dir = std::env::temp_dir().join(format!("tmf-launcher-folder-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Packs")).unwrap();
+        assert_eq!(packs_in(&dir), None);
+        std::fs::write(dir.join("Packs").join("packlist.dat"), b"").unwrap();
+        for given in [dir.clone(), dir.join("Packs")] {
+            assert_eq!(packs_in(&given).map(|p| tmf_paths::is_packs_dir(&p)), Some(true), "the folder of the game or the one inside");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enter_belongs_to_the_start_button_until_something_else_is_chosen() {
+        let (ctx, mut st) = half(Edition::Original);
+        (0..2).for_each(|_| _ = frame_of(&ctx, &mut st, vec2(1240.0, 708.0), Vec::new()));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(start_id()));
+        let tab = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame_of(&ctx, &mut st, vec2(1240.0, 708.0), vec![tab]);
+        frame_of(&ctx, &mut st, vec2(1240.0, 708.0), Vec::new());
+        assert!(ctx.memory(|m| m.focused()).is_some_and(|f| f != start_id()));
+    }
+
+    #[test]
+    fn a_switch_turns_its_mod_and_a_foreign_one_shows_its_rights_first() {
+        let (ctx, mut st) = half(Edition::Mods);
+        st.settings.addons.set("kart", true);
+        st.settings.addons.set("kart", false);
+        mods::sample(&mut st.mods);
+        // So few that the one without rights so far is among those shown.
+        st.mods.packages.retain(|p| ["random", "splits"].contains(&p.folder.as_str()));
         let size = vec2(1300.0, 800.0);
         let click = |st: &mut LauncherState, key: mods::ModKey| {
-            (0..2).for_each(|_| frame_of(&ctx, st, size, Vec::new()));
+            (0..2).for_each(|_| _ = frame_of(&ctx, st, size, Vec::new()));
             let pos = ctx.read_response(Id::unique(("play-mod", &key))).expect("shown").rect.center();
             let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
             for e in [egui::Event::PointerMoved(pos), press(true), press(false)] {
@@ -673,5 +795,25 @@ mod tests {
         assert!(st.settings.addons.has("kart") && st.page == Page::Play);
         click(&mut st, mods::ModKey::Mod("random".into()));
         assert_eq!(st.mods.confirm, Some(crate::mods::Confirm::Enable("random".into())));
+    }
+
+    #[test]
+    fn a_plugin_of_the_hub_has_install_and_opens_its_details() {
+        let (ctx, mut st) = half(Edition::Mods);
+        mods::sample(&mut st.mods);
+        st.mods.packages.clear();
+        let size = vec2(1300.0, 800.0);
+        (0..2).for_each(|_| _ = frame_of(&ctx, &mut st, size, Vec::new()));
+        let words = frame_of(&ctx, &mut st, size, Vec::new());
+        // "Input View", the splits and the map; that of another index is only on the page of the mods.
+        assert_eq!(words.iter().filter(|w| *w == SM::BTN_INSTALL()).count(), 3, "{words:?}");
+        let at = |name: &str| words.iter().rposition(|w| w == name).unwrap_or_else(|| panic!("{name}: {words:?}"));
+        assert!(at("Track Map") < at("Portals") && !words.iter().any(|w| w == "Wet Road" || w == "Collisions" || w == "First Person"));
+        let pos = ctx.read_response(Id::unique(("play-mod", &mods::ModKey::Mod("map".into())))).expect("shown").rect.left_center() + vec2(20.0, 0.0);
+        let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for e in [egui::Event::PointerMoved(pos), press(true), press(false)] {
+            frame_of(&ctx, &mut st, size, vec![e]);
+        }
+        assert_eq!((st.page, &st.mods_view.open), (Page::Mods, &Some(mods::ModKey::Mod("map".into()))));
     }
 }

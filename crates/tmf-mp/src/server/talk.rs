@@ -16,10 +16,15 @@ const LINES: (f64, f64) = (1.0 / 3.0, 3.0);
 /// From one ballot of a key to its next.
 const CALL_US: u64 = 180_000_000;
 const BALLOT_MS: u64 = 30_000;
+/// After a ballot that was counted, for everybody: a new key costs nothing.
+const PAUSE_MS: u64 = 60_000;
+/// Clicks on panels per second and at once, per key.
+const CLICKS: (f64, f64) = (2.0, 6.0);
 
 /// Kept beyond the seat: coming back does not refill it.
-struct Voice {
+pub(super) struct Voice {
     lines: Bucket,
+    clicks: Bucket,
     called_us: Option<u64>,
     last_us: u64,
 }
@@ -37,12 +42,13 @@ pub(super) struct Talk {
     poll: Option<Poll>,
     /// How the last one ended.
     passed: Option<bool>,
+    counted_ms: Option<u64>,
     told: Switches,
 }
 
 impl Server {
     pub(super) fn switches(&self) -> Switches {
-        Switches { chat: self.cfg.settings.chat, ballots: self.cfg.settings.ballots }
+        Switches { chat: self.cfg.settings.chat, ballots: self.cfg.settings.ballots, panels: self.cfg.settings.panels.any() }
     }
 
     /// `player`: a seat; the role was checked.
@@ -61,8 +67,8 @@ impl Server {
         }
         if r == Request::Listen {
             (s.listens, s.ballot_due) = (true, self.talk.poll.is_some());
-            let Switches { chat, ballots } = self.switches();
-            return Reply::Listening { chat, ballots };
+            let Switches { chat, ballots, panels } = self.switches();
+            return Reply::Listening { chat, ballots, panels };
         }
         if !s.listens {
             return refuse(Refusal::Request, "ask to listen first");
@@ -73,8 +79,9 @@ impl Server {
             Request::Call { what } => self.call(id, key, what, now_us),
             Request::Ballot { yes } => match &mut self.talk.poll {
                 Some(p) => {
-                    p.votes.insert(id, yes);
-                    self.ballot_news();
+                    if p.votes.insert(id, yes) != Some(yes) {
+                        self.ballot_news();
+                    }
                     Reply::Done
                 }
                 None => refuse(Refusal::Value, talk::NO_BALLOT),
@@ -83,16 +90,50 @@ impl Server {
         }
     }
 
+    pub(super) fn may_click(&mut self, key: Id, now_us: u64) -> bool {
+        self.voice(key, now_us).clicks.take(CLICKS.0, CLICKS.1, now_us)
+    }
+
     fn voice(&mut self, key: Id, now_us: u64) -> &mut Voice {
         if self.talk.voices.len() >= 4 * crate::MAX_PLAYERS {
             self.talk.voices.retain(|_, v| now_us.saturating_sub(v.last_us) < CALL_US);
         }
-        let v = self.talk.voices.entry(key).or_insert_with(|| Voice { lines: Bucket::full(LINES.1, now_us), called_us: None, last_us: now_us });
+        let v = self.talk.voices.entry(key).or_insert_with(|| Voice { lines: Bucket::full(LINES.1, now_us), clicks: Bucket::full(CLICKS.1, now_us), called_us: None, last_us: now_us });
         v.last_us = now_us;
         v
     }
 
+    pub(super) fn sit(&mut self, id: u8, on: bool) -> Reply {
+        if on && !self.flow.settings.drawn {
+            return refuse(Refusal::Value, talk::NO_TEAMS);
+        }
+        self.seat(id, on);
+        Reply::Sits { on, idle: false }
+    }
+
+    pub(super) fn seat(&mut self, id: u8, on: bool) {
+        if let Some(s) = self.slots.get_mut(&id) {
+            (s.hands.still_us, s.hands.away) = (0, false);
+        }
+        if self.flow.sit(id, on) && self.flow.settings.drawn {
+            self.each_mode(|m, out| {
+                m.sits(id, on);
+                if on {
+                    m.leave(id, false, out);
+                }
+            });
+        }
+    }
+
     fn chat(&mut self, id: u8, key: Id, text: &str, now_us: u64) -> Reply {
+        if self.flow.settings.drawn && talk::clean(text).eq_ignore_ascii_case(talk::AFK) {
+            if !self.voice(key, now_us).lines.take(LINES.0, LINES.1, now_us) {
+                return refuse(Refusal::Limit, talk::TOO_FAST);
+            }
+            let r = self.sit(id, !self.flow.sits(id));
+            // Programs from before the teams do not know the answer; without the game's modes nobody plays anyway.
+            return if self.slots.get(&id).is_some_and(|s| s.loaded) { r } else { Reply::Done };
+        }
         if !self.cfg.settings.chat {
             return refuse(Refusal::Value, talk::NO_CHAT);
         }
@@ -106,12 +147,12 @@ impl Server {
         let bytes: Arc<[u8]> = Reply::Chat { player: id, text }.to_json().into();
         for s in self.slots.values_mut().filter(|s| s.listens && s.online() && s.kick.is_none()) {
             // With too much on the way the line is lost, not the player.
-            let _ = s.stream.send(Kind::Reply, bytes.clone());
+            let _ = s.stream.send_news(Kind::Reply, bytes.clone());
         }
         Reply::Done
     }
 
-    fn call(&mut self, id: u8, key: Id, what: Motion, now_us: u64) -> Reply {
+    pub(super) fn call(&mut self, id: u8, key: Id, what: Motion, now_us: u64) -> Reply {
         let now_ms = now_us / 1000;
         if !self.cfg.settings.ballots {
             return refuse(Refusal::Value, talk::NO_BALLOTS);
@@ -137,7 +178,10 @@ impl Server {
         if v.called_us.is_some_and(|t| now_us.saturating_sub(t) < CALL_US) {
             return refuse(Refusal::Limit, talk::TOO_SOON);
         }
-        v.called_us = Some(now_us);
+        if self.talk.counted_ms.is_some_and(|t| now_ms.saturating_sub(t) < PAUSE_MS) {
+            return refuse(Refusal::Limit, talk::JUST_ENDED);
+        }
+        self.voice(key, now_us).called_us = Some(now_us);
         self.talk.poll = Some(Poll { what, by: Some(id), votes: BTreeMap::from([(id, true)]), ends_ms: now_ms + BALLOT_MS });
         self.ballot_news();
         Reply::Done
@@ -152,6 +196,10 @@ impl Server {
             }
             Motion::Game(g) => self.choose(g, now_ms).map_or_else(|e| refuse(Refusal::Value, e), |()| Reply::Done),
         }
+    }
+
+    pub(super) fn is_voting(&self) -> bool {
+        self.talk.poll.is_some()
     }
 
     /// Yes and no of those who are here.
@@ -171,9 +219,13 @@ impl Server {
             return;
         }
         let (yes, no) = self.tally(p);
+        // Nobody decides alone for the others, whether they do not care or their program knows no votes.
+        let here = self.seated().filter(|(_, s)| s.online()).count();
+        let passed = yes > no && (yes >= 2 || here < 2) && usize::from(yes + no) * 3 >= here;
         let what = p.what.clone();
-        self.end_ballot(Some(yes > no));
-        if yes > no && let Reply::Error { text, .. } = self.carry_out(what, now_ms) {
+        self.end_ballot(Some(passed));
+        self.talk.counted_ms = Some(now_ms);
+        if passed && let Reply::Error { text, .. } = self.carry_out(what, now_ms) {
             self.event(super::ServerEvent::Note(format!("what the players voted for is not possible: {text}")));
         }
     }
@@ -208,17 +260,17 @@ impl Server {
         let now = self.switches();
         if now != self.talk.told {
             self.talk.told = now;
-            let r = Reply::Listening { chat: now.chat, ballots: now.ballots };
+            let r = Reply::Listening { chat: now.chat, ballots: now.ballots, panels: now.panels };
             self.slots.values_mut().filter(|s| s.listens).for_each(|s| s.reply(&r));
         }
-        if self.slots.values().any(|s| s.ballot_due && s.online()) {
+        if self.slots.values().any(|s| s.ballot_due && s.online() && s.stream.is_idle()) {
             let ballot = self.talk.poll.as_ref().map(|p| {
                 let (yes, no) = self.tally(p);
                 Ballot { what: p.what.clone(), by: p.by, yes, no, ends_ms: p.ends_ms }
             });
             let bytes: Arc<[u8]> = Reply::Ballot { ballot, passed: self.talk.passed }.to_json().into();
-            for s in self.slots.values_mut().filter(|s| s.ballot_due && s.online()) {
-                s.ballot_due = !s.stream.send(Kind::Reply, bytes.clone());
+            for s in self.slots.values_mut().filter(|s| s.ballot_due && s.online() && s.stream.is_idle()) {
+                s.ballot_due = !s.stream.send_news(Kind::Reply, bytes.clone());
             }
         }
     }
@@ -232,11 +284,45 @@ mod tests {
     use crate::server::ServerConfig;
 
     #[test]
+    fn only_so_many_uploads_wait_to_be_read() {
+        let addr = "10.0.0.2:4000".parse().unwrap();
+        let mut now = 5_000_000;
+        let mut server = Server::new(ServerConfig::default(), Vec::new(), None).unwrap();
+        let mut client = Client::new(ClientConfig::default(), now);
+        let mut wait = |server: &mut Server, seconds: u64| {
+            let mut replies = Vec::new();
+            for _ in 0..seconds * 200 {
+                now += 5000;
+                let (mut up, mut down) = (Vec::new(), Vec::new());
+                client.tick(now, &mut up);
+                up.iter().for_each(|b| server.receive(now, addr, b, &mut down));
+                server.tick(now, &mut down);
+                down.iter().for_each(|(_, b)| client.receive(now, b));
+                replies.extend(client.take_events().into_iter().filter_map(|e| if let ClientEvent::Reply(Reply::Error { why, .. }) = e { Some(why) } else { None }));
+            }
+            replies
+        };
+        wait(&mut server, 1);
+        let key = server.slots[&0].key;
+        // Readers that take long.
+        let slow: Vec<_> = (0..crate::server::MAX_READING).map(|_| std::sync::mpsc::channel()).collect();
+        let (hold, wait_for): (Vec<_>, Vec<_>) = slow.into_iter().unzip();
+        server.uploads.extend(wait_for.into_iter().map(|rx| (0, key, rx)));
+        server.request(0, Kind::Track, b"one more".to_vec(), 7_000_000);
+        assert_eq!((server.uploads.len(), wait(&mut server, 1)), (hold.len(), vec![Refusal::Limit]));
+        // A place is free again as soon as one is done.
+        drop(hold);
+        wait(&mut server, 1);
+        server.request(0, Kind::Track, b"one more".to_vec(), 9_000_000);
+        assert_eq!(server.uploads.len(), 1);
+    }
+
+    #[test]
     fn a_program_skips_what_a_newer_server_says() {
         let addr = "10.0.0.2:4000".parse().unwrap();
         let mut now = 5_000_000;
         let mut server = Server::new(ServerConfig::default(), Vec::new(), None).unwrap();
-        let mut client = Client::new(ClientConfig { name: "Ada".into(), password: None, me: Identity::new(), server: None, desk: false }, now);
+        let mut client = Client::new(ClientConfig { name: "Ada".into(), password: None, me: Identity::new(), ..Default::default() }, now);
         let mut news = Vec::new();
         for step in 0..600 {
             now += 5000;

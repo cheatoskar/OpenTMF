@@ -12,6 +12,7 @@
 //! wait-phase menu|race|loading [timeout_ms]
 //! shot <file.png>              # screenshot of our window
 //! restart                      # as the "Give up" key
+//! drop <file>|<file>...        # as files dropped on the window together
 //! watch-run                    # result screen: play the run just driven again
 //! photo key Shift+F12          # photo mode's input (photo.rs): key, wheel <mods> <steps>, middle <mods> <u> <v>, camera, pause, swap, look <name>, state
 //! plugin <id> on|off           # as the switch in the plugin menu
@@ -42,6 +43,7 @@ enum Step {
     WaitPhase(String, Duration),
     Shot(PathBuf),
     Restart,
+    Drop(Vec<PathBuf>),
     WatchRun,
     Photo(String),
     Plugin(String, bool),
@@ -104,6 +106,7 @@ fn parse(text: &str) -> Result<Vec<Step>, String> {
             }
             "shot" => Step::Shot(PathBuf::from(rest)),
             "restart" => Step::Restart,
+            "drop" => Step::Drop(rest.split('|').map(PathBuf::from).collect()),
             "watch-run" => Step::WatchRun,
             "photo" => Step::Photo(rest.to_string()),
             "plugin" => {
@@ -219,11 +222,19 @@ impl App {
                 true
             }
             Step::RaceKey(code, pressed) => {
+                // As the window does it with a real one.
+                if let Some(n) = self.net.as_mut().filter(|_| *pressed) {
+                    n.touched();
+                }
                 self.on_race_key(*code, *pressed, false);
                 true
             }
             Step::Restart => {
                 self.restart_race();
+                true
+            }
+            Step::Drop(files) => {
+                self.dropped.extend(files.iter().cloned());
                 true
             }
             Step::WatchRun => {

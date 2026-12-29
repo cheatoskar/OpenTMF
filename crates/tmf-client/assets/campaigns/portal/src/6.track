@@ -1,0 +1,53 @@
+# Doors: one that stays open once its plate was driven over, one that only waits for four seconds.
+name Portals 6 - Locks
+uid OpenTMF_Portals_06
+mood Night
+medals 49710 34580 25750 19090
+text needs portal machines
+text portal on StadiumCircuit StadiumRoadTurbo
+water 2 1 20 23
+
+# a room with a door; its side is open towards the island with the plate that opens it
+block StadiumRoadMainStartLine 6 3 3 N
+block StadiumPlatformToRoadMain 6 2 4 S
+block StadiumPlatformRoad 5 2 5 N to 7 2 7
+block StadiumPlatformWall2 4 3 5 E to 4 3 7
+block StadiumPlatformWall2 5 3 8 N
+block StadiumPlatformRoad 6 2 8 N to 6 2 11
+text gate 208 24 260 0 30 8 1 slide
+
+block StadiumCircuitBase 8 3 6 N
+block StadiumCircuitBase 17 3 6 N to 17 4 8
+block StadiumPlatformRoad 14 2 6 N to 16 2 8
+text plate 496 24 240 270 12 8 1 latch
+
+# past the plate and through the wall behind it, before the other door is shut again
+block StadiumPlatformCheckpoint 6 2 12 N
+block StadiumPlatformRoad 6 2 13 N
+block StadiumPlatformRoad 5 2 14 N to 9 2 16
+block StadiumPlatformWall2 4 3 14 E to 4 3 16
+block StadiumPlatformWall2 5 3 17 N to 8 3 17
+block StadiumCircuitBase 9 3 13 N
+text plate 304 24 472 180 14 6 2 hold
+text switch 304 24 472 180 14 6 3 any 4 on 2
+block StadiumCircuitBase 15 3 19 N to 15 4 19
+block StadiumPlatformRoad 11 2 19 N to 14 2 19
+block StadiumPlatformWall2 11 3 20 N to 14 3 20
+text gate 384 24 624 270 30 8 3 roll
+block StadiumPlatformToRoadMain 10 2 19 E
+block StadiumRoadMainFinishLine 9 3 19 E
+
+# lights at the edges, off the line of any shot
+block StadiumControlRoadPub 5 2 4 N to 5 3 4
+block StadiumControlRoadPub 7 2 4 N to 7 3 4
+block StadiumControlRoadPub 8 2 8 N to 8 3 8
+block StadiumControlRoadPub 10 2 15 N to 10 3 15
+block StadiumControlRoadPub 5 2 10 N to 5 3 10
+block StadiumControlRoadPub 7 2 10 N to 7 3 10
+block StadiumControlRoadPub 5 2 12 N to 5 3 12
+block StadiumControlRoadPub 7 2 12 N to 7 3 12
+block StadiumControlRoadPub 14 2 9 N to 14 3 9
+block StadiumControlRoadPub 16 2 9 N to 16 3 9
+block StadiumControlRoadPub 16 2 5 N to 16 3 5
+block StadiumControlRoadPub 10 2 18 N to 10 3 18
+block StadiumControlRoadPub 15 2 18 N to 15 3 18

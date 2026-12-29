@@ -12,9 +12,9 @@ pub struct Rgba {
 pub enum Blend {
     Alpha,
     Add,
-    /// `BackgroundLayerBlur` (style `Bgs1`): the blurred scene is copied into the window shape
-    /// (alpha-tested), then the texture is alpha-blended over it. Without a blurred scene to
-    /// read, a renderer draws it like [`Blend::Alpha`].
+    /// First pass of `BackgroundLayerBlur` (styles `Bgs1`, `BgsChallengeMedals`): only copies the blurred scene to where
+    /// the texture is not fully transparent. The control itself follows as a [`Blend::Alpha`] quad. A renderer without a
+    /// blurred scene skips it.
     Blur,
 }
 

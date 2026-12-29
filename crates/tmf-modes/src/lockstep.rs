@@ -132,6 +132,15 @@ impl Lockstep {
         self.events.drain(..).collect()
     }
 
+    /// See [`Game::set_portals`].
+    pub fn set_portals(&mut self, placed: &crate::cubes::Placed) {
+        self.game.set_portals(placed);
+    }
+
+    pub fn cubes(&self) -> Option<&[crate::cubes::State]> {
+        self.game.cubes()
+    }
+
     pub fn view(&self) -> View {
         self.game.view()
     }

@@ -1,5 +1,101 @@
 # Changelog
 
+## v0.5.0 - 2026-12-29
+
+- Two programs in one download: *Original* is the game with comfort and without any mods, *Mods* is the same game with modes,
+  plugins, shader packs, campaigns and servers of your own. A switch in the launcher chooses; settings and records are kept
+  apart, and on the first start Mods takes over what you had.
+- New launcher: one bar with Play, Tracks, Servers and Settings, large pictures, recently driven tracks and replays, and the
+  medals of the game.
+- Original lists only servers with normal rules and leaves a server that changes to a game mode.
+- Closer to the original: countdown, checkpoint times, "Turbo" and "Free wheeling", pulsing and sliding menus, the header of
+  the chosen track, the loading screen.
+- Car Football: two teams, one big ball, two goals; alone for practice, in split screen and on servers. Plates in the ground
+  fill the tank for the boost, cars jump and fly with it, and they hit each other. Fast cars drive up the walls and
+  for a moment along the roof. After a goal the camera follows the ball until the next kick-off. Goals, assists, saves and shots on goal give
+  points. A track with a pitch comes with the add-on, and the "OpenTMF" editor places a pitch with one click.
+- "OpenTMF" editor: tracks of 64x64 and 128x128 cells on open grass without the stadium, which only OpenTMF can load.
+  Blocks may be stacked and built into each other (`F`), and areas are filled, replaced, copied, turned and mirrored (`B`).
+- "OpenTMF" editor: objects are shown as in a race, also on the bar and under the pointer, and a red mark says why something cannot
+  stand there. Validating and test drives run with all objects of the track. Portals find their room as they do for a shot.
+  Number fields follow the arrow keys and the wheel, the wheel sets the height, and an area takes its objects along.
+- Moving parts for tracks: sliding, rolling and iris gates, platforms that lift or carry cars, jump plates, and switches that
+  ask for speed, cars, checkpoints or time. Placed in the "OpenTMF" editor; an example track is among your own tracks. Older
+  versions do not load such tracks.
+- Moving parts, 3D tracks and collisions are always part of Mods and no longer have a switch in the launcher. None is on by itself:
+  collisions are ticked for split screen or a server. First Person is a camera setting under *Settings*, *Racing*.
+- The pages of the launcher slide into one another, and the mouse wheel leads on to the next one at the end of a page.
+- The launcher shows plugins before game modes, on the *Mods* page and on the start page, where those of the hub can be installed.
+- Cubes to push onto plates or through portals, towers that push away or slow down whoever they see, and areas with more or less gravity.
+  Every hit takes life from the car, a bar at the lower right shows how much is left. It survives two hits, a third one soon after sends it back to the last checkpoint. After five seconds without a hit the life slowly comes back.
+- Tunnels and openings through one block or several, straight or around a bend, with a gate in them if you like.
+- Splits against your own best run, a counter of attempts (both off by default), up to eight opponents at once, replays dropped
+  onto the window race along, and a *Tracks* page in the launcher with your best results and medals.
+- *Save every attempt* keeps unfinished runs as replays too, up to 1000 for a track (off by default). It is switched on in the
+  launcher under *Settings*, *Racing*, in the race menu (Esc) and in the menu on Insert. In split screen it keeps those of every player,
+  on servers your own.
+- Autosaves have a folder for each track, or all lie in one; a switch in the launcher sorts what is there, in both directions.
+- Keys for each player in split screen, set in the game or the launcher; mods are found without a restart.
+- While the mouse or the stick turns the view, the car no longer turns it.
+- The key of a player on servers is one line to copy.
+- Opponents that stand inside the own car are hidden, as in the original; the launcher can switch it off.
+- Own building blocks: put a 3D model (`.glb`) into a folder and place it in the "OpenTMF" editor (`O`) anywhere, turned, tilted and
+  in any size; the car drives on it. The game's own blocks can be placed freely too. The track file carries the models. Folders inside the folder are folders of the bar.
+- MediaTracker and *Edit Replay*: tracks and cameras of a new replay, colour picker, file dialogs and the light of the track as in the original. Ghosts of other replays
+  can be imported, and all attempts you kept on a track at once. Hundreds of cars run smoothly there: from 17 on, distant ones are drawn with fewer triangles.
+- *Edit Replay* opens campaign replays from an older version of the game too, and the cameras of tracks from that version play.
+- Letters that reach to the left, such as "J" and "Y", have their full width in the menus.
+- Water as in the original: cars show through the surface, the deep fades to blue, below the water the picture is that of the sea,
+  and the cameras *Behind* and *Close* stay above it.
+- A replay or track that cannot be opened is told with the message of the original, in the list of the editor too.
+- Two OpenTMF windows with an editor open at the same time no longer mix up their tracks.
+- A video of a replay no longer waits for ever when the track holds a block that cannot be shown.
+- Questions before something is lost: saving over another track of the same name, closing the window with an unsaved track or clip.
+- Changing the track while the light of the last one is still being computed no longer crashes the game on some graphics cards.
+- *Solo > Puzzle*: the run, record and medal no longer get lost after certain races.
+- Settings: a file that cannot be read is kept as `settings.toml.old`, and the game and the launcher no longer undo each other's changes.
+- MediaTracker: *Shoot video*, *Screenshot* and the switch for player names work: a clip with its cameras, effects and sounds becomes an MP4.
+- Beta: `opentmf-map-mcp`, an MCP server with which a coding agent builds, drives, views and checks Stadium tracks, with the objects
+  and own blocks of OpenTMF too; set up in the launcher under *Settings*, *Map-MCP* ([docs/MAP-MCP.md](docs/MAP-MCP.md)).
+- Campaigns of your own: a folder with tracks and a `campaign.toml` appears in *Solo* beside those of the game, for normal races
+  and for every mode, with its own best times and medals ([docs/CAMPAIGNS.md](docs/CAMPAIGNS.md)).
+- The campaign "Portals": thirteen tracks from easy to hard, over water, up towers, through gates, on ferries and through closed halls.
+  Both portal campaigns appear in *Solo* once the add-on is on.
+- The campaign "Portals Co-op": two tracks that only two drivers can finish together. They open the split screen page by themselves.
+  Campaigns of your own can ask for several players too (`players`).
+- Track editor: *Portals are allowed* everywhere, on chosen blocks or kinds of blocks, or only on portal surfaces.
+- Surfaces for portals: a track says where drivers may place portals, for a material or for a piece of wall, ceiling or ground, with
+  pale, dark or unobtrusive plates. The "OpenTMF" editor places them with a click, and other things that work together, such as a plate
+  and its gate, are joined by a line there.
+- Portals: a car on its way through one is half here and half there, in the picture and for what it touches.
+  Through a portal one sees the other portals, and through those once more. Portals can be placed through portals, also through those of others.
+  A restart removes the own portals, a respawn at a checkpoint leaves them, and before the start signal nobody can place any.
+  A shot past the edge of a cube, gate, lift or tower counts by what it hits, also where the portal then stands partly behind it.
+  On portal tracks recorded runs drive along as opponents, with the portals they had.
+- The springs of the car turn the driver's helmet, as in the original, and a turbo lifts the nose of the car.
+- Servers: a public list for those who want to be in it, comment, players and tracks before joining, a race can be started
+  again for all, a management page with an overview, short commands on the machine.
+- Servers can show panels at the edge of the screen: ranking, server records, the next track, a button to vote, a welcome
+  and own ones from a file or a program. All off by default; `P` hides them.
+- A vote on a server passes with at least two yes and a third of the players voting; then there is a minute without votes.
+- The mod menu (Insert) and its bar appear only while an add-on or a mod is switched on; a switch on the launcher's
+  Mods page keeps it in the plain game too.
+- While no mod is on, the main menu is that of the original, and the launcher's start page shows no mods and only the
+  news of the plain game.
+- A list of all keys in the launcher and in the menu on Insert; the loading picture shows the keys of the added modes.
+- Computed light: no more short bright strokes on platforms and other blocks. The light of tracks is computed once again.
+- Floodlights, the sun and lamps glow as in the original. At night the glass of the stadium roof has its colour, and thin grids
+  near the car cast whole shadows instead of dots.
+- Cars: the sun leaves a small highlight as in the original instead of brightening half of the wheels and the paint, and the
+  light from the ground below is a little stronger.
+- Rear lights no longer shine through walls, and they fade in and out as in the original. The sun flashes on car windows.
+- Haze in the distance depends on depth as in the original; buildings at the edge of the picture were too pale.
+- Improved visuals: soft shadows no longer leave a pattern of small squares on the tyres and the car.
+- Improved visuals: the glow of the blue strips at the edge of the track no longer goes on and off at night.
+- TM Vibrant Shaders 2.3.1 with RealisticClouds and EvenBlockLight.
+- Less memory and faster loading on tracks with much grass.
+- For developers: a game mode is one folder and one line, with an example and tests it gets by itself ([docs/MODES.md](docs/MODES.md)).
+
 ## v0.4.2 - 2026-12-24
 
 - Kart Items: a new set with pictures and 3D models: green, triple, red and blue hubcap, banana peel, star, turbo and bomb.
