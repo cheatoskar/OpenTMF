@@ -77,6 +77,7 @@
 - While no mod is on, the main menu is that of the original, and the launcher's start page shows no mods and only the
   news of the plain game.
 - A list of all keys in the launcher and in the menu on Insert; the loading picture shows the keys of the added modes.
+- Computed light: no more short bright strokes on platforms and other blocks. The light of tracks is computed once again.
 - Floodlights, the sun and lamps glow as in the original. At night the glass of the stadium roof has its colour, and thin grids
   near the car cast whole shadows instead of dots.
 - Cars: the sun leaves a small highlight as in the original instead of brightening half of the wheels and the paint, and the

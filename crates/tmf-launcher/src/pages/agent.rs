@@ -253,7 +253,9 @@ mod tests {
 
     #[test]
     fn the_texts_are_those_of_the_guide() {
-        let guide = include_str!("../../../../docs/release/public/docs/MAP-MCP.md").replace("\r\n", "\n");
+        // The public source tree has it in docs/.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let guide = ["docs/release/public/docs/MAP-MCP.md", "docs/MAP-MCP.md"].iter().find_map(|f| std::fs::read_to_string(root.join(f)).ok()).unwrap().replace("\r\n", "\n");
         let (program, folder) = (r"C:\OpenTMF\opentmf-map-mcp.exe", r"C:\Tracks");
         assert!(guide.contains(&json(program, folder)));
         assert!(guide.contains(&format!("claude mcp add {SERVER} -- {} {}\n", quoted(program, true), quoted(folder, true))));

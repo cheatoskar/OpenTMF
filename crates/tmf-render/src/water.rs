@@ -31,10 +31,12 @@ pub struct Water {
 }
 
 impl Water {
-    pub fn of(scene: &RenderScene, env: &str) -> Water {
+    /// `is_water`: by material index. `Material::water` alone misses the pools of Stadium, whose material only names the
+    /// sea shader.
+    pub fn of(scene: &RenderScene, env: &str, is_water: impl Fn(usize) -> bool) -> Water {
         let mut w = Water { thickness: thickness(env), ..Default::default() };
         for i in scene.instances.iter().filter(|i| i.visible && i.lod_level == 0) {
-            let (Some(mesh), true) = (scene.meshes.get(i.mesh as usize), scene.materials.get(i.material as usize).is_some_and(|m| m.water)) else { continue };
+            let (Some(mesh), true) = (scene.meshes.get(i.mesh as usize), is_water(i.material as usize)) else { continue };
             let place = Mat4::from_cols_array_2d(&i.transform);
             let points: Vec<Vec3> = mesh.vertices.iter().map(|v| place.transform_point3(v.position.into())).collect();
             for t in mesh.indices.chunks_exact(3) {
@@ -104,14 +106,14 @@ mod tests {
 
     #[test]
     fn water_is_per_cell_and_has_a_depth() {
-        let w = Water::of(&pool(), "Stadium");
+        let w = Water::of(&pool(), "Stadium", |m| m == 0);
         assert_eq!(w.cells.len(), 1);
         assert_eq!(w.over(Vec3::new(40.0, 5.4, 40.0), 0.5), Some(5.0));
         assert_eq!(w.over(Vec3::new(40.0, 5.6, 40.0), 0.5), None);
         assert_eq!(w.over(Vec3::new(40.0, 5.01, 40.0), 0.0), None);
         assert_eq!(w.over(Vec3::new(40.0, 4.99, 40.0), 0.0), Some(5.0));
         assert_eq!(w.over(Vec3::new(20.0, 0.0, 40.0), 2.0), None, "the cell beside it is dry");
-        let coast = Water::of(&pool(), "Coast");
+        let coast = Water::of(&pool(), "Coast", |m| m == 0);
         assert_eq!(coast.over(Vec3::new(40.0, -0.4, 40.0), 0.5), Some(5.0));
         assert_eq!(coast.over(Vec3::new(40.0, -0.6, 40.0), 0.5), None, "below the water of the collection");
     }

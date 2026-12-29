@@ -788,6 +788,7 @@ mod tests {
     fn online_the_server_has_the_last_word() {
         let mut s = Sicht::default();
         s.online(5);
+        lock(&s.portals).go(5);
         let at = |x: f32| Portal::new(Vec3::new(x, 0.0, 0.0), Vec3::Y, Vec3::Z);
         s.place(0, 0, &at(0.0), [0.0; 3]);
         let sent = s.take_placed();

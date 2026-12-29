@@ -1952,6 +1952,8 @@ const WATER_DEEP: vec3<f32> = vec3<f32>(0.07, 0.075, 0.085);
 // beyond this distance (m).
 const REFRACTION_FADE: vec4<f32> = vec4<f32>(0.04, 0.12, 1500.0, 3000.0);
 
+const REFRAC_PERTUB: f32 = 0.1;
+
 // Sea: two scrolling layers of the bump map, reflection over the mirrored background
 // (Reflect), fresnel from the fresnel table at E.N, output refraction and reflection mixed by fresnel, times the vertex colour.
 // The refraction target is the scene already drawn behind the surface (blended with
@@ -2016,13 +2018,13 @@ fn fs_water(i: VOut) -> @location(0) vec4<f32> {
     // to 0.59 when looking straight down and turn steep views into a mirror.
     let f_tab = tex_level(m.fresnel_slot, vec2<f32>(0.5 + 0.5 * sqrt(1.0 - edn * edn), 0.5)).r;
     let fr = select((1.0 - edn) * (1.0 - edn), f_tab, m.fresnel_slot != 0u);
-    // Output: refraction and reflection mixed by F, times the vertex colour. The refraction target is read at the screen
-    // position shifted by n.xz * 0.1 / w (projective offset); where the shifted texel shows
-    // nothing below the water (a pier, the shore) the unshifted one is used.
+    // Output: refraction and reflection mixed by F, times the vertex colour. The refraction target is read along the
+    // view direction bent by n.xz * RefracPertub (SeaTransPC3.PHlsl), so the shift does not shrink with the distance;
+    // where the shifted texel shows nothing below the water (a pier, the shore) the unshifted one is used.
     let sc = g.view_proj * vec4<f32>(i.world, 1.0);
     let suv = vec2<f32>(0.5, -0.5) * sc.xy / sc.w + 0.5;
-    let off = clamp(n.xz * 0.1 / max(sc.w, 1.0), vec2<f32>(-0.05), vec2<f32>(0.05));
-    var under = refraction_at(suv + off);
+    let bent = g.view_proj * vec4<f32>(g.cam_pos.xyz - e + vec3<f32>(n.x, 0.0, n.z) * REFRAC_PERTUB, 1.0);
+    var under = refraction_at(vec2<f32>(0.5, -0.5) * bent.xy / max(bent.w, 1e-3) + 0.5);
     if (under.a == 0.0) {
         under = refraction_at(suv);
     }

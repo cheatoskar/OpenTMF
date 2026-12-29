@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     fn the_water_camera_switches_with_a_margin_and_stays_above() {
-        let w = Water::of(&pool(), "Stadium");
+        let w = Water::of(&pool(), "Stadium", |m| m == 0);
         let mut c = WaterCamera::default();
         let car = Vec3::new(45.0, 1.0, 45.0);
         let at = |c: &mut WaterCamera, y: f32| c.pose(&w, Vec3::new(45.0, y, 40.0), car, Quat::IDENTITY).map(|p| Vec3::from_array(p.position));
@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn the_water_camera_is_dragged_along() {
-        let w = Water::of(&pool(), "Stadium");
+        let w = Water::of(&pool(), "Stadium", |m| m == 0);
         let mut c = WaterCamera { on: true, at: Vec3::new(45.0, 9.0, 40.0) };
         let eye = Vec3::new(45.0, 3.0, 40.0);
         let pose = c.pose(&w, eye, Vec3::new(45.0, 1.0, 45.0), Quat::IDENTITY).unwrap();
@@ -115,6 +115,7 @@ mod tests {
     }
 
     /// `TMF_WATER_TRACKS=<a.Gbx;b.Gbx>`: the water of real tracks (diagnosis).
+    #[cfg(feature = "fv")]
     #[test]
     #[ignore = "needs the game data and the shim"]
     fn water_of_real_tracks() {
@@ -124,7 +125,7 @@ mod tests {
             let env = crate::packs::track_environment(path).unwrap_or("Stadium");
             let sim = tmf_physics::ForeverSimulation::open(&packs, path, tmf_scene::Mode::Live).unwrap();
             let scene = tmf_scene::Simulation::render_scene(&sim).unwrap();
-            let w = Water::of(&scene, env);
+            let w = Water::of(&scene, env, |m| scene.materials[m].water || scene.materials[m].surface_id == 13);
             let mut tops: std::collections::BTreeMap<i32, usize> = Default::default();
             w.cells.values().for_each(|y| *tops.entry((y * 100.0).round() as i32).or_default() += 1);
             let range = |k: usize| w.cells.keys().map(|c| c[k]).fold((i32::MAX, i32::MIN), |(a, b), v| (a.min(v), b.max(v)));

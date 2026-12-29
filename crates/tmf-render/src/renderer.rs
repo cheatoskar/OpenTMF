@@ -4237,6 +4237,11 @@ impl SceneRenderer {
         self.night.load(mood);
     }
 
+    /// Where the loaded track has water.
+    pub fn water(&self) -> &crate::water::Water {
+        &self.water
+    }
+
     pub fn load_scene_with(
         &mut self,
         scene: &RenderScene,
@@ -4781,7 +4786,8 @@ impl SceneRenderer {
         self.dome_height = dome_height(scene, &built.groups, &built.scene_index);
         let scene_water = water_heights(scene, &built.groups, &built.scene_index);
         self.water_level = common_height(&scene_water);
-        self.water = crate::water::Water::of(scene, self.mood.as_ref().map_or("", |m| m.environment.as_str()));
+        let env = self.mood.as_ref().map_or("", |m| m.environment.as_str());
+        self.water = crate::water::Water::of(scene, env, |m| classes.get(m) == Some(&MaterialClass::Water));
         self.dyn_water = dynwater::DynWater { scene: scene_water, ..Default::default() };
         self.update_reflection();
         self.groups = built.groups;
@@ -6216,8 +6222,8 @@ impl SceneRenderer {
         }
     }
 
-    /// Part of the refraction target the water can read: `fs_water` samples it at the water pixel's own screen
-    /// position shifted by at most 0.05 (plus the bilinear footprint), so texels outside the screen bounds of the
+    /// Part of the refraction target the water can read: `fs_water` samples it along the view direction bent by up to
+    /// `REFRAC_PERTUB` times the slope of the waves (plus the bilinear footprint), so texels outside the screen bounds of the
     /// visible water groups are never read. `None`: the whole target (a group reaches behind the camera).
     /// Switch 1048576: whole target.
     fn refraction_rect(&self, cam: &Camera, size: (u32, u32)) -> Option<[u32; 4]> {
@@ -6241,7 +6247,7 @@ impl SceneRenderer {
             }
         }
         let dims = Vec2::new(size.0 as f32, size.1 as f32);
-        let margin = Vec2::splat(0.05) + 2.0 / dims;
+        let margin = Vec2::new(cam.proj.x_axis.x, cam.proj.y_axis.y).abs() * 0.05 + 2.0 / dims;
         let lo = ((lo - margin).max(Vec2::ZERO) * dims).floor();
         let hi = ((hi + margin).min(Vec2::ONE) * dims).ceil();
         if hi.x <= lo.x || hi.y <= lo.y {

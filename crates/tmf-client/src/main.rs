@@ -1337,7 +1337,6 @@ impl App {
         }
         let mode = loaded.mode;
         course::loaded(&loaded.scene);
-        self.camera.water = Arc::new(water::Water::of(&loaded.scene, self.load_env));
         let t = Instant::now();
         gfx.scene.set_block_skins(loaded.skins.clone());
         gfx.planned_uvs = loaded.bake.as_ref().and_then(|b| b.uvs.clone());
@@ -1350,6 +1349,7 @@ impl App {
             loaded.car.as_ref(),
         );
         let t_gpu_load = t.elapsed();
+        self.camera.water = Arc::new(gfx.scene.water().clone());
         println!("{}", loaded.mood_note);
         let t_fx0 = Instant::now();
         let mut fx = loaded.fx;

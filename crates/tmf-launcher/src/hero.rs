@@ -58,7 +58,17 @@ pub fn large(p: &Painter, e: Edition, rect: Rect, darker: bool) {
 pub fn shade(p: &Painter, rect: Rect, darker: bool) {
     const LEFT: [(f32, u8); 4] = [(0.0, 0xF4), (0.28, 0xDC), (0.48, 0x84), (0.72, 0)];
     const DARKER: [(f32, u8); 4] = [(0.0, 0xF4), (0.5, 0xE0), (0.8, 0xA0), (1.0, 0x60)];
-    const BELOW: [(f32, u8); 6] = [(0.0, 0x40), (0.12, 0), (0.5, 0), (0.74, 0x90), (0.88, 0xE4), (1.0, 0xFF)];
+    // All ground before the row of tracks begins, without an edge at either end.
+    const RUN: [f32; 2] = [0.40, 0.89];
+    const STEPS: usize = 16;
+    let below: Vec<(f32, u8)> = [(0.0, 0x40), (0.12, 0)]
+        .into_iter()
+        .chain((0..=STEPS).map(|i| {
+            let t = i as f32 / STEPS as f32;
+            (egui::lerp(RUN[0]..=RUN[1], t), (255.0 * t * t * (3.0 - 2.0 * t)).round() as u8)
+        }))
+        .chain([(1.0, 0xFF)])
+        .collect();
     let mut m = Mesh::default();
     let mut bands = |steps: &[(f32, u8)], across: bool| {
         let first = m.vertices.len() as u32;
@@ -77,7 +87,7 @@ pub fn shade(p: &Painter, rect: Rect, darker: bool) {
         }
     };
     bands(if darker { &DARKER } else { &LEFT }, true);
-    bands(&BELOW, false);
+    bands(&below, false);
     p.add(Shape::mesh(m));
 }
 

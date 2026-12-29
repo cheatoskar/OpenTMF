@@ -154,7 +154,7 @@ mod tests {
         };
         RenderScene {
             meshes: vec![flat(0.0, 200.0), flat(5.0, 200.0)],
-            materials: vec![Material { source_path: "Wall".into(), ..Default::default() }, Material { source_path: "Sea".into(), water: true, ..Default::default() }],
+            materials: vec![Material { source_path: "Wall".into(), ..Default::default() }, Material { source_path: r"Stadium\Media\Material\StadiumWater.Material.Gbx".into(), ..Default::default() }],
             instances: if water { vec![part(0), part(1)] } else { vec![part(0)] },
             ..Default::default()
         }
