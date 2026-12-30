@@ -8,7 +8,7 @@
 ![Linux](https://img.shields.io/badge/Linux%20%7C%20macOS-experimental-lightgrey)
 [![License](https://img.shields.io/badge/license-GPLv3-green)](LICENSE)
 
-![C15-Speed at sunset: the car in the air over the stadium, rendered by OpenTMF](docs/images/race-stadium.jpg)
+![C15-Speed at sunset: the car in the air beside the grandstand, rendered by OpenTMF](docs/images/race-stadium.jpg)
 
 OpenTMF comes as two programs in one download, and the launcher switches between them:
 
@@ -16,6 +16,8 @@ OpenTMF comes as two programs in one download, and the launcher switches between
 |---|---|
 | **Original** | The game as you know it, plus comfort: search in the track lists, splits against your own best, saved attempts, split-screen, free keys. No mods inside. |
 | **Mods** | The same game with game modes, plugins, shader packs, campaigns and servers of your own. Settings and records are kept apart from Original. |
+
+![The launcher in Original: Play, the tracks driven last and their medals (sample data)](docs/images/launcher-original.jpg)
 
 A fresh install starts as **Original**. OpenTMF is a replacement for the original game client, and the aim is the same game: the original physics bit for bit, through [ForeverValidator](https://github.com/Skycrafter-dev/ForeverValidator), and the original tracks, cars, menus, fonts and sounds, read from the game you have installed. What is new is underneath: a renderer for current graphics cards, physics on its own thread, and support for more than Windows. It is not finished; what still differs from the original is listed under [Known gaps](#known-gaps).
 
@@ -43,7 +45,7 @@ A fresh install starts as **Original**. OpenTMF is a replacement for the origina
 
 ![The original main menu with the 3D globe, loaded from the game's own menu files](docs/images/menu-main.jpg)
 
-![C15-Speed: the last jump over the stadium, flags and evening sky behind it](docs/images/stadium-jump.jpg)
+![C15-Speed: the car on a banked wall in the evening sun](docs/images/stadium-wall.jpg)
 
 ---
 
@@ -121,13 +123,9 @@ Frame rates: same PC for both columns, Ryzen 7 5700X, GTX 1080 Ti.
 
 ## Screenshots
 
-| | |
-|---|---|
-| ![Island: the start of IslandA1](docs/images/race-island.jpg) | ![Desert: the start of DesertA1](docs/images/race-desert.jpg) |
-| ![Rally: the start of RallyA1](docs/images/race-rally.jpg) | ![Coast: the start of CoastA1](docs/images/race-coast.jpg) |
-| ![Bay: the start of BayA1](docs/images/race-bay.jpg) | ![Snow: the start of SnowA1](docs/images/race-snow.jpg) |
+![Sixteen moments from replays in all seven environments: Coast, Desert, Island, Bay, Snow, Rally and Stadium](docs/images/gallery.jpg)
 
-All images rendered by OpenTMF from a local install. Game content © Nadeo/Ubisoft.
+All images rendered by OpenTMF from a local install: replays of the game seen from a free camera, with motion blur as in the video export and paint jobs that come with the game. Game content © Nadeo/Ubisoft.
 
 ---
 
@@ -168,6 +166,8 @@ Most gaps have an [issue](https://github.com/cheatoskar/OpenTMF/issues?q=label%3
 Everything here belongs to **Mods**, a program of its own with its own settings and records. Original does not contain it, does not list servers with game modes, and leaves a server that changes to one. In Mods everything is off until you switch it on, and times driven with a game mode never count as records.
 
 > **Unfinished.** These are first versions. Rules, settings and track formats still change.
+
+![Portals: the car comes out of the orange portal while its rear is still going into the blue one](docs/images/portals.jpg)
 
 - **[Mods and plugins](docs/MODS.md):** game modes, plugins and the shader pack TM Vibrant Shaders, with pictures, keys and settings.
 - **[The *OpenTMF* track editor](docs/EDITOR.md):** a third editor beside *Simple* and *Advanced*.
