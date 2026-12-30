@@ -10,18 +10,17 @@
 
 ![C15-Speed at sunset: the car in the air beside the grandstand, rendered by OpenTMF](docs/images/race-stadium.jpg)
 
-OpenTMF comes as two programs in one download, and the launcher switches between them:
-
-| | |
-|---|---|
-| **Original** | The game as you know it, plus comfort: search in the track lists, splits against your own best, saved attempts, split-screen, free keys. No mods inside. |
-| **Mods** | The same game with game modes, plugins, shader packs, campaigns and servers of your own. Settings and records are kept apart from Original. |
-
 ![The launcher in Original: Play, the tracks driven last and their medals (sample data)](docs/images/launcher-original.jpg)
 
 A fresh install starts as **Original**. OpenTMF is a replacement for the original game client, and the aim is the same game: the original physics bit for bit, through [ForeverValidator](https://github.com/Skycrafter-dev/ForeverValidator), and the original tracks, cars, menus, fonts and sounds, read from the game you have installed. What is new is underneath: a renderer for current graphics cards, physics on its own thread, and support for more than Windows. It is not finished; what still differs from the original is listed under [Known gaps](#known-gaps).
 
 **[Download v0.5.0 (pre-release)](https://github.com/cheatoskar/OpenTMF/releases/tag/v0.5.0)** · [Latest stable version](https://github.com/cheatoskar/OpenTMF/releases/latest) · [Install](#install-windows) · [Android](#install-android) · [Compared with the original](#compared-with-the-original) · [Features](#features) · [Records and ghosts](#records-and-ghosts) · [Known gaps](#known-gaps) · [Optional extras](#optional-extras) · [Build](#build-from-source)
+
+OpenTMF comes as two programs in one download, and the launcher switches between them:
+| | |
+|---|---|
+| **Original** | The game as you know it, plus comfort: search in the track lists, splits against your own best, saved attempts, split-screen, free keys. No mods inside. |
+| **Mods** | The same game with game modes, plugins, shader packs, campaigns and servers of your own. Settings and records are kept apart from Original. |
 
 > [!IMPORTANT]
 > **No game data included.** You need your own install of TrackMania Nations Forever (free) or United Forever.
