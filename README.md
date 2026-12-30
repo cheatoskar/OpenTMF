@@ -43,9 +43,15 @@ A fresh install starts as **Original**. OpenTMF is a replacement for the origina
 | **Windows, Android, Linux, macOS** | One code base on Vulkan, Direct3D 12 and Metal. Windows is the main platform, and the Android app plays the same game. Linux and macOS are experimental: their packages are built in CI and ran in virtual machines; [testers with real hardware are wanted](https://github.com/cheatoskar/OpenTMF/issues/7). |
 | **On your phone** | The full game on Android: touch controls, gamepads over USB or Bluetooth, tracks, replays and TMX links open straight from other apps. ~100 FPS on C15-Speed on a Snapdragon 8 Gen 3. |
 
+## Screenshots
+
+![Sixteen moments from replays in all seven environments: Coast, Desert, Island, Bay, Snow, Rally and Stadium](docs/images/gallery.jpg)
+
 ![The original main menu with the 3D globe, loaded from the game's own menu files](docs/images/menu-main.jpg)
 
 ![C15-Speed: the car on a banked wall in the evening sun](docs/images/stadium-wall.jpg)
+
+All images rendered by OpenTMF from a local install: the menu, and replays of the game seen from a free camera, with paint jobs that come with the game. Game content © Nadeo/Ubisoft.
 
 ---
 
@@ -118,14 +124,6 @@ Both build in CI and ran in a virtual machine, not yet on real hardware. Downloa
 Frame rates: same PC for both columns, Ryzen 7 5700X, GTX 1080 Ti.
 
 **Benchmark details.** `render-bench` at 2560x1440, MSAA 8x, anisotropic 16x, post effects on, Vulkan, a fixed camera path, median of three runs: ~750 FPS on Stadium (C15-Speed replay), ~670 on Island (IslandA1). The original was measured in the game itself on C15-Speed over 60 s. On the phone (Snapdragon 8 Gen 3, full settings): ~100 FPS on C15-Speed, ~66 on BayA1.
-
----
-
-## Screenshots
-
-![Sixteen moments from replays in all seven environments: Coast, Desert, Island, Bay, Snow, Rally and Stadium](docs/images/gallery.jpg)
-
-All images rendered by OpenTMF from a local install: replays of the game seen from a free camera, with motion blur as in the video export and paint jobs that come with the game. Game content © Nadeo/Ubisoft.
 
 ---
 
